@@ -493,6 +493,44 @@ class TestFailClosedErrors(HandbackFixtureBase):
         self.assertEqual(bad_env["verdict"], "ERROR")
         self.assertIs(bad_env["ok"], False)
 
+    def test_malformed_nul_paths_return_typed_error_verdict(self):
+        script = TOOLS_DIR / "verify_handback.py"
+        proc = subprocess.run(
+            [sys.executable, "-B", str(script), "--json", "--handback", "-"],
+            input=json.dumps({"repo": "invalid\x00path"}),
+            cwd=str(self.tmp_path),
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        cli_payload = json.loads(proc.stdout)
+        self.assertEqual(cli_payload["verdict"], "ERROR")
+        self.assertIs(cli_payload["ok"], False)
+
+        for kwargs in (
+            {"repo": "invalid\x00path"},
+            {"handback": self.make_handback(receipt="invalid\x00receipt.json"), "receipt_envelope": None},
+            {"pubkey_path": "invalid\x00pubkey.pub"},
+            {"keyring": "invalid\x00keyring"},
+        ):
+            verdict = self.verify(**kwargs)
+            self.assertEqual(verdict["verdict"], "ERROR", f"expected ERROR for {kwargs!r}")
+            self.assertEqual(vh.exit_code_for_verdict(verdict), 2)
+
+        hb_file = self.tmp_path / "valid_hb.json"
+        hb_file.write_text(json.dumps(self.make_handback()), encoding="utf-8")
+        for bad_argv in (
+            ["--handback", "invalid\x00handback.json", "--json"],
+            ["--handback", str(hb_file), "--receipt", "invalid\x00receipt.json", "--json"],
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc_code = vh.main(bad_argv, environ={})
+            self.assertEqual(rc_code, 2)
+            self.assertEqual(json.loads(buf.getvalue())["verdict"], "ERROR")
+
 
 class TestCli(HandbackFixtureBase):
     """CLI end-to-end tests via both main() and subprocess invocation."""

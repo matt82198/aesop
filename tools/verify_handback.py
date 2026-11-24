@@ -203,14 +203,21 @@ def _resolve_receipt_input(handback: dict, receipt_envelope, repo_path: Path):
         raw_str = str(raw).strip()
         if not raw_str:
             return None
-        candidate = Path(raw_str)
-        if not candidate.is_absolute():
-            in_repo = repo_path / candidate
-            if in_repo.exists():
-                candidate = in_repo
-        if not candidate.exists():
+        if "\x00" in str(raw):
+            raise HandbackError("invalid receipt path: embedded NUL character")
+        try:
+            candidate = Path(raw_str)
+            if not candidate.is_absolute():
+                in_repo = repo_path / candidate
+                if in_repo.exists():
+                    candidate = in_repo
+            exists = candidate.exists()
+            is_regular = candidate.is_file() if exists else False
+        except (OSError, ValueError) as exc:
+            raise HandbackError(f"invalid receipt path {raw_str!r}: {exc}") from exc
+        if not exists:
             return _MissingReceiptFile(raw_str)
-        if not candidate.is_file():
+        if not is_regular:
             raise HandbackError(f"receipt path is not a regular file: {raw_str}")
         loaded = _read_json_file(candidate, "receipt")
         if not isinstance(loaded, dict):
@@ -265,12 +272,23 @@ def _check_receipt(
         msg = f"receipt: receipt file not found: {resolved_env.path_str}"
         return {"ok": False, "status": "FAIL", "exit_code": 1, "reasons": [msg]}, False
 
-    resolved_pubkey = (
-        Path(pubkey_path)
-        if pubkey_path is not None
-        else repo_path / receipt_common.DEFAULT_PUBKEY_REL
-    )
-    resolved_keyring = Path(keyring) if keyring is not None else None
+    try:
+        if pubkey_path is not None:
+            if not isinstance(pubkey_path, (str, Path)) or not str(pubkey_path).strip() or "\x00" in str(pubkey_path):
+                raise HandbackError("invalid pubkey_path")
+            resolved_pubkey = Path(pubkey_path).resolve()
+        else:
+            resolved_pubkey = repo_path / receipt_common.DEFAULT_PUBKEY_REL
+
+        if keyring is not None:
+            if not isinstance(keyring, (str, Path)) or not str(keyring).strip() or "\x00" in str(keyring):
+                raise HandbackError("invalid keyring path")
+            resolved_keyring = Path(keyring).resolve()
+        else:
+            resolved_keyring = None
+    except (HandbackError, OSError, ValueError) as exc:
+        msg = f"receipt: {exc}"
+        return {"ok": False, "status": "ERROR", "exit_code": 2, "reasons": [msg]}, True
 
     v_code, v_reasons = verify_receipt.verify(
         resolved_env,
@@ -608,27 +626,28 @@ def verify_handback(
     raw_repo = repo if repo is not None else handback.get("repo", ".")
     if raw_repo is None:
         raw_repo = "."
-    if not isinstance(raw_repo, (str, Path)) or not str(raw_repo).strip():
+    if not isinstance(raw_repo, (str, Path)) or not str(raw_repo).strip() or "\x00" in str(raw_repo):
         return _make_verdict(
             "ERROR",
             lane=lane,
             head_sha=None,
             checks=checks,
-            reasons=["malformed repo: expected directory path"],
+            reasons=["malformed repo: expected valid directory path"],
         )
 
     try:
         repo_path = Path(raw_repo).resolve()
-    except OSError as exc:
+        repo_is_dir = repo_path.is_dir()
+    except (OSError, ValueError) as exc:
         return _make_verdict(
             "ERROR",
             lane=lane,
             head_sha=None,
             checks=checks,
-            reasons=[f"cannot resolve repo path {raw_repo}: {exc}"],
+            reasons=[f"cannot resolve repo path {raw_repo!r}: {exc}"],
         )
 
-    if not repo_path.is_dir():
+    if not repo_is_dir:
         return _make_verdict(
             "ERROR",
             lane=lane,
@@ -810,10 +829,17 @@ def _load_cli_json(path_or_dash: str, label: str):
             return json.loads(_read_stdin_text())
         except ValueError as exc:
             raise HandbackError(f"cannot parse {label} JSON from stdin: {exc}") from exc
-    path = Path(path_or_dash)
-    if not path.exists():
+    if "\x00" in path_or_dash:
+        raise HandbackError(f"invalid {label} path: embedded NUL character")
+    try:
+        path = Path(path_or_dash)
+        exists = path.exists()
+        is_regular = path.is_file() if exists else False
+    except (OSError, ValueError) as exc:
+        raise HandbackError(f"invalid {label} path {path_or_dash!r}: {exc}") from exc
+    if not exists:
         raise HandbackError(f"{label} file does not exist: {path_or_dash}")
-    if not path.is_file():
+    if not is_regular:
         raise HandbackError(f"{label} path is not a regular file: {path_or_dash}")
     return _read_json_file(path, label)
 
@@ -896,27 +922,36 @@ def main(argv=None, environ=None) -> int:
 
     receipt_obj = None
     if args.receipt is not None:
-        if args.receipt != "-" and not Path(args.receipt).exists():
-            receipt_obj = _MissingReceiptFile(args.receipt)
-        else:
-            try:
+        try:
+            if args.receipt != "-":
+                if "\x00" in args.receipt:
+                    raise HandbackError("invalid receipt path: embedded NUL character")
+                try:
+                    rc_exists = Path(args.receipt).exists()
+                except (OSError, ValueError) as exc:
+                    raise HandbackError(f"invalid receipt path {args.receipt!r}: {exc}") from exc
+                if not rc_exists:
+                    receipt_obj = _MissingReceiptFile(args.receipt)
+                else:
+                    receipt_obj = _load_cli_json(args.receipt, "receipt")
+            else:
                 receipt_obj = _load_cli_json(args.receipt, "receipt")
-            except HandbackError as exc:
-                lane_hint = (
-                    handback_payload.get("lane")
-                    if isinstance(handback_payload, dict)
-                    and isinstance(handback_payload.get("lane"), str)
-                    else None
-                )
-                err_verdict = _make_verdict(
-                    "ERROR",
-                    lane=lane_hint,
-                    head_sha=None,
-                    checks=_default_checks(),
-                    reasons=[str(exc)],
-                )
-                _emit_verdict_stdout(err_verdict, compact=args.json)
-                return 2
+        except HandbackError as exc:
+            lane_hint = (
+                handback_payload.get("lane")
+                if isinstance(handback_payload, dict)
+                and isinstance(handback_payload.get("lane"), str)
+                else None
+            )
+            err_verdict = _make_verdict(
+                "ERROR",
+                lane=lane_hint,
+                head_sha=None,
+                checks=_default_checks(),
+                reasons=[str(exc)],
+            )
+            _emit_verdict_stdout(err_verdict, compact=args.json)
+            return 2
 
     cli_scope = _flatten_cli_scope(args.scope)
     required_parts = [p.strip() for p in args.required.split(",") if p.strip()]
