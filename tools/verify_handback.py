@@ -257,25 +257,25 @@ def _check_receipt(
     keyring,
     allow_no_required: bool,
 ):
-    """Run check 1 (receipt verification). Returns (check_dict, is_error)."""
+    """Run check 1 (Ed25519 receipt verification). Returns (check_dict, is_error, verified_receipt)."""
     hb_head = handback.get("head_sha")
     if hb_head is not None and not isinstance(hb_head, str):
         msg = "receipt: handback.head_sha must be a string when present"
-        return {"ok": False, "status": "ERROR", "exit_code": 2, "reasons": [msg]}, True
+        return {"ok": False, "status": "ERROR", "exit_code": 2, "reasons": [msg]}, True, None
 
     try:
         resolved_env = _resolve_receipt_input(handback, receipt_envelope, repo_path)
     except HandbackError as exc:
         msg = f"receipt: {exc}"
-        return {"ok": False, "status": "ERROR", "exit_code": 2, "reasons": [msg]}, True
+        return {"ok": False, "status": "ERROR", "exit_code": 2, "reasons": [msg]}, True, None
 
     if resolved_env is None:
         msg = "receipt: missing signed receipt"
-        return {"ok": False, "status": "FAIL", "exit_code": 1, "reasons": [msg]}, False
+        return {"ok": False, "status": "FAIL", "exit_code": 1, "reasons": [msg]}, False, None
 
     if isinstance(resolved_env, _MissingReceiptFile):
         msg = f"receipt: receipt file not found: {resolved_env.path_str}"
-        return {"ok": False, "status": "FAIL", "exit_code": 1, "reasons": [msg]}, False
+        return {"ok": False, "status": "FAIL", "exit_code": 1, "reasons": [msg]}, False, None
 
     try:
         if pubkey_path is not None:
@@ -293,26 +293,26 @@ def _check_receipt(
             resolved_keyring = None
     except (HandbackError, OSError, ValueError) as exc:
         msg = f"receipt: {exc}"
-        return {"ok": False, "status": "ERROR", "exit_code": 2, "reasons": [msg]}, True
+        return {"ok": False, "status": "ERROR", "exit_code": 2, "reasons": [msg]}, True, None
 
     if not required_list and not allow_no_required:
         msg = "receipt: no required parts specified"
-        return {"ok": False, "status": "ERROR", "exit_code": 2, "reasons": [msg]}, True
+        return {"ok": False, "status": "ERROR", "exit_code": 2, "reasons": [msg]}, True, None
 
     try:
         verify_receipt._check_shape(resolved_env)
     except verify_receipt.CannotEvaluate as exc:
         msg = f"receipt: {exc}"
-        return {"ok": False, "status": "ERROR", "exit_code": 2, "reasons": [msg]}, True
+        return {"ok": False, "status": "ERROR", "exit_code": 2, "reasons": [msg]}, True, None
 
     scheme = resolved_env["sig"].get("scheme")
     if scheme != "ed25519":
         msg = f"receipt: Ed25519 signature required, got {scheme!r}"
-        return {"ok": False, "status": "FAIL", "exit_code": 1, "reasons": [msg]}, False
+        return {"ok": False, "status": "FAIL", "exit_code": 1, "reasons": [msg]}, False, None
 
     if not receipt_common.ed25519_available():
         msg = "receipt: cryptography library unavailable for Ed25519 verification"
-        return {"ok": False, "status": "ERROR", "exit_code": 2, "reasons": [msg]}, True
+        return {"ok": False, "status": "ERROR", "exit_code": 2, "reasons": [msg]}, True, None
 
     v_code, v_reasons = verify_receipt.verify(
         resolved_env,
@@ -331,7 +331,7 @@ def _check_receipt(
     if v_code == 2:
         if not prefixed:
             prefixed = ["receipt: cannot evaluate receipt"]
-        return {"ok": False, "status": "ERROR", "exit_code": 2, "reasons": prefixed}, True
+        return {"ok": False, "status": "ERROR", "exit_code": 2, "reasons": prefixed}, True, None
 
     if isinstance(hb_head, str) and hb_head != head_sha:
         prefixed.append(
@@ -341,9 +341,9 @@ def _check_receipt(
     if v_code != 0 or prefixed:
         if not prefixed:
             prefixed = ["receipt: verification failed"]
-        return {"ok": False, "status": "FAIL", "exit_code": 1, "reasons": prefixed}, False
+        return {"ok": False, "status": "FAIL", "exit_code": 1, "reasons": prefixed}, False, None
 
-    return {"ok": True, "status": "PASS", "exit_code": 0, "reasons": []}, False
+    return {"ok": True, "status": "PASS", "exit_code": 0, "reasons": []}, False, resolved_env["receipt"]
 
 
 def _parse_porcelain_z(stdout: str) -> list:
@@ -513,8 +513,8 @@ def _check_scope(repo_path: Path, base_ref: str, head_sha: str, raw_scope):
     }, False
 
 
-def _check_recorded_tests(handback: dict):
-    """Run check 4 (recorded test_run has non-empty str command and strict int exit_code == 0)."""
+def _check_recorded_tests(handback: dict, signed_receipt=None):
+    """Run check 4 (bind reported test_run command and exit_code==0 to verified signed runner parts)."""
     if "test_run" not in handback or handback["test_run"] is None:
         msg = "tests: missing test_run in handback"
         return {
@@ -541,24 +541,53 @@ def _check_recorded_tests(handback: dict):
     exit_code = test_run.get("exit_code")
 
     reasons = []
-    if not isinstance(command, str) or not command.strip():
+    valid_cmd = isinstance(command, str) and bool(command.strip())
+    if not valid_cmd:
         reasons.append("tests: test_run.command must be a non-empty string")
 
+    valid_int_code = not isinstance(exit_code, bool) and isinstance(exit_code, int)
     if not has_exit_code or exit_code is None:
         reasons.append("tests: test_run.exit_code is missing")
-    elif isinstance(exit_code, bool) or not isinstance(exit_code, int):
+    elif not valid_int_code:
         reasons.append(
             f"tests: test_run.exit_code must be int (bool rejected), got {exit_code!r}"
         )
     elif exit_code != 0:
         reasons.append(f"tests: recorded test command exited {exit_code} (expected 0)")
 
+    attested_cmd = None
+    attested_code = None
+    if not isinstance(signed_receipt, dict):
+        reasons.append("tests: cannot attest test_run without a verified Ed25519 receipt")
+    elif valid_cmd:
+        matching_parts = [
+            part
+            for part in signed_receipt.get("parts", [])
+            if isinstance(part, dict)
+            and isinstance(part.get("command"), str)
+            and part.get("command") == command
+        ]
+        if not matching_parts:
+            reasons.append(
+                f"tests: command {command!r} has no matching signed runner part in receipt"
+            )
+        else:
+            part_codes = [part.get("exit_code") for part in matching_parts]
+            if any(isinstance(c, bool) or not isinstance(c, int) for c in part_codes):
+                reasons.append("tests: signed runner part exit_code must be int (bool rejected)")
+            elif any(c != 0 for c in part_codes):
+                bad_c = next(c for c in part_codes if c != 0)
+                reasons.append(
+                    f"tests: signed runner part for {command!r} exited {bad_c} (expected 0)"
+                )
+            elif valid_int_code and any(c != exit_code for c in part_codes):
+                reasons.append("tests: test_run.exit_code disagrees with signed runner part")
+            else:
+                attested_cmd = matching_parts[0]["command"]
+                attested_code = part_codes[0]
+
     clean_cmd = command if isinstance(command, str) else None
-    clean_code = (
-        exit_code
-        if (not isinstance(exit_code, bool) and isinstance(exit_code, int))
-        else None
-    )
+    clean_code = exit_code if valid_int_code else None
 
     if reasons:
         return {
@@ -572,8 +601,8 @@ def _check_recorded_tests(handback: dict):
     return {
         "ok": True,
         "status": "PASS",
-        "command": clean_cmd,
-        "exit_code": clean_code,
+        "command": attested_cmd,
+        "exit_code": attested_code,
         "reasons": [],
     }, False
 
@@ -725,7 +754,7 @@ def verify_handback(
     reasons = []
     has_error = False
 
-    receipt_res, receipt_err = _check_receipt(
+    receipt_res, receipt_err, verified_receipt = _check_receipt(
         handback,
         repo_path=repo_path,
         head_sha=head_sha,
@@ -752,7 +781,7 @@ def verify_handback(
     has_error = has_error or scope_err
     reasons.extend(scope_res["reasons"])
 
-    tests_res, tests_err = _check_recorded_tests(handback)
+    tests_res, tests_err = _check_recorded_tests(handback, verified_receipt)
     checks["tests"] = tests_res
     has_error = has_error or tests_err
     reasons.extend(tests_res["reasons"])

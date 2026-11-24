@@ -34,6 +34,7 @@ _GIT_IDENTITY_ENV = {
 
 REQUIRED_PARTS = ["py-shard-0", "py-shard-1"]
 DISPATCHED_SCOPE = ["tools/*.py", "tests/test_*.py"]
+TEST_COMMAND = "python -m unittest tests.test_new_gate -v"
 _UNSET = object()
 
 
@@ -71,13 +72,16 @@ def _commit_files(repo: Path, files: dict, message: str) -> str:
     return _git(repo, "rev-parse", "HEAD")
 
 
-def _good_parts(names=None) -> list:
-    """Build passing receipt part entries."""
-    part_names = names if names is not None else REQUIRED_PARTS
-    return [
-        {"name": name, "exit_code": 0, "test_count": 4, "duration_s": 0.5}
-        for name in part_names
-    ]
+def _good_parts(names=None, test_command=TEST_COMMAND) -> list:
+    """Build passing receipt part entries including signed runner command evidence."""
+    part_names = list(names if names is not None else REQUIRED_PARTS)
+    parts = []
+    for idx, name in enumerate(part_names):
+        entry = {"name": name, "exit_code": 0, "test_count": 4, "duration_s": 0.5}
+        if idx == 0 and test_command is not None:
+            entry["command"] = test_command
+        parts.append(entry)
+    return parts
 
 
 class HandbackFixtureBase(unittest.TestCase):
@@ -529,6 +533,41 @@ class TestCheck4RecordedTests(HandbackFixtureBase):
             verdict = self.verify(handback=hb)
             self.assertEqual(verdict["verdict"], "REJECT", f"exit_code={bad_code!r} must reject")
             self.assertIs(verdict["checks"]["tests"]["ok"], False)
+
+    def test_binds_reported_command_and_result_to_signed_runner_parts(self):
+        unattested_parts = [
+            {"name": name, "exit_code": 0, "test_count": 4, "duration_s": 0.5}
+            for name in REQUIRED_PARTS
+        ]
+        unattested = self.verify(receipt_envelope=self.make_envelope(parts=unattested_parts))
+        self.assertIs(unattested["checks"]["receipt"]["ok"], True)
+        self.assertEqual(unattested["verdict"], "REJECT")
+        self.assertIs(unattested["checks"]["tests"]["ok"], False)
+
+        failing_cmd = "python -m unittest tests.failing_suite -v"
+        parts_with_fail = list(unattested_parts) + [
+            {"name": "lane-suite", "command": failing_cmd, "exit_code": 1, "duration_s": 0.2}
+        ]
+        claimed_green = self.make_handback(test_run={"command": failing_cmd, "exit_code": 0})
+        falsified = self.verify(
+            handback=claimed_green,
+            receipt_envelope=self.make_envelope(parts=parts_with_fail),
+        )
+        self.assertIs(falsified["checks"]["receipt"]["ok"], True)
+        self.assertEqual(falsified["verdict"], "REJECT")
+        self.assertIs(falsified["checks"]["tests"]["ok"], False)
+
+        dup_cmd = "python -m unittest tests.test_new_gate -v"
+        conflicting_parts = list(unattested_parts) + [
+            {"name": "run-1", "command": dup_cmd, "exit_code": 0, "duration_s": 0.1},
+            {"name": "run-2", "command": dup_cmd, "exit_code": 1, "duration_s": 0.1},
+        ]
+        conflicting = self.verify(
+            handback=self.make_handback(test_run={"command": dup_cmd, "exit_code": 0}),
+            receipt_envelope=self.make_envelope(parts=conflicting_parts),
+        )
+        self.assertEqual(conflicting["verdict"], "REJECT")
+        self.assertIs(conflicting["checks"]["tests"]["ok"], False)
 
 
 class TestFailClosedErrors(HandbackFixtureBase):
