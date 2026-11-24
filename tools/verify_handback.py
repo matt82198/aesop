@@ -452,7 +452,18 @@ def _check_scope(repo_path: Path, base_ref: str, head_sha: str, raw_scope):
 
     diff_paths = [_normalize_git_path(entry) for entry in stdout.split("\x00") if entry]
 
-    if raw_scope is None or len(raw_scope) == 0:
+    if raw_scope is None:
+        msg = "scope: dispatched scope is required (fail-closed)"
+        return {
+            "ok": False,
+            "status": "FAIL",
+            "declared_scope": [],
+            "diff_paths": diff_paths,
+            "out_of_scope": list(diff_paths),
+            "reasons": [msg],
+        }, False
+
+    if len(raw_scope) == 0:
         msg = "scope: declared scope is empty (fail-closed)"
         return {
             "ok": False,
@@ -736,8 +747,7 @@ def verify_handback(
     has_error = has_error or clean_err
     reasons.extend(clean_res["reasons"])
 
-    effective_scope = scope if scope is not None else handback.get("scope")
-    scope_res, scope_err = _check_scope(repo_path, base_ref, head_sha, effective_scope)
+    scope_res, scope_err = _check_scope(repo_path, base_ref, head_sha, scope)
     checks["scope"] = scope_res
     has_error = has_error or scope_err
     reasons.extend(scope_res["reasons"])
@@ -786,7 +796,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=None,
         metavar="GLOB",
-        help="Declared scope glob (repeatable or comma-separated; overrides handback.scope)",
+        help="Required dispatched scope glob (repeatable or comma-separated)",
     )
     parser.add_argument(
         "--receipt",

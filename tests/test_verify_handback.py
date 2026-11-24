@@ -33,6 +33,7 @@ _GIT_IDENTITY_ENV = {
 }
 
 REQUIRED_PARTS = ["py-shard-0", "py-shard-1"]
+DISPATCHED_SCOPE = ["tools/*.py", "tests/test_*.py"]
 _UNSET = object()
 
 
@@ -186,6 +187,7 @@ class HandbackFixtureBase(unittest.TestCase):
         hb = self.make_handback() if handback is _UNSET else handback
         params = {
             "repo": self.repo,
+            "scope": list(DISPATCHED_SCOPE),
             "receipt_envelope": self.make_envelope(),
             "base_ref": "origin/main",
             "main_ref": "origin/main",
@@ -230,6 +232,7 @@ class TestVerifyHandbackAccept(HandbackFixtureBase):
             verdict = vh.verify_handback(
                 hb,
                 repo=self.repo,
+                scope=list(DISPATCHED_SCOPE),
                 required=REQUIRED_PARTS,
                 pubkey_path=self.pubkey_path,
             )
@@ -397,8 +400,7 @@ class TestCheck3Scope(HandbackFixtureBase):
     def test_rejects_empty_scope_even_when_diff_is_empty(self):
         _git(self.repo, "checkout", "-q", "main")
         env_on_main = self.make_envelope()
-        hb = self.make_handback(scope=[])
-        verdict = self.verify(handback=hb, receipt_envelope=env_on_main)
+        verdict = self.verify(scope=[], receipt_envelope=env_on_main)
         self.assertIs(verdict["ok"], False)
         self.assertEqual(verdict["verdict"], "REJECT")
         self.assertIs(verdict["checks"]["scope"]["ok"], False)
@@ -406,7 +408,14 @@ class TestCheck3Scope(HandbackFixtureBase):
     def test_rejects_missing_scope(self):
         hb = self.make_handback()
         hb.pop("scope")
-        verdict = self.verify(handback=hb)
+        verdict = self.verify(handback=hb, scope=None)
+        self.assertIs(verdict["ok"], False)
+        self.assertEqual(verdict["verdict"], "REJECT")
+        self.assertIs(verdict["checks"]["scope"]["ok"], False)
+
+    def test_rejects_missing_dispatched_scope_even_when_handback_supplies_scope(self):
+        hb = self.make_handback(scope=["**"])
+        verdict = self.verify(handback=hb, scope=None)
         self.assertIs(verdict["ok"], False)
         self.assertEqual(verdict["verdict"], "REJECT")
         self.assertIs(verdict["checks"]["scope"]["ok"], False)
@@ -424,27 +433,27 @@ class TestCheck3Scope(HandbackFixtureBase):
         env = self.make_envelope()
 
         narrow = self.verify(
-            handback=self.make_handback(scope=["tools/*.py", "tests/test_*.py"]),
+            scope=["tools/*.py", "tests/test_*.py"],
             receipt_envelope=env,
         )
         self.assertEqual(narrow["verdict"], "REJECT")
         self.assertIn("tools/nested/helper.py", narrow["checks"]["scope"]["out_of_scope"])
 
         recursive = self.verify(
-            handback=self.make_handback(scope=["tools/**/*.py", "tests/test_*.py"]),
+            scope=["tools/**/*.py", "tests/test_*.py"],
             receipt_envelope=env,
         )
         self.assertEqual(recursive["verdict"], "ACCEPT")
 
         subtree = self.verify(
-            handback=self.make_handback(scope=["tools/**", "tests/**"]),
+            scope=["tools/**", "tests/**"],
             receipt_envelope=env,
         )
         self.assertEqual(subtree["verdict"], "ACCEPT")
 
     def test_normalizes_backslash_scope_globs(self):
         verdict = self.verify(
-            handback=self.make_handback(scope=["tools\\*.py", "tests\\test_*.py"]),
+            scope=["tools\\*.py", "tests\\test_*.py"],
         )
         self.assertEqual(verdict["verdict"], "ACCEPT")
 
@@ -633,6 +642,8 @@ class TestCli(HandbackFixtureBase):
                 str(self.repo),
                 "--pubkey",
                 str(self.pubkey_path),
+                "--scope",
+                ",".join(DISPATCHED_SCOPE),
                 "--required",
                 ",".join(REQUIRED_PARTS),
                 "--json",
@@ -718,6 +729,8 @@ class TestCli(HandbackFixtureBase):
                 str(self.repo),
                 "--pubkey",
                 str(self.pubkey_path),
+                "--scope",
+                ",".join(DISPATCHED_SCOPE),
                 "--required",
                 ",".join(REQUIRED_PARTS),
                 "--json",
