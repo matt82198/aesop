@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Behavioral tests for tools/verify_handback.py (deterministic hand-back verifier)."""
 
+import inspect
 import io
 import json
 import os
@@ -230,12 +231,56 @@ class TestCheck1Receipt(HandbackFixtureBase):
         self.assertTrue(any("tree_hash" in r for r in verdict["reasons"]))
 
     def test_rejects_missing_or_failing_required_part(self):
+        missing_parts = _good_parts()[:1]
+        missing_verdict = self.verify(receipt_envelope=self.make_envelope(parts=missing_parts))
+        self.assertIs(missing_verdict["ok"], False)
+        self.assertEqual(missing_verdict["verdict"], "REJECT")
+        self.assertIs(missing_verdict["checks"]["receipt"]["ok"], False)
+        self.assertTrue(
+            any(
+                REQUIRED_PARTS[1] in r and "missing" in r
+                for r in missing_verdict["reasons"]
+            ),
+            missing_verdict["reasons"],
+        )
+
         failing_parts = _good_parts()
         failing_parts[1]["exit_code"] = 1
         verdict = self.verify(receipt_envelope=self.make_envelope(parts=failing_parts))
         self.assertIs(verdict["ok"], False)
         self.assertEqual(verdict["verdict"], "REJECT")
         self.assertIs(verdict["checks"]["receipt"]["ok"], False)
+        self.assertTrue(any(REQUIRED_PARTS[1] in r for r in verdict["reasons"]))
+
+    def test_missing_part_coverage_kills_crash_on_missing_mutant(self):
+        verify_fn = vh.verify_receipt.verify
+        lines, first = inspect.getsourcelines(verify_fn)
+        missing_part_line = next(
+            first + idx
+            for idx, line in enumerate(lines)
+            if 'reasons.append("required part missing:' in line
+        )
+
+        def crash_on_missing_part(frame, event, _arg):
+            if (
+                event == "line"
+                and frame.f_code is verify_fn.__code__
+                and frame.f_lineno == missing_part_line
+            ):
+                raise AssertionError("mutant crashes on an absent required part")
+            return crash_on_missing_part
+
+        case = TestCheck1Receipt("test_rejects_missing_or_failing_required_part")
+        stream = io.StringIO()
+        sys.settrace(crash_on_missing_part)
+        try:
+            mutant_run = unittest.TextTestRunner(stream=stream).run(case)
+        finally:
+            sys.settrace(None)
+        self.assertFalse(
+            mutant_run.wasSuccessful(),
+            "test_rejects_missing_or_failing_required_part stayed green on crash-on-missing mutant",
+        )
 
     def test_rejects_stale_receipt_exceeding_max_behind(self):
         env = self.make_envelope()
