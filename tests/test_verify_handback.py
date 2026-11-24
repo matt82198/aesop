@@ -23,6 +23,7 @@ if str(TOOLS_DIR) not in sys.path:
 from tools import emit_receipt as emit  # noqa: E402
 from tools import receipt_common as rc  # noqa: E402
 from tools import verify_handback as vh  # noqa: E402
+from tools.event_store.store import Store  # noqa: E402
 
 _GIT_IDENTITY_ENV = {
     "GIT_AUTHOR_NAME": "Test Worker",
@@ -84,35 +85,49 @@ def _good_parts(names=None, test_command=TEST_COMMAND) -> list:
     return parts
 
 
-class HandbackFixtureBase(unittest.TestCase):
-    """Temporary git repo fixture with origin/main, feature commit, and Ed25519 receipts."""
+_CACHED_KEYS = None
 
-    _priv_bytes = None
-    _pub_bytes = None
-    _alt_priv_bytes = None
 
-    @classmethod
-    def setUpClass(cls):
-        super().setUpClass()
+def _fixture_keys() -> tuple[bytes, bytes, bytes]:
+    """Generate and cache test Ed25519 keypairs once per process."""
+    global _CACHED_KEYS
+    if _CACHED_KEYS is None:
         with tempfile.TemporaryDirectory() as key_tmp:
             kt = Path(key_tmp)
             p1, pub1 = kt / "k1", kt / "k1.pub"
             p2, pub2 = kt / "k2", kt / "k2.pub"
             rc.generate_ed25519_keypair(p1, pub1)
             rc.generate_ed25519_keypair(p2, pub2)
-            cls._priv_bytes = p1.read_bytes()
-            cls._pub_bytes = pub1.read_bytes()
-            cls._alt_priv_bytes = p2.read_bytes()
+            _CACHED_KEYS = (p1.read_bytes(), pub1.read_bytes(), p2.read_bytes())
+    return _CACHED_KEYS
+
+
+class HandbackFixtureBase(unittest.TestCase):
+    """Temporary git repo fixture with origin/main, feature commit, and Ed25519 receipts."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
         self.tmp_path = Path(self.tmp.name)
+        priv_b, pub_b, alt_priv_b = _fixture_keys()
         self.privkey_path = self.tmp_path / "signer_key"
         self.pubkey_path = self.tmp_path / "signer_key.pub"
         self.alt_privkey_path = self.tmp_path / "alt_signer_key"
-        self.privkey_path.write_bytes(self._priv_bytes)
-        self.pubkey_path.write_bytes(self._pub_bytes)
-        self.alt_privkey_path.write_bytes(self._alt_priv_bytes)
+        self.privkey_path.write_bytes(priv_b)
+        self.pubkey_path.write_bytes(pub_b)
+        self.alt_privkey_path.write_bytes(alt_priv_b)
+        self.store_dir = self.tmp_path / "event-store"
+        self.store_dir.mkdir()
+        (self.store_dir / "store.json").write_text(
+            json.dumps({"project": "aesop", "schema": 2}), encoding="utf-8"
+        )
+        self.store = Store(self.store_dir)
+        self.store.append(
+            "dispatch",
+            "orchestrator",
+            "dispatched handback-verifier",
+            refs={"lane": "handback-verifier"},
+        )
         self.repo = self.tmp_path / "wt"
         self.repo.mkdir()
         _git(self.repo, "init", "-q", "-b", "main")
@@ -192,6 +207,7 @@ class HandbackFixtureBase(unittest.TestCase):
         params = {
             "repo": self.repo,
             "scope": list(DISPATCHED_SCOPE),
+            "event_store": self.store_dir,
             "receipt_envelope": self.make_envelope(),
             "base_ref": "origin/main",
             "main_ref": "origin/main",
@@ -220,7 +236,7 @@ class TestVerifyHandbackAccept(HandbackFixtureBase):
         self.assertEqual(verdict["reasons"], [])
         self.assertEqual(
             set(verdict["checks"].keys()),
-            {"receipt", "worktree_clean", "scope", "tests"},
+            {"receipt", "event_chain", "worktree_clean", "scope", "tests"},
         )
         for name, check in verdict["checks"].items():
             self.assertIs(check["ok"], True, f"check {name} must be ok=True")
@@ -237,6 +253,7 @@ class TestVerifyHandbackAccept(HandbackFixtureBase):
                 hb,
                 repo=self.repo,
                 scope=list(DISPATCHED_SCOPE),
+                event_store=self.store_dir,
                 required=REQUIRED_PARTS,
                 pubkey_path=self.pubkey_path,
             )
@@ -679,6 +696,8 @@ class TestCli(HandbackFixtureBase):
                 str(rc_path),
                 "--repo",
                 str(self.repo),
+                "--event-store",
+                str(self.store_dir),
                 "--pubkey",
                 str(self.pubkey_path),
                 "--scope",
@@ -709,6 +728,8 @@ class TestCli(HandbackFixtureBase):
                 str(rc_path),
                 "--repo",
                 str(self.repo),
+                "--event-store",
+                str(self.store_dir),
                 "--pubkey",
                 str(self.pubkey_path),
                 "--scope",
@@ -757,6 +778,7 @@ class TestCli(HandbackFixtureBase):
         hb_with_receipt = self.make_handback(receipt=self.make_envelope())
         script = TOOLS_DIR / "verify_handback.py"
         env = dict(os.environ)
+        env["AESOP_EVENT_STORE"] = str(self.store_dir)
 
         proc = subprocess.run(
             [
@@ -793,6 +815,133 @@ class TestCli(HandbackFixtureBase):
         self.assertEqual(code, 2)
         payload = json.loads(buf.getvalue())
         self.assertEqual(payload["verdict"], "ERROR")
+
+
+class TestCheck5EventChain(HandbackFixtureBase):
+    """Check 5: hash-chained event store verification (ERROR on missing/unreadable, REJECT on broken)."""
+
+    def _make_populated_store(self, name="chain-store") -> tuple[Path, Store]:
+        store_dir = self.tmp_path / name
+        store_dir.mkdir(parents=True, exist_ok=True)
+        (store_dir / "store.json").write_text(
+            json.dumps({"project": "aesop", "schema": 2}), encoding="utf-8"
+        )
+        st = Store(store_dir)
+        st.append("dispatch", "orchestrator", "dispatched handback-verifier", refs={"lane": "handback-verifier"})
+        return store_dir, st
+
+    def test_missing_or_unreadable_event_chain_returns_error(self):
+        store_dir, _ = self._make_populated_store()
+        missing = self.verify(event_store=None)
+        self.assertEqual(missing["verdict"], "ERROR")
+        self.assertEqual(vh.exit_code_for_verdict(missing), 2)
+
+        worker_spoof = self.verify(
+            handback=self.make_handback(event_store=str(store_dir)),
+            event_store=None,
+        )
+        self.assertEqual(worker_spoof["verdict"], "ERROR")
+
+        empty_dir = self.tmp_path / "empty-store"
+        empty_dir.mkdir()
+        (empty_dir / "store.json").write_text('{"project":"aesop","schema":2}', encoding="utf-8")
+        empty_verdict = self.verify(event_store=empty_dir)
+        self.assertEqual(empty_verdict["verdict"], "ERROR")
+
+        for bad_store in (
+            self.tmp_path / "no-such-store",
+            "invalid\x00store",
+            123,
+        ):
+            bad_verdict = self.verify(event_store=bad_store)
+            self.assertEqual(bad_verdict["verdict"], "ERROR")
+
+    def test_tampered_event_chain_or_head_returns_reject(self):
+        store_dir, st = self._make_populated_store()
+        st.append("note", "worker", "running tests", refs={"lane": "handback-verifier"})
+        day_file = st.day_files()[0]
+        original = day_file.read_bytes()
+        day_file.write_bytes(original.replace(b"dispatched", b"tampered!!", 1))
+
+        verdict = self.verify(event_store=store_dir)
+        self.assertIs(verdict["checks"]["receipt"]["ok"], True)
+        self.assertEqual(verdict["verdict"], "REJECT")
+        self.assertIs(verdict["checks"]["event_chain"]["ok"], False)
+        self.assertEqual(verdict["checks"]["event_chain"]["status"], "FAIL")
+        self.assertTrue(any("prev mismatch" in r for r in verdict["reasons"]), verdict["reasons"])
+
+        day_file.write_bytes(original)
+        meta_path = store_dir / "store.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta["head"] = "0" * 64
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+        head_verdict = self.verify(event_store=store_dir)
+        self.assertEqual(head_verdict["verdict"], "REJECT")
+        self.assertIs(head_verdict["checks"]["event_chain"]["ok"], False)
+
+
+class TestAcceptanceContractAudit(HandbackFixtureBase):
+    """Rebuild reviewer acceptance-contract audit and cross-lane replay checks."""
+
+    def test_acceptance_fixture_enforces_ed25519_chain_scope_and_signed_test_evidence(self):
+        observation = {}
+
+        def profile(frame, event, value):
+            name = frame.f_code.co_name
+            source = Path(frame.f_code.co_filename).name
+            if source == "verify_handback.py" and name == "verify_handback" and event in ("call", "return"):
+                if event == "call":
+                    observation["dispatch_scope"] = frame.f_locals.get("scope")
+                    observation["event_store"] = frame.f_locals.get("event_store")
+                elif value is not None:
+                    observation["checks"] = list(value["checks"])
+                    observation["verdict"] = value["verdict"]
+                    observation["chain_check"] = value["checks"].get("event_chain")
+            if event == "call" and source == "verify_receipt.py" and name == "verify":
+                envelope = frame.f_locals["envelope"]
+                observation["scheme"] = envelope["sig"]["scheme"]
+                observation["signed_parts"] = envelope["receipt"]["parts"]
+            if event == "return" and source == "verify_handback.py" and name == "_check_recorded_tests":
+                observation["result"] = value[0]
+
+        case = TestVerifyHandbackAccept("test_accepts_when_all_four_checks_pass")
+        stream = io.StringIO()
+        sys.setprofile(profile)
+        try:
+            run = unittest.TextTestRunner(stream=stream).run(case)
+        finally:
+            sys.setprofile(None)
+        self.assertTrue(run.wasSuccessful(), stream.getvalue())
+        self.assertEqual(observation.get("verdict"), "ACCEPT")
+        self.assertEqual(observation.get("scheme"), "ed25519")
+        self.assertIsNotNone(observation.get("dispatch_scope"))
+        self.assertIsNotNone(observation.get("event_store"))
+        self.assertTrue(any("chain" in field for field in observation.get("checks", [])))
+        self.assertIs(observation["chain_check"]["ok"], True)
+        cmd = observation["result"]["command"]
+        self.assertTrue(
+            any(part.get("command") == cmd and part.get("exit_code") == 0 for part in observation["signed_parts"])
+        )
+
+    def test_cross_lane_receipt_replay_is_rejected(self):
+        other_wt = self.tmp_path / "other_wt"
+        _git(self.repo, "worktree", "add", "-q", "-b", "feat/other-lane", str(other_wt), "origin/main")
+        self.addCleanup(lambda: subprocess.run(["git", "-C", str(self.repo), "worktree", "remove", "--force", str(other_wt)], capture_output=True, encoding="utf-8", errors="replace"))
+        _commit_files(other_wt, {"tools/other.py": "X = 2\n"}, "other lane commit")
+        other_receipt = emit.build_receipt(
+            other_wt, _good_parts(), skipped=[], slug="owner/repo", main_ref="origin/main", profile="full"
+        )
+        other_sig = rc.sign(
+            rc.canonical_json(other_receipt), scheme="ed25519", private_key_path=self.privkey_path
+        )
+        replayed = self.verify(receipt_envelope={"receipt": other_receipt, "sig": other_sig})
+        self.assertEqual(replayed["verdict"], "REJECT")
+        self.assertIs(replayed["checks"]["receipt"]["ok"], False)
+
+        lane_mismatch_env = self.make_envelope(lane="other-lane")
+        mismatch = self.verify(receipt_envelope=lane_mismatch_env)
+        self.assertEqual(mismatch["verdict"], "REJECT")
+        self.assertIs(mismatch["checks"]["receipt"]["ok"], False)
 
 
 if __name__ == "__main__":

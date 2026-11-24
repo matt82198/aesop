@@ -18,6 +18,11 @@ if str(_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(_TOOLS_DIR))
 
 try:
+    from tools.event_store import store as event_store_mod
+except ImportError:
+    from event_store import store as event_store_mod
+
+try:
     from tools import receipt_common
 except ImportError:
     import receipt_common
@@ -34,6 +39,8 @@ EXIT_CODES = {
     "REJECT": 1,
     "ERROR": 2,
 }
+
+REQUIRED_CHECK_KEYS = ("receipt", "event_chain", "worktree_clean", "scope", "tests")
 
 
 class HandbackError(Exception):
@@ -131,12 +138,19 @@ def _run_git(repo_path: Path, *args: str):
 
 
 def _default_checks(status: str = "ERROR") -> dict:
-    """Construct the initial four-check dictionary."""
+    """Construct the initial five-check dictionary."""
     return {
         "receipt": {
             "ok": False,
             "status": status,
             "exit_code": None,
+            "reasons": [],
+        },
+        "event_chain": {
+            "ok": False,
+            "status": status,
+            "event_count": 0,
+            "head": None,
             "reasons": [],
         },
         "worktree_clean": {
@@ -337,6 +351,13 @@ def _check_receipt(
         prefixed.append(
             f"receipt: handback head_sha {hb_head[:12]} != checkout {head_sha[:12]}"
         )
+
+    rc_lane = resolved_env["receipt"].get("lane")
+    hb_lane = handback.get("lane")
+    if rc_lane is not None and not isinstance(rc_lane, str):
+        prefixed.append("receipt: receipt.lane must be a string when present")
+    elif isinstance(rc_lane, str) and hb_lane != rc_lane:
+        prefixed.append(f"receipt: receipt lane {rc_lane!r} != handback lane {hb_lane!r}")
 
     if v_code != 0 or prefixed:
         if not prefixed:
@@ -607,11 +628,121 @@ def _check_recorded_tests(handback: dict, signed_receipt=None):
     }, False
 
 
+def _check_event_chain(raw_store):
+    """Run check 5 (hash-chained event store integrity; ERROR when missing/unreadable)."""
+    if raw_store is None:
+        msg = "event_chain: missing event store path"
+        return {
+            "ok": False,
+            "status": "ERROR",
+            "event_count": 0,
+            "head": None,
+            "reasons": [msg],
+        }, True
+
+    if not isinstance(raw_store, (str, Path)) or not str(raw_store).strip() or "\x00" in str(raw_store):
+        msg = "event_chain: invalid event store path"
+        return {
+            "ok": False,
+            "status": "ERROR",
+            "event_count": 0,
+            "head": None,
+            "reasons": [msg],
+        }, True
+
+    try:
+        store_path = Path(raw_store).resolve()
+        is_dir = store_path.is_dir()
+    except (OSError, ValueError) as exc:
+        msg = f"event_chain: cannot resolve event store path {raw_store!r}: {exc}"
+        return {
+            "ok": False,
+            "status": "ERROR",
+            "event_count": 0,
+            "head": None,
+            "reasons": [msg],
+        }, True
+
+    if not is_dir:
+        msg = f"event_chain: event store directory does not exist: {store_path}"
+        return {
+            "ok": False,
+            "status": "ERROR",
+            "event_count": 0,
+            "head": None,
+            "reasons": [msg],
+        }, True
+
+    try:
+        store = event_store_mod.Store(store_path)
+        problems = store.verify()
+    except (event_store_mod.StoreError, OSError, ValueError) as exc:
+        msg = f"event_chain: cannot read event store at {store_path}: {exc}"
+        return {
+            "ok": False,
+            "status": "ERROR",
+            "event_count": 0,
+            "head": None,
+            "reasons": [msg],
+        }, True
+
+    if problems:
+        reasons = [f"event_chain: {problem}" for problem in problems]
+        return {
+            "ok": False,
+            "status": "FAIL",
+            "event_count": 0,
+            "head": None,
+            "reasons": reasons,
+        }, False
+
+    try:
+        events = store.load()
+        day_files = store.day_files()
+        head_val = (
+            store._meta.get("head")
+            if store.schema == 2
+            else (
+                event_store_mod.line_sha(store._lines(day_files[-1])[-1])
+                if day_files and store._lines(day_files[-1])
+                else None
+            )
+        )
+    except (event_store_mod.StoreError, OSError, ValueError) as exc:
+        msg = f"event_chain: cannot load verified events at {store_path}: {exc}"
+        return {
+            "ok": False,
+            "status": "ERROR",
+            "event_count": 0,
+            "head": None,
+            "reasons": [msg],
+        }, True
+
+    if not events:
+        msg = "event_chain: event store contains no recorded events"
+        return {
+            "ok": False,
+            "status": "ERROR",
+            "event_count": 0,
+            "head": None,
+            "reasons": [msg],
+        }, True
+
+    return {
+        "ok": True,
+        "status": "PASS",
+        "event_count": len(events),
+        "head": head_val,
+        "reasons": [],
+    }, False
+
+
 def verify_handback(
     handback,
     *,
     repo=None,
     scope=None,
+    event_store=None,
     receipt_envelope=None,
     base_ref="origin/main",
     main_ref="origin/main",
@@ -771,6 +902,11 @@ def verify_handback(
     has_error = has_error or receipt_err
     reasons.extend(receipt_res["reasons"])
 
+    chain_res, chain_err = _check_event_chain(event_store)
+    checks["event_chain"] = chain_res
+    has_error = has_error or chain_err
+    reasons.extend(chain_res["reasons"])
+
     clean_res, clean_err = _check_worktree_clean(repo_path)
     checks["worktree_clean"] = clean_res
     has_error = has_error or clean_err
@@ -788,7 +924,10 @@ def verify_handback(
 
     if has_error:
         verdict = "ERROR"
-    elif all(item["ok"] is True for item in checks.values()):
+    elif set(checks.keys()) == set(REQUIRED_CHECK_KEYS) and all(
+        checks[key].get("ok") is True and checks[key].get("status") == "PASS"
+        for key in REQUIRED_CHECK_KEYS
+    ):
         verdict = "ACCEPT"
     else:
         verdict = "REJECT"
@@ -832,6 +971,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="FILE",
         help="Signed receipt envelope JSON file, or - for stdin",
+    )
+    parser.add_argument(
+        "--event-store",
+        default=None,
+        metavar="DIR",
+        help="Hash-chained event store directory (default: $AESOP_EVENT_STORE)",
     )
     parser.add_argument(
         "--base-ref",
@@ -1024,11 +1169,17 @@ def main(argv=None, environ=None) -> int:
 
     cli_scope = _flatten_cli_scope(args.scope)
     required_parts = [p.strip() for p in args.required.split(",") if p.strip()]
+    resolved_event_store = (
+        args.event_store
+        if args.event_store is not None
+        else environ.get("AESOP_EVENT_STORE")
+    )
 
     result = verify_handback(
         handback_payload,
         repo=args.repo,
         scope=cli_scope,
+        event_store=resolved_event_store,
         receipt_envelope=receipt_obj,
         base_ref=args.base_ref,
         main_ref=args.main_ref,
