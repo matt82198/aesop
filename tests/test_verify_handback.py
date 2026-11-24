@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TOOLS_DIR = REPO_ROOT / "tools"
@@ -79,11 +80,34 @@ def _good_parts(names=None) -> list:
 
 
 class HandbackFixtureBase(unittest.TestCase):
-    """Temporary git repo fixture with origin/main, feature commit, and HMAC receipts."""
+    """Temporary git repo fixture with origin/main, feature commit, and Ed25519 receipts."""
+
+    _priv_bytes = None
+    _pub_bytes = None
+    _alt_priv_bytes = None
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        with tempfile.TemporaryDirectory() as key_tmp:
+            kt = Path(key_tmp)
+            p1, pub1 = kt / "k1", kt / "k1.pub"
+            p2, pub2 = kt / "k2", kt / "k2.pub"
+            rc.generate_ed25519_keypair(p1, pub1)
+            rc.generate_ed25519_keypair(p2, pub2)
+            cls._priv_bytes = p1.read_bytes()
+            cls._pub_bytes = pub1.read_bytes()
+            cls._alt_priv_bytes = p2.read_bytes()
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.tmp_path = Path(self.tmp.name)
+        self.privkey_path = self.tmp_path / "signer_key"
+        self.pubkey_path = self.tmp_path / "signer_key.pub"
+        self.alt_privkey_path = self.tmp_path / "alt_signer_key"
+        self.privkey_path.write_bytes(self._priv_bytes)
+        self.pubkey_path.write_bytes(self._pub_bytes)
+        self.alt_privkey_path.write_bytes(self._alt_priv_bytes)
         self.repo = self.tmp_path / "wt"
         self.repo.mkdir()
         _git(self.repo, "init", "-q", "-b", "main")
@@ -115,8 +139,17 @@ class HandbackFixtureBase(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def make_envelope(self, parts=None, secret=None, main_ref="origin/main", profile="full", **overrides) -> dict:
-        """Create an HMAC-signed receipt envelope for the current fixture checkout."""
+    def make_envelope(
+        self,
+        parts=None,
+        secret=None,
+        scheme="ed25519",
+        private_key_path=_UNSET,
+        main_ref="origin/main",
+        profile="full",
+        **overrides,
+    ) -> dict:
+        """Create a signed receipt envelope (Ed25519 by default) for the fixture checkout."""
         receipt = emit.build_receipt(
             self.repo,
             parts if parts is not None else _good_parts(),
@@ -126,9 +159,11 @@ class HandbackFixtureBase(unittest.TestCase):
             profile=profile,
         )
         receipt.update(overrides)
+        key_path = self.privkey_path if private_key_path is _UNSET else private_key_path
         sig = rc.sign(
             rc.canonical_json(receipt),
-            scheme="hmac-sha256",
+            scheme=scheme,
+            private_key_path=key_path if scheme == "ed25519" else None,
             hmac_secret=_dummy_hmac_secret() if secret is None else secret,
         )
         return {"receipt": receipt, "sig": sig}
@@ -156,7 +191,7 @@ class HandbackFixtureBase(unittest.TestCase):
             "main_ref": "origin/main",
             "max_behind": 50,
             "required": REQUIRED_PARTS,
-            "hmac_secret": _dummy_hmac_secret(),
+            "pubkey_path": self.pubkey_path,
         }
         params.update(kwargs)
         return vh.verify_handback(hb, **params)
@@ -186,15 +221,20 @@ class TestVerifyHandbackAccept(HandbackFixtureBase):
         self.assertEqual(vh.exit_code_for_verdict(verdict), 0)
 
     def test_accepts_receipt_embedded_in_handback_payload(self):
-        hb = self.make_handback(receipt=self.make_envelope())
-        verdict = vh.verify_handback(
-            hb,
-            repo=self.repo,
-            required=REQUIRED_PARTS,
-            hmac_secret=_dummy_hmac_secret(),
-        )
-        self.assertIs(verdict["ok"], True)
-        self.assertEqual(verdict["verdict"], "ACCEPT")
+        ext_receipt = self.tmp_path / "outside_receipt.json"
+        ext_receipt.write_text(json.dumps(self.make_envelope()), encoding="utf-8")
+        for hb in (
+            self.make_handback(receipt=self.make_envelope()),
+            self.make_handback(receipt_path=str(ext_receipt)),
+        ):
+            verdict = vh.verify_handback(
+                hb,
+                repo=self.repo,
+                required=REQUIRED_PARTS,
+                pubkey_path=self.pubkey_path,
+            )
+            self.assertIs(verdict["ok"], True)
+            self.assertEqual(verdict["verdict"], "ACCEPT")
 
     def test_accepts_none_lane_when_omitted(self):
         hb = self.make_handback()
@@ -215,12 +255,20 @@ class TestCheck1Receipt(HandbackFixtureBase):
         self.assertTrue(any("receipt" in r.lower() for r in verdict["reasons"]))
 
     def test_rejects_bad_hmac_signature(self):
-        forged = self.make_envelope(secret=_dummy_hmac_secret() + "-wrong")
+        forged = self.make_envelope(private_key_path=self.alt_privkey_path)
         verdict = self.verify(receipt_envelope=forged)
         self.assertIs(verdict["ok"], False)
         self.assertEqual(verdict["verdict"], "REJECT")
         self.assertIs(verdict["checks"]["receipt"]["ok"], False)
         self.assertTrue(any("signature" in r for r in verdict["reasons"]))
+
+    def test_rejects_hmac_sha256_and_requires_ed25519(self):
+        hmac_env = self.make_envelope(scheme="hmac-sha256", secret=_dummy_hmac_secret())
+        verdict = self.verify(receipt_envelope=hmac_env, hmac_secret=_dummy_hmac_secret())
+        self.assertIs(verdict["ok"], False)
+        self.assertEqual(verdict["verdict"], "REJECT")
+        self.assertIs(verdict["checks"]["receipt"]["ok"], False)
+        self.assertTrue(any("ed25519" in r.lower() for r in verdict["reasons"]), verdict["reasons"])
 
     def test_rejects_tree_hash_mismatch(self):
         bad_tree = self.make_envelope(tree_hash="0" * 40)
@@ -506,9 +554,15 @@ class TestFailClosedErrors(HandbackFixtureBase):
         self.assertIs(bad_main["ok"], False)
 
     def test_missing_key_material_and_malformed_envelope_return_error(self):
-        no_key = self.verify(hmac_secret=None)
+        no_key = self.verify(pubkey_path=self.tmp_path / "missing_pubkey.pub")
         self.assertEqual(no_key["verdict"], "ERROR")
         self.assertIs(no_key["ok"], False)
+
+        signed_env = self.make_envelope()
+        with patch.object(vh.receipt_common, "ed25519_available", return_value=False):
+            no_crypto = self.verify(receipt_envelope=signed_env)
+        self.assertEqual(no_crypto["verdict"], "ERROR")
+        self.assertIs(no_crypto["ok"], False)
 
         bad_env = self.verify(receipt_envelope={"not_a_receipt": 1})
         self.assertEqual(bad_env["verdict"], "ERROR")
@@ -566,7 +620,6 @@ class TestCli(HandbackFixtureBase):
         rc_path = self._write_json("receipt.json", self.make_envelope())
         script = TOOLS_DIR / "verify_handback.py"
         env = dict(os.environ)
-        env[rc.HMAC_ENV] = _dummy_hmac_secret()
 
         accept_proc = subprocess.run(
             [
@@ -578,6 +631,8 @@ class TestCli(HandbackFixtureBase):
                 str(rc_path),
                 "--repo",
                 str(self.repo),
+                "--pubkey",
+                str(self.pubkey_path),
                 "--required",
                 ",".join(REQUIRED_PARTS),
                 "--json",
@@ -604,6 +659,8 @@ class TestCli(HandbackFixtureBase):
                 str(rc_path),
                 "--repo",
                 str(self.repo),
+                "--pubkey",
+                str(self.pubkey_path),
                 "--scope",
                 "tools/*.py",
                 "--required",
@@ -650,7 +707,6 @@ class TestCli(HandbackFixtureBase):
         hb_with_receipt = self.make_handback(receipt=self.make_envelope())
         script = TOOLS_DIR / "verify_handback.py"
         env = dict(os.environ)
-        env[rc.HMAC_ENV] = _dummy_hmac_secret()
 
         proc = subprocess.run(
             [
@@ -660,6 +716,8 @@ class TestCli(HandbackFixtureBase):
                 "-",
                 "--repo",
                 str(self.repo),
+                "--pubkey",
+                str(self.pubkey_path),
                 "--required",
                 ",".join(REQUIRED_PARTS),
                 "--json",

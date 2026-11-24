@@ -295,6 +295,25 @@ def _check_receipt(
         msg = f"receipt: {exc}"
         return {"ok": False, "status": "ERROR", "exit_code": 2, "reasons": [msg]}, True
 
+    if not required_list and not allow_no_required:
+        msg = "receipt: no required parts specified"
+        return {"ok": False, "status": "ERROR", "exit_code": 2, "reasons": [msg]}, True
+
+    try:
+        verify_receipt._check_shape(resolved_env)
+    except verify_receipt.CannotEvaluate as exc:
+        msg = f"receipt: {exc}"
+        return {"ok": False, "status": "ERROR", "exit_code": 2, "reasons": [msg]}, True
+
+    scheme = resolved_env["sig"].get("scheme")
+    if scheme != "ed25519":
+        msg = f"receipt: Ed25519 signature required, got {scheme!r}"
+        return {"ok": False, "status": "FAIL", "exit_code": 1, "reasons": [msg]}, False
+
+    if not receipt_common.ed25519_available():
+        msg = "receipt: cryptography library unavailable for Ed25519 verification"
+        return {"ok": False, "status": "ERROR", "exit_code": 2, "reasons": [msg]}, True
+
     v_code, v_reasons = verify_receipt.verify(
         resolved_env,
         repo=repo_path,
@@ -303,7 +322,7 @@ def _check_receipt(
         max_behind=max_behind,
         required=required_list,
         pubkey_path=resolved_pubkey,
-        hmac_secret=hmac_secret,
+        hmac_secret=None,
         keyring=resolved_keyring,
         allow_no_required=allow_no_required,
     )
@@ -977,7 +996,7 @@ def main(argv=None, environ=None) -> int:
         max_behind=args.max_behind,
         required=required_parts,
         pubkey_path=args.pubkey,
-        hmac_secret=environ.get(receipt_common.HMAC_ENV),
+        hmac_secret=None,
         keyring=args.keyring,
         allow_no_required=args.allow_no_required_parts,
     )
