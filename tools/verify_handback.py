@@ -54,9 +54,9 @@ def exit_code_for_verdict(result: dict) -> int:
     return EXIT_CODES.get(result.get("verdict"), 2)
 
 
-def normalize_posix_path(raw: str) -> str:
-    """Normalize a relative path or glob string to forward-slash POSIX form."""
-    text = raw.replace("\\", "/").strip()
+def _normalize_git_path(raw: str) -> str:
+    """Normalize a NUL-delimited git path to forward slashes without stripping filename whitespace."""
+    text = raw.replace("\\", "/")
     while text.startswith("./"):
         text = text[2:]
     while "//" in text:
@@ -64,6 +64,11 @@ def normalize_posix_path(raw: str) -> str:
     if text.startswith("/"):
         text = text.lstrip("/")
     return text
+
+
+def normalize_posix_path(raw: str) -> str:
+    """Normalize a relative path or glob string to forward-slash POSIX form."""
+    return _normalize_git_path(raw.strip())
 
 
 def glob_match(path: str, pattern: str) -> bool:
@@ -74,7 +79,7 @@ def glob_match(path: str, pattern: str) -> bool:
     after a slash, so `tools/**` matches files beneath `tools/` only).
     Parent-traversal segments (`..`) are always rejected.
     """
-    norm_path = normalize_posix_path(path)
+    norm_path = _normalize_git_path(path)
     norm_pat = normalize_posix_path(pattern)
     if not norm_path or not norm_pat or norm_pat.endswith("/"):
         return False
@@ -322,23 +327,31 @@ def _check_receipt(
     return {"ok": True, "status": "PASS", "exit_code": 0, "reasons": []}, False
 
 
-def _extract_porcelain_path(line: str) -> str:
-    """Extract and POSIX-normalize the path portion of a porcelain v1 status line."""
-    raw_path = line[3:] if len(line) > 3 else line
-    if len(line) >= 2 and line[0] in ("R", "C") and " -> " in raw_path:
-        raw_path = raw_path.split(" -> ", 1)[1]
-    return normalize_posix_path(raw_path)
+def _parse_porcelain_z(stdout: str) -> list:
+    """Parse NUL-delimited `git status --porcelain -z` output into normalized paths."""
+    tokens = stdout.split("\x00")
+    paths = []
+    idx = 0
+    while idx < len(tokens):
+        entry = tokens[idx]
+        idx += 1
+        if not entry:
+            continue
+        raw_path = entry[3:] if len(entry) > 3 else entry
+        paths.append(_normalize_git_path(raw_path))
+        if len(entry) >= 2 and ("R" in entry[:2] or "C" in entry[:2]) and idx < len(tokens):
+            idx += 1
+    return paths
 
 
 def _check_worktree_clean(repo_path: Path):
-    """Run check 2 (worktree cleanliness via git status --porcelain --untracked-files=all)."""
+    """Run check 2 (worktree cleanliness via git status --porcelain -z --untracked-files=all)."""
     try:
         code, stdout, stderr = _run_git(
             repo_path,
-            "-c",
-            "core.quotePath=false",
             "status",
             "--porcelain",
+            "-z",
             "--untracked-files=all",
         )
     except HandbackError as exc:
@@ -349,9 +362,8 @@ def _check_worktree_clean(repo_path: Path):
         msg = f"worktree_clean: git status failed (exit {code}): {stderr}"
         return {"ok": False, "status": "ERROR", "dirty_paths": [], "reasons": [msg]}, True
 
-    dirty_lines = [ln for ln in stdout.splitlines() if ln]
-    if dirty_lines:
-        dirty_paths = [_extract_porcelain_path(ln) for ln in dirty_lines]
+    dirty_paths = _parse_porcelain_z(stdout)
+    if dirty_paths:
         preview = ", ".join(dirty_paths[:10])
         msg = f"worktree_clean: worktree has {len(dirty_paths)} uncommitted entry(s): {preview}"
         return {
@@ -391,11 +403,10 @@ def _check_scope(repo_path: Path, base_ref: str, head_sha: str, raw_scope):
     try:
         code, stdout, stderr = _run_git(
             repo_path,
-            "-c",
-            "core.quotePath=false",
             "diff",
             "--no-renames",
             "--name-only",
+            "-z",
             f"{base_ref}...{head_sha}",
         )
     except HandbackError as exc:
@@ -420,7 +431,7 @@ def _check_scope(repo_path: Path, base_ref: str, head_sha: str, raw_scope):
             "reasons": [msg],
         }, True
 
-    diff_paths = [normalize_posix_path(line) for line in stdout.splitlines() if line.strip()]
+    diff_paths = [_normalize_git_path(entry) for entry in stdout.split("\x00") if entry]
 
     if raw_scope is None or len(raw_scope) == 0:
         msg = "scope: declared scope is empty (fail-closed)"

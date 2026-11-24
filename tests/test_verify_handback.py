@@ -416,6 +416,27 @@ class TestCheck3Scope(HandbackFixtureBase):
         self.assertEqual(verdict["verdict"], "REJECT")
         self.assertIn("outside/locked.txt", verdict["checks"]["scope"]["out_of_scope"])
 
+    def test_nul_delimited_git_paths_preserve_unicode_line_separators(self):
+        in_scope_name = "tools/line\u2028break.py"
+        _commit_files(self.repo, {in_scope_name: "OK = 1\n"}, "path with U+2028")
+        verdict = self.verify(receipt_envelope=self.make_envelope())
+        self.assertEqual(verdict["verdict"], "ACCEPT", verdict["reasons"])
+        self.assertIs(verdict["checks"]["scope"]["ok"], True)
+        self.assertIn(in_scope_name, verdict["checks"]["scope"]["diff_paths"])
+
+        dirty_name = "tools/dirty\u2028file.tmp"
+        (self.repo / dirty_name).write_text("stray\n", encoding="utf-8")
+        dirty_verdict = self.verify(receipt_envelope=self.make_envelope())
+        self.assertEqual(dirty_verdict["verdict"], "REJECT")
+        self.assertIn(dirty_name, dirty_verdict["checks"]["worktree_clean"]["dirty_paths"])
+        (self.repo / dirty_name).unlink()
+
+        out_name = "outside/line\u2028break.txt"
+        _commit_files(self.repo, {out_name: "out\n"}, "outside path with U+2028")
+        out_verdict = self.verify(receipt_envelope=self.make_envelope())
+        self.assertEqual(out_verdict["verdict"], "REJECT")
+        self.assertIn(out_name, out_verdict["checks"]["scope"]["out_of_scope"])
+
 
 class TestCheck4RecordedTests(HandbackFixtureBase):
     """Check 4: recorded test_run command and strict int exit_code == 0."""
