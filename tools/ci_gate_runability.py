@@ -494,8 +494,19 @@ def resolve_checkout_ref(ref_expr: str, repo_root: str) -> Optional[str]:
 
 
 def _ref_commit(repo_root: str, ref: str) -> Optional[str]:
-    """The commit `ref` names in the repo at repo_root, or None when it is not present locally."""
-    for candidate in (ref, "refs/remotes/origin/" + ref):
+    """The commit `ref` names in the repo at repo_root, or None when it is not present locally.
+
+    A branch name means origin's branch (what actions/checkout fetches), so origin/<name> is tried
+    first: a local branch of the same name that diverged from origin would otherwise shadow it.
+    """
+    if ref.startswith("refs/heads/"):
+        ref = ref[len("refs/heads/"):]
+        candidates = ("refs/remotes/origin/" + ref, ref)
+    elif ref.startswith("refs/"):
+        candidates = (ref,)
+    else:
+        candidates = ("refs/remotes/origin/" + ref, ref)
+    for candidate in candidates:
         try:
             result = subprocess.run(
                 ["git", "-C", repo_root, "rev-parse", "--verify", "-q", candidate + "^{commit}"],
