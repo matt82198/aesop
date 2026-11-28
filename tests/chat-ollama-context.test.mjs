@@ -139,7 +139,7 @@ test('reload notice is emitted exactly when the bucket grows, not on first send 
     await run(reg, 'ollama', 'tiny', notes);
     await run(reg, 'ollama', 'tiny', notes);
     assert.deepEqual(notes, []);
-    await run(reg, 'ollama', 'x'.repeat(35000), notes);
+    await run(reg, 'ollama', 'x'.repeat(30720), notes);
     assert.deepEqual(notes, ['growing model window to 16384 (Ollama reloads the model; this can take ~20 s)']);
     await run(reg, 'ollama', 'tiny', notes);
     assert.equal(notes.length, 1);

@@ -24,7 +24,7 @@
       "raw": {},
       "steps": [
         { "chars": 200, "num_ctx": 8192, "notes": [] },
-        { "chars": 20000, "num_ctx": 8192, "notes": [] },
+        { "chars": 14000, "num_ctx": 8192, "notes": [] },
         { "chars": 5, "num_ctx": 8192, "notes": [] },
         { "chars": 60000, "num_ctx": 32768, "notes": ["growing model window to 32768 (Ollama reloads the model; this can take ~20 s)"] },
         { "chars": 5, "num_ctx": 32768, "notes": [] }
@@ -34,8 +34,15 @@
       "name": "a first large turn sets the window without a notice",
       "raw": {},
       "steps": [
-        { "chars": 35000, "num_ctx": 16384, "notes": [] },
+        { "chars": 30720, "num_ctx": 16384, "notes": [] },
         { "chars": 4, "num_ctx": 16384, "notes": [] }
+      ]
+    },
+    {
+      "name": "dense input that may not fit the window warns, and the start may be cut",
+      "raw": {},
+      "steps": [
+        { "chars": 100000, "num_ctx": 32768, "notes": ["warning: input may exceed the model window 32768 (dense text); the start may be cut"] }
       ]
     },
     {
@@ -58,7 +65,7 @@
       "raw": { "num_ctx_buckets": [12288, 24576] },
       "steps": [
         { "chars": 2, "num_ctx": 12288, "notes": [] },
-        { "chars": 50000, "num_ctx": 24576, "notes": ["growing model window to 24576 (Ollama reloads the model; this can take ~20 s)"] }
+        { "chars": 40000, "num_ctx": 24576, "notes": ["growing model window to 24576 (Ollama reloads the model; this can take ~20 s)"] }
       ]
     }
   ]

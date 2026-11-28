@@ -386,6 +386,8 @@ function providerMessage(body) {
 
 /** Ollama context sizing: chars-per-token estimate, reply reserve, floor, default cap. */
 export const CHARS_PER_TOKEN = 3.5;
+/** Pessimistic density for the dense-text warning only (sizing keeps CHARS_PER_TOKEN). */
+export const DENSE_CHARS_PER_TOKEN = 2;
 export const OLLAMA_REPLY_RESERVE = 1024;
 export const OLLAMA_NUM_CTX_FLOOR = 4096;
 export const OLLAMA_NUM_CTX_MAX = 32768;
@@ -397,6 +399,19 @@ const lastNumCtx = new Map();
 /** True for the Ollama provider (id or type `ollama`), which is sent to the native /api/chat. */
 function isOllama(entry) {
   return entry.id === 'ollama' || entry.raw.type === 'ollama';
+}
+
+/**
+ * Conservative check for dense input (hex, base64, minified code), which tokenizes far denser than
+ * CHARS_PER_TOKEN, so the estimate can say it fits when it does not (finding f-db2dd2fa). True when the input
+ * may need more tokens than the window even at DENSE_CHARS_PER_TOKEN; the caller warns, it never truncates.
+ * @param {{role: string, content: string}[]} messages
+ * @param {number} numCtx window sent to Ollama
+ * @returns {boolean}
+ */
+export function mayExceedWindow(messages, numCtx) {
+  const chars = messages.reduce((n, m) => n + String(m.content).length, 0);
+  return Math.ceil(chars / DENSE_CHARS_PER_TOKEN) > numCtx;
 }
 
 /**
@@ -577,6 +592,7 @@ export function harnessSource(registry, getSelection, env = process.env, options
       payload = { model, stream: true, messages, options: { num_ctx: sized.numCtx } };
       if (options.responseSchema) payload.format = options.responseSchema;
       if (sized.truncates) notify(`warning: input ~${sized.promptTokens} tokens exceeds the model window ${sized.numCtx}; the start will be cut`);
+      else if (mayExceedWindow(messages, sized.numCtx)) notify(`warning: input may exceed the model window ${sized.numCtx} (dense text); the start may be cut`);
     }
     const body = JSON.stringify(payload);
     const headers = { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body), accept: native ? 'application/x-ndjson' : 'text/event-stream' };

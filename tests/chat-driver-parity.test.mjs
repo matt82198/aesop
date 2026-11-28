@@ -89,7 +89,7 @@ const SCENARIOS = [
     turns: [{ line: 'hi' }, { line: 'again', select: 'B/m' }] },
   { name: 'ollama: native route, bucketed and sticky num_ctx, growth notice, over-window warning',
     fakes: { ollama: 'ndjson' }, config: { providers: { ollama: { type: 'openai', models: 'any' } }, default: 'ollama/m' },
-    turns: [{ line: 'tiny' }, { line: 'x'.repeat(35000) }, { line: 'tiny' }, { line: 'y'.repeat(130000) }] },
+    turns: [{ line: 'tiny' }, { line: 'x'.repeat(30720) }, { line: 'tiny' }, { line: 'y'.repeat(130000) }] },
   { name: 'auth failure does not fall back; fallback_on any does',
     fakes: { A: 's401', B: 'hello' },
     config: { providers: { A: { models: ['m'] }, B: { models: ['m'] } }, default: 'A/m',
