@@ -837,7 +837,7 @@ test('a visible worker writes a handle with its live Windows pid, readHandle rep
   writeFileSync(handleStub, [
     "import { writeFileSync } from 'node:fs';",
     'writeFileSync(process.env.STUB_PID_FILE, String(process.pid));',
-    'setTimeout(() => {}, 1500);',
+    'setTimeout(() => {}, 4000);',
     '',
   ].join('\n'));
   const hostileTitle = 'hostile "title" \' ; $(x) `y`';
@@ -891,6 +891,105 @@ test('a worker that exits 5 leaves exitCode 5 in the launcher log line and in th
   assert.equal(r.exitCode, 5);
   assert.equal(r.exitLine, true);
   assert.equal(existsSync(spec.handleFile), false);
+});
+
+/** Wrapper that runs a window script in the background, sends it a signal after a short delay, and reports its status. */
+const SIGNAL_WRAPPER = join(root, 'signal-wrapper.sh');
+writeFileSync(SIGNAL_WRAPPER, [
+  // Job control gives the background script its own process group and stops bash from ignoring SIGINT for it.
+  'set -m',
+  'bash "$1" & p=$!',
+  'sleep 1.5',
+  'kill -"$2" "$p" 2>/dev/null',
+  'wait "$p"',
+  'echo "status=$?"',
+  '',
+].join('\n'));
+
+/**
+ * Runs a real visible script under bash with a stub worker. With a signal name, the script is signalled from
+ * inside bash (the wrapper), since Windows node cannot deliver SIGHUP or SIGINT to a bash child. The stub worker
+ * is killed at the end so nothing outlives the test.
+ */
+async function runVisibleScript(name, stubBody, signal) {
+  const pidFile = join(root, `${name}.pid`);
+  const stub = join(root, `${name}.mjs`);
+  writeFileSync(stub, ["import { writeFileSync } from 'node:fs';", 'writeFileSync(process.env.STUB_PID_FILE, String(process.pid));', stubBody, ''].join('\n'));
+  const shim = { codex: { command: process.execPath, prefixArgs: [stub] } };
+  const spec = launchSpec('codex-interactive', { ...base, title: `run-${name}` }, env, { resolve: (n) => shim[n] ?? fakeResolve(n) });
+  await launch(spec, { spawn: () => fakeChild({ exitAfterMs: 0, exitCode: 0 }), windowMs: 100 });
+  const childEnv = { ...process.env, STUB_PID_FILE: pidFile };
+  let status;
+  if (signal) {
+    const r = spawnSync('bash', [SIGNAL_WRAPPER, spec.scriptPath, signal], { encoding: 'utf8', env: childEnv });
+    status = Number(/status=(\d+)/.exec(r.stdout)[1]);
+  } else {
+    status = spawnSync('bash', [spec.scriptPath], { env: childEnv }).status;
+  }
+  const pid = existsSync(pidFile) ? Number(readFileSync(pidFile, 'utf8')) : null;
+  if (pid) { try { process.kill(pid); } catch { /* already gone */ } }
+  return { spec, status };
+}
+
+for (const [signal, number] of [['HUP', 129], ['INT', 130], ['TERM', 143]]) {
+  test(`a script ended by SIG${signal} records signal ${signal} and exitCode null, never a clean exit (real bash)`, async () => {
+    const { spec, status } = await runVisibleScript(`sig-${signal}`, 'setTimeout(() => {}, 4000);', signal);
+    assert.equal(status, number, `the script exits ${number} on SIG${signal}`);
+    const r = readHandle(spec.handleFile);
+    assert.equal(r.state, 'ended');
+    assert.equal(r.exitCode, null, 'a cut-off worker has no exit code');
+    assert.equal(r.signal, signal);
+    assert.equal(r.outcome, 'signal');
+    const logLine = JSON.parse(readFileSync(spec.logFile, 'utf8').split('\n').find((l) => l.includes('"type":"worker-exit"')));
+    assert.equal(logLine.exitCode, null);
+    assert.equal(logLine.signal, signal);
+  });
+}
+
+test('a worker that exits 0 normally records exitCode 0 with outcome exit and no signal (real bash)', async () => {
+  const { spec, status } = await runVisibleScript('exit-zero', 'setTimeout(() => process.exit(0), 300);', null);
+  assert.equal(status, 0);
+  const r = readHandle(spec.handleFile);
+  assert.equal(r.state, 'ended');
+  assert.equal(r.exitCode, 0);
+  assert.equal(r.signal, null);
+  assert.equal(r.outcome, 'exit');
+});
+
+test('a worker that exits 5 normally records exitCode 5 with outcome exit (real bash)', async () => {
+  const { spec, status } = await runVisibleScript('exit-five', 'setTimeout(() => process.exit(5), 300);', null);
+  assert.equal(status, 5);
+  const r = readHandle(spec.handleFile);
+  assert.equal(r.exitCode, 5);
+  assert.equal(r.signal, null);
+  assert.equal(r.outcome, 'exit');
+});
+
+test('skipped prune entries each get one launcher log line that says why, and a hostile name cannot add a second line', async () => {
+  const hostile = 'run-evil.ended.json\n{"type":"worker-exit","runId":"run-evil","exitCode":0,"endedAt":"x"}\r .ended.json';
+  const kinds = { 'run-dir.ended.json': 'dir', 'run-link.ended.json': 'link', [hostile]: 'link' };
+  const pruneFs = {
+    readdir: () => Object.keys(kinds),
+    lstat: (p) => {
+      const name = p.split(/[\\/]/).pop();
+      if (kinds[name] === 'dir') return { isFile: () => false, isDirectory: () => true, isSymbolicLink: () => false, mtimeMs: 0 };
+      return { isFile: () => false, isDirectory: () => false, isSymbolicLink: () => true, mtimeMs: 0 };
+    },
+    rm: () => { throw new Error('nothing should be removed'); },
+  };
+  const spec = launchSpec('codex-interactive', { ...base, title: 'prune-log' }, env, deps);
+  const job = await launch(spec, { spawn: () => fakeChild({ exitAfterMs: 0, exitCode: 0 }), windowMs: 100, pruneFs });
+  assert.equal(job.launched, true);
+  const lines = readFileSync(spec.logFile, 'utf8').split('\n').filter((l) => l.length > 0);
+  const skipLines = lines.filter((l) => l.startsWith('tombstone prune skipped'));
+  assert.equal(skipLines.length, 3, `expected one line per skipped entry, got ${skipLines.length}: ${skipLines.join(' | ')}`);
+  assert.ok(skipLines.some((l) => l.endsWith('(directory)')), 'the directory is named as a directory');
+  assert.equal(skipLines.filter((l) => l.endsWith('(symlink)')).length, 2, 'both symlink-like entries say symlink');
+  const parsesAsExit = lines.some((l) => {
+    try { return JSON.parse(l).type === 'worker-exit'; } catch { return false; }
+  });
+  assert.equal(parsesAsExit, false, 'a hostile name produced a line that parses as a worker-exit record');
+  assert.equal(lines.length, 3, 'the hostile name stays inside its own single line');
 });
 
 /** Polls fn every 50 ms until it returns a non-null value, or fails after timeoutMs. */

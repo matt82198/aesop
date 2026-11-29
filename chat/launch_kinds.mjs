@@ -304,8 +304,10 @@ function endRecord(handle, quote, posixPath) {
   const tombPrefix = JSON.stringify({ type: 'worker-ended', runId: handle.runId, logFile: handle.logFile }).slice(0, -1);
   return [
     'rc=$?; ts=$(date -u +%Y-%m-%dT%H:%M:%SZ); ',
-    `printf '%s,"exitCode":%s,"endedAt":"%s"}\\n' ${quote(logPrefix)} "$rc" "$ts" >> ${quote(posixPath(handle.logFile))}; `,
-    `printf '%s,"exitCode":%s,"endedAt":"%s"}\\n' ${quote(tombPrefix)} "$rc" "$ts" > ${quote(posixPath(handle.tombstoneTmp))} `,
+    'if [ "$worker_status" = unset ]; then ec=null; else ec=$worker_status; fi; ',
+    'sg=null; if [ "$signal" != none ]; then sg="\\"$signal\\""; fi; ',
+    `printf '%s,"exitCode":%s,"signal":%s,"endedAt":"%s"}\\n' ${quote(logPrefix)} "$ec" "$sg" "$ts" >> ${quote(posixPath(handle.logFile))}; `,
+    `printf '%s,"exitCode":%s,"signal":%s,"endedAt":"%s"}\\n' ${quote(tombPrefix)} "$ec" "$sg" "$ts" > ${quote(posixPath(handle.tombstoneTmp))} `,
     `&& mv -f -- ${quote(posixPath(handle.tombstoneTmp))} ${quote(posixPath(handle.tombstone))}; `,
   ].join('');
 }
@@ -345,6 +347,12 @@ export function renderShellScript({ program, args, cwd, trapDir, handle }) {
   const prefix = JSON.stringify({
     runId: handle.runId, kind: handle.kind, title: handle.title, startedAt: handle.startedAt, logFile: handle.logFile,
   }).slice(0, -1);
+  // A signal that ends the script before the worker's status is known records exitCode null and the signal name,
+  // never a clean exit. The worker's own status is recorded only once `wait` has returned it.
+  lines.push('worker_status=unset; signal=none');
+  lines.push("trap 'signal=HUP; exit 129' HUP");
+  lines.push("trap 'signal=INT; exit 130' INT");
+  lines.push("trap 'signal=TERM; exit 143' TERM");
   lines.push(`${command} 0<&0 &`);
   lines.push('worker_pid=$!');
   lines.push('winpid=$(cat "/proc/$worker_pid/winpid" 2>/dev/null)');
@@ -360,7 +368,8 @@ export function renderShellScript({ program, args, cwd, trapDir, handle }) {
   lines.push('if [ -n "$fp" ]; then fpj="\\"$fp\\""; else fpj=null; fi');
   lines.push(`if [ -n "$winpid" ]; then ( set -C; printf '%s,"pid":%s,"fingerprint":%s}\\n' ${quote(prefix)} "$winpid" "$fpj" > ${quote(posixPath(handle.tmp))} ) && mv -f -- ${quote(posixPath(handle.tmp))} ${quote(posixPath(handle.file))}; fi`);
   lines.push('wait "$worker_pid"');
-  lines.push('exit $?');
+  lines.push('worker_status=$?');
+  lines.push('exit "$worker_status"');
   lines.push('');
   return lines.join('\n');
 }
@@ -591,7 +600,12 @@ function observeWindow(child, windowMs) {
  * @returns {Promise<object>} the job, or the failure object
  * @throws {LaunchError} USE_DRIVER, NOT_A_PROCESS, BAD_ARG or SCRIPT_EXISTS (nothing is spawned)
  */
-export async function launch(spec, { spawn = nodeSpawn, now = () => new Date(), windowMs = LAUNCH_WINDOW_MS } = {}) {
+export async function launch(spec, {
+  spawn = nodeSpawn,
+  now = () => new Date(),
+  windowMs = LAUNCH_WINDOW_MS,
+  pruneFs = realPruneFs,
+} = {}) {
   if (!spec || typeof spec !== 'object') throw new LaunchError('BAD_ARG', 'launch needs a spec object');
   if (spec.via === 'orchestrator') {
     throw new LaunchError('NOT_A_PROCESS', 'orchestrator requests go to the orchestrator channel, not a process');
@@ -606,14 +620,18 @@ export async function launch(spec, { spawn = nodeSpawn, now = () => new Date(), 
   const visibleSpec = spec.route === 'visible';
   if (visibleSpec) {
     // Pruning is housekeeping: whatever goes wrong in it is logged and the launch goes on.
-    let problems = [];
+    // Every skipped entry and every error gets one line. Names and messages come from the filesystem, so line breaks
+    // and control characters are replaced first: a hostile name cannot start a second log line.
+    const lines = [];
     try {
-      problems = pruneTombstones(dirname(spec.handleFile), Date.now(), TOMBSTONE_MAX_AGE_MS).errors;
+      const report = pruneTombstones(dirname(spec.handleFile), Date.now(), TOMBSTONE_MAX_AGE_MS, pruneFs);
+      for (const s of report.skippedEntries) lines.push(`tombstone prune skipped ${logSafe(s.name)} (${s.kind})`);
+      for (const e of report.errors) lines.push(`tombstone prune error ${logSafe(e.name)}: ${logSafe(e.message)}`);
     } catch (err) {
-      problems = [{ name: 'prune', message: err.message }];
+      lines.push(`tombstone prune error prune: ${logSafe(err.message)}`);
     }
-    for (const p of problems) {
-      try { appendFileSync(spec.logFile, `tombstone prune: ${p.name}: ${p.message}\n`); } catch { /* log is best effort */ }
+    for (const line of lines) {
+      try { appendFileSync(spec.logFile, `${line}\n`); } catch { /* log is best effort */ }
     }
     writeScriptExclusive(spec);
   }
@@ -732,12 +750,23 @@ function endedFromTombstone(tombFile, text) {
     throw new LaunchError('HANDLE_MALFORMED', `tombstone ${tombFile} is not JSON (${err.message})`);
   }
   const line = typeof t.logFile === 'string' ? findExitLine(t.logFile, t.runId) : undefined;
+  const exitCode = line ? (line.exitCode ?? null) : (t.exitCode ?? null);
+  const signal = (line ? line.signal : t.signal) ?? null;
   return {
     state: 'ended',
-    exitCode: line ? line.exitCode : (t.exitCode ?? null),
+    exitCode,
+    signal,
+    outcome: exitCode !== null ? 'exit' : signal !== null ? 'signal' : 'unknown',
     endedAt: t.endedAt,
     exitLine: line !== undefined,
   };
+}
+
+/** Control characters and Unicode line separators, which must never reach a log line as-is. */
+const LOG_UNSAFE = new RegExp('[\\x00-\\x1f\\x7f\\u2028\\u2029]', 'g');
+/** Makes a filesystem name or message safe for one log line: each such character becomes '?'. */
+function logSafe(text) {
+  return String(text).replace(LOG_UNSAFE, '?');
 }
 
 /** The filesystem operations pruning uses. Tests inject fakes for symlinks and unreadable entries. */
@@ -757,7 +786,7 @@ const realPruneFs = Object.freeze({
  * @returns {{removed: number, skipped: number, errors: {name: string, message: string}[]}}
  */
 export function pruneTombstones(dir, nowMs, maxAgeMs, fsOps = realPruneFs) {
-  const result = { removed: 0, skipped: 0, errors: [] };
+  const result = { removed: 0, skipped: 0, skippedEntries: [], errors: [] };
   let names;
   try {
     names = fsOps.readdir(dir);
@@ -772,6 +801,8 @@ export function pruneTombstones(dir, nowMs, maxAgeMs, fsOps = realPruneFs) {
       const st = fsOps.lstat(file);
       if (!st.isFile()) {
         result.skipped += 1;
+        const kind = st.isSymbolicLink?.() ? 'symlink' : st.isDirectory?.() ? 'directory' : 'other';
+        result.skippedEntries.push({ name, kind });
         continue;
       }
       if (nowMs - st.mtimeMs > maxAgeMs) {
@@ -821,7 +852,7 @@ export function readHandle(handleFile, { probe = probeProcess } = {}) {
   if (!existsSync(handleFile)) {
     if (seenHandles.has(handleFile)) {
       seenHandles.delete(handleFile);
-      return { state: 'ended', exitCode: null, exitLine: false };
+      return { state: 'ended', exitCode: null, signal: null, outcome: 'unknown', exitLine: false };
     }
     return { state: 'pending' };
   }
@@ -840,7 +871,7 @@ export function readHandle(handleFile, { probe = probeProcess } = {}) {
     throw new LaunchError('HANDLE_MALFORMED', `handle ${handleFile} has a fingerprint that is not text or null`);
   }
   const now = probe(obj.pid);
-  if (now.alive === false) return { state: 'ended', exitCode: null, exitLine: false };
+  if (now.alive === false) return { state: 'ended', exitCode: null, signal: null, outcome: 'unknown', exitLine: false };
   if (now.alive !== true || typeof now.fingerprint !== 'string' || now.fingerprint === '') {
     return { state: 'unknown', reason: 'the pid is alive but its start time could not be read' };
   }
