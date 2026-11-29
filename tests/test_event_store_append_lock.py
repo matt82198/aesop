@@ -5,6 +5,7 @@ Without the lock two processes read the same tail and write the same seq and pre
 The lock is an OS advisory lock on a sidecar file: a crashed holder frees it at exit and
 nothing ever judges a live holder stale.
 """
+import errno
 import json
 import subprocess
 import sys
@@ -367,6 +368,175 @@ class StoreInitLockTest(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 5.0)
         self.assertIn("after", str(cm.exception))
         self.assertIn("store.json", str(cm.exception))
+
+
+class ConstructorDeadlineTest(unittest.TestCase):
+    # One deadline, computed at Store() entry, bounds the lock wait AND the store.json read.
+    # Before this, the read retry started after the lock was taken and got a full
+    # LOCK_TIMEOUT_SECONDS again, so the constructor could take twice the bound.
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = make_store(Path(self.tmp.name) / "store")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_lock_wait_plus_failing_read_is_bounded_in_total(self):
+        bound = 1.0
+        holder = start_holder(self.root, 0.5)  # holds the lock for about half the bound
+        real_read = Path.read_text
+
+        def locked_read(path_obj, *args, **kwargs):
+            if path_obj.name == "store.json":
+                raise PermissionError(13, "Permission denied", str(path_obj))
+            return real_read(path_obj, *args, **kwargs)
+
+        try:
+            started = time.monotonic()
+            with mock.patch.object(Path, "read_text", new=locked_read), \
+                    mock.patch.object(store_mod, "LOCK_TIMEOUT_SECONDS", bound):
+                with self.assertRaises(StoreError) as cm:
+                    Store(self.root)
+            elapsed = time.monotonic() - started
+        finally:
+            holder.communicate(timeout=60)
+        self.assertLess(elapsed, bound + 0.3, "constructor took %.2fs" % elapsed)
+        self.assertIn("after", str(cm.exception))
+
+
+class ReentryTest(unittest.TestCase):
+    # Same-process, same-thread re-entry. The constructor is read-only, so it reads under the
+    # section this thread already holds. Re-entering the append lock would only wait on itself,
+    # so it refuses at once.
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = make_store(Path(self.tmp.name) / "store")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_constructor_inside_own_lock_section_returns_quickly(self):
+        with mock.patch.object(store_mod, "LOCK_TIMEOUT_SECONDS", 5.0):
+            with store_mod._append_lock(self.root):
+                started = time.monotonic()
+                st = Store(self.root)
+                elapsed = time.monotonic() - started
+        self.assertEqual(st.project, "race")
+        self.assertLess(elapsed, 1.0)
+
+    def test_constructor_inside_append_write_head_does_not_strand_the_head(self):
+        real_write_head = Store._write_head
+        seen = {}
+
+        def nested_write_head(self_store, head):
+            started = time.monotonic()
+            Store(self_store.path)  # runs inside the append section
+            seen["elapsed"] = time.monotonic() - started
+            return real_write_head(self_store, head)
+
+        with mock.patch.object(store_mod, "LOCK_TIMEOUT_SECONDS", 5.0), \
+                mock.patch.object(Store, "_write_head", new=nested_write_head):
+            ev = Store(self.root).append("k", "a", "inside")
+        self.assertEqual(ev["seq"], 1)
+        self.assertLess(seen["elapsed"], 1.0)
+        self.assertEqual(Store(self.root).verify(), [])
+        self.assertEqual(len(event_lines(self.root)), 1)
+
+    def test_append_lock_reentry_refuses_at_once(self):
+        with mock.patch.object(store_mod, "LOCK_TIMEOUT_SECONDS", 5.0):
+            with store_mod._append_lock(self.root):
+                started = time.monotonic()
+                with self.assertRaises(StoreError) as cm:
+                    with store_mod._append_lock(self.root):
+                        pass
+                elapsed = time.monotonic() - started
+        self.assertIn("already held", str(cm.exception))
+        self.assertLess(elapsed, 1.0)
+
+
+class ReadOnlyFallbackTest(unittest.TestCase):
+    # A store nobody can write to has no concurrent writer, so the constructor opens it
+    # without the lock (self.locked False). A failure to open the lock for any other reason
+    # stays an error.
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = make_store(Path(self.tmp.name) / "store")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _fail_open_for_lock(self, exc):
+        real_open = store_mod._open_lock_fd
+
+        def fake_open(lock):
+            if Path(lock).name == store_mod.LOCK_NAME:
+                raise exc
+            return real_open(lock)
+
+        return mock.patch.object(store_mod, "_open_lock_fd", new=fake_open)
+
+    def test_read_only_sidecar_opens_unlocked(self):
+        with self._fail_open_for_lock(PermissionError(13, "Permission denied")):
+            st = Store(self.root)
+        self.assertEqual(st.project, "race")
+        self.assertFalse(st.locked)
+
+    def test_read_only_filesystem_opens_unlocked(self):
+        with self._fail_open_for_lock(OSError(errno.EROFS, "Read-only file system")):
+            st = Store(self.root)
+        self.assertEqual(st.project, "race")
+        self.assertFalse(st.locked)
+
+    def test_other_lock_open_error_stays_an_error(self):
+        with self._fail_open_for_lock(OSError(errno.EIO, "I/O error")):
+            with self.assertRaises(StoreError):
+                Store(self.root)
+
+    def test_unreadable_store_json_still_refuses_on_read_only_store(self):
+        real_read = Path.read_text
+
+        def locked_read(path_obj, *args, **kwargs):
+            if path_obj.name == "store.json":
+                raise PermissionError(13, "Permission denied", str(path_obj))
+            return real_read(path_obj, *args, **kwargs)
+
+        started = time.monotonic()
+        with self._fail_open_for_lock(PermissionError(13, "Permission denied")), \
+                mock.patch.object(Path, "read_text", new=locked_read):
+            with self.assertRaises(StoreError):
+                Store(self.root)
+        self.assertLess(time.monotonic() - started, 2.0)
+
+    def test_writable_store_is_locked(self):
+        st = Store(self.root)
+        self.assertTrue(st.locked)
+
+
+class MetaShapeTest(unittest.TestCase):
+    # store.json that is valid JSON but not an object leaked AttributeError from meta.get.
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = make_store(Path(self.tmp.name) / "store")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _write_meta(self, text):
+        (self.root / "store.json").write_text(text, encoding="utf-8")
+
+    def test_store_json_list_is_a_typed_error_naming_the_path(self):
+        self._write_meta("[]")
+        with self.assertRaises(StoreError) as cm:
+            Store(self.root)
+        self.assertIn("store.json", str(cm.exception))
+        self.assertIn("list", str(cm.exception))
+
+    def test_store_json_number_is_a_typed_error_naming_the_path(self):
+        self._write_meta("5")
+        with self.assertRaises(StoreError) as cm:
+            Store(self.root)
+        self.assertIn("store.json", str(cm.exception))
+        self.assertIn("int", str(cm.exception))
 
 
 if __name__ == "__main__":

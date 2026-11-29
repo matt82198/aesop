@@ -8,10 +8,12 @@ Schema 1 (frozen stores written by conductor3): every day file restarts the chai
 prev "". Verified under those rules only.
 """
 import contextlib
+import errno
 import hashlib
 import json
 import os
 import re
+import threading
 import time
 from pathlib import Path
 
@@ -34,6 +36,13 @@ LOCK_POLL_SECONDS = 0.01
 # write is retried a few times under the held lock before the error reaches the caller.
 REPLACE_RETRIES = 5
 REPLACE_RETRY_SECONDS = 0.1
+# Budget for the unlocked store.json read used when the store cannot be locked (read-only
+# location or sidecar). No writer can exist there, so only the old short retry is kept.
+UNLOCKED_READ_SECONDS = REPLACE_RETRIES * REPLACE_RETRY_SECONDS
+
+# (resolved lock path, thread ident) for every append-lock section this process holds now.
+# Used to refuse same-thread re-entry at once instead of waiting on ourselves.
+_HELD_LOCKS = set()
 
 
 def _replace_with_retry(src, dst):
@@ -48,23 +57,26 @@ def _replace_with_retry(src, dst):
             time.sleep(REPLACE_RETRY_SECONDS)
 
 
-def _read_meta_with_retry(meta_path):
+def _read_meta_with_retry(meta_path, started=None, limit=None):
     """Read store.json UTF-8 text, retrying transient Windows PermissionError during os.replace.
 
-    Retries every REPLACE_RETRY_SECONDS for at most LOCK_TIMEOUT_SECONDS (the same bound a
-    lock waiter gets), then raises StoreError naming the path and the elapsed time. It never
-    returns empty or stale text: the caller either gets the bytes or an error.
+    The retry stops at started + limit (a monotonic deadline the caller shares with any lock
+    wait it already did, so the total is bounded once). Then StoreError names the path and
+    the total elapsed time since started. It never returns empty or stale text.
     """
-    started = time.monotonic()
+    if started is None:
+        started = time.monotonic()
+    if limit is None:
+        limit = LOCK_TIMEOUT_SECONDS
     while True:
         try:
             return meta_path.read_text(encoding="utf-8")
         except PermissionError as exc:
             elapsed = time.monotonic() - started
-            if elapsed >= LOCK_TIMEOUT_SECONDS:
+            if elapsed >= limit:
                 raise StoreError("cannot read %s after %.1fs (PermissionError): %s"
                                  % (meta_path, elapsed, exc)) from exc
-            time.sleep(REPLACE_RETRY_SECONDS)
+            time.sleep(min(REPLACE_RETRY_SECONDS, limit - elapsed))
 
 
 class StoreError(Exception):
@@ -121,26 +133,66 @@ def _unlock(fd):
         fcntl.flock(fd, fcntl.LOCK_UN)
 
 
+def _open_lock_fd(lock):
+    """Open the sidecar read-write, creating it. A seam: tests simulate read-only locations."""
+    return os.open(str(lock), os.O_CREAT | os.O_RDWR)
+
+
+def _is_read_only_error(exc):
+    """True for the errors that mean no writer can use this location (permission or EROFS)."""
+    return isinstance(exc, PermissionError) or getattr(exc, "errno", None) == errno.EROFS
+
+
+def _lock_key(store_root):
+    return (str((Path(store_root) / LOCK_NAME).resolve()), threading.get_ident())
+
+
 @contextlib.contextmanager
-def _append_lock(store_root):
+def _append_lock(store_root, started=None, limit=None, allow_unlocked=False):
     """Exclusive lock over the store's read-tail / append / head-update section.
 
-    Retries until LOCK_TIMEOUT_SECONDS, then raises StoreError having written nothing: an
-    append never proceeds unlocked. Released on any exit, including an exception or
-    KeyboardInterrupt; a crashed holder releases at process exit.
+    Waits until started + limit (default: LOCK_TIMEOUT_SECONDS from now), then raises
+    StoreError having written nothing: an append never proceeds unlocked. Released on any
+    exit, including an exception or KeyboardInterrupt; a crashed holder releases at exit.
+
+    Same-thread re-entry: if this thread already holds this store's section, a plain caller
+    is refused at once (it would only wait on itself). With allow_unlocked=True (the
+    constructor's read), the read happens under the section already held and yields True.
+
+    With allow_unlocked=True, a sidecar that cannot be opened because the location is read-only
+    (permission or EROFS) yields False: no writer can exist there, so the caller reads unlocked.
+    Any other open error is raised.
     """
     lock = Path(store_root) / LOCK_NAME
-    deadline = time.monotonic() + LOCK_TIMEOUT_SECONDS
-    fd = os.open(str(lock), os.O_CREAT | os.O_RDWR)
+    key = _lock_key(store_root)
+    if key in _HELD_LOCKS:
+        if allow_unlocked:
+            yield True
+            return
+        raise StoreError("append lock %s is already held by this thread; refusing to wait on "
+                         "itself" % lock)
+    if started is None:
+        started = time.monotonic()
+    if limit is None:
+        limit = LOCK_TIMEOUT_SECONDS
+    try:
+        fd = _open_lock_fd(lock)
+    except OSError as exc:
+        if allow_unlocked and _is_read_only_error(exc):
+            yield False
+            return
+        raise
     try:
         while not _try_lock(fd):
-            if time.monotonic() >= deadline:
+            if time.monotonic() >= started + limit:
                 raise StoreError("timed out after %.1fs waiting for append lock %s"
-                                 % (LOCK_TIMEOUT_SECONDS, lock))
+                                 % (time.monotonic() - started, lock))
             time.sleep(LOCK_POLL_SECONDS)  # sleep-ok: lock poll, bounded by the deadline
+        _HELD_LOCKS.add(key)
         try:
-            yield
+            yield True
         finally:
+            _HELD_LOCKS.discard(key)
             with contextlib.suppress(OSError):
                 _unlock(fd)
     finally:
@@ -152,6 +204,9 @@ class Store:
         self.path = Path(path)
         self.events_dir = self.path / "events"
         self.read_only = False
+        # True when store.json was read under the append lock; False when the store could not
+        # be locked (read-only location or sidecar) or is a v1 layout with no store.json.
+        self.locked = False
         self._meta = {}
         meta_path = self.path / "store.json"
         if not meta_path.exists() and self._is_v1_layout():
@@ -161,15 +216,26 @@ class Store:
             self.schema = 1
             self.read_only = True
             return
-        # store.json is replaced under the append lock, so the read takes the same lock: it can
-        # never observe a replace in flight (the old lock-free read failed with StoreError in
-        # the 8-process race, CI run 45652771221). A reader waits at most LOCK_TIMEOUT_SECONDS.
+        # store.json is replaced under the append lock, so the read takes the same lock and
+        # cannot observe a replace in flight (the old lock-free read failed in the 8-process
+        # race, CI run 45652771221). One deadline, taken here at entry, bounds the lock wait
+        # AND the read together: the constructor returns or raises within LOCK_TIMEOUT_SECONDS
+        # in total. A store whose sidecar sits on a read-only location or is read-only has no
+        # possible writer; it is read unlocked with the short retry and self.locked is False.
+        started = time.monotonic()
         try:
-            with _append_lock(self.path):
-                text = _read_meta_with_retry(meta_path)
+            with _append_lock(self.path, started=started, allow_unlocked=True) as held:
+                self.locked = held
+                if held:
+                    text = _read_meta_with_retry(meta_path, started, LOCK_TIMEOUT_SECONDS)
+                else:
+                    text = _read_meta_with_retry(meta_path, started, UNLOCKED_READ_SECONDS)
             meta = json.loads(text)
         except (OSError, ValueError) as exc:
             raise StoreError("cannot read %s: %s" % (meta_path, exc))
+        if not isinstance(meta, dict):
+            raise StoreError("%s must hold a JSON object, found a JSON %s"
+                             % (meta_path, type(meta).__name__))
         self._meta = meta
         self.project = meta.get("project")
         self.schema = meta.get("schema")
