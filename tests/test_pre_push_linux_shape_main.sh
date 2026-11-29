@@ -220,7 +220,9 @@ printf '\n=== Changed files: a non-ASCII covered path is listed by its real name
   printf 'echo e\n' > "$FX_CLONE/$(printf 'hooks/\303\251.sh')"
   commit_all "$FX_CLONE" nonascii
   out=$(probe_listing "$FX_CLONE" origin/main..HEAD) || exit 1
-  [ "$out" = 'covered=1 paths=["hooks/é.sh"]' ] || { printf 'got: %s\n' "$out"; exit 1; }
+  # The JSON escape is six ASCII characters (backslash u 0 0 e 9); printf's \\ yields one backslash.
+  expected=$(printf 'covered=1 paths=["hooks/\\u00e9.sh"]')
+  [ "$out" = "$expected" ] || { printf 'got: %s\n' "$out"; exit 1; }
 )
 record $? "non-ASCII covered path: listed unquoted and checked (git C-quotes it without -z)"
 

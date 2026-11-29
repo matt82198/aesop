@@ -2337,11 +2337,18 @@ check_linux_shape() {
   local shape_output
   # One --range per pushed ref: a newline-joined value would reach git as a single
   # (unevaluable) range and fail the checker closed on every multi-ref push.
+  # Portable read loop: macOS ships bash 3.2, which lacks the bash-4 array-read builtin.
+  # Blocks if no range was read.
   local shape_ranges=() shape_range_args=() one_range
-  mapfile -t shape_ranges <<< "$commit_ranges"
-  for one_range in "${shape_ranges[@]}"; do
+  while IFS= read -r one_range; do
+    shape_ranges+=("$one_range")
     shape_range_args+=(--range "$one_range")
-  done
+  done <<< "$commit_ranges"
+  if [ "${#shape_ranges[@]}" -eq 0 ]; then
+    printf 'BLOCKED: no commit range could be read for the linux-shape check; push blocked (fail closed).\n' >&2
+    log_block "linux_shape_stdin_parse_failed"
+    return 1
+  fi
   shape_output=$("$py_bin" "$shape_script" "${shape_range_args[@]}" 2>&1)
   local shape_exit_code=$?
 
@@ -2387,7 +2394,8 @@ check_linux_shape() {
 linux_shape_range_covered() {
   local py_bin="$1" gate_dir="$2" aesop_root="$3"
   shift 3
-  "$py_bin" -c 'import subprocess, sys
+  "$py_bin" -c 'import sys
+from pathlib import Path
 try:
     sys.path.insert(0, sys.argv[1])
     import linux_shape_check as gate
@@ -2396,13 +2404,9 @@ try:
         sys.exit(3)
     changed = []
     for commit_range in ranges:
-        # Own git call (not get_changed_files, which now raises): an unreadable range must be
-        # a probe error, never a silent "not covered".
-        listing = subprocess.run(["git", "diff", "--name-only", commit_range], cwd=sys.argv[2],
-                                 capture_output=True, timeout=30, stdin=subprocess.DEVNULL)
-        if listing.returncode != 0:
-            sys.exit(3)
-        changed += [f.strip() for f in listing.stdout.decode("utf-8", errors="replace").splitlines() if f.strip()]
+        # The listing of the checker module itself (NUL-split, no renames), so the probe and the gate cannot
+        # disagree. RangeError raises into the handler below and becomes exit 3 (probe error).
+        changed += gate.get_changed_files(commit_range, Path(sys.argv[2]))
     covered = bool(gate.should_check_linux_shape(changed))
 except SystemExit:
     raise

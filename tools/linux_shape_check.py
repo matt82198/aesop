@@ -30,6 +30,29 @@ CLI:
 
 Usage in hook:
   python tools/linux_shape_check.py --range <commit-range>
+
+Design detail (moved here from the tools/CLAUDE.md entry):
+  - Detection: commits touching shell/workflow/Node files. Native leg
+    (run_native_leg) on a non-Windows host, where WSL is never probed; WSL leg on Windows
+    (wsl_status tri-state; NOTICE skip when absent or no distro; probe error exits 1).
+    Catches Windows-only CI reds (isolated-home USERPROFILE, Ubuntu shell failures).
+  - Changed files: `git -c core.quotePath=false diff --name-only --no-renames -z`, split on NUL.
+    --no-renames lists BOTH sides of a rename (a deleted covered path still counts); -z keeps
+    non-ASCII, space and newline names intact. The pre-push coverage probe in
+    hooks/pre-push-policy.sh (linux_shape_range_covered) calls get_changed_files, so the
+    probe and the gate share one listing.
+  - --range is repeatable: each range is evaluated; the changed-file union is checked. An
+    empty value, a newline-joined value, or an unevaluable range raises RangeError (exit 1,
+    never an empty file list). An unevaluable range is usually an orphan branch with no
+    history in common with origin/main; the message says to rebase it onto origin/main.
+  - Receipt part `linux-shape` (requires_wsl) is skipped when WSL is absent or has no
+    distro; a probe error fails closed.
+  - WSL shell cap: SHELL_SUITE_WSL_TIMEOUT_S (300 s); a timeout names the hung test.
+  - Both legs build their suite through one shared builder (tripwired_argv), so Node and
+    Shell suites run through test_isolation_tripwire.py as package.json test:node and
+    test:sh do; a tripwire profile-drift finding fails the leg.
+  - Tests: tests/test_linux_shape_check.py, tests/test_linux_shape_multi_range.py,
+    tests/test_linux_shape_native_leg.py, tests/test_pre_push_linux_shape_main.sh.
 """
 
 import argparse
@@ -257,9 +280,12 @@ def get_changed_files(commit_range: str, repo_root: Path) -> List[str]:
         raise RangeError(
             f"--range takes one range per flag, got a newline-joined value: {commit_range!r}"
         )
+    # -z: NUL-terminated, unquoted names (a newline, quote or non-ASCII byte in a path is
+    # otherwise C-quoted or split, and the coverage rule then misses it). --no-renames: a rename
+    # lists BOTH sides (the deleted covered path counts), not only the new name.
     try:
         result = subprocess.run(
-            ["git", "diff", "--name-only", commit_range],
+            ["git", "-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", "-z", commit_range],
             cwd=repo_root,
             capture_output=True,
             timeout=10,
@@ -268,9 +294,15 @@ def get_changed_files(commit_range: str, repo_root: Path) -> List[str]:
         raise RangeError(f"git could not evaluate range {commit_range!r}: {exc}") from exc
     if result.returncode != 0:
         detail = result.stderr.decode("utf-8", errors="replace").strip() or f"exit {result.returncode}"
-        raise RangeError(f"git could not evaluate range {commit_range!r}: {detail}")
-    output = result.stdout.decode("utf-8", errors="replace")
-    return [f.strip() for f in output.strip().split("\n") if f.strip()]
+        raise RangeError(
+            f"git could not evaluate range {commit_range!r}: {detail}. If this push is an orphan "
+            "branch (no history in common with origin/main), the gate cannot diff it: rebase the "
+            "branch onto origin/main (or re-create it from origin/main and re-apply the commits), "
+            "then push again."
+        )
+    # surrogateescape keeps any non-UTF-8 name byte-exact instead of replacing it.
+    output = result.stdout.decode("utf-8", errors="surrogateescape")
+    return [path for path in output.split("\0") if path]
 
 
 def changed_files_for_ranges(commit_ranges: List[str], repo_root: Path) -> List[str]:
