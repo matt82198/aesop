@@ -829,25 +829,20 @@ const INFINITY_TEXT = /^\+?inf(?:inity)?$/i;
 
 /**
  * The server-reported prompt count as a number, or null when it is no usable count (mirrors
- * driver/turn_context.py reported_count, PR 1512 round 3). A number is that number, +Infinity included (it refuses);
- * NaN and negatives (-Infinity included) are no usable count. A string denotes the number it reads as: "+Infinity",
- * "Infinity", "inf" and a decimal literal that overflows to infinity ("1e400") are +Infinity; a finite non-negative
- * decimal is that number; anything else (a negative, NaN, text, booleans, lists, objects, null) is no usable count.
- * Nothing here throws.
+ * driver/turn_context.py reported_count). Accept nonnegative numbers, including +Infinity.
+ * ASCII strings can contain a decimal literal or a spelling of positive infinity. Positive overflow is +Infinity.
+ * NaN and values with a negative sign (including -0) are no usable count.
  * @param {unknown} value
  * @returns {number|null}
  */
 export function reportedCount(value) {
-  if (typeof value === 'number') return Number.isNaN(value) || value < 0 ? null : value;
-  if (typeof value === 'string') {
+  if (typeof value === 'string' && !/[^\x00-\x7f]/.test(value)) {
     const text = value.trim();
     if (INFINITY_TEXT.test(text)) return Infinity;
-    if (!NUMERIC_TEXT.test(text)) return null;
-    const n = Number(text);
-    if (n === Infinity) return Infinity;
-    return Number.isFinite(n) && n >= 0 ? n : null;
+    if (text.startsWith('-') || !NUMERIC_TEXT.test(text)) return null;
+    value = Number(text);
   }
-  return null;
+  return typeof value === 'number' && value >= 0 && !Object.is(value, -0) ? value : null;
 }
 
 /**

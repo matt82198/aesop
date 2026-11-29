@@ -1127,7 +1127,7 @@ class OllamaV1EstimateScopeTests(unittest.TestCase):
 
 
 class OllamaV1ReplyReserveTests(unittest.TestCase):
-    """Ruling 2: refuse when estimate + reserve > window; reserve = max_tokens when set and positive, else 1024."""
+    """Refuse when estimate + reserve > window. An omitted max_tokens reserves 1024."""
 
     def test_reserve_constant_matches_the_native_route(self):
         self.assertEqual(ocd.OLLAMA_REPLY_RESERVE, 1024)
@@ -1156,14 +1156,16 @@ class OllamaV1ReplyReserveTests(unittest.TestCase):
         guarded(_payload(fit + 1))
         self.assertEqual(len(inner.payloads), 2)
 
-    def test_non_positive_max_tokens_falls_back_to_the_constant(self):
+    def test_zero_max_tokens_refuses_at_both_default_reserve_edges(self):
         make = lambda n: {"model": "m", "messages": _messages(n), "max_tokens": 0}
         fit = _largest_fitting_chars(make)
         inner = CountingTransport(_reply())
         guarded = ocd.guard_ollama_v1(inner, OLLAMA_V1)
-        guarded(make(fit))
+        with self.assertRaises(ocd.OllamaWindowRefusal):
+            guarded(make(fit))
         with self.assertRaises(ocd.OllamaWindowRefusal):
             guarded(make(fit + 1))
+        self.assertEqual(inner.payloads, [])
 
 
 class OllamaV1DetectionTests(unittest.TestCase):
@@ -1261,6 +1263,17 @@ def _usage_reply(prompt_tokens):
 class OllamaV1RetryTests(unittest.TestCase):
     """Ruling 1: a window refusal is final. The codex retry loop re-raises it: zero retries, no fallback."""
 
+    def test_worker_status_is_done_after_window_refusal(self):
+        for prompt, calls in (("x" * 22220, 0), ("short", 1)):
+            with self.subTest(calls=calls), tempfile.TemporaryDirectory() as tmp:
+                transport = CountingTransport(_reply(prompt_tokens=4096))
+                driver = OpenAICompatibleDriver(base_url=OLLAMA_V1, model="m", transport=transport)
+                result = driver.dispatch_worker(WorkerRequest(prompt=prompt, owned_files=(), workdir=tmp, label="w"))
+                self.assertFalse(result.ok)
+                self.assertTrue(result.error.startswith("ollama: window:"))
+                self.assertEqual(len(transport.payloads), calls)
+                self.assertEqual(driver.worker_status(result.worker_id).state, WORKER_DONE)
+
     def _dispatch(self, transport, prompt="short", max_retries=2):
         driver = OpenAICompatibleDriver(
             base_url=OLLAMA_V1, model="m", is_local=True, transport=transport, max_retries=max_retries,
@@ -1306,6 +1319,33 @@ class OllamaV1RetryTests(unittest.TestCase):
 
 class OllamaV1MaxTokensTests(unittest.TestCase):
     """Ruling 5: max_tokens at or above the window refuses every request, and the message says what to do."""
+
+    def test_integral_float_has_the_same_wire_payload_and_boundary_as_int(self):
+        for value in (2000, 2000.0, 4096, 4096.0):
+            for length in (0, 4111, 4112, 5000):
+                with self.subTest(value=value, length=length):
+                    inner = CountingTransport(_reply())
+                    guard = ocd.guard_ollama_v1(inner, OLLAMA_V1)
+                    payload = dict(_payload(length), max_tokens=value)
+                    if value == 2000 and length <= 4111:
+                        guard(payload)
+                        sent, = inner.payloads
+                        self.assertIs(type(sent["max_tokens"]), int)
+                        self.assertEqual(sent["max_tokens"], 2000)
+                    else:
+                        with self.assertRaises(ocd.WindowRefusal):
+                            guard(payload)
+                        self.assertEqual(inner.payloads, [])
+
+    def test_invalid_max_tokens_names_value_and_refuses_before_transport(self):
+        for value in (True, False, 0, -1, -0.0, -1.0, 1.5, math.inf, -math.inf, math.nan, "2000", None, [], {}):
+            with self.subTest(value=value):
+                inner = CountingTransport(_reply())
+                with self.assertRaises(ocd.WindowRefusal) as caught:
+                    ocd.guard_ollama_v1(inner, OLLAMA_V1)(dict(_payload(1), max_tokens=value))
+                self.assertIn("max_tokens", str(caught.exception))
+                self.assertIn(repr(value), str(caught.exception))
+                self.assertEqual(inner.payloads, [])
 
     def test_max_tokens_above_window_refuses_with_zero_calls_and_guidance(self):
         inner = CountingTransport(_reply())

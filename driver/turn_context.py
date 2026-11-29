@@ -189,27 +189,21 @@ _INFINITY_TEXT_RE = re.compile(r"\+?inf(?:inity)?", re.IGNORECASE)
 def reported_count(value):
     """The server-reported prompt count as a number, or None when it is no usable count (PR 1512 round 3).
 
-    A number is that number, +Infinity included (it refuses). NaN, negatives (-Infinity included) are no usable
-    count. A string denotes the number it reads as: "+Infinity", "Infinity", "inf" and any decimal literal that
-    overflows to infinity ("1e400") are +Infinity; a finite decimal is that number; a negative, NaN or any other
-    text is no usable count. Booleans, lists, objects and null are no usable count. Nothing here raises.
+    Accept nonnegative numbers, including +Infinity. Reject NaN and values with a negative sign, including -0.0.
+    ASCII strings can contain a decimal literal or a spelling of positive infinity. Positive overflow is +Infinity.
+    Booleans, lists, objects, null and all other strings are no usable count.
     """
-    if value is None or isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float)):
-        if isinstance(value, float) and math.isnan(value):
-            return None
-        return value if value >= 0 else None
-    if isinstance(value, str):
-        text = value.strip()
+    if isinstance(value, str) and value.isascii():
+        text = value.strip(" \t\r\n\f\v")
         if _INFINITY_TEXT_RE.fullmatch(text):
             return math.inf
-        if not _NUMERIC_TEXT_RE.fullmatch(text):
+        if text.startswith("-") or not _NUMERIC_TEXT_RE.fullmatch(text):
             return None
-        number = float(text)
-        if number == math.inf:
-            return math.inf
-        return number if math.isfinite(number) and number >= 0 else None
+        value = float(text)
+    if isinstance(value, float):
+        return None if math.isnan(value) or math.copysign(1, value) < 0 else value
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
     return None
 
 

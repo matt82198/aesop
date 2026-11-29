@@ -332,6 +332,18 @@ test('ruling 3: reportedCount: infinite spellings are +Infinity, negatives and n
   assert.equal(reportedCount(0), 0);
 });
 
+test('only ASCII text denotes a count', () => {
+  for (const value of ['\u0131nf', '+\u0130nFiNiTy', '\u00a0inf', '4096\u2003']) {
+    assert.equal(reportedCount(value), null, value);
+  }
+  assert.equal(reportedCount(' \t+InFiNiTy '), Infinity);
+});
+
+test('negative zero is no usable count', () => {
+  for (const value of [-0, '-0', ' -0.0 ', '-1e-400']) assert.equal(reportedCount(value), null);
+  for (const value of [0, '+0', '1e-400']) assert.equal(reportedCount(value), 0);
+});
+
 test('num_ctx_buckets from provider config is honored on the wire', async () => {
   const fake = await startFake((req, res) => ndjson(res));
   try {

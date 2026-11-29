@@ -41,7 +41,7 @@ from turn_context import DENSE_CHARS_PER_TOKEN, OLLAMA_REPLY_RESERVE, WindowRefu
 # of the native /api/chat route (turn_context.OLLAMA_NUM_CTX_MAX).
 OLLAMA_V1_FIXED_WINDOW = 4096
 # OLLAMA_REPLY_RESERVE (imported above from driver/turn_context.py:40, 1024 tokens) is the reply reserve when the
-# request sets no positive max_tokens.
+# request omits max_tokens.
 # Ollama's documented default listen address and port (OLLAMA_HOST default 127.0.0.1:11434).
 OLLAMA_DEFAULT_PORT = 11434
 
@@ -107,11 +107,13 @@ def _estimate_tokens(payload) -> int:
 
 
 def _reply_reserve(payload) -> int:
-    """Tokens kept free for the reply: the request's max_tokens when it is set and positive, else OLLAMA_REPLY_RESERVE."""
-    max_tokens = payload.get("max_tokens") if isinstance(payload, dict) else None
-    if isinstance(max_tokens, int) and not isinstance(max_tokens, bool) and max_tokens > 0:
-        return max_tokens
-    return OLLAMA_REPLY_RESERVE
+    """Use the default for an omitted limit, or validate the supplied positive integer."""
+    value = payload.get("max_tokens", OLLAMA_REPLY_RESERVE)
+    if isinstance(value, float) and value.is_integer() and value > 0:
+        return int(value)
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    raise WindowRefusal(f"max_tokens {value!r} must be a positive integer")
 
 
 def _usage_prompt_tokens(reply):
@@ -157,7 +159,7 @@ def guard_ollama_v1(transport, base_url, *, ollama: Optional[bool] = None):
     back unchanged (same object). For a guarded route:
       1. before any request, a max_tokens at or over the window raises WindowRefusal (every request is refused,
          with the reason and the fix in the message); otherwise the estimate of the whole serialized request plus
-         the reply reserve (max_tokens when set and positive, else OLLAMA_REPLY_RESERVE) over OLLAMA_V1_FIXED_WINDOW
+         the reply reserve (a positive integral max_tokens, default OLLAMA_REPLY_RESERVE) over OLLAMA_V1_FIXED_WINDOW
          raises WindowRefusal with zero calls to the inner transport; non-text content parts are refused the same way;
       2. after the response, a usage.prompt_tokens that is a usable count at or over the window (a finite number, a
          numeric string, or +Infinity; see turn_context.reported_count) raises WindowRefusal. Any other usage value,
@@ -169,10 +171,12 @@ def guard_ollama_v1(transport, base_url, *, ollama: Optional[bool] = None):
         return transport
 
     def guarded(payload: dict) -> dict:
-        estimate = _estimate_tokens(payload)
         reserve = _reply_reserve(payload)
         if reserve >= OLLAMA_V1_FIXED_WINDOW:
             raise WindowRefusal(_reserve_refusal(reserve))
+        if isinstance(payload.get("max_tokens"), float):
+            payload = dict(payload, max_tokens=reserve)
+        estimate = _estimate_tokens(payload)
         if estimate + reserve > OLLAMA_V1_FIXED_WINDOW:
             raise WindowRefusal(_pre_request_refusal(estimate, reserve))
         reply = transport(payload)

@@ -624,12 +624,14 @@ class CodexDriver(AgentDriver):
 
         except WindowRefusal as exc:
             # The refusal is returned as a failed result, with its label intact ("ollama: window: ...").
-            return WorkerResult(
+            result = WorkerResult(
                 worker_id=worker_id,
                 status=WORKER_FAILED,
                 ok=False,
                 error=str(exc),
             )
+            self._worker_registry[worker_id]["result"] = result
+            return result
         except Exception as exc:
             # Catch-all for unexpected errors.
             return WorkerResult(

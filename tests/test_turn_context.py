@@ -358,6 +358,12 @@ class DeclaredProviderAndInfiniteCountTests(unittest.TestCase):
         self.assertTrue(turn_context.is_ollama({"id": "box", "raw": {"type": " OLLAMA "}}))
         self.assertFalse(turn_context.is_ollama({"id": "", "raw": {}}))
 
+    def test_only_ascii_text_denotes_a_count(self):
+        for value in ("\u0131nf", "+\u0130nFiNiTy", "\u00a0inf", "4096\u2003"):
+            with self.subTest(value=value):
+                self.assertIsNone(turn_context.reported_count(value))
+        self.assertEqual(turn_context.reported_count(" \t+InFiNiTy "), math.inf)
+
     def test_infinite_numeric_strings_are_the_number_they_denote(self):
         for text in ("+Infinity", "Infinity", "inf", "+inf", "1e400", " 1e400 "):
             with self.subTest(text=text):
@@ -365,6 +371,13 @@ class DeclaredProviderAndInfiniteCountTests(unittest.TestCase):
                 refusal = turn_context.reported_window_refusal(text, 4096)
                 self.assertIsNotNone(refusal)
                 self.assertTrue(refusal.startswith("server reported a full window (Infinity prompt tokens"), refusal)
+
+    def test_negative_zero_is_no_usable_count(self):
+        for value in (-0.0, "-0", " -0.0 ", "-1e-400"):
+            with self.subTest(value=value):
+                self.assertIsNone(turn_context.reported_count(value))
+        for value in (0.0, "+0", "1e-400"):
+            self.assertEqual(turn_context.reported_count(value), 0)
 
     def test_negative_nan_and_non_numeric_values_are_no_usable_count(self):
         for value in ("-Infinity", "-inf", "-1e400", "NaN", "abc", "", "1e", -5, -0.5, float("-inf"), float("nan")):
