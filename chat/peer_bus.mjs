@@ -5,7 +5,7 @@
 // Sender command paths are env-overridable (AESOP_PEER_PYTHON, AESOP_PEER_CODEX_SEND, AESOP_PEER_CONSOLE_SEND,
 // AESOP_PEER_LAUNCH_TUI) so tests drive the real code path against stubs. Stdlib only.
 import { spawn } from 'node:child_process';
-import { appendFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, watch, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -32,6 +32,16 @@ export class PeerRefused extends Error {}
 export class RosterError extends Error {}
 /** The roster file exists and was read, but none of its rows is a valid kind; the message names the path and the skipped rows. */
 export class RosterEmptyError extends RosterError {}
+/** The roster file is over MAX_ROSTER_BYTES and was not parsed; the message names the path and the limit. */
+export class RosterTooLargeError extends RosterError {}
+/** Largest worker roster file read, in bytes. Larger files are refused before parsing. */
+export const MAX_ROSTER_BYTES = 256 * 1024;
+/** Roster kinds printed by /peers and `aesop peers` (text and --json) unless `--all` asks for every row. */
+export const MAX_PRINTED_KINDS = 50;
+/** True when the task has a character a reader can see: after sanitising, something other than whitespace and joiners. */
+export function isVisibleTask(text) {
+  return /[^\s‌‍]/.test(sanitizeText(text));
+}
 
 const homeOf = (env = process.env) => env.HOME || env.USERPROFILE || homedir();
 export const peersConfigPath = (env = process.env) => env.AESOP_PEERS || join(homeOf(env), '.aesop', 'peers.json');
@@ -116,6 +126,10 @@ export function parseWorkerRoster(text) {
 
 export function loadWorkerRoster(env = process.env) {
   const file = rosterPath(env);
+  let size;
+  try { size = statSync(file).size; } catch { throw new RosterError(`ROSTER-MISSING: cannot read worker roster at ${file}`); }
+  // Refused before any parsing: a roster this large is a mistake, and printing it would flood the screen.
+  if (size > MAX_ROSTER_BYTES) throw new RosterTooLargeError(`ROSTER-TOO-LARGE: worker roster at ${file} is ${size} bytes; the limit is ${MAX_ROSTER_BYTES} bytes; not parsed`);
   let text;
   try { text = readFileSync(file, 'utf8'); } catch { throw new RosterError(`ROSTER-MISSING: cannot read worker roster at ${file}`); }
   const { direction, rows, skipped } = parseWorkerRoster(text);
@@ -172,11 +186,11 @@ function parseUseArg(arg) {
   if (t[0] === '"' || t[0] === "'") {
     const close = t.indexOf(t[0], 1);
     const [kind, task] = close > 1 ? [t.slice(1, close).trim(), t.slice(close + 1).trim()] : ['', ''];
-    return kind && task ? { kind, task } : null;
+    return kind && isVisibleTask(task) ? { kind, task } : null;
   }
   const sp = t.search(/\s/);
   const [kind, task] = sp === -1 ? ['', ''] : [t.slice(0, sp).trim(), t.slice(sp + 1).trim()];
-  return kind && task ? { kind, task } : null;
+  return kind && isVisibleTask(task) ? { kind, task } : null;
 }
 
 /**
@@ -509,7 +523,7 @@ function lastPeerEvents(env) {
 }
 
 /** Lines for /peers and `aesop peers`: the worker roster + peer-bus commands, then config and last status per peer. */
-export function peerStatusLines(env = process.env, { createConfig = true } = {}) {
+export function peerStatusLines(env = process.env, { createConfig = true, all = false } = {}) {
   const lines = [];
   try {
     const roster = loadWorkerRoster(env);
@@ -517,13 +531,17 @@ export function peerStatusLines(env = process.env, { createConfig = true } = {})
     if (roster.direction) lines.push(`direction: ${roster.direction}`);
     lines.push('route via orchestrator: /use <kind> <task>  (CLI: aesop peers use <kind> "<task>" | aesop post --to orchestrator "<text>")');
     lines.push('direct TUI peer bus: /codex <task> | /codex-app <msg> | /agy <msg>');
-    for (const row of roster.rows) {
+    const shown = all ? roster.rows.length : MAX_PRINTED_KINDS;
+    for (const row of roster.rows.slice(0, shown)) {
       lines.push(`[${row.id}] ${row.kind} - ${row.when}`, `  invoke: ${row.invoke}`, `  bus:    /use ${row.id} <task>`);
+    }
+    if (roster.rows.length > shown) {
+      lines.push(`... ${roster.rows.length - shown} more roster rows not shown (${roster.rows.length} in total); the full roster is ${sanitizeText(roster.file)} (aesop peers --all lists every row)`);
     }
     const skipped = skippedLine(roster.skipped);
     if (skipped) lines.push(skipped);
   } catch (err) {
-    if (err instanceof RosterEmptyError) lines.push(err.message);
+    if (err instanceof RosterEmptyError || err instanceof RosterTooLargeError) lines.push(err.message);
     else if (err instanceof RosterError) lines.push(`worker roster: unavailable (${rosterPath(env)})`);
     else throw err;
   }
@@ -549,7 +567,7 @@ export async function peersCli({ argv, env = process.env, stdout, stderr }) {
   if (argv[0] === 'use') {
     const kindQuery = argv[1];
     const task = argv.slice(2).join(' ').trim();
-    if (!kindQuery || !task) { stderr.write('usage: aesop peers use <kind> "<task>"\n'); return 2; }
+    if (!kindQuery || !isVisibleTask(task)) { stderr.write('usage: aesop peers use <kind> "<task>"\n'); return 2; }
     try {
       const res = routePeerViaOrchestrator({ kindQuery, task, env });
       if (!res.ok) { stderr.write(`aesop peers: ${res.reason}\n`); return 1; }
@@ -560,15 +578,19 @@ export async function peersCli({ argv, env = process.env, stdout, stderr }) {
       return err instanceof RosterError ? 1 : 2;
     }
   }
-  const asJson = argv.length === 1 && argv[0] === '--json';
-  if (argv.length > 0 && !asJson) { stderr.write('usage: aesop peers [--json] | aesop peers use <kind> "<task>"\n'); return 2; }
+  // --all lifts the printed-kinds cap in text and JSON output; it is the only way to see every row from the CLI.
+  const all = argv.includes('--all');
+  const flags = argv.filter((a) => a !== '--all');
+  const asJson = flags.length === 1 && flags[0] === '--json';
+  if (flags.length > 0 && !asJson) { stderr.write('usage: aesop peers [--json] [--all] | aesop peers use <kind> "<task>"\n'); return 2; }
   try {
     const roster = loadWorkerRoster(env);
-    if (!asJson) { stdout.write(`${peerStatusLines(env, { createConfig: false }).join('\n')}\n`); return 0; }
+    if (!asJson) { stdout.write(`${peerStatusLines(env, { createConfig: false, all }).join('\n')}\n`); return 0; }
     const last = lastPeerEvents(env);
-    const kinds = roster.rows.map((r) => ({ ...r, tuiUse: `/use ${r.id} <task>`, cliUse: `aesop peers use ${r.id} "<task>"` }));
+    const shownRows = all ? roster.rows : roster.rows.slice(0, MAX_PRINTED_KINDS);
+    const kinds = shownRows.map((r) => ({ ...r, tuiUse: `/use ${r.id} <task>`, cliUse: `aesop peers use ${r.id} "<task>"` }));
     const lastStatus = Object.fromEntries(['orchestrator', 'codex', 'codex-app', 'agy'].map((p) => [p, last.get(p) ?? null]));
-    stdout.write(`${JSON.stringify({ rosterFile: roster.file, direction: roster.direction, kinds, skippedRows: roster.skipped, directTui: ['/codex <task>', '/codex-app <msg>', '/agy <msg>'], peersConfig: loadPeersConfig(env, { createIfMissing: false }), lastStatus }, null, 2)}\n`);
+    stdout.write(`${JSON.stringify({ rosterFile: roster.file, direction: roster.direction, totalKinds: roster.rows.length, kinds, skippedRows: roster.skipped, directTui: ['/codex <task>', '/codex-app <msg>', '/agy <msg>'], peersConfig: loadPeersConfig(env, { createIfMissing: false }), lastStatus }, null, 2)}\n`);
     return 0;
   } catch (err) {
     stderr.write(`aesop peers: ${err && err.message ? err.message : err}\n`);
@@ -614,7 +636,7 @@ export async function postCli({ argv, env = process.env, stdout, stderr }) {
   const usage = 'usage: aesop post --from <peer> "<text>" | aesop post --to orchestrator [--from <name>] "<text>"\n';
   if (to !== undefined) {
     const caller = from ?? HUMAN_SENDER;
-    if (to !== 'orchestrator' || !/^[A-Za-z0-9_-]+$/.test(caller) || text === '') { stderr.write(usage); return 2; }
+    if (to !== 'orchestrator' || !/^[A-Za-z0-9_-]+$/.test(caller) || !isVisibleTask(text)) { stderr.write(usage); return 2; }
     try {
       assertOrchestratorSender(caller, env);
       assertTaskLength(text);

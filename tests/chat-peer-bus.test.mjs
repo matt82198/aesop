@@ -806,3 +806,96 @@ test('roster cells with bidi or zero-width characters (joiners included) are mal
   assert.ok(text.includes('skipped roster rows: 4 (lines 11, 12, 13, 14)'), text);
   assert.equal(/[\u200b-\u200d\u202a-\u202e\u2066-\u2069]/.test(text), false, JSON.stringify(text));
 });
+
+// ---- Round 4 (PR 1496): a task needs a visible character; rosters are size-capped and count-capped.
+
+test('a /use task with no visible character after normalisation gets the usage line, and nothing is written', async () => {
+  const { runPeerCommand } = await load('chat/peer_bus.mjs');
+  const d = tmp();
+  const { env, inbox } = inboxEnvFor(d);
+  for (const blank of ['\u200b', '\u202e', '\u200d\u200d', '\u200c \u200d', '\ufeff\u2060']) {
+    const notes = [];
+    const res = await runPeerCommand({ command: 'use', arg: `haiku ${blank}`, env, notify: (t) => notes.push(t) });
+    assert.equal(res, null, JSON.stringify(blank));
+    assert.ok(notes.some((t) => t.includes('usage: /use <kind> <task>')), JSON.stringify(notes));
+  }
+  assert.equal(readFileSync(inbox, 'utf8'), '');
+});
+
+test('aesop peers use and aesop post --to refuse a blank task with the usage line (exit 2) and write nothing', () => {
+  const d = tmp();
+  const { env, inbox } = inboxEnvFor(d);
+  for (const blank of ['\u200b', '\u202e', '\u200d\u200d']) {
+    const a = spawnSync(process.execPath, [cliPath, 'peers', 'use', 'haiku', blank], { env, encoding: 'utf8' });
+    assert.equal(a.status, 2, JSON.stringify(blank));
+    assert.ok(a.stderr.includes('usage: aesop peers use'), a.stderr);
+    const b = spawnSync(process.execPath, [cliPath, 'post', '--to', 'orchestrator', blank], { env, encoding: 'utf8' });
+    assert.equal(b.status, 2, JSON.stringify(blank));
+    assert.ok(b.stderr.includes('usage: aesop post'), b.stderr);
+  }
+  assert.equal(readFileSync(inbox, 'utf8'), '');
+});
+
+test('controls around one ordinary letter or one emoji are accepted as tasks', async () => {
+  const { runPeerCommand } = await load('chat/peer_bus.mjs');
+  const d = tmp();
+  const { env, inbox } = inboxEnvFor(d);
+  const cases = [
+    ['\u200ba', 'a'],
+    ['\u202ex\u202c', 'x'],
+    ['\u{1F600}', '\u{1F600}'],
+    ['\u200d\u{1F600}', '\u200d\u{1F600}'],
+  ];
+  for (const [task] of cases) {
+    const res = await runPeerCommand({ command: 'use', arg: `haiku ${task}`, env, notify: () => {} });
+    assert.equal(res.ok, true, JSON.stringify(task));
+  }
+  const lines = readFileSync(inbox, 'utf8').split('\n').filter((l) => l.startsWith('- ['));
+  assert.equal(lines.length, cases.length);
+  cases.forEach(([, expected], i) => assert.ok(lines[i].endsWith(`(haiku): ${expected}`), JSON.stringify(lines[i])));
+});
+
+test('a roster file over the size limit is refused before it is parsed, with a message naming the path and the limit', async () => {
+  const { runPeerCommand, MAX_ROSTER_BYTES } = await load('chat/peer_bus.mjs');
+  const d = tmp();
+  const env = peerEnv();
+  const file = join(d, 'huge.md');
+  writeFileSync(file, `| kind | invoke | when |\n${'x'.repeat(MAX_ROSTER_BYTES)}`, 'utf8');
+  env.WORKER_ROSTER_FILE = file;
+  const lines = [];
+  await runPeerCommand({ command: 'peers', env, notify: (t) => lines.push(t) });
+  assert.ok(lines.some((t) => t.startsWith('ROSTER-TOO-LARGE:') && t.includes(file) && t.includes(`${MAX_ROSTER_BYTES}`)), lines.join('\n'));
+  const cli = spawnSync(process.execPath, [cliPath, 'peers'], { env, encoding: 'utf8' });
+  assert.equal(cli.status, 1, cli.stdout);
+  assert.ok(cli.stderr.includes('ROSTER-TOO-LARGE:'), cli.stderr);
+});
+
+test('a very large roster prints a capped list, one line says how many rows remain and where the file is; --all lifts the cap', async () => {
+  const { runPeerCommand, MAX_PRINTED_KINDS } = await load('chat/peer_bus.mjs');
+  const d = tmp();
+  const env = peerEnv();
+  const file = join(d, 'big.md');
+  const total = 3000;
+  const rows = Array.from({ length: total }, (_, i) => `| kind ${i} | \`run ${i}\` | row ${i}. |`);
+  writeFileSync(file, ['| kind | invoke | when |', '|---|---|---|', ...rows].join('\n') + '\n', 'utf8');
+  env.WORKER_ROSTER_FILE = file;
+  const lines = [];
+  await runPeerCommand({ command: 'peers', env, notify: (t) => lines.push(t) });
+  const shownRows = lines.filter((l) => /^\[kind-\d+\]/.test(l));
+  assert.equal(shownRows.length, MAX_PRINTED_KINDS);
+  assert.ok(lines.length < 400, `printed ${lines.length} lines`);
+  const more = lines.filter((l) => l.includes('more roster rows not shown'));
+  assert.equal(more.length, 1, lines.join('\n'));
+  assert.ok(more[0].includes(`${total - MAX_PRINTED_KINDS} more`) && more[0].includes(file), more[0]);
+  const capped = spawnSync(process.execPath, [cliPath, 'peers'], { env, encoding: 'utf8' });
+  assert.equal(capped.status, 0, capped.stderr);
+  assert.ok(capped.stdout.split('\n').length < 400, `cli printed ${capped.stdout.split('\n').length} lines`);
+  const all = spawnSync(process.execPath, [cliPath, 'peers', '--all'], { env, encoding: 'utf8' });
+  assert.equal(all.status, 0, all.stderr);
+  assert.equal(all.stdout.split('\n').filter((l) => /^\[kind-\d+\]/.test(l)).length, total);
+  const json = spawnSync(process.execPath, [cliPath, 'peers', '--json'], { env, encoding: 'utf8' });
+  assert.equal(json.status, 0, json.stderr);
+  const parsed = JSON.parse(json.stdout);
+  assert.equal(parsed.kinds.length, MAX_PRINTED_KINDS);
+  assert.equal(parsed.totalKinds, total);
+});
