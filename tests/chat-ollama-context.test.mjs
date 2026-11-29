@@ -184,6 +184,78 @@ test('a reported prompt count comfortably below the window, or none at all, is u
   }
 });
 
+// Parity with driver/turn_stream.py: the done frames' prompt counts are read by the same rules on both sides.
+// Each done line is one raw JSON line, so a literal such as NaN is handed to the parser as it is.
+const rawDoneReply = (...doneLines) => (req, res) => {
+  res.writeHead(200, { 'content-type': 'application/x-ndjson' });
+  res.write(frame({ message: { role: 'assistant', content: 'hel' }, done: false }));
+  res.write(frame({ message: { role: 'assistant', content: 'lo' }, done: false }));
+  for (const line of doneLines) res.write(`${line}\n`);
+  res.end();
+};
+const doneLine = (countLiteral) => `{"done":true,"eval_count":2,"prompt_eval_count":${countLiteral}}`;
+async function runRaw(doneLines, notes) {
+  const fake = await startFake(rawDoneReply(...doneLines));
+  try {
+    const text = await run(registryFor('ollama', fake.port, { num_ctx_buckets: [8192] }), 'ollama', 'hi', notes);
+    return text;
+  } finally { await fake.close(); }
+}
+
+test('ruling 1: NaN and Infinity tokens are not JSON, so the stream ends interrupted (exit 4 on the CLI), text kept', async () => {
+  for (const literal of ['NaN', 'Infinity', '-Infinity']) {
+    const notes = [];
+    const text = await runRaw([doneLine(literal)], notes);
+    assert.equal(text, 'hello', literal);
+    assert.deepEqual(notes, ['stream interrupted from ollama'], literal);
+  }
+});
+
+test('ruling 1: a numeric +Infinity (1e400) is a refusal, as in the driver', async () => {
+  const notes = [];
+  const text = await runRaw([doneLine('1e400')], notes);
+  assert.equal(text, 'hello');
+  assert.equal(notes.length, 1, notes.join('\n'));
+  assert.match(notes[0], /^error: ollama: window: server reported a full window/);
+});
+
+test('ruling 2: a count sent as a numeric string is that number; any other string is no usable count', async () => {
+  for (const literal of ['"8192"', '"9000"', '8192.5']) {
+    const notes = [];
+    await runRaw([doneLine(literal)], notes);
+    assert.match(notes[0] ?? '', /^error: ollama: window: /, literal);
+  }
+  for (const literal of ['"8191"', '" 8191 "', '"abc"', '"NaN"', '"Infinity"', '"1e400"', '""']) {
+    const notes = [];
+    const text = await runRaw([doneLine(literal)], notes);
+    assert.equal(text, 'hello', literal);
+    assert.deepEqual(notes, [], literal);
+  }
+});
+
+test('ruling 3: booleans, lists and objects are no usable count and nothing throws', async () => {
+  for (const literal of ['true', 'false', '[8192]', '{"n":8192}', '-5']) {
+    const notes = [];
+    const text = await runRaw([doneLine(literal)], notes);
+    assert.equal(text, 'hello', literal);
+    assert.deepEqual(notes, [], literal);
+  }
+});
+
+test('ruling 4: any done frame at or above the window refuses the turn, in either order', async () => {
+  const refusedA = [];
+  await runRaw([doneLine('8192'), doneLine('100')], refusedA);
+  assert.equal(refusedA.length, 1, refusedA.join('\n'));
+  assert.match(refusedA[0], /^error: ollama: window: /);
+  const refusedB = [];
+  await runRaw([doneLine('100'), doneLine('8192')], refusedB);
+  assert.equal(refusedB.length, 1, refusedB.join('\n'));
+  const kept = [];
+  const text = await runRaw([doneLine('100'), doneLine('200')], kept);
+  assert.equal(text, 'hello');
+  assert.deepEqual(kept, []);
+});
+
 test('num_ctx_buckets from provider config is honored on the wire', async () => {
   const fake = await startFake((req, res) => ndjson(res));
   try {

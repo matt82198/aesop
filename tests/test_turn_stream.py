@@ -471,6 +471,88 @@ class OllamaWindowBackstopTests(unittest.TestCase):
         self.assertEqual(lines, [])
         self.assertEqual(result.text, "hello")
 
+    # Raw done frames: each string is one JSON line, so NaN and Infinity stay literal (Python's json accepts them).
+    def done_reply(self, *done_lines):
+        def handler(reply, request, n):
+            reply.head(200, "application/x-ndjson")
+            reply.write(json.dumps({"message": {"content": "hel"}}) + "\n")
+            reply.write(json.dumps({"message": {"content": "lo"}}) + "\n")
+            for line in done_lines:
+                reply.write(line + "\n")
+        return handler
+
+    def run_raw(self, *done_lines):
+        with FakeServer(self.done_reply(*done_lines)) as fake:
+            return run_turn(self.ollama_entry(fake.url), sizer=turn_context.ContextSizer())
+
+    @staticmethod
+    def done_line(count_literal):
+        return '{"done": true, "eval_count": 2, "prompt_eval_count": ' + count_literal + "}"
+
+    def test_positive_infinity_count_is_refused_with_the_window_line_and_nothing_raises(self):
+        result, deltas, lines = self.run_raw(self.done_line("Infinity"))
+        self.assertEqual((result.ok, result.exit_code, result.refused), (False, 4, True))
+        self.assertEqual(deltas, ["hel", "lo"])
+        self.assertEqual(len(lines), 1, lines)
+        self.assertTrue(lines[0].startswith("error: ollama: window: server reported a full window"), lines[0])
+
+    def test_nan_negative_infinity_and_negative_counts_mean_no_usable_count(self):
+        for literal in ("NaN", "-Infinity", "-5"):
+            with self.subTest(count=literal):
+                result, deltas, lines = self.run_raw(self.done_line(literal))
+                self.assertEqual((result.ok, result.exit_code, result.refused), (True, 0, False))
+                self.assertEqual(deltas, ["hel", "lo"])
+                self.assertEqual(lines, [])
+
+    def test_a_numeric_string_count_is_that_number(self):
+        for literal, refused in (('"8192"', True), ('"9000"', True), ('"8191"', False), ('" 8191 "', False)):
+            with self.subTest(count=literal):
+                result, _, lines = self.run_raw(self.done_line(literal))
+                self.assertEqual(result.refused, refused, lines)
+                self.assertEqual(result.ok, not refused, lines)
+
+    def test_a_string_that_is_not_a_finite_number_means_no_usable_count(self):
+        for literal in ('"abc"', '"NaN"', '"Infinity"', '"1e400"', '""'):
+            with self.subTest(count=literal):
+                result, _, lines = self.run_raw(self.done_line(literal))
+                self.assertEqual((result.ok, result.exit_code, result.refused), (True, 0, False))
+                self.assertEqual(lines, [])
+
+    def test_booleans_lists_and_objects_mean_no_usable_count(self):
+        for literal in ("true", "false", "[8192]", '{"n": 8192}'):
+            with self.subTest(count=literal):
+                result, _, lines = self.run_raw(self.done_line(literal))
+                self.assertEqual((result.ok, result.exit_code, result.refused), (True, 0, False))
+                self.assertEqual(lines, [])
+
+    def test_any_done_frame_at_or_above_the_window_refuses_the_turn(self):
+        refused = self.run_raw(self.done_line("8192"), self.done_line("100"))[0]
+        self.assertEqual((refused.ok, refused.refused), (False, True))
+        refused = self.run_raw(self.done_line("100"), self.done_line("8192"))[0]
+        self.assertEqual((refused.ok, refused.refused), (False, True))
+        kept = self.run_raw(self.done_line("100"), self.done_line("200"))[0]
+        self.assertEqual((kept.ok, kept.refused), (True, False))
+
+
+class ReportedWindowRefusalUnitTests(unittest.TestCase):
+    """turn_context.reported_window_refusal on its own: the count rules for each kind of value."""
+
+    def test_only_a_finite_count_at_or_above_the_window_refuses(self):
+        refuse = turn_context.reported_window_refusal
+        self.assertIsNotNone(refuse(8192, 8192))
+        self.assertIsNotNone(refuse(8192.5, 8192))
+        self.assertIsNotNone(refuse(float("inf"), 8192))
+        self.assertIsNotNone(refuse("8192", 8192))
+        self.assertIsNone(refuse(8191, 8192))
+        self.assertIsNone(refuse(float("nan"), 8192))
+        self.assertIsNone(refuse(float("-inf"), 8192))
+        self.assertIsNone(refuse(-5, 8192))
+        self.assertIsNone(refuse("nan", 8192))
+        self.assertIsNone(refuse("inf", 8192))
+        self.assertIsNone(refuse(True, 8192))
+        self.assertIsNone(refuse([8192], 8192))
+        self.assertIsNone(refuse(None, 8192))
+
 
 if __name__ == "__main__":
     unittest.main()

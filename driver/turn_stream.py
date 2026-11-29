@@ -29,7 +29,7 @@ import socket
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urlsplit
@@ -122,6 +122,8 @@ class Outcome:
     text: str = ""
     cancelled: bool = False
     refused: bool = False
+    # Every `prompt_eval_count` a done frame of this turn carried, raw (any JSON type), in arrival order.
+    prompt_counts: list = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -167,12 +169,13 @@ def _is_number(value) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
-def parse_stream_line(line: str, on_usage=None):
+def parse_stream_line(line: str, on_usage=None, on_count=None):
     """Parse one stream line into a text delta ('' for none) or DONE.
 
     SSE (`data: {json}`, `data: [DONE]`) and NDJSON (`{json}` per line) are
     both accepted; comments, keepalives and other lines yield ''. A frame that
-    is not JSON raises TurnFailure('bad-response').
+    is not JSON raises TurnFailure('bad-response'). A done frame's
+    `prompt_eval_count` is handed to `on_count` raw, whatever its type.
     """
     text = line.strip()
     if text == "" or text.startswith(":"):
@@ -193,6 +196,8 @@ def parse_stream_line(line: str, on_usage=None):
         usage = obj.get("usage")
         if isinstance(usage, (dict, list)) and on_usage:
             on_usage(usage)
+        if obj.get("done") is True and "prompt_eval_count" in obj and on_count:
+            on_count(obj["prompt_eval_count"])
         if obj.get("done") is True and _is_number(obj.get("prompt_eval_count")) and on_usage:
             completion = obj.get("eval_count")
             on_usage({
@@ -358,6 +363,9 @@ def stream_request(endpoint, headers, body, *, provider_id, base, timeout_ms=DEF
     def report_usage(usage):
         outcome.usage = usage
 
+    def report_count(value):
+        outcome.prompt_counts.append(value)
+
     def emit(delta: str) -> None:
         if outcome.yielded == 0 and on_first:
             on_first()
@@ -437,7 +445,7 @@ def stream_request(endpoint, headers, body, *, provider_id, base, timeout_ms=DEF
                         if line.endswith("\r"):
                             line = line[:-1]
                         pending = pending[nl + 1:]
-                        delta = parse_stream_line(line, report_usage)
+                        delta = parse_stream_line(line, report_usage, report_count)
                         if delta is DONE:
                             done = True
                             break
@@ -448,7 +456,7 @@ def stream_request(endpoint, headers, body, *, provider_id, base, timeout_ms=DEF
                     pending += decoder.decode(b"", final=True)
                     if pending.strip() != "":
                         tail = pending[:-1] if pending.endswith("\r") else pending
-                        delta = parse_stream_line(tail, report_usage)
+                        delta = parse_stream_line(tail, report_usage, report_count)
                         if delta is not DONE and delta != "":
                             emit(delta)
             # A cancel closes the socket. On Windows the blocked read then raises; on Linux it just
@@ -532,18 +540,24 @@ def build_request(entry: dict, model: str, messages: list, env, *, sizer=None, n
 
 
 def _refuse_full_window(outcome: Outcome, num_ctx) -> Outcome:
-    """Refuse a finished reply whose reported prompt count filled the window it was sent with (finding f-c850a8af).
+    """Refuse a finished reply if ANY reported prompt count of the turn filled the window it was sent with.
 
-    Only a native Ollama request has a sent window (`num_ctx`). A reply with no reported count is left as it is.
+    Finding f-c850a8af backstop. Every done frame's `prompt_eval_count` is checked (not only the last one), and
+    so is a whole-JSON reply's `usage.prompt_tokens`. Only a native Ollama request has a sent window (`num_ctx`).
+    A reply with no usable count is left as it is.
     """
     if not outcome.ok or num_ctx is None:
         return outcome
-    prompt = outcome.usage.get("prompt_tokens") if isinstance(outcome.usage, dict) else None
-    reason = reported_window_refusal(prompt, num_ctx)
-    if reason:
-        outcome.ok = False
-        outcome.refused = True
-        outcome.failure = TurnFailure("window", reason)
+    counts = list(outcome.prompt_counts)
+    if isinstance(outcome.usage, dict):
+        counts.append(outcome.usage.get("prompt_tokens"))
+    for count in counts:
+        reason = reported_window_refusal(count, num_ctx)
+        if reason:
+            outcome.ok = False
+            outcome.refused = True
+            outcome.failure = TurnFailure("window", reason)
+            break
     return outcome
 
 
