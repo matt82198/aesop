@@ -19,6 +19,8 @@ import {
   launchCodexApp,
   launchSpec,
   TOMBSTONE_MAX_AGE_MS,
+  probeProcess,
+  pruneTombstones,
   readHandle,
   renderShellScript,
   resolveExecutable,
@@ -635,15 +637,21 @@ test('blocker: a visible launcher that exited 0 is untracked, and never reports 
   assert.equal(job.handleFile, spec.handleFile);
 });
 
-/** A handle directory for unit tests: a handle file with a pid, and an injectable probe. */
-function unitHandle(name, pid = 31337) {
+/**
+ * A handle file for unit tests. fingerprint is written into the handle as the script would write it: the default is
+ * the worker's start time 'FP-A'; pass null for "not captured", or undefined to omit the field entirely.
+ */
+function unitHandle(name, opts = {}) {
+  const pid = opts.pid ?? 31337;
+  const fingerprint = 'fingerprint' in opts ? opts.fingerprint : 'FP-A';
   const dir = join(root, 'handles-unit');
   mkdirSync(dir, { recursive: true });
   const file = join(dir, `${name}.json`);
-  rmSync(file, { force: true });
-  rmSync(`${file}.fp`, { force: true });
-  rmSync(join(dir, `${name}.ended.json`), { force: true });
-  writeFileSync(file, JSON.stringify({ runId: name, kind: 'codex-interactive', title: 'a "t"', startedAt: '2026-11-29T00:00:00.000Z', pid }));
+  rmSync(file, { recursive: true, force: true });
+  rmSync(join(dir, `${name}.ended.json`), { recursive: true, force: true });
+  const obj = { runId: name, kind: 'codex-interactive', title: 'a "t"', startedAt: '2026-11-29T00:00:00.000Z', pid };
+  if (fingerprint !== undefined) obj.fingerprint = fingerprint;
+  writeFileSync(file, JSON.stringify(obj));
   return file;
 }
 const alive = (fingerprint) => () => ({ alive: true, fingerprint });
@@ -662,26 +670,59 @@ test('readHandle: pending before any write; running with the worker pid once wri
   assert.equal(running.startedAt, '2026-11-29T00:00:00.000Z');
 });
 
-test('a live pid whose recorded fingerprint differs is unknown, never running', () => {
+test('a live pid whose start time differs from the handle fingerprint is unknown, never running', () => {
   const file = unitHandle('run-reused');
-  writeFileSync(`${file}.fp`, 'FP-A');
   const r = readHandle(file, { probe: alive('FP-B') });
   assert.equal(r.state, 'unknown');
   assert.notEqual(r.state, 'running');
 });
 
-test('a handle with no fingerprint yet becomes running and records the fingerprint it saw', () => {
-  const file = unitHandle('run-first-read');
-  assert.equal(readHandle(file, { probe: alive('FP-A') }).state, 'running');
-  assert.equal(readFileSync(`${file}.fp`, 'utf8'), 'FP-A');
-  assert.equal(readHandle(file, { probe: alive('FP-A') }).state, 'running', 'the same process stays running');
-  assert.equal(readHandle(file, { probe: alive('FP-B') }).state, 'unknown', 'a later different fingerprint is unknown');
+test('reviewer scenario 1b: the worker exits, its pid is reused by another process, a later read is unknown and never running', () => {
+  // The handle was written with the worker's own fingerprint. The pid now belongs to another process.
+  const file = unitHandle('run-1b', { fingerprint: 'Mon Nov 29 19:00:00 2026' });
+  const r = readHandle(file, { probe: alive('Tue Nov 30 08:15:00 2026') });
+  assert.equal(r.state, 'unknown');
+  assert.notEqual(r.state, 'running');
+  assert.equal(existsSync(`${file}.fp`), false, 'no fingerprint side file any more');
 });
 
-test('a live pid whose start time cannot be read is unknown, and no fingerprint is recorded from it', () => {
+test('a handle whose fingerprint is null (never captured) is unknown for a live pid, never running', () => {
+  const file = unitHandle('run-null', { fingerprint: null });
+  const r = readHandle(file, { probe: alive('FP-A') });
+  assert.equal(r.state, 'unknown');
+  assert.notEqual(r.state, 'running');
+});
+
+test('a handle with no fingerprint field at all is unknown for a live pid, never running', () => {
+  const file = unitHandle('run-missing-fp', { fingerprint: undefined });
+  assert.equal(readHandle(file, { probe: alive('FP-A') }).state, 'unknown');
+});
+
+test('a live pid whose start time cannot be read is unknown', () => {
   const file = unitHandle('run-unreadable');
   assert.equal(readHandle(file, { probe: () => ({ alive: null, fingerprint: null }) }).state, 'unknown');
-  assert.equal(existsSync(`${file}.fp`), false);
+});
+
+test('a handle path that is a directory is unknown with a reason, not a raw filesystem error', () => {
+  const dir = join(root, 'handles-unit');
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, 'run-dir-handle.json');
+  rmSync(path, { recursive: true, force: true });
+  mkdirSync(path);
+  const r = readHandle(path, { probe: alive('FP-A') });
+  assert.equal(r.state, 'unknown');
+  assert.ok(r.reason.includes('cannot be read'), r.reason);
+});
+
+test('a tombstone path that is a directory is unknown with a reason', () => {
+  const file = unitHandle('run-dir-tomb');
+  rmSync(file, { force: true });
+  const tomb = join(dirname(file), 'run-dir-tomb.ended.json');
+  rmSync(tomb, { recursive: true, force: true });
+  mkdirSync(tomb);
+  const r = readHandle(file, { probe: alive('FP-A') });
+  assert.equal(r.state, 'unknown');
+  assert.ok(r.reason.includes('cannot be read'), r.reason);
 });
 
 test('a dead pid is ended', () => {
@@ -725,6 +766,60 @@ test('readHandle refuses a present file that is not a valid handle', () => {
   assertRefused(() => readHandle(file), 'HANDLE_MALFORMED');
 });
 
+test('a directory named like a tombstone does not break a visible launch; the launch succeeds and the problem is logged', async () => {
+  const handlesDir = join(root, 'state', 'launch-logs', 'handles');
+  mkdirSync(join(handlesDir, 'run-dirtomb.ended.json'), { recursive: true });
+  const spec = launchSpec('codex-interactive', base, env, deps);
+  const job = await launch(spec, { spawn: () => fakeChild({ exitAfterMs: 0, exitCode: 0 }), windowMs: 100 });
+  assert.equal(job.launched, true, JSON.stringify(job));
+  assert.equal(existsSync(join(handlesDir, 'run-dirtomb.ended.json')), true, 'a directory is never removed by pruning');
+  rmSync(join(handlesDir, 'run-dirtomb.ended.json'), { recursive: true, force: true });
+});
+
+test('pruning considers only regular files: a directory and a symlink are skipped, never removed', () => {
+  const removed = [];
+  const longAgo = { mtimeMs: 0 };
+  const fsOps = {
+    readdir: () => ['run-dir.ended.json', 'run-link.ended.json', 'run-old.ended.json'],
+    lstat: (p) => {
+      if (p.endsWith('run-dir.ended.json')) return { isFile: () => false, isDirectory: () => true, ...longAgo };
+      if (p.endsWith('run-link.ended.json')) return { isFile: () => false, isSymbolicLink: () => true, ...longAgo };
+      return { isFile: () => true, ...longAgo };
+    },
+    rm: (p) => removed.push(p),
+  };
+  const r = pruneTombstones('/fx/handles', Date.now(), TOMBSTONE_MAX_AGE_MS, fsOps);
+  assert.deepEqual(removed.map((p) => p.split(/[\\/]/).pop()), ['run-old.ended.json']);
+  assert.equal(r.skipped, 2);
+  assert.equal(r.removed, 1);
+  assert.deepEqual(r.errors, []);
+});
+
+test('an unreadable entry is reported in errors, and the other entries are still pruned', () => {
+  const removed = [];
+  const fsOps = {
+    readdir: () => ['run-bad.ended.json', 'run-old.ended.json'],
+    lstat: (p) => {
+      if (p.endsWith('run-bad.ended.json')) throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+      return { isFile: () => true, mtimeMs: 0 };
+    },
+    rm: (p) => removed.push(p),
+  };
+  const r = pruneTombstones('/fx/handles', Date.now(), TOMBSTONE_MAX_AGE_MS, fsOps);
+  assert.equal(r.errors.length, 1);
+  assert.ok(r.errors[0].message.includes('EACCES'));
+  assert.equal(removed.length, 1, 'the readable old tombstone was still pruned');
+});
+
+test('a readdir failure is reported in errors and never thrown', () => {
+  const r = pruneTombstones('/fx/handles', Date.now(), TOMBSTONE_MAX_AGE_MS, {
+    readdir: () => { throw Object.assign(new Error('EIO: i/o error'), { code: 'EIO' }); },
+    lstat: () => ({}),
+    rm: () => {},
+  });
+  assert.equal(r.errors.length, 1);
+});
+
 test('a handle path that already exists is refused with SCRIPT_EXISTS before anything is spawned', async () => {
   const spec = launchSpec('codex-interactive', base, env, deps);
   mkdirSync(dirname(spec.handleFile), { recursive: true });
@@ -760,6 +855,9 @@ test('a visible worker writes a handle with its live Windows pid, readHandle rep
   }, 10000);
   const stubPid = await pollUntil(() => (existsSync(pidFile) ? Number(readFileSync(pidFile, 'utf8')) : null), 10000);
   assert.equal(handle.pid, stubPid, 'the handle pid must be the stub process pid');
+  const raw = JSON.parse(readFileSync(spec.handleFile, 'utf8'));
+  assert.equal(typeof raw.fingerprint, 'string', 'the script wrote the worker start time into the handle');
+  assert.equal(raw.fingerprint, probeProcess(stubPid).fingerprint, 'the script fingerprint is the canonical probe format');
   assert.equal(handle.title, hostileTitle);
   assert.equal(handle.kind, 'codex-interactive');
   assert.equal(isAlive(handle.pid), true, 'the handle pid is a live process while the worker runs');
