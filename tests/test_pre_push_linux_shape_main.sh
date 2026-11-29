@@ -165,6 +165,146 @@ printf '\n=== Linux shape via main(): a two-ref push hands the checker BOTH rang
 )
 record $? "two-ref push: the checker must receive every pushed range as its own --range"
 
+# ---- Changed-file listing (tools/linux_shape_check.py get_changed_files) and the hook's probe ----
+# py_native <path>: the Windows-form path for Python when running under Git Bash.
+py_native() {
+  if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s' "$1"; fi
+}
+
+# list_fixture <name>: origin/main holds hooks/r.sh, docs/x.txt and README.md. The clone sits on
+# feature/test with no commits yet. Sets FX_CLONE; the range under test is origin/main..HEAD.
+list_fixture() {
+  local name="$1" origin="$TEST_ROOT/$1.origin"
+  FX_CLONE="$TEST_ROOT/$name"
+  rm -rf "$origin" "$FX_CLONE"
+  mkdir -p "$origin/hooks" "$origin/docs"
+  printf 'echo r\n' > "$origin/hooks/r.sh"
+  printf 'x\n' > "$origin/docs/x.txt"
+  printf 'base\n' > "$origin/README.md"
+  git -C "$origin" init -q -b main
+  git -C "$origin" add -A
+  git -C "$origin" -c user.email=t@example.com -c user.name=t -c core.autocrlf=false commit -q -m base
+  # autocrlf off at clone time: a global autocrlf=true would write CRLF files and the feature
+  # commit would then "change" every base file.
+  git -c core.autocrlf=false clone -q "$origin" "$FX_CLONE" 2>/dev/null
+  git -C "$FX_CLONE" config user.email t@example.com
+  git -C "$FX_CLONE" config user.name t
+  git -C "$FX_CLONE" config core.autocrlf false
+  git -C "$FX_CLONE" checkout -q -b feature/test
+}
+
+# commit_all <clone> <message>: git add -A, then commit on the clone.
+commit_all() {
+  git -C "$1" add -A
+  git -C "$1" -c user.email=t@example.com -c user.name=t commit -q -m "$2"
+}
+
+# probe_listing <clone> <range>: prints "covered=<0|1> paths=<json>" using the checker's OWN
+# listing (get_changed_files) and coverage rule. json.dumps escapes non-ASCII and newlines.
+probe_listing() {
+  local py
+  py=$(resolve_py_bin) || return 1
+  "$py" -c '
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import linux_shape_check as g
+paths = g.get_changed_files(sys.argv[2], Path(sys.argv[3]))
+print("covered=%d paths=%s" % (int(g.should_check_linux_shape(paths)), json.dumps(paths)))
+' "$(py_native "$REPO_ROOT/tools")" "$2" "$(py_native "$1")"
+}
+
+printf '\n=== Changed files: a non-ASCII covered path is listed by its real name and is covered ===\n'
+(
+  list_fixture nonascii
+  printf 'echo e\n' > "$FX_CLONE/$(printf 'hooks/\303\251.sh')"
+  commit_all "$FX_CLONE" nonascii
+  out=$(probe_listing "$FX_CLONE" origin/main..HEAD) || exit 1
+  [ "$out" = 'covered=1 paths=["hooks/é.sh"]' ] || { printf 'got: %s\n' "$out"; exit 1; }
+)
+record $? "non-ASCII covered path: listed unquoted and checked (git C-quotes it without -z)"
+
+printf '\n=== Changed files: a covered file renamed OUT of a covered path still counts (deletion side) ===\n'
+(
+  list_fixture rename_out
+  git -C "$FX_CLONE" mv hooks/r.sh docs/r.txt
+  commit_all "$FX_CLONE" rename_out
+  out=$(probe_listing "$FX_CLONE" origin/main..HEAD) || exit 1
+  printf '%s' "$out" | grep -q 'covered=1' || { printf 'got: %s\n' "$out"; exit 1; }
+  printf '%s' "$out" | grep -q 'hooks/r.sh' || { printf 'deleted covered path missing: %s\n' "$out"; exit 1; }
+)
+record $? "rename out of a covered path: the deleted covered path must be listed and covered"
+
+printf '\n=== Changed files: a rename INTO a covered path is checked (both sides listed) ===\n'
+(
+  list_fixture rename_in
+  git -C "$FX_CLONE" mv docs/x.txt hooks/x.sh
+  commit_all "$FX_CLONE" rename_in
+  out=$(probe_listing "$FX_CLONE" origin/main..HEAD) || exit 1
+  printf '%s' "$out" | grep -q 'covered=1' || { printf 'got: %s\n' "$out"; exit 1; }
+  printf '%s' "$out" | grep -q 'docs/x.txt' || { printf 'source side of the rename missing: %s\n' "$out"; exit 1; }
+)
+record $? "rename into a covered path: covered, and the source side listed"
+
+printf '\n=== Changed files: a path with a space is listed as one entry ===\n'
+(
+  list_fixture space_name
+  printf 'echo s\n' > "$FX_CLONE/hooks/a b.sh"
+  commit_all "$FX_CLONE" space_name
+  out=$(probe_listing "$FX_CLONE" origin/main..HEAD) || exit 1
+  [ "$out" = 'covered=1 paths=["hooks/a b.sh"]' ] || { printf 'got: %s\n' "$out"; exit 1; }
+)
+record $? "path with a space: one entry, covered"
+
+printf '\n=== Changed files: a path with a newline is listed as one entry (index-only: NTFS cannot hold it) ===\n'
+(
+  list_fixture newline_name
+  blob=$(printf 'echo n\n' | git -C "$FX_CLONE" hash-object -w --stdin) || exit 1
+  # protectNTFS=false: Windows refuses control characters in index paths by default.
+  git -C "$FX_CLONE" -c core.protectNTFS=false update-index --add --cacheinfo "100644,$blob,$(printf 'hooks/nl\nx.sh')" || exit 1
+  # Not commit_all: git add -A would stage a deletion of this index-only path.
+  git -C "$FX_CLONE" -c user.email=t@example.com -c user.name=t commit -q -m newline_name
+  out=$(probe_listing "$FX_CLONE" origin/main..HEAD) || exit 1
+  [ "$out" = 'covered=1 paths=["hooks/nl\nx.sh"]' ] || { printf 'got: %s\n' "$out"; exit 1; }
+)
+record $? "path with a newline: one entry, covered (never split on newline)"
+
+printf '\n=== Coverage probe: a non-ASCII covered path is covered (rc 0), not NOT-COVERED ===\n'
+(
+  list_fixture probe_nonascii
+  printf 'echo e\n' > "$FX_CLONE/$(printf 'hooks/\303\251.sh')"
+  commit_all "$FX_CLONE" probe_nonascii
+  py=$(resolve_py_bin) || exit 1
+  linux_shape_range_covered "$py" "$(py_native "$REPO_ROOT")" "$(py_native "$FX_CLONE")" origin/main..HEAD
+  rc=$?
+  [ "$rc" -eq 0 ] || { printf 'probe rc %s (1 = not covered: fail-open)\n' "$rc"; exit 1; }
+)
+record $? "hook coverage probe: non-ASCII covered path must be covered"
+
+printf '\n=== Unevaluable range: the BLOCKED message names the cause and the fix (orphan branch) ===\n'
+(
+  list_fixture orphan_msg
+  py=$(resolve_py_bin) || exit 1
+  msg=$("$py" -c '
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import linux_shape_check as g
+try:
+    g.get_changed_files(sys.argv[2], Path(sys.argv[3]))
+except g.RangeError as exc:
+    print(exc)
+' "$(py_native "$REPO_ROOT/tools")" "0000000000000000000000000000000000000001..HEAD" "$(py_native "$FX_CLONE")") || exit 1
+  printf '%s' "$msg" | grep -q 'orphan' || { printf 'no fix guidance: %s\n' "$msg"; exit 1; }
+)
+record $? "unevaluable range: message must say an orphan branch cannot be diffed and what to do"
+
+printf '\n=== Portability: the hook uses no bash-4-only array reads (macOS ships bash 3.2) ===\n'
+(
+  ! grep -Eq '(^|[^[:alnum:]_])(mapfile|readarray)([^[:alnum:]_]|$)' "$HOOK_SCRIPT"
+)
+record $? "hook must not use mapfile or readarray; a portable read loop instead"
+
 printf '\n=== Test Summary ===\n'
 printf 'Tests PASSED: %d\n' "$test_passed"
 printf 'Tests FAILED: %d\n' "$test_failed"
