@@ -1220,7 +1220,10 @@ class OllamaV1DetectionTests(unittest.TestCase):
         self.assertTrue(factory.call_args.kwargs["ollama"])
         with mock.patch("openai_compatible_driver.OpenAICompatibleDriver") as factory:
             bc.build_driver(dict(base))
-        self.assertFalse(factory.call_args.kwargs["ollama"])
+        self.assertIsNone(factory.call_args.kwargs["ollama"])
+        with mock.patch("openai_compatible_driver.OpenAICompatibleDriver") as factory:
+            bc.build_driver(dict(base, provider="openrouter"))
+        self.assertIs(factory.call_args.kwargs["ollama"], False)
 
 
 class OllamaV1NoUsagePinTests(unittest.TestCase):
@@ -1232,6 +1235,169 @@ class OllamaV1NoUsagePinTests(unittest.TestCase):
                 reply = _reply()
                 wrapped = ocd.guard_ollama_v1(CountingTransport(reply), base)
                 self.assertEqual(wrapped(_payload(10)), reply)
+
+
+class ScriptedTransport:
+    """Injected transport: returns or raises the scripted items in order, then repeats the last one."""
+
+    def __init__(self, *script):
+        self.script = list(script)
+        self.payloads = []
+
+    def __call__(self, payload):
+        self.payloads.append(payload)
+        item = self.script[min(len(self.payloads), len(self.script)) - 1]
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+
+def _usage_reply(prompt_tokens):
+    """A reply whose usage.prompt_tokens is exactly the given JSON-like value (any type)."""
+    return {"choices": [{"message": {"role": "assistant", "content": OK_PATCH}}],
+            "usage": {"prompt_tokens": prompt_tokens}}
+
+
+class OllamaV1RetryTests(unittest.TestCase):
+    """Ruling 1: a window refusal is final. The codex retry loop re-raises it: zero retries, no fallback."""
+
+    def _dispatch(self, transport, prompt="short", max_retries=2):
+        driver = OpenAICompatibleDriver(
+            base_url=OLLAMA_V1, model="m", is_local=True, transport=transport, max_retries=max_retries,
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            return driver.dispatch_worker(WorkerRequest(prompt=prompt, owned_files=(), workdir=tmpdir, label="w"))
+
+    def test_refused_then_clean_reply_is_not_retried(self):
+        transport = ScriptedTransport(_reply(prompt_tokens=4096), _reply())
+        result = self._dispatch(transport)
+        self.assertFalse(result.ok)
+        self.assertEqual(len(transport.payloads), 1)
+        self.assertTrue((result.error or "").startswith("ollama: window:"), result.error)
+
+    def test_refused_on_every_attempt_is_one_call_with_the_window_label(self):
+        transport = ScriptedTransport(_reply(prompt_tokens=4096))
+        result = self._dispatch(transport)
+        self.assertFalse(result.ok)
+        self.assertEqual(len(transport.payloads), 1)
+        self.assertTrue((result.error or "").startswith("ollama: window:"), result.error)
+        self.assertNotIn("transport error", result.error or "")
+
+    def test_pre_request_refusal_is_one_check_with_zero_calls(self):
+        transport = ScriptedTransport(_reply())
+        result = self._dispatch(transport, prompt="a" * 22220)
+        self.assertFalse(result.ok)
+        self.assertEqual(transport.payloads, [])
+        self.assertTrue((result.error or "").startswith("ollama: window:"), result.error)
+
+    def test_connection_reset_on_every_attempt_still_retries_three_times(self):
+        transport = ScriptedTransport(ConnectionResetError("reset"))
+        result = self._dispatch(transport)
+        self.assertFalse(result.ok)
+        self.assertEqual(len(transport.payloads), 3)
+        self.assertIn("transport failed after 3 attempts", result.error or "")
+
+    def test_connection_reset_then_clean_reply_still_succeeds_on_retry(self):
+        transport = ScriptedTransport(ConnectionResetError("reset"), _reply())
+        result = self._dispatch(transport)
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual(len(transport.payloads), 2)
+
+
+class OllamaV1MaxTokensTests(unittest.TestCase):
+    """Ruling 5: max_tokens at or above the window refuses every request, and the message says what to do."""
+
+    def test_max_tokens_above_window_refuses_with_zero_calls_and_guidance(self):
+        inner = CountingTransport(_reply())
+        guarded = ocd.guard_ollama_v1(inner, OLLAMA_V1)
+        for content in ("hi", "a" * 50):
+            with self.subTest(content_chars=len(content)):
+                with self.assertRaises(ocd.WindowRefusal) as caught:
+                    guarded({"model": "m", "messages": [{"role": "user", "content": content}], "max_tokens": 8000})
+                message = str(caught.exception)
+                self.assertTrue(message.startswith("ollama: window:"), message)
+                self.assertIn("max_tokens 8000", message)
+                self.assertIn("window 4096", message)
+                self.assertIn("lower max_tokens below 4096", message)
+                self.assertIn("/api/chat", message)
+        self.assertEqual(inner.payloads, [])
+
+    def test_max_tokens_equal_to_window_is_refused_with_guidance(self):
+        inner = CountingTransport(_reply())
+        guarded = ocd.guard_ollama_v1(inner, OLLAMA_V1)
+        with self.assertRaises(ocd.WindowRefusal) as caught:
+            guarded({"model": "m", "messages": _messages(5), "max_tokens": 4096})
+        self.assertIn("lower max_tokens below 4096", str(caught.exception))
+        self.assertEqual(inner.payloads, [])
+
+
+class OllamaV1UsageTypeTests(unittest.TestCase):
+    """Ruling 4: usage.prompt_tokens is normalised like the streamed path. Refuse at or above the window; never raise."""
+
+    REFUSED = (4096, 4096.0, "4096", "4096.5", "1e4", 9000, math.inf)
+    NOT_USABLE = (4095, 4095.9, "4095", True, False, None, [], {}, [4096], {"n": 4096}, math.nan, "nan", "garbage", -5, "-5")
+
+    def test_values_at_or_over_the_window_refuse(self):
+        for value in self.REFUSED:
+            with self.subTest(value=value):
+                guarded = ocd.guard_ollama_v1(CountingTransport(_usage_reply(value)), OLLAMA_V1)
+                with self.assertRaises(ocd.WindowRefusal):
+                    guarded(_payload(10))
+
+    def test_values_that_are_no_usable_count_pass_unchanged_without_raising(self):
+        for value in self.NOT_USABLE:
+            with self.subTest(value=value):
+                reply = _usage_reply(value)
+                guarded = ocd.guard_ollama_v1(CountingTransport(reply), OLLAMA_V1)
+                self.assertEqual(guarded(_payload(10)), reply)
+
+    def test_driver_turns_float_usage_at_window_into_a_failed_result(self):
+        transport = ScriptedTransport(_usage_reply(4096.0))
+        driver = OpenAICompatibleDriver(base_url=OLLAMA_V1, model="m", is_local=True, transport=transport)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result = driver.dispatch_worker(WorkerRequest(prompt="short", owned_files=(), workdir=tmpdir, label="w"))
+        self.assertFalse(result.ok)
+        self.assertEqual(len(transport.payloads), 1)
+        self.assertTrue((result.error or "").startswith("ollama: window:"), result.error)
+
+
+class OllamaV1DeclarationTests(unittest.TestCase):
+    """Ruling 3: an explicit declaration decides both ways; with no declaration the host and port rules apply."""
+
+    PROXY = "https://ollama-proxy.example.com/v1"
+
+    def test_declared_ollama_is_guarded_on_any_url(self):
+        for base in (self.PROXY, NON_OLLAMA, LOOPBACK_OTHER, OLLAMA_V1):
+            with self.subTest(base=base):
+                inner = CountingTransport(_reply())
+                guarded = ocd.guard_ollama_v1(inner, base, ollama=True)
+                with self.assertRaises(ocd.WindowRefusal):
+                    guarded(_payload(22220))
+                self.assertEqual(inner.payloads, [])
+
+    def test_declared_other_provider_is_not_guarded_on_any_url(self):
+        for base in (self.PROXY, OLLAMA_V1, OLLAMA_V1_LOCALHOST, OLLAMA_V1_IPV6, LOOPBACK_OTHER):
+            with self.subTest(base=base):
+                inner = CountingTransport(_reply(prompt_tokens=4096))
+                self.assertIs(ocd.guard_ollama_v1(inner, base, ollama=False), inner)
+
+    def test_undeclared_proxy_host_is_guarded_by_the_hostname_rule(self):
+        inner = CountingTransport(_reply())
+        with self.assertRaises(ocd.WindowRefusal):
+            ocd.guard_ollama_v1(inner, self.PROXY)(_payload(22220))
+        self.assertEqual(inner.payloads, [])
+
+    def test_undeclared_other_port_without_ollama_in_host_is_not_guarded(self):
+        inner = CountingTransport(_reply())
+        self.assertIs(ocd.guard_ollama_v1(inner, LOOPBACK_OTHER), inner)
+
+    def test_driver_with_declared_other_provider_sends_over_window_input(self):
+        transport = CountingTransport(_reply())
+        driver = OpenAICompatibleDriver(base_url=OLLAMA_V1, model="m", is_local=True, transport=transport, ollama=False)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result = driver.dispatch_worker(WorkerRequest(prompt="a" * 22220, owned_files=(), workdir=tmpdir, label="w"))
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual(len(transport.payloads), 1)
 
 
 if __name__ == "__main__":

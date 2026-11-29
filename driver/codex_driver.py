@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Dict, Optional
 
 from proc_util import run_shell_bounded
+from turn_context import WindowRefusal
 
 from agent_driver import (
     AgentDriver,
@@ -451,6 +452,10 @@ class CodexDriver(AgentDriver):
                 # without appending nudge messages, and label honestly.
                 try:
                     response = self._transport(payload)
+                except WindowRefusal:
+                    # Finding f-c850a8af: a window refusal is final. Re-raise at once: no retry with the same
+                    # payload, and the "ollama: window:" label is kept (dispatch_worker returns it).
+                    raise
                 except Exception as exc:
                     last_error = f"transport error: {exc}"
                     last_failure_was_transport = True
@@ -617,6 +622,14 @@ class CodexDriver(AgentDriver):
             self._worker_registry[worker_id]["result"] = result
             return result
 
+        except WindowRefusal as exc:
+            # The refusal is returned as a failed result, with its label intact ("ollama: window: ...").
+            return WorkerResult(
+                worker_id=worker_id,
+                status=WORKER_FAILED,
+                ok=False,
+                error=str(exc),
+            )
         except Exception as exc:
             # Catch-all for unexpected errors.
             return WorkerResult(

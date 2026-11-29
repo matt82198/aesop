@@ -43,6 +43,19 @@ OLLAMA_NUM_CTX_MAX = 32768
 OLLAMA_NUM_CTX_BUCKETS = (8192, 16384, 32768)
 
 
+class WindowRefusal(RuntimeError):
+    """A turn refused because a fixed window would cut its input (finding f-c850a8af). Final, never a retry.
+
+    The message always starts `ollama: window:`. It is raised by the fixed-window guard and by the usage backstop
+    of the OpenAI-compatible /v1 route. Every retry or fallback loop re-raises it at once: codex_driver's transport
+    retry loop does not retry it, and turn_engine never sends the turn on to another provider after it.
+    """
+
+    def __init__(self, reason: str):
+        super().__init__(f"ollama: window: {reason}")
+        self.reason = reason
+
+
 @dataclass(frozen=True)
 class SizedContext:
     """The window chosen for one request."""

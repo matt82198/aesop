@@ -33,12 +33,10 @@ if str(DRIVER_DIR) not in sys.path:
 from activity_feed import ActivityFeed, prompt_and_context, status_for  # noqa: E402
 from backend_config import validate_base_url  # noqa: E402
 from openai_compatible_driver import (  # noqa: E402
-    OllamaWindowRefusal,
     guard_ollama_v1,
-    is_ollama_base_url,
     make_openai_compatible_transport,
 )
-from turn_context import ContextSizer, is_ollama  # noqa: E402
+from turn_context import ContextSizer, WindowRefusal, is_ollama  # noqa: E402
 
 EXIT_OK = 0
 EXIT_USAGE = 2
@@ -200,7 +198,8 @@ def _run_turn_core(provider: TurnProvider, messages, *, transport=None, timeout_
         validate_base_url(provider.base_url)
     except ValueError as exc:
         return _fail(provider, EXIT_USAGE, f"invalid base url: {exc}", started)
-    ollama = is_ollama({"id": provider.name, "raw": {}}) or is_ollama_base_url(provider.base_url)
+    # Ruling 3: the provider name is this route's declaration, so it decides (only "ollama" is guarded, on any URL).
+    ollama = is_ollama({"id": provider.name, "raw": {}})
     if transport is None:
         transport = make_openai_compatible_transport(
             base_url=provider.base_url,
@@ -213,8 +212,8 @@ def _run_turn_core(provider: TurnProvider, messages, *, transport=None, timeout_
     payload = {"model": provider.model, "messages": list(messages), "stream": False}
     try:
         reply = transport(payload)
-    except OllamaWindowRefusal as exc:
-        return _fail(provider, EXIT_PROVIDER, f"{provider.name}: window: {exc}", started)
+    except WindowRefusal as exc:
+        return _fail(provider, EXIT_PROVIDER, str(exc), started)
     except Exception as exc:  # classified below; never escapes as an exception
         return _fail(provider, classify_exception(exc), f"{type(exc).__name__}: {exc}", started)
     text, problem = _extract_text(reply)

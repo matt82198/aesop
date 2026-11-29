@@ -576,7 +576,8 @@ def stream_once(entry: dict, model: str, messages: list, *, env=None, cancel=Non
     try:
         request = build_request(entry, model, messages, env, sizer=sizer, notify=notify)
     except TurnFailure as failure:
-        return Outcome(failure=failure)
+        # A window refusal before any request is final: flagged refused so the engine never falls back past it.
+        return Outcome(failure=failure, refused=failure.cls == "window")
     outcome = stream_request(
         request["endpoint"], request["headers"], request["body"],
         provider_id=entry["id"], base=request["base"], timeout_ms=request["timeout_ms"],

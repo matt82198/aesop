@@ -279,7 +279,9 @@ class OllamaV1WindowTests(unittest.TestCase):
         result = tb.run_turn(
             tb.TurnProvider("ollama", LOCAL_BASE, "qwen3-coder:30b"), messages, transport=FakeTransport(reply=OK_REPLY),
         )
-        self.assertEqual(result.error, f"ollama: window: {expected}")
+        # The label is part of the exception text now (WindowRefusal), so the one-shot error is the guard's text as is.
+        self.assertEqual(result.error, expected)
+        self.assertTrue(result.error.startswith("ollama: window: input ~"), result.error)
 
     def test_in_window_input_is_sent_unchanged_without_num_ctx(self):
         # Restored from main (review section F2), re-pointed: small input is sent with no options and the
@@ -330,6 +332,27 @@ class OllamaV1WindowTests(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertEqual(result.exit_code, 4)
         self.assertEqual(result.text, "")
+        self.assertTrue(result.error.startswith("ollama: window:"), result.error)
+
+
+class DeclaredProviderGuardTests(unittest.TestCase):
+    """Ruling 3 on the one-shot route: the provider name is the declaration. Only "ollama" is guarded."""
+
+    def test_declared_other_provider_on_port_11434_is_not_guarded(self):
+        fake = FakeTransport(reply=OK_REPLY)
+        provider = tb.TurnProvider("gateway", LOCAL_BASE, "gpt-x")
+        messages = [{"role": "user", "content": "a" * 22220}]
+        result = tb.run_turn(provider, messages, transport=fake)
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual(len(fake.payloads), 1)
+
+    def test_declared_ollama_on_port_11434_is_still_guarded(self):
+        fake = FakeTransport(reply=OK_REPLY)
+        provider = tb.TurnProvider("ollama", LOCAL_BASE, "gpt-x")
+        messages = [{"role": "user", "content": "a" * 22220}]
+        result = tb.run_turn(provider, messages, transport=fake)
+        self.assertEqual(fake.payloads, [])
+        self.assertEqual(result.exit_code, 4)
         self.assertTrue(result.error.startswith("ollama: window:"), result.error)
 
 
