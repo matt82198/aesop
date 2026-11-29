@@ -295,15 +295,33 @@ function logDirFor(env) {
  * @param {{program: string[], args: string[], cwd: string, trapDir?: string}} s
  * @returns {string}
  */
-export function renderShellScript({ program, args, cwd, trapDir }) {
+export function renderShellScript({ program, args, cwd, trapDir, handle }) {
   const quote = (s) => `'${s.replace(/'/g, "'\\''")}'`;
   const posixPath = (p) => p.replace(/\\/g, '/');
   const lines = ['#!/usr/bin/env bash'];
   if (trapDir !== undefined) {
-    lines.push(`trap ${quote(`rm -rf -- ${quote(posixPath(trapDir))} 2>/dev/null; true`)} EXIT`);
+    const removals = [trapDir, ...(handle ? [handle.file, handle.tmp] : [])];
+    lines.push(`trap ${quote(`rm -rf -- ${removals.map((p) => quote(posixPath(p))).join(' ')} 2>/dev/null; true`)} EXIT`);
   }
   lines.push(`cd -- ${quote(posixPath(cwd))} || exit 1`);
-  lines.push([...program.map((p) => quote(posixPath(p))), ...args.map(quote)].join(' '));
+  const command = [...program.map((p) => quote(posixPath(p))), ...args.map(quote)].join(' ');
+  if (handle === undefined) {
+    lines.push(command);
+    lines.push('');
+    return lines.join('\n');
+  }
+  // Handle: the worker runs in the background with its stdin kept (0<&0, otherwise bash gives it /dev/null).
+  // Its Windows pid comes from /proc/<msys pid>/winpid, which a probe showed equals the native process id.
+  // If that cannot be read, no handle is written: a guessed pid is never recorded. The handle is written to a
+  // temp name with noclobber and moved into place, so readers never see a partial file. Then the script waits
+  // for the worker so the window stays attached, and exits, which runs the trap.
+  const prefix = JSON.stringify({ runId: handle.runId, kind: handle.kind, title: handle.title, startedAt: handle.startedAt }).slice(0, -1);
+  lines.push(`${command} 0<&0 &`);
+  lines.push('worker_pid=$!');
+  lines.push('winpid=$(cat "/proc/$worker_pid/winpid" 2>/dev/null)');
+  lines.push(`if [ -n "$winpid" ]; then ( set -C; printf '%s,"pid":%s}\\n' ${quote(prefix)} "$winpid" > ${quote(posixPath(handle.tmp))} ) && mv -f -- ${quote(posixPath(handle.tmp))} ${quote(posixPath(handle.file))}; fi`);
+  lines.push('wait "$worker_pid"');
+  lines.push('exit $?');
   lines.push('');
   return lines.join('\n');
 }
@@ -351,8 +369,12 @@ export function launchSpec(kind, opts = {}, env = process.env, deps = {}) {
     }
     const py = resolve('python');
     const worker = resolve(name);
-    const scriptDir = join(logDir, `run-${randomBytes(16).toString('hex')}`);
+    const runId = `run-${randomBytes(16).toString('hex')}`;
+    const scriptDir = join(logDir, runId);
     const scriptPath = join(scriptDir, 'launch.sh');
+    // The handle lives under the same log directory but outside the run directory, so the EXIT trap removes
+    // it explicitly. Its name comes only from the random run id.
+    const handleFile = join(logDir, 'handles', `${runId}.json`);
     return {
       ...common,
       route: 'visible',
@@ -362,7 +384,16 @@ export function launchSpec(kind, opts = {}, env = process.env, deps = {}) {
       args: [...py.prefixArgs, launcher, `--script=${scriptPath}`, `--title=${title}`],
       scriptDir,
       scriptPath,
-      script: { program: [worker.command, ...worker.prefixArgs], args: innerArgs, cwd: worktree, trapDir: scriptDir },
+      runId,
+      handleFile,
+      handleTmp: `${handleFile}.tmp`,
+      script: {
+        program: [worker.command, ...worker.prefixArgs],
+        args: innerArgs,
+        cwd: worktree,
+        trapDir: scriptDir,
+        handle: { file: handleFile, tmp: `${handleFile}.tmp`, runId, kind, title },
+      },
     };
   };
 
@@ -437,6 +468,10 @@ export function formatOrchestratorRequest(request) {
  * @returns {void}
  */
 function writeScriptExclusive(spec) {
+  mkdirSync(dirname(spec.handleFile), { recursive: true });
+  for (const p of [spec.handleFile, spec.handleTmp]) {
+    if (existsSync(p)) throw new LaunchError('SCRIPT_EXISTS', `handle file already exists, refusing to write: ${p}`);
+  }
   try {
     mkdirSync(spec.scriptDir, { mode: 0o700 });
   } catch (err) {
@@ -452,7 +487,8 @@ function writeScriptExclusive(spec) {
     throw err;
   }
   try {
-    writeSync(fd, renderShellScript(spec.script));
+    const handle = { ...spec.script.handle, startedAt: new Date().toISOString() };
+    writeSync(fd, renderShellScript({ ...spec.script, handle }));
   } finally {
     closeSync(fd);
   }
@@ -554,12 +590,54 @@ export async function launch(spec, { spawn = nodeSpawn, now = () => new Date(), 
     if (spec.expectsLauncherExit) {
       // A visible spec's child is launch_tui.py: exit 0 means it opened the window. The worker runs inside that
       // window with no pid this process can track, so no pid is returned (a dead launcher pid must not be recorded).
-      return { launched: true, tracked: false, kind: spec.kind, logFile: spec.logFile, launcherExitCode: 0, startedAt };
+      return {
+        launched: true, tracked: false, handleFile: spec.handleFile, kind: spec.kind, logFile: spec.logFile, launcherExitCode: 0, startedAt,
+      };
     }
     return { finished: true, exitCode: 0, logTail: readLogTail(spec.logFile), kind: spec.kind, logFile: spec.logFile, startedAt };
   }
   child.unref?.();
+  if (spec.expectsLauncherExit) {
+    // Still running at the end of the window: this is the window launcher, not the worker, so it is never returned as `pid`.
+    return {
+      launched: true, tracked: false, handleFile: spec.handleFile, launcherPid: child.pid, kind: spec.kind, logFile: spec.logFile, startedAt,
+    };
+  }
   return { pid: child.pid, tracked: true, logFile: spec.logFile, kind: spec.kind, startedAt };
+}
+
+/** Handle files this process has seen present. A file that was present and is now gone means the worker ended. */
+const seenHandles = new Set();
+
+/**
+ * Reads a visible worker's handle. It is written by the generated script once the worker has started.
+ *  {state: 'pending'}                                  not written yet
+ *  {state: 'running', pid, startedAt, kind, title, runId}  the worker's Windows pid
+ *  {state: 'ended'}                                    the file was present and has been removed by the EXIT trap
+ * "ended" is remembered per process, so poll from the process that launched the worker.
+ * @param {string} handleFile the handleFile from a visible launch
+ * @returns {{state: string, pid?: number, startedAt?: string, kind?: string, title?: string, runId?: string}}
+ * @throws {LaunchError} HANDLE_MALFORMED when the file is present but not a handle
+ */
+export function readHandle(handleFile) {
+  if (!existsSync(handleFile)) {
+    if (seenHandles.has(handleFile)) {
+      seenHandles.delete(handleFile);
+      return { state: 'ended' };
+    }
+    return { state: 'pending' };
+  }
+  let obj;
+  try {
+    obj = JSON.parse(readFileSync(handleFile, 'utf8'));
+  } catch (err) {
+    throw new LaunchError('HANDLE_MALFORMED', `handle ${handleFile} is not JSON (${err.message})`);
+  }
+  if (!obj || !Number.isInteger(obj.pid) || obj.pid <= 0 || typeof obj.kind !== 'string' || typeof obj.title !== 'string') {
+    throw new LaunchError('HANDLE_MALFORMED', `handle ${handleFile} lacks a valid pid, kind or title`);
+  }
+  seenHandles.add(handleFile);
+  return { state: 'running', pid: obj.pid, startedAt: obj.startedAt, kind: obj.kind, title: obj.title, runId: obj.runId };
 }
 
 /** Kills a child that failed the handshake; the child may already be gone, so errors are ignored. */

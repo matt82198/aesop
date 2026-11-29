@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir, userInfo } from 'node:os';
 import { dirname, join, resolve as resolvePath, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { PassThrough } from 'node:stream';
 import {
   KIND_ROUTES,
@@ -18,6 +18,7 @@ import {
   launch,
   launchCodexApp,
   launchSpec,
+  readHandle,
   renderShellScript,
   resolveExecutable,
 } from '../chat/launch_kinds.mjs';
@@ -605,16 +606,124 @@ test('outcome 3, plain process: exit 0 inside the window is finished, not a fail
   assert.equal('pid' in job, false);
 });
 
-test('outcome 4: a child still running after the window is a running job with its pid, for either expectation', async () => {
-  for (const kind of ['codex-cli', 'codex-interactive']) {
-    const spec = launchSpec(kind, base, env, deps);
-    const job = await launch(spec, { spawn: () => fakeChild({ pid: 4242 }), windowMs: 40 });
-    assert.equal(job.failed, undefined, kind);
-    assert.equal(job.finished, undefined, kind);
-    assert.equal(job.pid, 4242, kind);
-    assert.equal(job.tracked, true, kind);
-  }
+test('outcome 4, plain process: a child still running after the window is a tracked job with its pid', async () => {
+  const spec = launchSpec('codex-cli', base, env, deps);
+  const job = await launch(spec, { spawn: () => fakeChild({ pid: 4242 }), windowMs: 40 });
+  assert.equal(job.failed, undefined);
+  assert.equal(job.finished, undefined);
+  assert.equal(job.pid, 4242);
+  assert.equal(job.tracked, true);
 });
+
+test('blocker: a visible launcher still running at the end of the window is never a tracked job, and its pid is only launcherPid', async () => {
+  const spec = launchSpec('codex-interactive', base, env, deps);
+  const job = await launch(spec, { spawn: () => fakeChild({ pid: 4242 }), windowMs: 40 });
+  assert.equal(job.failed, undefined);
+  assert.equal(job.tracked, false);
+  assert.equal('pid' in job, false, 'the window launcher must not be returned as the worker pid');
+  assert.equal(job.launcherPid, 4242);
+  assert.equal(job.handleFile, spec.handleFile);
+});
+
+test('blocker: a visible launcher that exited 0 is untracked, and never reports a pid', async () => {
+  const spec = launchSpec('agy-interactive', base, env, deps);
+  const job = await launch(spec, { spawn: () => fakeChild({ pid: 4242, exitAfterMs: 0, exitCode: 0 }), windowMs: 200 });
+  assert.equal(job.tracked, false);
+  assert.equal('pid' in job, false);
+  assert.equal('launcherPid' in job, false);
+  assert.equal(job.handleFile, spec.handleFile);
+});
+
+test('readHandle: pending before any write, running with the worker pid once written, ended after it was removed', () => {
+  const dir = join(root, 'handles-unit');
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, 'run-unit.json');
+  assert.deepEqual(readHandle(file), { state: 'pending' });
+  writeFileSync(file, JSON.stringify({ runId: 'run-unit', kind: 'codex-interactive', title: 'a "t"', startedAt: '2026-11-29T00:00:00.000Z', pid: 31337 }));
+  const running = readHandle(file);
+  assert.equal(running.state, 'running');
+  assert.equal(running.pid, 31337);
+  assert.equal(running.title, 'a "t"');
+  assert.equal(running.kind, 'codex-interactive');
+  assert.equal(running.startedAt, '2026-11-29T00:00:00.000Z');
+  rmSync(file);
+  assert.deepEqual(readHandle(file), { state: 'ended' });
+  assert.deepEqual(readHandle(file), { state: 'pending' }, 'ended is reported once');
+});
+
+test('readHandle refuses a present file that is not a valid handle', () => {
+  const dir = join(root, 'handles-unit');
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, 'run-bad.json');
+  writeFileSync(file, '{"pid":"x"}');
+  assertRefused(() => readHandle(file), 'HANDLE_MALFORMED');
+});
+
+test('a handle path that already exists is refused with SCRIPT_EXISTS before anything is spawned', async () => {
+  const spec = launchSpec('codex-interactive', base, env, deps);
+  mkdirSync(dirname(spec.handleFile), { recursive: true });
+  writeFileSync(spec.handleFile, '{"pid":1,"kind":"x","title":"x"}');
+  const rec = recordingSpawn();
+  await assert.rejects(() => launch(spec, { spawn: rec.spawn, windowMs: 10 }),
+    (err) => err instanceof LaunchError && err.code === 'SCRIPT_EXISTS');
+  assert.equal(rec.calls.length, 0);
+  rmSync(spec.handleFile, { force: true });
+});
+
+test('a visible worker writes a handle with its live Windows pid, readHandle reports it, the EXIT trap removes it', async () => {
+  const pidFile = join(root, 'handle-stub.pid');
+  const handleStub = join(root, 'handle-stub.mjs');
+  writeFileSync(handleStub, [
+    "import { writeFileSync } from 'node:fs';",
+    'writeFileSync(process.env.STUB_PID_FILE, String(process.pid));',
+    'setTimeout(() => {}, 1500);',
+    '',
+  ].join('\n'));
+  const hostileTitle = 'hostile "title" \' ; $(x) `y`';
+  const shim = { codex: { command: process.execPath, prefixArgs: [handleStub] } };
+  const spec = launchSpec('codex-interactive', { ...base, title: hostileTitle }, env, { resolve: (n) => shim[n] ?? fakeResolve(n) });
+  const job = await launch(spec, { spawn: () => fakeChild({ exitAfterMs: 0, exitCode: 0 }), windowMs: 200 });
+  assert.equal(job.tracked, false);
+  assert.equal(readHandle(spec.handleFile).state, 'pending');
+
+  const bash = spawn('bash', [spec.scriptPath], { env: { ...process.env, STUB_PID_FILE: pidFile }, stdio: 'ignore' });
+  const exited = new Promise((resolveExit) => bash.on('exit', resolveExit));
+  const handle = await pollUntil(() => {
+    const h = readHandle(spec.handleFile);
+    return h.state === 'running' ? h : null;
+  }, 10000);
+  const stubPid = await pollUntil(() => (existsSync(pidFile) ? Number(readFileSync(pidFile, 'utf8')) : null), 10000);
+  assert.equal(handle.pid, stubPid, 'the handle pid must be the stub process pid');
+  assert.equal(handle.title, hostileTitle);
+  assert.equal(handle.kind, 'codex-interactive');
+  assert.equal(isAlive(handle.pid), true, 'the handle pid is a live process while the worker runs');
+
+  await exited;
+  assert.equal(isAlive(stubPid), false, 'the handle pid is gone after the worker exits');
+  assert.equal(readHandle(spec.handleFile).state, 'ended');
+  assert.equal(existsSync(spec.scriptDir), false);
+});
+
+/** Polls fn every 50 ms until it returns a non-null value, or fails after timeoutMs. */
+async function pollUntil(fn, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const value = fn();
+    if (value !== null && value !== undefined) return value;
+    if (Date.now() > deadline) throw new Error('timed out waiting for condition');
+    await new Promise((r) => setTimeout(r, 50));
+  }
+}
+
+/** True while a process with this pid exists (signal 0 probes without signalling). */
+function isAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 test('any kind: a spawn error inside the window is a failure, whatever the expectation', async () => {
   for (const kind of ['codex-cli', 'codex-interactive']) {
