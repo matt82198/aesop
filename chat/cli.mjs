@@ -26,7 +26,7 @@ import { detectMode } from '../stdio/tty.mjs';
 import { PASTE_IDLE_MS, applyKey, createInputState, parseSlash } from './input.mjs';
 import { driverSource } from './driver_source.mjs';
 import { applyFeedEvent, feedPath, lastJobs, tailFeed } from './activity_feed.mjs';
-import { PEER_COMMANDS, runPeerCommand } from './peer_bus.mjs';
+import { PEER_COMMANDS, runPeerCommand, useReceiptLine } from './peer_bus.mjs';
 import { applyDefaultProvider, authLines, detectLines, harnessSource, listModelLines, loadRegistry, matchRoute, probeProvider, resolveSelection } from './harness.mjs';
 // Stdlib-only history store. A missing, unreadable or malformed file starts with empty history.
 // AESOP_CHAT_BACKEND values. Unset or empty means pipe. Any other value is an error line (H-R28).
@@ -335,7 +335,10 @@ function runInteractive({ argv, stdin, stdout, env, source }) {
     // Peer slash commands run without blocking the turn queue: a codex task can take hours.
     const peerCommand = (slash) => {
       const notifyPeer = (text) => { session.state.transcript.push({ role: 'system', text }); session.emit(); };
+      // /use writes a request line and launches nothing, so its screen text is the plain receipt built from
+      // the result (what was written, where, and that no worker started), never a feed row.
       runPeerCommand({ command: slash.command, arg: slash.arg ?? '', env, notify: notifyPeer })
+        .then((res) => { if (slash.command === 'use' && res) notifyPeer(useReceiptLine(res)); })
         .catch((err) => notifyPeer(`error: ${err && err.message ? err.message : err}`));
     };
     const feedCommand = (arg) => {

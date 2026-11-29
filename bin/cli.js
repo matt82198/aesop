@@ -798,7 +798,8 @@ Commands (Node.js):
                           Bare aesop without a TTY on stdin/stdout is this filter; with a TTY, bare aesop scaffolds
                           (or opens chat with --chat-default or AESOP_DEFAULT=chat).
   peers                   Worker roster and peer-bus routing: aesop peers [--json] | aesop peers use <kind> "<task>"
-  post                    Peer-bus message: aesop post --from <name> "<text>" | aesop post --to orchestrator "<text>" (chat/CLAUDE.md)
+  post                    Peer-bus message: aesop post --from <name> "<text>" | aesop post --to orchestrator [--from <name>] "<text>"
+                          (--from is a label, not proof of sender; for the orchestrator it is matt or a roster kind) (chat/CLAUDE.md)
   ask                     One-shot prompt to a local open-weight model, no TTY needed (chat/CLAUDE.md):
                           aesop ask [--model p/m] [--system t] [--json] [--timeout s] "<prompt>"; piped stdin is appended
   chat                    Interactive chat TUI on a terminal (chat/CLAUDE.md); --chat-default or AESOP_DEFAULT=chat makes bare aesop open it
