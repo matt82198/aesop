@@ -899,3 +899,30 @@ test('a very large roster prints a capped list, one line says how many rows rema
   assert.equal(parsed.kinds.length, MAX_PRINTED_KINDS);
   assert.equal(parsed.totalKinds, total);
 });
+
+test('the display cap never makes a kind unreachable: /use and aesop peers use route a kind past the printed set, and the last row', async () => {
+  const { runPeerCommand, MAX_PRINTED_KINDS } = await load('chat/peer_bus.mjs');
+  const d = tmp();
+  const total = 3000;
+  const file = join(d, 'big.md');
+  const rows = Array.from({ length: total }, (_, i) => `| kind ${i} | \`run ${i}\` | row ${i}. |`);
+  writeFileSync(file, ['| kind | invoke | when |', '|---|---|---|', ...rows].join('\n') + '\n', 'utf8');
+  const inboxFile = join(d, 'ui-inbox.md');
+  writeFileSync(inboxFile, '', 'utf8');
+  const env = peerEnv({ WORKER_ROSTER_FILE: file, AESOP_ORCHESTRATOR_INBOX: inboxFile });
+  // Well past the printed set: index MAX_PRINTED_KINDS * 10 and the very last row.
+  const beyond = MAX_PRINTED_KINDS * 10;
+  assert.ok(beyond >= MAX_PRINTED_KINDS && beyond < total - 1);
+  const notPrinted = await runPeerCommand({ command: 'use', arg: `kind-${beyond} check past the cap`, env, notify: () => {} });
+  assert.equal(notPrinted.ok, true, JSON.stringify(notPrinted));
+  assert.equal(notPrinted.id, `kind-${beyond}`);
+  const last = await runPeerCommand({ command: 'use', arg: `kind-${total - 1} check the last row`, env, notify: () => {} });
+  assert.equal(last.ok, true, JSON.stringify(last));
+  assert.equal(last.id, `kind-${total - 1}`);
+  const cli = spawnSync(process.execPath, [cliPath, 'peers', 'use', `kind-${beyond}`, 'cli past the cap'], { env, encoding: 'utf8' });
+  assert.equal(cli.status, 0, cli.stderr);
+  const inbox = readFileSync(inboxFile, 'utf8');
+  assert.ok(inbox.includes(`use kind ${beyond} (kind-${beyond}): check past the cap`), inbox);
+  assert.ok(inbox.includes(`use kind ${total - 1} (kind-${total - 1}): check the last row`), inbox);
+  assert.ok(inbox.includes(`use kind ${beyond} (kind-${beyond}): cli past the cap`), inbox);
+});
