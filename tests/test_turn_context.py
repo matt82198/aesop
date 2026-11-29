@@ -216,6 +216,48 @@ class FindingDb2dd2faTests(unittest.TestCase):
             texts = [json.loads(i["payload"]).get("text", "") for i in items if i["channel"] != "data"]
             self.assertTrue(any(t.startswith("error: ollama: window: input ~") for t in texts), texts)
 
+    def full_window_reply(self, reply, request, n):
+        """Text streamed, then a done frame whose server-reported prompt count fills the 8192 window."""
+        reply.head(200, "application/x-ndjson")
+        reply.write(json.dumps({"message": {"content": "hel"}, "done": False}) + "\n")
+        reply.write(json.dumps({"message": {"content": "lo"}, "done": False}) + "\n")
+        reply.write(json.dumps({"message": {"content": ""}, "done": True, "prompt_eval_count": 8192, "eval_count": 2}) + "\n")
+
+    def test_json_refusal_after_streamed_text_carries_the_refused_marker_and_the_reason(self):
+        with FakeServer(self.full_window_reply) as fake:
+            code, out, err = run_cli(["--json", "--base-url", fake.url, "--model", "ollama/m", "q"])
+        obj = json.loads(out)
+        self.assertEqual(code, 4)
+        self.assertEqual(set(obj), {"ok", "provider", "model", "text", "elapsed_ms", "error", "refused"})
+        self.assertIs(obj["ok"], False)
+        self.assertIs(obj["refused"], True)
+        self.assertEqual(obj["text"], "hello")
+        self.assertTrue(obj["error"].startswith("error: ollama: window: server reported a full window (8192 prompt tokens >= num_ctx 8192)"), obj["error"])
+        self.assertIn("error: ollama: window: server reported a full window", err)
+
+    def test_a_successful_json_answer_has_no_refused_key(self):
+        with FakeServer(lambda reply, request, n: ndjson_reply(reply, request, n)) as fake:
+            code, out, _ = run_cli(["--json", "--base-url", fake.url, "--model", "ollama/m", "q"])
+        obj = json.loads(out)
+        self.assertEqual((code, obj["ok"], obj["text"]), (0, True, "mango"))
+        self.assertNotIn("refused", obj)
+
+    def test_frames_done_message_carries_the_refused_marker(self):
+        import turn_frames
+
+        class BinaryOut(io.BytesIO):
+            pass
+
+        out = BinaryOut()
+        with FakeServer(self.full_window_reply) as fake:
+            code = turn_cli.main(["--frames", "--base-url", fake.url, "--model", "ollama/m", "q"], stdin=PipedStdin(""), stdout=out, stderr=io.StringIO())
+        done = [json.loads(i["payload"]) for i in turn_frames.decode_stream(out.getvalue()) if i["kind"] == "frame" and i["channel"] == "control"]
+        done = [d for d in done if d.get("type") == "done"]
+        self.assertEqual(code, 4)
+        self.assertEqual(len(done), 1)
+        self.assertIs(done[0]["refused"], True)
+        self.assertEqual(done[0]["text"], "hello")
+
 
 if __name__ == "__main__":
     unittest.main()
