@@ -126,6 +126,90 @@ class ScopedVerdictTests(unittest.TestCase):
         self.assertIn('No open PRs.', out)
 
 
+class ArmTests(unittest.TestCase):
+    head = 'a1' * 20
+    other = 'b2' * 20
+    fields = 'state,isDraft,headRefOid,mergeStateStatus,autoMergeRequest,statusCheckRollup'
+    view = ['pr', 'view', '921', '--json', fields]
+    verify = ['pr', 'view', '921', '--json', fields + ',mergeCommit']
+    merge = ['pr', 'merge', '921', '--auto', '--squash', '--match-head-commit', head]
+    argv = ['921', '--arm', '--head', head]
+
+    def pr(self, **updates):
+        data = dict(state='OPEN', isDraft=False, headRefOid=self.head,
+                    mergeStateStatus='BLOCKED', autoMergeRequest=None,
+                    statusCheckRollup=[{'status': 'IN_PROGRESS', 'conclusion': ''}])
+        return _ok(json.dumps(dict(data, **updates)))
+
+    def invoke(self, responses, argv=None):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(auto_merge, 'gh', side_effect=responses) as gh, \
+                mock.patch.object(auto_merge, 'git', side_effect=AssertionError('unexpected git')), \
+                mock.patch.object(auto_merge, 'halt_reason', return_value=None), \
+                mock.patch.object(sys, 'argv', ['auto_merge.py'] + (self.argv if argv is None else argv)), \
+                redirect_stdout(out), redirect_stderr(err):
+            try:
+                rc = auto_merge.main()
+            except SystemExit as exc:
+                rc = exc.code
+        return rc, out.getvalue(), err.getvalue(), [c.args[0] for c in gh.call_args_list]
+
+    def test_pending_arms_and_verifies_in_selected_repo(self):
+        repo = ['--repo', 'owner/example']
+        armed = self.pr(autoMergeRequest={'mergeMethod': 'SQUASH'})
+        rc, out, err, calls = self.invoke([self.pr(), _ok(), armed], self.argv + repo)
+        self.assertEqual((rc, out, err), (0, 'ARMED 921 a1a1a1a1 squash\n', ''))
+        self.assertEqual(calls, [cmd + repo for cmd in (self.view, self.merge, self.verify)])
+
+    def test_immediate_merge_reports_merge_commit(self):
+        merged = self.pr(state='MERGED', mergeCommit={'oid': self.other})
+        rc, out, err, calls = self.invoke([self.pr(statusCheckRollup=[]), _ok(), merged])
+        self.assertEqual((rc, out, err), (0, 'MERGED 921 b2b2b2b2\n', ''))
+        self.assertEqual(calls, [self.view, self.merge, self.verify])
+
+    def test_already_armed_is_read_only(self):
+        rc, out, err, calls = self.invoke([self.pr(autoMergeRequest={'mergeMethod': 'SQUASH'})])
+        self.assertEqual((rc, out, err), (0, 'ARMED 921 a1a1a1a1 squash\n', ''))
+        self.assertEqual(calls, [self.view])
+
+    def test_ineligible_or_unreadable_pr_stops_at_first_read(self):
+        for response in (self.pr(state='MERGED'), self.pr(state='CLOSED'), self.pr(isDraft=True),
+                         self.pr(headRefOid=self.other),
+                         self.pr(headRefOid=self.other, autoMergeRequest={'mergeMethod': 'SQUASH'}),
+                         self.pr(autoMergeRequest={'mergeMethod': 'REBASE'}),
+                         self.pr(statusCheckRollup=[{'status': 'COMPLETED', 'conclusion': 'FAILURE'}]),
+                         self.pr(statusCheckRollup=[{'context': 'ci', 'state': 'ERROR'}]),
+                         self.pr(statusCheckRollup=[{'context': 'ci', 'state': 'FAILURE'}]),
+                         self.pr(statusCheckRollup=None), _fail('offline'), _ok('bad json')):
+            with self.subTest(response=response):
+                rc, out, err, calls = self.invoke([response])
+                self.assertEqual((rc, out, len(err.splitlines()), calls), (1, '', 1, [self.view]))
+
+    def test_success_requires_confirmation_of_requested_head_and_outcome(self):
+        for after in (self.pr(), self.pr(state='CLOSED'), self.pr(state='MERGED', mergeCommit=None),
+                      self.pr(autoMergeRequest={'mergeMethod': 'SQUASH'}, headRefOid=self.other),
+                      self.pr(autoMergeRequest={'mergeMethod': 'MERGE'}), _fail('unavailable')):
+            with self.subTest(after=after):
+                rc, out, err, calls = self.invoke([self.pr(), _ok(), after])
+                self.assertEqual((rc, out, len(err.splitlines())), (1, '', 1))
+                self.assertEqual(calls, [self.view, self.merge, self.verify])
+
+    def test_write_failure_reports_one_line_without_retry(self):
+        rc, out, err, calls = self.invoke([self.pr(), _fail('head changed\ntry again')])
+        self.assertEqual((rc, out, len(err.splitlines()), calls), (1, '', 1, [self.view, self.merge]))
+        self.assertIn('head changed', err)
+
+    def test_invalid_combinations_are_usage_errors_before_gh(self):
+        for argv in (['--arm'], ['921', '--arm'], ['921', '--arm', '--head', 'abc'],
+                     ['--arm', '--head', self.head], self.argv + ['922'],
+                     self.argv + ['--loop'], self.argv + ['--no-fix'], self.argv + ['--all'],
+                     self.argv + ['--dry-run'], self.argv + ['--wait', '2'], self.argv + ['--json'],
+                     ['921', '--head', self.head], ['921', '--repo', 'owner/example']):
+            with self.subTest(argv=argv):
+                rc, _, _, calls = self.invoke([], argv)
+                self.assertEqual((rc, calls), (2, []))
+
+
 class _BoardGitHub:
     """Stub for subprocess_common.gh that models an open board and records every call.
 

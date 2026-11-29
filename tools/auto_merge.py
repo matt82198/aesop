@@ -7,6 +7,10 @@ One command to clear the PR backlog. No serial merge trains.
 Modes:
   python tools/auto_merge.py <n> [<n>...]  Merge specific PR(s) by number
   python tools/auto_merge.py --all          Merge all green PRs (board-wide mode)
+  python tools/auto_merge.py <n> --arm --head <full-sha> [--repo <owner/name>]
+      Arm native squash auto-merge for one PR, including while checks are pending.
+      Verify the current head before reporting ARMED or an immediate MERGED result.
+      --repo selects the repository for every arm-mode call. No local git operations.
 
 Options:
   --no-fix         Only merge green PRs, skip fixing broken branches
@@ -19,7 +23,7 @@ Usage:
     python tools/auto_merge.py 806 807 809   Merge PRs #806, #807, #809
     python tools/auto_merge.py --all         Merge all open green PRs
 
-Exit codes: 0=all merged, 1=some blocked (scoped mode: 0 only if every named PR is gh-verified MERGED), 2=error
+Exit codes: 0=all merged (or verified ARMED in arm mode), 1=blocked or unverified, 2=usage error
 """
 import argparse
 import json
@@ -147,6 +151,82 @@ def pr_merge_state(pr_num):
     return data.get('state') or 'UNKNOWN', data.get('mergedAt')
 
 
+_ARM_FIELDS = 'state,isDraft,headRefOid,mergeStateStatus,autoMergeRequest,statusCheckRollup'
+_FULL_SHA = re.compile(r'[0-9a-fA-F]{40}')
+
+
+def _arm_view(pr, repo_args, fields):
+    result = gh(['pr', 'view', pr, '--json', fields] + repo_args, check=False)
+    if result.returncode:
+        raise ValueError(result.stderr.strip() or 'gh pr view failed')
+    data = json_output(result)
+    if not isinstance(data, dict):
+        raise ValueError('unreadable PR state')
+    return data
+
+
+def _is_armed(data):
+    """Validate the open PR and its check rollup before accepting or enabling squash."""
+    if data.get('state') != 'OPEN':
+        raise ValueError(f"PR is not OPEN (state={data.get('state')})")
+    if data.get('isDraft') is not False:
+        raise ValueError('draft or unknown draft status')
+    checks = data.get('statusCheckRollup')
+    if not isinstance(checks, list):
+        raise ValueError('unreadable check rollup')
+    for check in checks:
+        if not isinstance(check, dict):
+            raise ValueError('unreadable check')
+        # CheckRun has a conclusion when finished. StatusContext uses state.
+        outcome = check.get('conclusion') or check.get('state') or check.get('status')
+        if outcome not in ('SUCCESS', 'NEUTRAL', 'SKIPPED', 'EXPECTED', 'REQUESTED',
+                           'QUEUED', 'PENDING', 'WAITING', 'IN_PROGRESS'):
+            name = check.get('name') or check.get('context') or 'check'
+            raise ValueError(f'{name}: {outcome or "unknown status"}')
+    if 'autoMergeRequest' not in data:
+        raise ValueError('missing auto-merge status')
+    request = data['autoMergeRequest']
+    if request is None:
+        return False
+    if not isinstance(request, dict) or request.get('mergeMethod') != 'SQUASH':
+        raise ValueError('existing auto-merge request does not confirm squash')
+    return True
+
+
+def arm_pr(number, head, repo):
+    pr = str(number)
+    repo_args = ['--repo', repo] if repo else []
+    try:
+        before = _arm_view(pr, repo_args, _ARM_FIELDS)
+        if before.get('headRefOid') != head:
+            raise ValueError('PR head differs from --head')
+        if not _is_armed(before):
+            if refuse_if_halted():
+                return 1
+            result = gh(['pr', 'merge', pr, '--auto', '--squash', '--match-head-commit', head]
+                        + repo_args, check=False)
+            if result.returncode:
+                raise ValueError(result.stderr.strip() or 'gh pr merge failed')
+            after = _arm_view(pr, repo_args, _ARM_FIELDS + ',mergeCommit')
+            if after.get('headRefOid') != head:
+                raise ValueError('PR head changed while arming')
+            if after.get('state') == 'MERGED':
+                commit = after.get('mergeCommit')
+                oid = commit.get('oid') if isinstance(commit, dict) else None
+                if not isinstance(oid, str) or not _FULL_SHA.fullmatch(oid):
+                    raise ValueError('missing or invalid merge commit')
+                print(f'MERGED {pr} {oid[:8]}')
+                return 0
+            if not _is_armed(after):
+                raise ValueError('GitHub did not confirm auto-merge')
+    except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+        reason = ' '.join(str(exc).splitlines())
+        print(f'auto_merge.py: #{pr}: {reason}', file=sys.stderr)
+        return 1
+    print(f'ARMED {pr} {head[:8]} squash')
+    return 0
+
+
 def scoped_verdict(pr_numbers):
     """Return [(n, state)] for every requested PR not verified MERGED via GitHub."""
     unverified = []
@@ -254,6 +334,20 @@ def fix_branch(branch):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    if '--arm' in sys.argv[1:]:
+        parser.add_argument('pr_number', type=int)
+        parser.add_argument('--arm', action='store_true', required=True)
+        parser.add_argument('--head', required=True, help='Full 40-digit PR head SHA')
+        parser.add_argument('--repo', metavar='OWNER/NAME')
+        args = parser.parse_args()
+        if not _FULL_SHA.fullmatch(args.head):
+            parser.error('--head requires the full 40-digit hexadecimal commit SHA')
+        if args.pr_number < 1:
+            parser.error('--arm requires a positive PR number')
+        if refuse_if_halted():
+            return 1
+        return arm_pr(args.pr_number, args.head.lower(), args.repo)
+
     parser.add_argument('pr_numbers', nargs='*', type=int,
                         help='PR number(s) to merge (required unless --all is given)')
     parser.add_argument('--all', action='store_true',
