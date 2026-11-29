@@ -450,10 +450,23 @@ def _ref_checkout_for(file_path: str, steps: List[Dict]) -> Optional[Tuple[str, 
 
 
 def _base_branch_name(repo_root: str) -> Optional[str]:
-    """The PR base branch: GITHUB_BASE_REF on a pull_request run, else origin's default branch."""
+    """The branch a `ref: ${{ github.base_ref }}` checkout reads, as this process can know it.
+
+    1. GITHUB_BASE_REF on a pull_request run: the PR's base branch.
+    2. On a push, github.base_ref is empty and actions/checkout falls back to the triggering ref, so
+       the branch named by GITHUB_REF (refs/heads/<name>) is what the step really checks out.
+    3. Otherwise origin's default branch from refs/remotes/origin/HEAD. actions/checkout does not
+       create that symref, so this is only known on a developer clone.
+    None when none of these can say; the caller fails closed. (`git ls-remote origin HEAD` was tried
+    and rejected: the test process rewrites github.com remotes to a local sink, so it cannot answer
+    there, and the real-workflow test would depend on the network.)
+    """
     env_base = os.environ.get("GITHUB_BASE_REF")
     if env_base:
         return env_base
+    env_ref = os.environ.get("GITHUB_REF", "")
+    if env_ref.startswith("refs/heads/") and len(env_ref) > len("refs/heads/"):
+        return env_ref[len("refs/heads/"):]
     try:
         result = subprocess.run(["git", "-C", repo_root, "symbolic-ref", "-q", "refs/remotes/origin/HEAD"],
                                 capture_output=True, text=True, encoding="utf-8", errors="replace")
@@ -491,6 +504,15 @@ def resolve_checkout_ref(ref_expr: str, repo_root: str) -> Optional[str]:
     if context == _BASE_REF_CONTEXT:
         return _base_branch_name(repo_root) or fallback
     return None
+
+
+def _is_unknown_expression(ref_expr: str) -> bool:
+    """True for a `${{ ... }}` ref whose context this checker does not know how to evaluate."""
+    expr = ref_expr.strip()
+    if not expr.startswith("${{"):
+        return False
+    match = _CONTEXT_EXPR_RE.match(expr)
+    return match is None or match.group(1) not in (_BASE_REF_CONTEXT, _PR_BASE_SHA_CONTEXT)
 
 
 def _ref_commit(repo_root: str, ref: str) -> Optional[str]:
@@ -555,6 +577,14 @@ def check_jobs(repo_root: str, workflow_path: str, jobs: Dict) -> List[str]:
                         findings.append(
                             f"{workflow_path}:{step['line']}: "
                             f"Step '{step_name}' references missing file: {file_path} (absent from ref '{ref}')"
+                        )
+                    elif status == "unresolved" and ref is None and _is_unknown_expression(ref_expr):
+                        findings.append(
+                            f"{workflow_path}:{step['line']}: "
+                            f"Step '{step_name}' references {file_path}, which must be checked in ref "
+                            f"{ref_expr.strip()}: a GitHub expression this checker cannot evaluate to a ref "
+                            f"(only github.base_ref, github.event.pull_request.base.sha, and the default "
+                            f"branch are known); failing closed"
                         )
                     elif status == "unresolved":
                         findings.append(

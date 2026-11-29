@@ -1012,5 +1012,129 @@ class TestBaseCheckoutRefResolution(unittest.TestCase):
         self.assertIn('cannot be resolved locally', out)
 
 
+# The shape of .github/workflows/ci.yml on main: a base checkout whose ref is the GitHub expression
+# `${{ github.base_ref }}`, then a step running the file from that checkout.
+_EXPR_BASE_WORKFLOW = """name: CI
+
+on:
+  pull_request:
+    branches: [main]
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout the BASE tree (G2.7 tool source of trust)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.base_ref }}
+          path: base
+          fetch-depth: 1
+
+      - name: Run the base copy
+        run: python base/tools/verify_receipt.py --help
+"""
+
+
+def _clone_without_origin_head(tmp: Path, upstream_files: dict, head_files: dict) -> Path:
+    """A clone shaped like an actions/checkout: origin's branches fetched, but no refs/remotes/origin/HEAD.
+
+    upstream_files is the default branch ('main') of the remote; head_files is the tree checked out
+    on branch `pr`, which is what the gate measures. The clone's origin is a local path, so
+    `git ls-remote origin HEAD` answers without the network.
+    """
+    upstream = tmp / 'upstream'
+    upstream.mkdir()
+    _git(upstream, 'init', '-q')
+    _git(upstream, 'symbolic-ref', 'HEAD', 'refs/heads/main')
+    _write_tree(upstream, upstream_files)
+    _git(upstream, 'add', '-A')
+    _git(upstream, 'commit', '-q', '--allow-empty', '-m', 'upstream main')
+    root = tmp / 'pr'
+    _git(tmp, 'clone', '-q', str(upstream), str(root))
+    _git(root, 'remote', 'set-head', 'origin', '-d')
+    _git(root, 'checkout', '-q', '-b', 'pr')
+    _git(root, 'rm', '-r', '-q', '--ignore-unmatch', '--', '.')
+    _write_tree(root, head_files)
+    _git(root, 'add', '-A')
+    _git(root, 'commit', '-q', '--allow-empty', '-m', 'head')
+    return root
+
+
+def _run_gate_ci_env(root: Path, ref: str = None) -> tuple:
+    """Run the gate with the Actions variables cleared, then set GITHUB_REF to `ref` when given.
+
+    ref=None is a run with no Actions branch context at all; ref='refs/heads/main' is a push to main.
+    """
+    env = {k: v for k, v in os.environ.items()
+           if k not in ('GITHUB_EVENT_PATH', 'GITHUB_BASE_REF', 'GITHUB_REF')}
+    if ref is not None:
+        env['GITHUB_REF'] = ref
+    result = subprocess.run([sys.executable, str(_BASE_GATE), '--root', str(root)],
+                            capture_output=True, text=True, encoding='utf-8', env=env)
+    return result.returncode, result.stdout + result.stderr
+
+
+class TestBaseRefExpressionResolution(unittest.TestCase):
+    """`ref: ${{ github.base_ref }}` is resolved to the repository's default branch, never passed to git as a ref."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.tmp = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _head(self):
+        return {
+            '.github/workflows/ci.yml': _EXPR_BASE_WORKFLOW,
+            'tools/required-checks.json': json.dumps({'required_contexts': ['gate']}),
+        }
+
+    def test_base_ref_expression_on_push_resolves_to_pushed_branch_without_origin_head(self):
+        """The CI defect: on a push to main, github.base_ref is empty and actions/checkout falls back to
+        the triggering ref (GITHUB_REF). origin/HEAD is unset on a CI checkout, so the expression had no
+        name and failed closed. The file is on that branch, so the gate must pass."""
+        root = _clone_without_origin_head(self.tmp, {_VERIFIER: '# verifier\n'}, self._head())
+        code, out = _run_gate_ci_env(root, ref='refs/heads/main')
+        self.assertEqual(code, 0, out)
+
+    def test_base_ref_expression_with_no_branch_knowledge_fails_closed(self):
+        """No GITHUB_REF, no GITHUB_BASE_REF, no origin/HEAD: the default branch cannot be known, so a
+        finding that names the ref is the only honest answer."""
+        root = _clone_without_origin_head(self.tmp, {_VERIFIER: '# verifier\n'}, self._head())
+        code, out = _run_gate_ci_env(root)
+        self.assertEqual(code, 1, out)
+        self.assertIn('cannot be resolved locally', out)
+        self.assertIn('${{ github.base_ref }}', out)
+
+    def test_base_ref_expression_file_absent_from_default_branch_is_a_finding(self):
+        """Control: the branch lacks the file the base copy runs; that is a finding and it is named."""
+        root = _clone_without_origin_head(self.tmp, {}, self._head())
+        code, out = _run_gate_ci_env(root, ref='refs/heads/main')
+        self.assertEqual(code, 1, out)
+        self.assertIn('base/tools/verify_receipt.py', out)
+
+    def test_literal_unresolvable_ref_is_still_a_finding(self):
+        """Control: a literal ref that exists nowhere locally still fails closed and is named."""
+        head = dict(self._head())
+        head['.github/workflows/ci.yml'] = _EXPR_BASE_WORKFLOW.replace('${{ github.base_ref }}', 'no-such-branch')
+        root = _clone_without_origin_head(self.tmp, {_VERIFIER: '# verifier\n'}, head)
+        code, out = _run_gate_ci_env(root, ref='refs/heads/main')
+        self.assertEqual(code, 1, out)
+        self.assertIn("ref 'no-such-branch'", out)
+        self.assertIn('cannot be resolved locally', out)
+
+    def test_unknown_expression_is_a_finding_that_says_it_cannot_be_evaluated(self):
+        """An expression this checker does not evaluate is a finding that names the expression."""
+        head = dict(self._head())
+        head['.github/workflows/ci.yml'] = _EXPR_BASE_WORKFLOW.replace('${{ github.base_ref }}', '${{ github.head_ref }}')
+        root = _clone_without_origin_head(self.tmp, {_VERIFIER: '# verifier\n'}, head)
+        code, out = _run_gate_ci_env(root, ref='refs/heads/main')
+        self.assertEqual(code, 1, out)
+        self.assertIn('github.head_ref', out)
+        self.assertIn('GitHub expression', out)
+
+
 if __name__ == '__main__':
     unittest.main()
