@@ -1,13 +1,16 @@
 /**
- * Tests for the chat -> orchestrator channel (delivery via cross-session socket,
- * reply via state/chat/<turn_id>.jsonl). Fake transport and temp dirs only,
- * except one live test gated on AESOP_CHAT_LIVE_PEER.
+ * Tests for the chat -> orchestrator channel.
+ *   transport "cross-session": UNVERIFIED wire after the auth line; refused unless acknowledged.
+ *   transport "channel": loopback HTTP to a channel server (POST /turn, GET /events SSE).
+ *   reply path: tailReply over state/chat/<turn_id>.jsonl (tools/chat_reply.mjs writes it).
+ * Fake transports and temp dirs only, except one live test gated on AESOP_CHAT_LIVE_PEER.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import http from 'node:http';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { fileURLToPath } from 'node:url';
@@ -17,6 +20,7 @@ import {
   resolvePeer,
   send,
   tailReply,
+  readChannelReplies,
   generateTurnId,
   isTurnId,
   FIRST_USE_NOTICE,
@@ -25,11 +29,16 @@ import {
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const REPLY_TOOL = path.join(ROOT, 'tools', 'chat_reply.mjs');
 
+/** Fresh random value per call: test credentials are never literals in this file. */
+function rnd() {
+  return crypto.randomBytes(12).toString('hex');
+}
+
 function tmpDir(label) {
   return fs.mkdtempSync(path.join(os.tmpdir(), `chat-orch-${label}-`));
 }
 
-/** Fake socket: records every write, ends via end(data, cb). */
+/** Fake socket for cross-session: records every end() payload. */
 function fakeConnectFactory(record) {
   return async function fakeConnect(address) {
     record.addresses.push(address);
@@ -50,6 +59,40 @@ function fakeConnectFactory(record) {
     };
     return sock;
   };
+}
+
+/** Local fake channel server: records POST /turn bodies, serves a scripted SSE stream on GET /events. */
+async function fakeChannelServer({ secret, events = [], postStatus = 200 }) {
+  const posts = [];
+  const server = http.createServer((req, res) => {
+    if (req.headers['x-chat-secret'] !== secret) {
+      res.writeHead(403);
+      res.end('forbidden');
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/turn') {
+      let body = '';
+      req.on('data', (c) => (body += c));
+      req.on('end', () => {
+        posts.push(JSON.parse(body));
+        res.writeHead(postStatus);
+        res.end('ok');
+      });
+      return;
+    }
+    if (req.method === 'GET' && req.url === '/events') {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      for (const ev of events) res.write(`data: ${ev}\n\n`);
+      // keep open until the client goes away (the client decides when it is done)
+      req.on('close', () => res.end());
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+  return { url: `http://127.0.0.1:${port}`, posts, close: () => new Promise((r) => server.close(r)) };
 }
 
 test('resolvePeer with nothing configured reports not connected, no throw', () => {
@@ -97,9 +140,38 @@ test('resolvePeer with a malformed config file is not connected and names the fi
   assert.match(peer.howToConnect, /peer\.json/);
 });
 
-test('send with no peer returns not-connected and never connects', async () => {
+test('send with no transport is refused and never connects', async () => {
   const record = { addresses: [], payloads: [] };
   const result = await send('hello', {
+    peer: { connected: true, address: '\\\\.\\pipe\\x', token: 't' },
+    connect: fakeConnectFactory(record),
+  });
+  assert.equal(result.sent, false);
+  assert.equal(result.reason, 'no-transport');
+  assert.equal(record.addresses.length, 0);
+});
+
+test('cross-session refuses to send unless the caller acknowledges it is unverified', async () => {
+  const record = { addresses: [], payloads: [] };
+  const notLogged = rnd();
+  const peer = { connected: true, address: '\\\\.\\pipe\\cc-x', token: notLogged };
+  const result = await send('hello', {
+    transport: 'cross-session',
+    peer,
+    connect: fakeConnectFactory(record),
+  });
+  assert.equal(result.sent, false);
+  assert.equal(result.reason, 'unverified-not-acknowledged');
+  assert.match(result.error, /acknowledgeUnverified/);
+  assert.equal(record.addresses.length, 0, 'must not connect without the acknowledgement');
+  assert.equal(JSON.stringify(result).includes(notLogged), false);
+});
+
+test('cross-session with no peer returns not-connected and never connects', async () => {
+  const record = { addresses: [], payloads: [] };
+  const result = await send('hello', {
+    transport: 'cross-session',
+    acknowledgeUnverified: true,
     peer: { connected: false, howToConnect: 'set AESOP_CHAT_PEER_ADDRESS' },
     connect: fakeConnectFactory(record),
   });
@@ -108,14 +180,20 @@ test('send with no peer returns not-connected and never connects', async () => {
   assert.equal(record.addresses.length, 0);
 });
 
-test('send writes the auth line then chat(<turn_id>) with the text as data', async () => {
+test('cross-session (acknowledged) writes the auth line then chat(<turn_id>) with the text as data', async () => {
   const record = { addresses: [], payloads: [] };
   const runToken = crypto.randomBytes(12).toString('hex');
   const peer = { connected: true, address: '\\\\.\\pipe\\cc-x', token: runToken };
   const text = 'line one "quoted" $(rm -rf x) `tick` & | > ;\nline two\\back';
-  const result = await send(text, { peer, connect: fakeConnectFactory(record) });
+  const result = await send(text, {
+    transport: 'cross-session',
+    acknowledgeUnverified: true,
+    peer,
+    connect: fakeConnectFactory(record),
+  });
 
   assert.equal(result.sent, true);
+  assert.equal(result.transport, 'cross-session');
   assert.ok(isTurnId(result.turn_id), `turn id shape: ${result.turn_id}`);
   assert.deepEqual(record.addresses, ['\\\\.\\pipe\\cc-x']);
   const [wire] = record.payloads;
@@ -125,15 +203,107 @@ test('send writes the auth line then chat(<turn_id>) with the text as data', asy
   assert.ok(wire.includes(text.slice(text.indexOf('\n') + 1)), 'second text line preserved');
 });
 
-test('send reports connect failure without throwing', async () => {
+test('cross-session reports connect failure without throwing', async () => {
   const peer = { connected: true, address: '\\\\.\\pipe\\gone', token: 't' };
   const connect = async () => {
     throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
   };
-  const result = await send('hi', { peer, connect });
+  const result = await send('hi', { transport: 'cross-session', acknowledgeUnverified: true, peer, connect });
   assert.equal(result.sent, false);
   assert.equal(result.reason, 'connect-failed');
   assert.equal(result.error, 'ENOENT');
+});
+
+test('channel: POST /turn carries {turn_id,text} and the secret header, and returns sent', async () => {
+  const secret = crypto.randomBytes(16).toString('hex');
+  const srv = await fakeChannelServer({ secret });
+  try {
+    const result = await send('ping "quoted" $(x)', {
+      transport: 'channel',
+      channel: { url: srv.url, secret },
+    });
+    assert.equal(result.sent, true);
+    assert.equal(result.transport, 'channel');
+    assert.ok(isTurnId(result.turn_id));
+    assert.equal(srv.posts.length, 1);
+    assert.deepEqual(srv.posts[0], { turn_id: result.turn_id, text: 'ping "quoted" $(x)' });
+    assert.equal(JSON.stringify(result).includes(secret), false, 'secret never in the result');
+  } finally {
+    await srv.close();
+  }
+});
+
+test('channel: a wrong secret is refused by the server and reported as refused', async () => {
+  const srv = await fakeChannelServer({ secret: rnd() });
+  try {
+    const result = await send('ping', { transport: 'channel', channel: { url: srv.url, secret: rnd() } });
+    assert.equal(result.sent, false);
+    assert.equal(result.reason, 'refused');
+    assert.equal(result.status, 403);
+    assert.equal(srv.posts.length, 0);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('channel: a non-loopback url is refused before any request', async () => {
+  const result = await send('ping', {
+    transport: 'channel',
+    channel: { url: 'http://192.0.2.10:8080', secret: rnd() },
+  });
+  assert.equal(result.sent, false);
+  assert.equal(result.reason, 'non-loopback-channel');
+});
+
+test('readChannelReplies returns only this turn, reports malformed, and is done on final', async () => {
+  const secret = rnd();
+  const id = generateTurnId();
+  const other = generateTurnId();
+  const events = [
+    JSON.stringify({ turn_id: id, ts: 'x', text: 'part', final: false }),
+    JSON.stringify({ turn_id: other, ts: 'x', text: 'not mine', final: true }),
+    '{broken',
+    JSON.stringify({ turn_id: id, ts: 'x', text: 'end', final: true }),
+  ];
+  const srv = await fakeChannelServer({ secret, events });
+  try {
+    const r = await readChannelReplies(id, { url: srv.url, secret, timeoutMs: 5000 });
+    assert.equal(r.status, 'ok');
+    assert.equal(r.done, true);
+    assert.deepEqual(r.lines.map((l) => l.text), ['part', 'end']);
+    assert.equal(r.malformed.length, 1);
+    assert.equal(r.malformed[0].raw, '{broken');
+  } finally {
+    await srv.close();
+  }
+});
+
+test('readChannelReplies times out with done=false when no final arrives', async () => {
+  const secret = rnd();
+  const id = generateTurnId();
+  const srv = await fakeChannelServer({
+    secret,
+    events: [JSON.stringify({ turn_id: id, ts: 'x', text: 'partial', final: false })],
+  });
+  try {
+    const r = await readChannelReplies(id, { url: srv.url, secret, timeoutMs: 300 });
+    assert.equal(r.status, 'timeout');
+    assert.equal(r.done, false);
+    assert.equal(r.lines.length, 1);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('readChannelReplies with a wrong secret is refused', async () => {
+  const srv = await fakeChannelServer({ secret: rnd() });
+  try {
+    const r = await readChannelReplies(generateTurnId(), { url: srv.url, secret: rnd(), timeoutMs: 2000 });
+    assert.equal(r.status, 'refused');
+    assert.equal(r.done, false);
+  } finally {
+    await srv.close();
+  }
 });
 
 test('generateTurnId produces a shape isTurnId accepts, and isTurnId rejects paths', () => {
@@ -244,12 +414,16 @@ test('chat_reply refuses a turn id with path separators or dots and writes nothi
 });
 
 test(
-  'LIVE: sends a ping to the configured session and waits up to 60 s for a reply file',
+  'LIVE (cross-session, UNVERIFIED wire): sends a ping and waits up to 60 s for a reply file',
   { skip: process.env.AESOP_CHAT_LIVE_PEER ? false : 'AESOP_CHAT_LIVE_PEER not set' },
   async () => {
     const peer = resolvePeer({ env: process.env, statusFile: process.env.AESOP_CHAT_PEER_CONFIG || null });
     assert.equal(peer.connected, true, peer.howToConnect);
-    const sent = await send('ping from the test, reply with chat_reply', { peer });
+    const sent = await send('ping from the test, reply with chat_reply', {
+      transport: 'cross-session',
+      acknowledgeUnverified: true,
+      peer,
+    });
     assert.equal(sent.sent, true, JSON.stringify(sent));
     const dir = path.join(process.env.AESOP_STATE_ROOT || path.join(ROOT, 'state'), 'chat');
     const deadline = Date.now() + 60_000;
