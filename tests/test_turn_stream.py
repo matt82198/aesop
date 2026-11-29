@@ -28,6 +28,7 @@ for _p in (DRIVER_DIR, TESTS_DIR):
         sys.path.insert(0, str(_p))
 
 import turn_frames  # noqa: E402
+import turn_context  # noqa: E402
 import turn_stream  # noqa: E402
 from turn_fake_server import FakeServer, closed_port  # noqa: E402
 
@@ -419,6 +420,56 @@ class CancelTests(unittest.TestCase):
             self.assertEqual(lines, ["cancelled: fake request aborted"])
             self.assertTrue(result.cancelled)
             self.assertEqual(fake.requests, [])
+
+
+class OllamaWindowBackstopTests(unittest.TestCase):
+    """Finding f-c850a8af backstop: the server's own prompt count decides whether a reply was cut.
+
+    A native Ollama reply reports `prompt_eval_count` on its done frame. When that count fills the
+    window the request was sent with, truncation cannot be ruled out, so the turn is refused.
+    """
+
+    def ollama_entry(self, url):
+        return entry_for(url, provider_id="ollama", type="ollama", num_ctx_buckets=[8192])
+
+    def ndjson_reply(self, prompt_count):
+        def handler(reply, request, n):
+            reply.head(200, "application/x-ndjson")
+            reply.write(json.dumps({"message": {"content": "hel"}}) + "\n")
+            reply.write(json.dumps({"message": {"content": "lo"}}) + "\n")
+            done = {"done": True, "eval_count": 2}
+            if prompt_count is not None:
+                done["prompt_eval_count"] = prompt_count
+            reply.write(json.dumps(done))
+        return handler
+
+    def test_a_count_that_fills_the_sent_window_is_refused_after_the_text_was_printed(self):
+        with FakeServer(self.ndjson_reply(8192)) as fake:
+            result, deltas, lines = run_turn(self.ollama_entry(fake.url), sizer=turn_context.ContextSizer())
+            sent = fake.posts()[0]["body"]["options"]["num_ctx"]
+        self.assertEqual(sent, 8192)
+        self.assertEqual(deltas, ["hel", "lo"])
+        self.assertEqual(len(lines), 1, lines)
+        self.assertTrue(lines[0].startswith("error: ollama: window: "), lines[0])
+        self.assertIn("server reported a full window", lines[0])
+        self.assertEqual((result.ok, result.exit_code, result.refused), (False, 4, True))
+        self.assertEqual(result.text, "hello")
+
+    def test_a_count_comfortably_below_the_window_is_unchanged(self):
+        for count in (7, 8191):
+            with self.subTest(count=count):
+                with FakeServer(self.ndjson_reply(count)) as fake:
+                    result, deltas, lines = run_turn(self.ollama_entry(fake.url), sizer=turn_context.ContextSizer())
+                self.assertEqual((result.ok, result.exit_code, result.refused), (True, 0, False))
+                self.assertEqual(lines, [])
+                self.assertEqual(deltas, ["hel", "lo"])
+
+    def test_no_count_reported_keeps_the_current_behaviour(self):
+        with FakeServer(self.ndjson_reply(None)) as fake:
+            result, deltas, lines = run_turn(self.ollama_entry(fake.url), sizer=turn_context.ContextSizer())
+        self.assertEqual((result.ok, result.exit_code, result.refused), (True, 0, False))
+        self.assertEqual(lines, [])
+        self.assertEqual(result.text, "hello")
 
 
 if __name__ == "__main__":
