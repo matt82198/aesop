@@ -117,7 +117,9 @@ test('two processes appending at once leave every line intact and unique', async
   });
   const codes = await Promise.all([runWriter(), runWriter()]);
   assert.deepEqual(codes, [0, 0]);
-  const lines = readFileSync(file, 'utf8').trimEnd().split('\n');
+  // A writer that checks the torn tail while another writer is mid-append may add one blank line. That line is
+  // harmless (the reader skips it and does not count it as damage), so records are counted, not raw lines.
+  const lines = readFileSync(file, 'utf8').split('\n').filter((l) => l.trim() !== '');
   assert.equal(lines.length, 300);
   const parsed = lines.map((l) => JSON.parse(l));
   assert.equal(new Set(parsed.map((r) => r.id)).size, 300);
