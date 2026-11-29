@@ -152,6 +152,24 @@ def refusal_reason(estimate: int, window: int) -> str:
     )
 
 
+def reported_window_refusal(prompt_tokens, num_ctx) -> Optional[str]:
+    """The reason to refuse a reply whose server-reported prompt count fills the window it was sent with.
+
+    Ollama reports the prompt tokens it actually evaluated (`prompt_eval_count`, or `usage.prompt_tokens`).
+    A count at or above `num_ctx` means the window was full, so truncation cannot be ruled out and the
+    answer is refused (backstop to the estimate, finding f-c850a8af). None when the count is absent,
+    not a number, or comfortably below the window.
+    """
+    if isinstance(prompt_tokens, bool) or not isinstance(prompt_tokens, (int, float)):
+        return None
+    if prompt_tokens < num_ctx:
+        return None
+    return (
+        f"server reported a full window ({int(prompt_tokens)} prompt tokens >= num_ctx {num_ctx}); "
+        "the answer may cover only part of the input. Use a smaller input, or a model with a bigger context window."
+    )
+
+
 class ContextSizer:
     """Sticky window memory: per (provider, base_url, model) the window only grows.
 

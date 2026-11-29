@@ -45,7 +45,7 @@ from turn_backend import (  # noqa: E402
     EXIT_TIMEOUT,
     EXIT_UNREACHABLE,
 )
-from turn_context import DEFAULT_SIZER, is_ollama  # noqa: E402
+from turn_context import DEFAULT_SIZER, is_ollama, reported_window_refusal  # noqa: E402
 from turn_gate import refusal_for  # noqa: E402
 
 # Exit code for a cancelled one-shot turn (128 + SIGINT), outside the aesop ask table.
@@ -121,6 +121,7 @@ class Outcome:
     usage: Optional[dict] = None
     text: str = ""
     cancelled: bool = False
+    refused: bool = False
 
 
 @dataclass(frozen=True)
@@ -136,6 +137,7 @@ class StreamResult:
     exit_code: int
     cancelled: bool = False
     usage: Optional[dict] = None
+    refused: bool = False
 
 
 def _first_present(*values):
@@ -525,7 +527,24 @@ def build_request(entry: dict, model: str, messages: list, env, *, sizer=None, n
         "body": body,
         "base": base,
         "timeout_ms": _positive_number(raw.get("timeout_ms")) or DEFAULT_TIMEOUT_MS,
+        "num_ctx": payload["options"]["num_ctx"] if native else None,
     }
+
+
+def _refuse_full_window(outcome: Outcome, num_ctx) -> Outcome:
+    """Refuse a finished reply whose reported prompt count filled the window it was sent with (finding f-c850a8af).
+
+    Only a native Ollama request has a sent window (`num_ctx`). A reply with no reported count is left as it is.
+    """
+    if not outcome.ok or num_ctx is None:
+        return outcome
+    prompt = outcome.usage.get("prompt_tokens") if isinstance(outcome.usage, dict) else None
+    reason = reported_window_refusal(prompt, num_ctx)
+    if reason:
+        outcome.ok = False
+        outcome.refused = True
+        outcome.failure = TurnFailure("window", reason)
+    return outcome
 
 
 def stream_once(entry: dict, model: str, messages: list, *, env=None, cancel=None,
@@ -544,11 +563,12 @@ def stream_once(entry: dict, model: str, messages: list, *, env=None, cancel=Non
         request = build_request(entry, model, messages, env, sizer=sizer, notify=notify)
     except TurnFailure as failure:
         return Outcome(failure=failure)
-    return stream_request(
+    outcome = stream_request(
         request["endpoint"], request["headers"], request["body"],
         provider_id=entry["id"], base=request["base"], timeout_ms=request["timeout_ms"],
         cancel=cancel, on_delta=on_delta, on_first=on_first, connect=connect,
     )
+    return _refuse_full_window(outcome, request["num_ctx"])
 
 
 def exit_code_for(cls: str) -> int:
@@ -579,11 +599,11 @@ def run_stream_turn(entry: dict, model: str, messages: list, *, env=None, cancel
         sizer=sizer, notify=notify,
     )
 
-    def result(ok, exit_code, error=None, cancelled=False):
+    def result(ok, exit_code, error=None, cancelled=False, refused=False):
         return StreamResult(
             ok=ok, text=outcome.text, provider=provider_id, model=model,
             elapsed_ms=int((time.monotonic() - started) * 1000),
-            error=error, exit_code=exit_code, cancelled=cancelled, usage=outcome.usage,
+            error=error, exit_code=exit_code, cancelled=cancelled, usage=outcome.usage, refused=refused,
         )
 
     if outcome.ok:
@@ -593,6 +613,11 @@ def run_stream_turn(entry: dict, model: str, messages: list, *, env=None, cancel
         notify(line)
         return result(False, EXIT_CANCELLED, line, cancelled=True)
     failure = outcome.failure or TurnFailure("connect", "error")
+    if failure.cls == "window":
+        # Refused even after text was printed: a window-full reply is never a result, and it is never retried.
+        line = f"error: {provider_id}: window: {failure.reason}"
+        notify(line)
+        return result(False, EXIT_PROVIDER, line, refused=True)
     if outcome.yielded > 0:
         line = f"stream interrupted from {provider_id}"
         notify(line)

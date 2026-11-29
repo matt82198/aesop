@@ -573,8 +573,10 @@ export function harnessSource(registry, getSelection, env = process.env, options
   // An abort on `signal` destroys the request, so the server sees the connection close (H-R21).
   async function* streamOnce(entry, model, line, signal, prior = []) {
     const id = entry.id;
-    const outcome = { ok: false, yielded: 0, failure: null, usage: null, text: '' };
+    const outcome = { ok: false, yielded: 0, failure: null, usage: null, text: '', refused: false };
     const reportOwn = (u) => { outcome.usage = u; };
+    // The window sent with this request (native Ollama only); the reported prompt count is checked against it at the end.
+    let sentNumCtx = null;
     try {
       assertProviderAllowed({ ...entry.raw, id }, model);
     } catch (err) {
@@ -613,6 +615,7 @@ export function harnessSource(registry, getSelection, env = process.env, options
       if (last !== undefined && sized.numCtx < last && last <= sized.cap) sized.numCtx = last;
       else if (last !== undefined && sized.numCtx > last) notify(`growing model window to ${sized.numCtx} (Ollama reloads the model; this can take ~20 s)`);
       lastNumCtx.set(key, sized.numCtx);
+      sentNumCtx = sized.numCtx;
       payload = { model, stream: true, messages, options: { num_ctx: sized.numCtx } };
       if (options.responseSchema) payload.format = options.responseSchema;
     }
@@ -721,7 +724,14 @@ export function harnessSource(registry, getSelection, env = process.env, options
         }
       }
       clearTimeout(timer);
-      outcome.ok = true;
+      // Finding f-c850a8af backstop: a reply whose reported prompt count filled its window is refused, never answered.
+      const windowRefusal = reportedWindowRefusal(outcome.usage, sentNumCtx);
+      if (windowRefusal) {
+        outcome.refused = true;
+        outcome.failure = new TurnFailure('window', windowRefusal);
+      } else {
+        outcome.ok = true;
+      }
     } catch (err) {
       clearTimeout(timer);
       if (err instanceof TurnFailure) outcome.failure = err;
@@ -776,6 +786,11 @@ export function harnessSource(registry, getSelection, env = process.env, options
         return;
       }
       const failure = outcome.failure;
+      if (outcome.refused) {
+        // A window-full reply is refused even after its text was printed: it is never a result, and never sent on to another provider.
+        notify(`error: ${cand.provider}: window: ${failure.reason}`);
+        return;
+      }
       if (outcome.yielded > 0) {
         // A failure after the first chunk is never re-sent to another provider (H-R14).
         recordFailure(cand.provider);
@@ -791,6 +806,21 @@ export function harnessSource(registry, getSelection, env = process.env, options
     }
     if (attempted === 0) notify(`error: ${ordered[0].provider}: server: no candidate available, circuit open`);
   };
+}
+
+/**
+ * The reason to refuse a reply whose server-reported prompt count (native Ollama `prompt_eval_count`) fills the
+ * window it was sent with, so truncation cannot be ruled out (finding f-c850a8af). Null when the count is absent
+ * or comfortably below the window. Mirrors driver/turn_context.py reported_window_refusal.
+ * @param {{prompt_tokens?: unknown}|null|undefined} usage usage reported for the reply
+ * @param {number|null} numCtx the window sent with the request, or null when no window was sent
+ * @returns {string|null}
+ */
+export function reportedWindowRefusal(usage, numCtx) {
+  if (numCtx === null || numCtx === undefined) return null;
+  const count = usage?.prompt_tokens;
+  if (typeof count !== 'number' || !Number.isFinite(count) || count < numCtx) return null;
+  return `server reported a full window (${Math.trunc(count)} prompt tokens >= num_ctx ${numCtx}); the answer may cover only part of the input. Use a smaller input, or a model with a bigger context window.`;
 }
 
 /**

@@ -150,6 +150,40 @@ test('reload notice is emitted exactly when the bucket grows, not on first send 
   } finally { await fake.close(); }
 });
 
+// Finding f-c850a8af backstop: the server's own prompt count (prompt_eval_count) decides whether a reply was cut.
+const nativeReply = (promptCount) => (req, res) => {
+  res.writeHead(200, { 'content-type': 'application/x-ndjson' });
+  res.write(frame({ message: { role: 'assistant', content: 'hel' }, done: false }));
+  res.write(frame({ message: { role: 'assistant', content: 'lo' }, done: false }));
+  const done = { message: { role: 'assistant', content: '' }, done: true, eval_count: 2 };
+  if (promptCount !== null) done.prompt_eval_count = promptCount;
+  res.end(frame(done));
+};
+
+test('a reply whose reported prompt count fills the sent window is refused after its text was printed', async () => {
+  const fake = await startFake(nativeReply(8192));
+  try {
+    const notes = [];
+    const text = await run(registryFor('ollama', fake.port, { num_ctx_buckets: [8192] }), 'ollama', 'hi', notes);
+    assert.equal(text, 'hello');
+    assert.equal(fake.requests[0].body.options.num_ctx, 8192);
+    assert.equal(notes.length, 1, notes.join('\n'));
+    assert.match(notes[0], /^error: ollama: window: .*server reported a full window/);
+  } finally { await fake.close(); }
+});
+
+test('a reported prompt count comfortably below the window, or none at all, is unchanged', async () => {
+  for (const count of [7, 8191, null]) {
+    const fake = await startFake(nativeReply(count));
+    try {
+      const notes = [];
+      const text = await run(registryFor('ollama', fake.port, { num_ctx_buckets: [8192] }), 'ollama', 'hi', notes);
+      assert.equal(text, 'hello', `count ${count}`);
+      assert.deepEqual(notes, [], `count ${count}`);
+    } finally { await fake.close(); }
+  }
+});
+
 test('num_ctx_buckets from provider config is honored on the wire', async () => {
   const fake = await startFake((req, res) => ndjson(res));
   try {
