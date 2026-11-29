@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 /**
+ * INDEX: appends one chat reply line to <state>/chat/<turn_id>.jsonl (orchestrator side of the chat channel).
  * Append one reply line for a chat turn: <state>/chat/<turn_id>.jsonl.
  *
  *   node tools/chat_reply.mjs <turn_id> --text-file <path> [--final]
