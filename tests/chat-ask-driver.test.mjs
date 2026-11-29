@@ -94,7 +94,8 @@ test('through the driver: a timeout is exit 5 and the provider sees the connecti
   });
 });
 
-test('through the driver: ollama input over the window warns on stderr and still exits 0', async () => {
+test('through the driver: ollama input over the window is refused on stderr, exit 4, no answer', async () => {
+  // Finding f-c850a8af: a cut view must never be answered. 13000 lines of 12 characters need ~156000 characters.
   const handler = (req, body, res) => {
     res.writeHead(200, { 'content-type': 'application/x-ndjson' });
     res.write(`${JSON.stringify({ message: { content: 'man' }, done: false })}\n`);
@@ -107,13 +108,10 @@ test('through the driver: ollama input over the window warns on stderr and still
     writeFileSync(config, JSON.stringify({ providers: { ollama: { type: 'openai', base_url: fake.url, models: 'any', is_local: true } }, default: 'ollama/m' }));
     const paste = `The code is ZEBRA.\n${'filler line\n'.repeat(13000)}`;
     const r = await ask(['what is the code?'], { cwd: dir, config, stdin: paste });
-    assert.equal(r.code, 0, r.stderr);
-    assert.equal(r.stdout, 'mango\n');
-    assert.match(r.stderr, /^warning: input ~\d+ tokens exceeds the model window 32768; the start will be cut\n$/);
-    const post = fake.posts()[0];
-    assert.equal(post.url, '/api/chat');
-    assert.equal(post.body.options.num_ctx, 32768);
-    assert.ok(post.body.messages[0].content.includes('The code is ZEBRA.'));
+    assert.equal(r.code, 4, r.stderr);
+    assert.equal(r.stdout, '');
+    assert.match(r.stderr, /^error: ollama: window: input ~\d+ tokens \(2 characters per token\) does not fit the model window 32768; .*\n$/);
+    assert.equal(fake.posts().length, 0);
   } finally {
     await fake.close();
     rmSync(dir, { recursive: true, force: true });

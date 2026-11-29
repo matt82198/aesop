@@ -386,7 +386,7 @@ function providerMessage(body) {
 
 /** Ollama context sizing: chars-per-token estimate, reply reserve, floor, default cap. */
 export const CHARS_PER_TOKEN = 3.5;
-/** Pessimistic density for the dense-text warning only (sizing keeps CHARS_PER_TOKEN). */
+/** Conservative density for the fail-closed check (finding f-c850a8af). Sizing keeps CHARS_PER_TOKEN. */
 export const DENSE_CHARS_PER_TOKEN = 2;
 export const OLLAMA_REPLY_RESERVE = 1024;
 export const OLLAMA_NUM_CTX_FLOOR = 4096;
@@ -402,16 +402,36 @@ function isOllama(entry) {
 }
 
 /**
- * Conservative check for dense input (hex, base64, minified code), which tokenizes far denser than
- * CHARS_PER_TOKEN, so the estimate can say it fits when it does not (finding f-db2dd2fa). True when the input
- * may need more tokens than the window even at DENSE_CHARS_PER_TOKEN; the caller warns, it never truncates.
+ * Token estimate at DENSE_CHARS_PER_TOKEN. Dense text (hex, base64, minified code) tokenizes far denser than
+ * CHARS_PER_TOKEN, so the fail-closed check uses this density (finding f-c850a8af).
  * @param {{role: string, content: string}[]} messages
- * @param {number} numCtx window sent to Ollama
- * @returns {boolean}
+ * @returns {number}
  */
-export function mayExceedWindow(messages, numCtx) {
+export function conservativeTokens(messages) {
   const chars = messages.reduce((n, m) => n + String(m.content).length, 0);
-  return Math.ceil(chars / DENSE_CHARS_PER_TOKEN) > numCtx;
+  return Math.ceil(chars / DENSE_CHARS_PER_TOKEN);
+}
+
+/** The user-facing reason for input that does not fit the largest window (identical to turn_context.refusal_reason). */
+export function refusalReason(estimate, window) {
+  return `input ~${estimate} tokens (${DENSE_CHARS_PER_TOKEN} characters per token) does not fit the model window ${window}; `
+    + 'the answer would cover only part of the input. Use a smaller input, or a model with a bigger context window.';
+}
+
+/**
+ * The cap and the ascending buckets a provider may use: the buckets filtered to num_ctx_max and model_max_ctx.
+ * @param {{num_ctx_max?: number, model_max_ctx?: number, num_ctx_buckets?: number[]}} raw provider config
+ * @returns {{cap: number, buckets: number[]}}
+ */
+export function ollamaWindowBuckets(raw = {}) {
+  let cap = Number(raw.num_ctx_max) > 0 ? Math.floor(Number(raw.num_ctx_max)) : OLLAMA_NUM_CTX_MAX;
+  if (Number(raw.model_max_ctx) > 0) cap = Math.min(cap, Math.floor(Number(raw.model_max_ctx)));
+  const custom = Array.isArray(raw.num_ctx_buckets)
+    ? raw.num_ctx_buckets.map(Number).filter((n) => Number.isFinite(n) && n > 0).map(Math.floor) : [];
+  const source = custom.length ? custom : OLLAMA_NUM_CTX_BUCKETS;
+  let buckets = [...new Set(source)].filter((n) => n <= cap).sort((x, y) => x - y);
+  if (!buckets.length) buckets = [cap];
+  return { cap, buckets };
 }
 
 /**
@@ -428,13 +448,7 @@ export function mayExceedWindow(messages, numCtx) {
 export function sizeOllamaContext(messages, raw = {}) {
   const chars = messages.reduce((n, m) => n + String(m.content).length, 0);
   const promptTokens = Math.ceil(chars / CHARS_PER_TOKEN);
-  let cap = Number(raw.num_ctx_max) > 0 ? Math.floor(Number(raw.num_ctx_max)) : OLLAMA_NUM_CTX_MAX;
-  if (Number(raw.model_max_ctx) > 0) cap = Math.min(cap, Math.floor(Number(raw.model_max_ctx)));
-  const custom = Array.isArray(raw.num_ctx_buckets)
-    ? raw.num_ctx_buckets.map(Number).filter((n) => Number.isFinite(n) && n > 0).map(Math.floor) : [];
-  const source = custom.length ? custom : OLLAMA_NUM_CTX_BUCKETS;
-  let buckets = [...new Set(source)].filter((n) => n <= cap).sort((x, y) => x - y);
-  if (!buckets.length) buckets = [cap];
+  const { cap, buckets } = ollamaWindowBuckets(raw);
   const need = promptTokens + OLLAMA_REPLY_RESERVE;
   const numCtx = buckets.find((n) => n >= need) ?? buckets[buckets.length - 1];
   return { numCtx, promptTokens, truncates: promptTokens > numCtx, cap };
@@ -583,7 +597,17 @@ export function harnessSource(registry, getSelection, env = process.env, options
     }
     let payload = { model, stream: true, messages };
     if (native) {
+      // Fail closed (finding f-c850a8af): when the conservative estimate fits no bucket the input is refused
+      // before any request, so Ollama never answers from a silently cut view. A refusal remembers no window.
+      const { buckets } = ollamaWindowBuckets(entry.raw);
+      const estimate = conservativeTokens(messages);
+      const fitting = buckets.find((n) => n >= estimate + OLLAMA_REPLY_RESERVE);
+      if (fitting === undefined) {
+        outcome.failure = new TurnFailure('window', refusalReason(estimate, buckets[buckets.length - 1]));
+        return outcome;
+      }
       const sized = sizeOllamaContext(messages, entry.raw);
+      sized.numCtx = Math.max(sized.numCtx, fitting);
       const key = `${id}|${base}|${model}`;
       const last = lastNumCtx.get(key);
       if (last !== undefined && sized.numCtx < last && last <= sized.cap) sized.numCtx = last;
@@ -591,8 +615,6 @@ export function harnessSource(registry, getSelection, env = process.env, options
       lastNumCtx.set(key, sized.numCtx);
       payload = { model, stream: true, messages, options: { num_ctx: sized.numCtx } };
       if (options.responseSchema) payload.format = options.responseSchema;
-      if (sized.truncates) notify(`warning: input ~${sized.promptTokens} tokens exceeds the model window ${sized.numCtx}; the start will be cut`);
-      else if (mayExceedWindow(messages, sized.numCtx)) notify(`warning: input may exceed the model window ${sized.numCtx} (dense text); the start may be cut`);
     }
     const body = JSON.stringify(payload);
     const headers = { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body), accept: native ? 'application/x-ndjson' : 'text/event-stream' };

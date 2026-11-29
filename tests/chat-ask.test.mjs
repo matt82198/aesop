@@ -223,11 +223,13 @@ test('one-shot: no history file and no files written into cwd', async () => {
   });
 });
 
-// P0 wrong data (f-db2dd2fa): an oversized prompt on the native Ollama route must warn on stderr
-// (the harness notify hook), and the warning must not change the exit code.
-test('ollama oversized input: warning on stderr, exit 0, answer still on stdout', async () => {
+// P0 wrong data (f-c850a8af): an oversized prompt on the native Ollama route is refused on stderr with exit 4
+// and no answer; the model is never sent a cut view.
+test('ollama oversized input: refused on stderr, exit 4, no answer on stdout, no request sent', async () => {
   const frame = (o) => `${JSON.stringify(o)}\n`;
+  let hits = 0;
   const handler = (req, body, res) => {
+    hits += 1;
     res.writeHead(200, { 'content-type': 'application/x-ndjson' });
     res.write(frame({ message: { role: 'assistant', content: 'man' }, done: false }));
     res.write(frame({ message: { role: 'assistant', content: 'go' }, done: false }));
@@ -239,9 +241,10 @@ test('ollama oversized input: warning on stderr, exit 0, answer still on stdout'
     const provider = { type: 'ollama', base_url: `${fake.url}/v1`, models: 'any', is_local: true, timeout_ms: 5000, num_ctx_max: 8192 };
     const config = writeConfig(dir, { ollama: provider }, { default: 'ollama/m1' });
     const r = await ask(['summarize the input'], { cwd: dir, config, stdin: 'x'.repeat(70000) });
-    assert.equal(r.code, 0, r.stderr);
-    assert.equal(r.stdout, 'mango\n');
-    assert.match(r.stderr, /^warning: input ~\d+ tokens exceeds the model window 8192; the start will be cut$/m);
+    assert.equal(r.code, 4, r.stderr);
+    assert.equal(r.stdout, '');
+    assert.match(r.stderr, /^error: ollama: window: input ~\d+ tokens \(2 characters per token\) does not fit the model window 8192; /m);
+    assert.equal(hits, 0);
   } finally {
     await fake.close();
     rmSync(dir, { recursive: true, force: true });

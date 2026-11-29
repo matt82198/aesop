@@ -4,15 +4,14 @@
 The sizing and sticky cases come from tests/fixtures/num-ctx-cases.json, the
 same file tests/chat-num-ctx-fixture.test.mjs runs against chat/harness.mjs,
 so the driver and the harness cannot drift. The CLI tests cover finding
-f-db2dd2fa: a 30 KB piped input keeps its first line, and input over the
-window shows a warning.
+f-db2dd2fa: a 30 KB piped input keeps its first line. Finding f-c850a8af:
+input that does not fit the window is refused, never answered from a cut view.
 
 Offline only (fake server on 127.0.0.1). stdlib-only (unittest), ASCII-only.
 """
 
 import io
 import json
-import random
 import sys
 import unittest
 from pathlib import Path
@@ -89,9 +88,17 @@ class SharedFixtureTests(unittest.TestCase):
                 with FakeServer(ndjson_reply) as fake:
                     sizer = turn_context.ContextSizer()
                     entry = entry_for(fake.url, **seq["raw"])
-                    for index, step in enumerate(seq["steps"]):
+                    sent = 0
+                    for step in seq["steps"]:
                         result, notes = run_turn(entry, "x" * step["chars"], sizer)
-                        post = fake.posts()[index]
+                        if step.get("refused"):
+                            # Fail closed: no answer, exit 4 (provider/model), and no request reaches the server.
+                            self.assertEqual((result.ok, result.text, result.exit_code), (False, "", 4), step)
+                            self.assertEqual(len(fake.posts()), sent, step)
+                            self.assertRegex(notes[-1], r"^error: ollama: window: input ~\d+ tokens ", step)
+                            continue
+                        post = fake.posts()[sent]
+                        sent += 1
                         self.assertEqual(result.text, "mango", step)
                         self.assertEqual(post["url"], "/api/chat", step)
                         self.assertEqual(post["body"]["options"], {"num_ctx": step["num_ctx"]}, step)
@@ -152,51 +159,47 @@ class FindingDb2dd2faTests(unittest.TestCase):
             post = fake.posts()[0]
             self.assertEqual((code, out), (0, "mango\n"))
             self.assertEqual(post["url"], "/api/chat")
-            self.assertEqual(post["body"]["options"], {"num_ctx": 16384})
+            # At 2 characters per token (finding f-c850a8af) the paste plus the driver's system message needs 32768.
+            self.assertEqual(post["body"]["options"], {"num_ctx": 32768})
             content = post["body"]["messages"][-1]["content"]
             self.assertTrue(content.startswith(SECRET_LINE), "the first line of the paste was lost")
             self.assertTrue(content.endswith("What is the secret code?"))
             self.assertGreater(len(content), 30 * 1024)
             self.assertNotIn("warning:", err)
 
-    def test_input_over_the_window_shows_a_warning_and_still_answers(self):
+    def test_input_over_the_window_is_refused_and_never_answered(self):
+        # Finding f-c850a8af: a 150 KB input used to be sent with num_ctx 32768 and answered from its cut start.
         paste = self.paste(150 * 1024)
         with FakeServer(ndjson_reply) as fake:
             code, out, err = run_cli(["--base-url", fake.url, "--model", "ollama/m", "What is the secret code?"], paste)
-            self.assertEqual((code, out), (0, "mango\n"))
-            self.assertEqual(fake.posts()[0]["body"]["options"], {"num_ctx": 32768})
-            self.assertRegex(err, r"^warning: input ~\d+ tokens exceeds the model window 32768; the start will be cut\n$")
+            self.assertEqual((code, out), (4, ""))
+            self.assertEqual(fake.posts(), [])
+            self.assertRegex(err, r"^error: ollama: window: input ~\d+ tokens .* window 32768; .*smaller input, or a model with a bigger context window\.\n$")
 
-    def test_dense_input_that_may_not_fit_warns_and_keeps_its_first_line(self):
-        # Hex digits tokenize far denser than 3.5 characters per token, so the estimate alone says it fits.
-        # The head must not be dropped without a visible warning (finding f-db2dd2fa, dense input).
-        rng = random.Random(7)
-        lines = [SECRET_LINE]
-        size = 0
-        while size < 100 * 1024:
-            line = "".join(rng.choice("0123456789abcdef") for _ in range(120))
-            lines.append(line)
-            size += len(line) + 1
+    def test_dense_text_at_the_window_boundary_is_answered_and_one_more_char_is_refused(self):
+        # Hex digits tokenize far denser than 3.5 characters per token, so the estimate at 2 characters per
+        # token decides: the largest window (32768) holds 63488 characters of such text, not 63490.
         with FakeServer(ndjson_reply) as fake:
-            code, out, err = run_cli(["--base-url", fake.url, "--model", "ollama/m", "What is the secret code?"], "\n".join(lines) + "\n")
-            post = fake.posts()[0]
-            self.assertEqual((code, out), (0, "mango\n"))
-            self.assertEqual(post["body"]["options"], {"num_ctx": 32768})
-            self.assertTrue(post["body"]["messages"][-1]["content"].startswith(SECRET_LINE))
-            self.assertEqual(err, "warning: input may exceed the model window 32768 (dense text); the start may be cut\n")
+            result, notes = run_turn(entry_for(fake.url), "a" * 63488, turn_context.ContextSizer())
+            self.assertEqual((result.ok, result.text, notes), (True, "mango", []))
+            self.assertEqual(fake.posts()[0]["body"]["options"], {"num_ctx": 32768})
+        with FakeServer(ndjson_reply) as fake:
+            result, notes = run_turn(entry_for(fake.url), "a" * 63490, turn_context.ContextSizer())
+            self.assertEqual((result.ok, result.text, result.exit_code), (False, "", 4))
+            self.assertEqual(fake.posts(), [])
+            self.assertRegex(notes[-1], r"^error: ollama: window: input ~31745 tokens \(2 characters per token\) does not fit the model window 32768")
 
-    def test_json_mode_uses_the_same_route_and_keeps_stdout_one_object(self):
+    def test_json_mode_refuses_over_window_input_with_one_error_object(self):
         paste = self.paste(150 * 1024)
         with FakeServer(ndjson_reply) as fake:
             code, out, err = run_cli(["--json", "--base-url", fake.url, "--model", "ollama/m", "q"], paste)
             obj = json.loads(out)
-            self.assertEqual(code, 0)
-            self.assertEqual((obj["ok"], obj["provider"], obj["model"], obj["text"]), (True, "ollama", "m", "mango"))
-            self.assertNotIn("error", obj)
-            self.assertEqual(fake.posts()[0]["url"], "/api/chat")
-            self.assertIn("warning: input ~", err)
+            self.assertEqual(code, 4)
+            self.assertFalse(obj["ok"])
+            self.assertIn("window: input ~", obj["error"])
+            self.assertEqual(fake.posts(), [])
 
-    def test_frames_mode_carries_the_warning_as_a_notify_event_before_the_text(self):
+    def test_frames_mode_sends_the_refusal_as_a_notify_event_and_no_text(self):
         import turn_frames
 
         class BinaryOut(io.BytesIO):
@@ -207,16 +210,11 @@ class FindingDb2dd2faTests(unittest.TestCase):
             out = BinaryOut()
             code = turn_cli.main(["--frames", "--base-url", fake.url, "--model", "ollama/m", "q"], stdin=PipedStdin(paste), stdout=out, stderr=io.StringIO())
             items = [i for i in turn_frames.decode_stream(out.getvalue()) if i["kind"] == "frame"]
-            kinds = []
-            for item in items:
-                if item["channel"] == "data":
-                    kinds.append("data")
-                else:
-                    obj = json.loads(item["payload"])
-                    kinds.append(obj.get("event") or obj["type"])
-            self.assertEqual(code, 0)
-            self.assertEqual(kinds, ["hello", "notify", "data", "data", "usage", "done"])
-            self.assertIn("exceeds the model window 32768", json.loads(items[1]["payload"])["text"])
+            self.assertEqual(code, 4)
+            self.assertFalse(any(i["channel"] == "data" for i in items))
+            self.assertEqual(fake.posts(), [])
+            texts = [json.loads(i["payload"]).get("text", "") for i in items if i["channel"] != "data"]
+            self.assertTrue(any(t.startswith("error: ollama: window: input ~") for t in texts), texts)
 
 
 if __name__ == "__main__":

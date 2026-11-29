@@ -1,4 +1,4 @@
-// Ollama context window sizing: native /api/chat with options.num_ctx, and a visible warning when input exceeds the window.
+// Ollama context window sizing: native /api/chat with options.num_ctx, and a refusal (no answer) when input exceeds the window.
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import test from 'node:test';
@@ -56,20 +56,23 @@ test('num_ctx has a floor for short prompts and honors num_ctx_max and model_max
   try {
     await run(registryFor('ollama', fake.port), 'ollama', 'hi');
     assert.ok(fake.requests[0].body.options.num_ctx >= 4096);
-    await run(registryFor('ollama', fake.port, { num_ctx_max: 8192 }), 'ollama', 'x'.repeat(70000));
+    await run(registryFor('ollama', fake.port, { num_ctx_max: 8192 }), 'ollama', 'x'.repeat(8000));
     assert.equal(fake.requests[1].body.options.num_ctx, 8192);
-    await run(registryFor('ollama', fake.port, { model_max_ctx: 6144 }), 'ollama', 'x'.repeat(70000));
+    await run(registryFor('ollama', fake.port, { model_max_ctx: 6144 }), 'ollama', 'x'.repeat(8000));
     assert.equal(fake.requests[2].body.options.num_ctx, 6144);
   } finally { await fake.close(); }
 });
 
-test('oversized input warns before the reply, naming the window', async () => {
+test('oversized input is refused before any request, naming the estimate and the window', async () => {
+  // Finding f-c850a8af: a cut view must never be answered. 70000 characters at 2 per token is 35000 tokens.
   const fake = await startFake((req, res) => ndjson(res));
   try {
     const notes = [];
-    await run(registryFor('ollama', fake.port, { num_ctx_max: 8192 }), 'ollama', 'x'.repeat(70000), notes);
+    const text = await run(registryFor('ollama', fake.port, { num_ctx_max: 8192 }), 'ollama', 'x'.repeat(70000), notes);
+    assert.equal(text, '');
+    assert.equal(fake.requests.length, 0);
     assert.equal(notes.length, 1);
-    assert.match(notes[0], /^warning: input ~20000 tokens exceeds the model window 8192; the start will be cut$/);
+    assert.match(notes[0], /^error: ollama: window: input ~35000 tokens \(2 characters per token\) does not fit the model window 8192; /);
     const quiet = [];
     await run(registryFor('ollama', fake.port), 'ollama', 'short', quiet);
     assert.deepEqual(quiet, []);
@@ -114,10 +117,11 @@ test('sticky: a long conversation sends a non-decreasing num_ctx and a short tur
   const fake = await startFake((req, res) => ndjson(res));
   try {
     const reg = registryFor('ollama', fake.port);
-    // 200 and 20000 chars fit 8192 (~5715 tokens + 1024); 60000 chars (~17143 tokens) needs 32768
+    // Sized at 3.5 chars per token, then raised to the bucket the 2-chars-per-token estimate needs (finding f-c850a8af):
+    // 200 chars fit 8192; 20000 chars (10000 conservative tokens + 1024) need 16384; 60000 chars need 32768.
     for (const n of [200, 20000, 5, 60000, 5]) await run(reg, 'ollama', 'x'.repeat(n));
     const seq = fake.requests.map((r) => r.body.options.num_ctx);
-    assert.deepEqual(seq, [8192, 8192, 8192, 32768, 32768]);
+    assert.deepEqual(seq, [8192, 16384, 16384, 32768, 32768]);
   } finally { await fake.close(); }
 });
 
@@ -125,9 +129,9 @@ test('sticky: growth then a short turn keeps the larger bucket', async () => {
   const fake = await startFake((req, res) => ndjson(res));
   try {
     const reg = registryFor('ollama', fake.port);
-    await run(reg, 'ollama', 'x'.repeat(35000)); // ~10000 tokens -> 16384
+    await run(reg, 'ollama', 'x'.repeat(35000)); // 17500 conservative tokens + 1024 -> 32768
     await run(reg, 'ollama', 'tiny');
-    assert.deepEqual(fake.requests.map((r) => r.body.options.num_ctx), [16384, 16384]);
+    assert.deepEqual(fake.requests.map((r) => r.body.options.num_ctx), [32768, 32768]);
   } finally { await fake.close(); }
 });
 

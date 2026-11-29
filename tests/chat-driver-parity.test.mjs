@@ -243,11 +243,12 @@ test('parity anchors: the driver transcript says what the spec says', () => {
     { provider: 'B', total: 1500, prompt: 1200, completion: 300, cost: (2 * 1200 + 3 * 300) / 1e6 },
   ]);
   assert.equal(text(SCENARIOS[3].name), 'a€b');
-  assert.deepEqual(reqs(SCENARIOS[5].name, 'ollama').map((r) => [r.url, r.body.options.num_ctx]), [['/api/chat', 8192], ['/api/chat', 16384], ['/api/chat', 16384], ['/api/chat', 32768]]);
+  // The second turn carries the first as context, so at 2 characters per token it needs 32768 (finding f-c850a8af);
+  // the 130000-character turn is refused and sends no request.
+  assert.deepEqual(reqs(SCENARIOS[5].name, 'ollama').map((r) => [r.url, r.body.options.num_ctx]), [['/api/chat', 8192], ['/api/chat', 32768], ['/api/chat', 32768]]);
   assert.deepEqual(lines(SCENARIOS[5].name), [
-    'growing model window to 16384 (Ollama reloads the model; this can take ~20 s)',
     'growing model window to 32768 (Ollama reloads the model; this can take ~20 s)',
-    'warning: input ~37146 tokens exceeds the model window 32768; the start will be cut',
+    'error: ollama: window: input ~65005 tokens (2 characters per token) does not fit the model window 32768; the answer would cover only part of the input. Use a smaller input, or a model with a bigger context window.',
   ]);
   assert.deepEqual(lines(SCENARIOS[6].name), ['error: A: auth: HTTP 401: bad key here', 'error: A: auth: HTTP 401: bad key here', 'falling back: A -> B (auth)']);
   assert.deepEqual(lines(SCENARIOS[7].name), ['error: A: rate-limit: HTTP 429', 'falling back: A -> B (rate-limit)', 'error: B: server: HTTP 503', 'falling back: B -> C (server)']);
