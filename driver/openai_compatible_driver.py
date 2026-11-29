@@ -17,6 +17,7 @@ import os
 import sys
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlparse
 
 # Add driver to path for imports if needed.
 DRIVER_DIR = Path(__file__).resolve().parent
@@ -31,6 +32,107 @@ from backend_config import (  # noqa: E402
 from activity_feed import observe_transport  # noqa: E402
 from codex_driver import CodexDriver  # noqa: E402
 from openai_transport import _AuthStripRedirectHandler, MAX_RESPONSE_SIZE  # noqa: E402
+from turn_context import DENSE_CHARS_PER_TOKEN, conservative_tokens  # noqa: E402
+
+# Window of Ollama's OpenAI-compatible /v1 route. Source: driver/turn_context.py:8-9 (the /v1 route IGNORES
+# num_ctx and runs at 4096 tokens, silently cutting the START of longer input; finding f-db2dd2fa). This is
+# the window applied to every Ollama-targeted request on this route; it is deliberately NOT the 32768 bucket
+# of the native /api/chat route (turn_context.OLLAMA_NUM_CTX_MAX).
+OLLAMA_V1_FIXED_WINDOW = 4096
+# Ollama's documented default listen address and port (OLLAMA_HOST default 127.0.0.1:11434).
+OLLAMA_DEFAULT_PORT = 11434
+_LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
+
+
+class OllamaWindowRefusal(RuntimeError):
+    """Raised instead of sending, or instead of returning, a reply that the fixed /v1 window would have cut.
+
+    Fail closed (finding f-c850a8af): a refused turn is never answered from a truncated prompt.
+    """
+
+
+def is_ollama_base_url(base_url) -> bool:
+    """True when base_url is the default local Ollama endpoint (loopback host, port 11434).
+
+    The only signal on this route is the base_url: the OpenAI-compatible driver has no provider id or
+    type (turn_context.is_ollama reads those on the native route). Limit: an Ollama server on another
+    port, or a remote host, is not detected here; the post-response usage backstop still refuses a
+    reply whose reported prompt_tokens reach the window.
+    """
+    try:
+        parsed = urlparse(base_url)
+        host = (parsed.hostname or "").lower()
+        port = parsed.port
+    except (ValueError, TypeError, AttributeError):
+        return False
+    return host in _LOOPBACK_HOSTS and port == OLLAMA_DEFAULT_PORT
+
+
+def _estimate_tokens(payload) -> int:
+    """Conservative (2 characters per token) estimate of the prompt, counting every message's content.
+
+    A payload without a messages list is estimated from its whole JSON text (fail closed).
+    """
+    messages = payload.get("messages") if isinstance(payload, dict) else None
+    if isinstance(messages, list):
+        return conservative_tokens(messages)
+    return conservative_tokens([{"content": json.dumps(payload, default=str)}])
+
+
+def _reported_prompt_tokens(reply) -> Optional[int]:
+    """usage.prompt_tokens from a reply, or None when the reply reports no usage."""
+    usage = reply.get("usage") if isinstance(reply, dict) else None
+    tokens = usage.get("prompt_tokens") if isinstance(usage, dict) else None
+    if isinstance(tokens, int) and not isinstance(tokens, bool):
+        return tokens
+    return None
+
+
+def _pre_request_refusal(estimate: int) -> str:
+    return (
+        f"input ~{estimate} tokens ({DENSE_CHARS_PER_TOKEN} characters per token) is over the window "
+        f"{OLLAMA_V1_FIXED_WINDOW}. The OpenAI-compatible Ollama route has a fixed window of "
+        f"{OLLAMA_V1_FIXED_WINDOW} tokens and ignores num_ctx, so the start of longer input is cut and the "
+        "answer would cover only part of it. Use the native Ollama route (/api/chat, which `aesop ask` and the "
+        "chat TUI use) instead, or a smaller input."
+    )
+
+
+def _post_response_refusal(prompt_tokens: int) -> str:
+    return (
+        f"the reply reports prompt_tokens {prompt_tokens}, at or over the window {OLLAMA_V1_FIXED_WINDOW}. "
+        "The OpenAI-compatible Ollama route has a fixed window and cut the input, so the answer is refused. "
+        "Use the native Ollama route (/api/chat) instead, or a smaller input."
+    )
+
+
+def guard_ollama_v1(transport, base_url, *, ollama: Optional[bool] = None):
+    """Wrap a transport with the fixed-window check for Ollama's /v1 route (findings f-c850a8af).
+
+    Non-Ollama targets get the transport back unchanged (same object). For Ollama:
+      1. before any request, a payload whose conservative estimate is over OLLAMA_V1_FIXED_WINDOW
+         raises OllamaWindowRefusal with zero calls to the inner transport;
+      2. after the response, a usage.prompt_tokens at or over the window raises OllamaWindowRefusal;
+         a reply with no usage is returned unchanged.
+
+    ollama=None derives the flag from base_url (is_ollama_base_url); callers with a provider id may pass it.
+    """
+    if ollama is None:
+        ollama = is_ollama_base_url(base_url)
+    if not ollama:
+        return transport
+
+    def guarded(payload: dict) -> dict:
+        estimate = _estimate_tokens(payload)
+        if estimate > OLLAMA_V1_FIXED_WINDOW:
+            raise OllamaWindowRefusal(_pre_request_refusal(estimate))
+        reply = transport(payload)
+        prompt_tokens = _reported_prompt_tokens(reply)
+        if prompt_tokens is not None and prompt_tokens >= OLLAMA_V1_FIXED_WINDOW:
+            raise OllamaWindowRefusal(_post_response_refusal(prompt_tokens))
+        return reply
+
+    return guarded
 
 
 def make_openai_compatible_transport(
@@ -225,6 +327,9 @@ class OpenAICompatibleDriver(CodexDriver):
             max_retries=max_retries,
             timeout_s=timeout_s,
         )
+        # Fixed-window check for Ollama's /v1 route (ruling 1/2): lives here, the lowest shared point, so every
+        # caller of this driver is covered. Non-Ollama base_urls get the transport back unchanged.
+        self._transport = guard_ollama_v1(self._transport, base_url)
         # Mirror every model call to the shared activity feed (driver/activity_feed.py).
         # Wrapping the transport keeps the reply and any raised exception unchanged.
         self._transport = observe_transport(self._transport)
