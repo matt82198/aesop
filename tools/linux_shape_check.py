@@ -240,8 +240,23 @@ def compute_wsl_path(windows_path: Path) -> str:
     return normalized
 
 
+class RangeError(Exception):
+    """A --range that cannot be evaluated. The gate must fail on it, never read it as no files."""
+
+
 def get_changed_files(commit_range: str, repo_root: Path) -> List[str]:
-    """Get list of changed files in commit range."""
+    """Changed files in ONE commit range.
+
+    Raises RangeError when the value is empty, holds more than one range (one range per
+    --range flag), or git cannot evaluate it. An unevaluable range must never come back as an
+    empty list: an empty list reads as "nothing to check" and skips the gate silently.
+    """
+    if not commit_range or not commit_range.strip():
+        raise RangeError("empty --range value (the caller passed no commit range)")
+    if "\n" in commit_range:
+        raise RangeError(
+            f"--range takes one range per flag, got a newline-joined value: {commit_range!r}"
+        )
     try:
         result = subprocess.run(
             ["git", "diff", "--name-only", commit_range],
@@ -249,12 +264,25 @@ def get_changed_files(commit_range: str, repo_root: Path) -> List[str]:
             capture_output=True,
             timeout=10,
         )
-        if result.returncode == 0:
-            output = result.stdout.decode('utf-8', errors='replace')
-            return [f.strip() for f in output.strip().split("\n") if f.strip()]
-    except Exception:
-        pass
-    return []
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RangeError(f"git could not evaluate range {commit_range!r}: {exc}") from exc
+    if result.returncode != 0:
+        detail = result.stderr.decode("utf-8", errors="replace").strip() or f"exit {result.returncode}"
+        raise RangeError(f"git could not evaluate range {commit_range!r}: {detail}")
+    output = result.stdout.decode("utf-8", errors="replace")
+    return [f.strip() for f in output.strip().split("\n") if f.strip()]
+
+
+def changed_files_for_ranges(commit_ranges: List[str], repo_root: Path) -> List[str]:
+    """Union of changed files over EVERY range (one --range per pushed ref), order kept."""
+    union: List[str] = []
+    seen = set()
+    for commit_range in commit_ranges:
+        for path in get_changed_files(commit_range, repo_root):
+            if path not in seen:
+                seen.add(path)
+                union.append(path)
+    return union
 
 
 def should_check_linux_shape(changed_files: List[str]) -> bool:
@@ -438,8 +466,8 @@ def main():
     )
     parser.add_argument(
         "--range",
-        default="origin/main..HEAD",
-        help="Commit range to check (default: origin/main..HEAD)",
+        action="append",
+        help="Commit range to check; repeat the flag once per range (default: origin/main..HEAD)",
     )
     parser.add_argument(
         "--require-wsl",
@@ -447,9 +475,14 @@ def main():
         help="Fail closed if WSL unavailable (AESOP_REQUIRE_LINUX_SHAPE override)",
     )
     args = parser.parse_args()
+    ranges = args.range if args.range is not None else ["origin/main..HEAD"]
 
     repo_root = get_repo_root()
-    changed_files = get_changed_files(args.range, repo_root)
+    try:
+        changed_files = changed_files_for_ranges(ranges, repo_root)
+    except RangeError as exc:
+        print(f"ERROR: {exc} (fail closed)")
+        return 1
 
     # Check if any files trigger Linux shape check
     if not should_check_linux_shape(changed_files):
