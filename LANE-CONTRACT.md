@@ -113,7 +113,7 @@ Four rules:
 - **Lanes cannot force-push (hook-blocked).** Recover a dirty PR with `git merge origin/HEAD` (the default branch, see section 4) into
   your branch, keeping BOTH intents (never `checkout --ours/--theirs` on code or docs), regenerate
   registered generated artifacts (`python tools/gen_tool_index.py --regenerate`), run `python
-  tools/pr_symbol_survival_check.py --base origin/HEAD --head HEAD` (0 MISSING), then a plain push.
+  tools/pr_symbol_survival_check.py --base origin/HEAD --head HEAD` (0 MISSING), then push with `git push -u origin <branch>:<branch>`.
 
 - **A scalar's COUNTING RULE is part of the scalar.** Re-measuring is not enough if you assume what
   is being counted. A gate counting "Python test files executed" has a rule; a leg adding a `.mjs`
@@ -134,7 +134,7 @@ Four rules:
 
 ## 4. This repo's environment (do not re-derive, do not conclude "missing")
 - **Worktrees: sibling only, never the primary tree.** Always create a worktree before writing code:
-  `git -C $AESOP_ROOT fetch -q origin && git -C $AESOP_ROOT worktree add $AESOP_ROOT-wt-<name> -b <branch> origin/HEAD`.
+  `git -C $AESOP_ROOT fetch -q origin && git -C $AESOP_ROOT worktree add --no-track $AESOP_ROOT-wt-<name> -b <branch> origin/HEAD`.
   "origin/HEAD" here means the repo's default branch (origin/HEAD; main for aesop/keyrun/psinasty, master for the brain repos). Resolve it with `git symbolic-ref refs/remotes/origin/HEAD`; never hard-code the branch name.
   Exit the primary tree unchanged. Check `git branch --show-current` immediately after creating the
   worktree; if empty (detached HEAD), create a branch first.
@@ -329,6 +329,8 @@ looks like. Matching the gate's contract is also what makes reproduction and rev
 ## Shell and hook shapes (every lane, every repo)
 Hooks enforce these. Each line is the allowed shape, then the denied one.
 - **Git paths are literal:** `git -C C:/Users/Mattt/Desktop/<repo>-wt/<lane> ...`; never a shell variable (`$X`, `${X}`) inside any git path, worktree-add targets included.
+  Run each shell command as one literal command with every file path written out. Never use shell loops (including polling), variables or arrays holding commands, heredocs, or scripts under a temp path.
+  Run `git add` and the secret scan as separate commands. *(Gate denials stopped six lanes on 2026-11-28.)*
 - **File content is written with the Write tool** (edits with the Edit tool or a Python script file); never a heredoc (`python - <<EOF`, `cat <<EOF`), a here-string (`<<<`) or process substitution (`<( )`). No `sed` with `$` or a variable.
 - **Commit messages:** write the message with the Write tool, then `git commit -F <file>`; never `-m` with multi-line text. PR text: `gh pr edit --body-file <file>`, `gh pr comment --body-file <file>`.
 - **The append-only log (`BUILDLOG.md`)**: its name appears only in git commands and the two append shapes `printf '\n' >> <wt>/BUILDLOG.md` and `cat <tmp> >> <wt>/BUILDLOG.md`; any other shell command naming it is denied.
@@ -339,6 +341,8 @@ Hooks enforce these. Each line is the allowed shape, then the denied one.
 - **keyrun game gate** is one plain invocation, its command set in keyrun/LANE-CONTRACT.md: `cd <wt> && <keyrun game gate command> > <scratch>/gate.txt 2>&1`, then read the file. Scene tests are NOT this shape: see the CI contract item 2 (no `cd &&` prefix there).
 - **Scratch:** gate output is redirected to a file in the lane's scratch directory and read with the Read tool or tail; never read a transcript or session file.
 - **One compliant retry.** When a hook denial names an allowed shape, retry ONCE in exactly that shape. If it is denied again, or names no shape, STOP and report the denial text verbatim. Never try a third variant, never ask the orchestrator to run the denied command for you.
+  Either follow the denial’s recipe exactly or stop and report its exact text, the denied command and the working directory. Never substitute another command to reach the same end.
+  *(Cardinal Rule 1, hooks are friends. A lane substituted a shell copy on 2026-11-28.)*
 - **Escape tokens are never used:** any `[[ALLOW-...]]` token, `AESOP_ALLOW_GENERATED=1` outside section 6's stated purpose, `--no-verify`, `core.hooksPath`, `--admin`, and any env var that turns a hook off.
 - **Never:** `git stash`; history rewrites (`--amend` on a pushed commit, `rebase`, `reset --hard`, force-push); the primary checkout as a working tree (only `fetch origin` and `worktree add <literal path>` run there); touching an auto-merge arm Matt enabled (`gh pr merge --disable-auto` on an armed PR); deleting a branch or a worktree. Push shape: `git -C <literal wt> push origin HEAD:<branch>`, in its own foreground call.
 - **Knowledge-tree hook fix shape** (a brain repo's knowledge-tree gate reds on a stale index): `python ~/scripts/knowledge_tree.py --write --root <wt>`, then stage `INDEX*.md` and `KNOWLEDGE.md`; never hand-edit them (section 9a).
@@ -507,6 +511,9 @@ Causal chain with `file:line` | gate output (literal) | the anti-vacuity run as 
 | gate counts | PR number | MERGED-state proof | worktree removed | **anything you refused to decide silently**.
 Lead the report with the ACCEPTANCE observable (section 8a), before the check list.
 Recon lanes return their findings in the hand-back message, never as RECON.md or any other report file in the repo (an operator rule denies such writes).
+**Hand off files by absolute path.** Include a line range or count when useful. Never send a pasted or truncated copy. This hand-back format supersedes earlier instructions to paste findings in a message.
+Write the full report first, including the fields below (for recon, use the scratch directory). Send only one status word (`DONE`, `PARTIAL`, `BLOCKED`, `FAILED`, or `MERGE-OK` / `FIX-FIRST` for a review),
+one summary line of at most 200 characters, and the report’s absolute path. *(Matt 2026-11-28: "the contract should just be a pointer to the file", "same for handbacks, pointer to the file", "same for everything using files".)*
 A keyrun lane's report also carries the CI-contract hand-back (item 6 of "CI contract (keyrun)"): local gate lines verbatim, expected `game-e2e` wall time if a scene budget changed, and the PR head sha the arm matches.
 
 ### Required discovery-cost fields (every hand-back)
@@ -574,6 +581,9 @@ Why: 2026-10-20 integrate/playable-dungeon reached 154 commits over 15 hours wit
 1. Before any grep/rg/find over a brain repo (`~/.claude`, `~/scripts`, `~/conductor3`) or any repo with a
    generated KNOWLEDGE.md, read KNOWLEDGE.md at the root, then the one domain INDEX*.md the task names.
 2. Grep is a last resort for a symbol the index does not list. The report says which index was read first.
+   This ruling supersedes the grep fallback and earlier search examples. Never search code or memory by content with the Grep tool, shell `grep`, `rg`, `findstr`, `Select-String` or any equivalent.
+   Use the Read tool to follow the Domain map, domain CLAUDE.md, generated index pages, file:line pointers and imports. If the walk stops, report the index gap with the target you needed and the index that should list it.
+   *(Matt 2026-11-28: "grep is banned", "because of the filesystem poitners", "that should be optimal".)*
 3. Counting things an index already counts (tests per file, entries per domain) is read from the index,
    never re-grepped. (Matt 2026-10-18: "see how python-pro is grepping for test counts lol, that emphasizes
    the issue".)

@@ -67,6 +67,7 @@ class EngineResult:
     error: Optional[str] = None
     cancelled: bool = False
     elapsed_ms: int = 0
+    refused: bool = False
 
 
 def bound_context(convo, max_messages=CONTEXT_MAX_MESSAGES, max_chars=CONTEXT_MAX_CHARS) -> list:
@@ -224,11 +225,11 @@ class TurnEngine:
         fallback_on = (route or {}).get("fallbackOn") or "retryable"
         ordered = self._order(providers, candidates, (route or {}).get("strategy"))
 
-        def result(ok, exit_code, candidate, text="", error=None, cancelled=False):
+        def result(ok, exit_code, candidate, text="", error=None, cancelled=False, refused=False):
             return EngineResult(
                 ok=ok, text=text, provider=candidate["provider"], model=candidate.get("model"),
                 exit_code=exit_code, error=error, cancelled=cancelled,
-                elapsed_ms=int((time.monotonic() - started) * 1000),
+                elapsed_ms=int((time.monotonic() - started) * 1000), refused=refused,
             )
 
         attempted = 0
@@ -279,6 +280,12 @@ class TurnEngine:
                 line_text = f"cancelled: {provider_id} request aborted"
                 notify(line_text)
                 return result(False, EXIT_CANCELLED, candidate, text=outcome.text, error=line_text, cancelled=True)
+            if outcome.refused:
+                # Finding f-c850a8af backstop: a window-full reply is refused even after its text was printed.
+                # It is never a result, and it is never sent on to a fallback provider.
+                line_text = f"error: {provider_id}: window: {outcome.failure.reason}"
+                notify(line_text)
+                return result(False, EXIT_PROVIDER, candidate, text=outcome.text, error=line_text, refused=True)
             failure = outcome.failure
             if outcome.yielded > 0:
                 # A failure after the first delta is never re-sent to another provider.
