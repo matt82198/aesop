@@ -236,9 +236,14 @@ export function resolveExecutable(name, {
   for (const dir of usable) {
     for (const ext of exts) {
       const candidate = P.join(dir, `${name}${ext}`);
-      if (!P.isAbsolute(candidate) || !exists(candidate)) continue;
-      if (!win || ext === '.exe' || ext === '.com') return { command: candidate, prefixArgs: [] };
-      return shimTarget(candidate, P, exists, readFile);
+      if (!exists(candidate)) continue;
+      const picked = !win || ext === '.exe' || ext === '.com'
+        ? { command: candidate, prefixArgs: [] }
+        : shimTarget(candidate, P, exists, readFile);
+      if (!P.isAbsolute(picked.command)) {
+        throw new LaunchError('EXECUTABLE_UNRESOLVED', `${picked.command} is not an absolute path; nothing launched`);
+      }
+      return picked;
     }
   }
   const names = exts.map((e) => `${name}${e}`).join(', ');
@@ -352,6 +357,7 @@ export function launchSpec(kind, opts = {}, env = process.env, deps = {}) {
       ...common,
       route: 'visible',
       visible: true,
+      expectsLauncherExit: true,
       command: py.command,
       args: [...py.prefixArgs, launcher, `--script=${scriptPath}`, `--title=${title}`],
       scriptDir,
@@ -363,7 +369,14 @@ export function launchSpec(kind, opts = {}, env = process.env, deps = {}) {
   /** A plain process: the resolved command with its prefix args, then the roster arguments. */
   const plain = (name, args) => {
     const r = resolve(name);
-    return { ...common, route: 'process', visible: false, command: r.command, args: [...r.prefixArgs, ...args] };
+    return {
+      ...common,
+      route: 'process',
+      visible: false,
+      expectsLauncherExit: false,
+      command: r.command,
+      args: [...r.prefixArgs, ...args],
+    };
   };
 
   switch (kind) {
@@ -375,6 +388,7 @@ export function launchSpec(kind, opts = {}, env = process.env, deps = {}) {
         ...common,
         route: 'codex-app',
         visible: false,
+        expectsLauncherExit: false,
         lifetime: TUI_BOUND_LIFETIME,
         command: r.command,
         args: [...r.prefixArgs, 'app-server', '--listen', 'stdio://'],
@@ -395,7 +409,7 @@ export function launchSpec(kind, opts = {}, env = process.env, deps = {}) {
     }
     case 'codex-cli-runner':
     case 'haiku':
-      return { kind, via: 'orchestrator', request: { kind, brief, worktree, title } };
+      return { kind, via: 'orchestrator', expectsLauncherExit: false, request: { kind, brief, worktree, title } };
     default:
       throw new LaunchError('UNKNOWN_KIND', `no builder for kind "${kind}"`);
   }
@@ -534,11 +548,18 @@ export async function launch(spec, { spawn = nodeSpawn, now = () => new Date(), 
   const outcome = await observeWindow(child, windowMs);
   if (outcome.kind === 'error') return fail(null, `spawn of ${spec.command} failed: ${outcome.error.message}`);
   if (!Number.isInteger(child.pid)) return fail(null, `spawn of ${spec.command} gave no pid`);
+  const startedAt = now().toISOString();
   if (outcome.kind === 'exit') {
-    if (!(visibleSpec && outcome.code === 0)) return fail(outcome.code, `${spec.command} exited ${outcome.code} within ${windowMs} ms`);
+    if (outcome.code !== 0) return fail(outcome.code, `${spec.command} exited ${outcome.code} within ${windowMs} ms`);
+    if (spec.expectsLauncherExit) {
+      // A visible spec's child is launch_tui.py: exit 0 means it opened the window. The worker runs inside that
+      // window with no pid this process can track, so no pid is returned (a dead launcher pid must not be recorded).
+      return { launched: true, tracked: false, kind: spec.kind, logFile: spec.logFile, launcherExitCode: 0, startedAt };
+    }
+    return { finished: true, exitCode: 0, logTail: readLogTail(spec.logFile), kind: spec.kind, logFile: spec.logFile, startedAt };
   }
   child.unref?.();
-  return { pid: child.pid, logFile: spec.logFile, kind: spec.kind, startedAt: now().toISOString() };
+  return { pid: child.pid, tracked: true, logFile: spec.logFile, kind: spec.kind, startedAt };
 }
 
 /** Kills a child that failed the handshake; the child may already be gone, so errors are ignored. */

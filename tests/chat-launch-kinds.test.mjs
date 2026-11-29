@@ -565,13 +565,84 @@ test('a spawn that throws synchronously is a failed launch', async () => {
   assert.ok(job.reason.includes('EACCES'));
 });
 
-test('a visible launch whose launcher exits 0 inside the window has opened its window: a job, script kept for the trap', async () => {
+test('outcome 1, expected launcher: exit 0 inside the window is launched, untracked, with no pid, script kept for the trap', async () => {
   const spec = launchSpec('codex-interactive', base, env, deps);
+  assert.equal(spec.expectsLauncherExit, true);
   const job = await launch(spec, { spawn: () => fakeChild({ exitAfterMs: 0, exitCode: 0 }), windowMs: 200 });
   assert.equal(job.failed, undefined);
-  assert.equal(job.pid, 4242);
+  assert.equal(job.finished, undefined);
+  assert.equal(job.launched, true);
+  assert.equal(job.tracked, false);
+  assert.equal('pid' in job, false, 'a dead launcher pid must not be returned as the worker');
+  assert.equal(job.launcherExitCode, 0);
   assert.ok(existsSync(spec.scriptPath));
 });
+
+test('outcome 2, expected launcher: non-zero exit inside the window is a failure with exitCode and logTail', async () => {
+  const spec = launchSpec('agy-interactive', base, env, deps);
+  const job = await launch(spec, {
+    spawn: () => { writeFileSync(spec.logFile, 'window: cannot find terminal\n'); return fakeChild({ exitAfterMs: 0, exitCode: 3 }); },
+    windowMs: 200,
+  });
+  assert.equal(job.failed, true);
+  assert.equal(job.exitCode, 3);
+  assert.ok(job.logTail.includes('cannot find terminal'));
+  assert.equal(existsSync(spec.scriptDir), false);
+});
+
+test('outcome 3, plain process: exit 0 inside the window is finished, not a failure and not a running job', async () => {
+  const spec = launchSpec('codex-cli', base, env, deps);
+  assert.equal(spec.expectsLauncherExit, false);
+  const spawn = () => {
+    writeFileSync(spec.logFile, 'worker done in 0.1s\n');
+    return fakeChild({ exitAfterMs: 0, exitCode: 0 });
+  };
+  const job = await launch(spec, { spawn, windowMs: 200 });
+  assert.equal(job.failed, undefined);
+  assert.equal(job.finished, true);
+  assert.equal(job.exitCode, 0);
+  assert.ok(job.logTail.includes('worker done'));
+  assert.equal('pid' in job, false);
+});
+
+test('outcome 4: a child still running after the window is a running job with its pid, for either expectation', async () => {
+  for (const kind of ['codex-cli', 'codex-interactive']) {
+    const spec = launchSpec(kind, base, env, deps);
+    const job = await launch(spec, { spawn: () => fakeChild({ pid: 4242 }), windowMs: 40 });
+    assert.equal(job.failed, undefined, kind);
+    assert.equal(job.finished, undefined, kind);
+    assert.equal(job.pid, 4242, kind);
+    assert.equal(job.tracked, true, kind);
+  }
+});
+
+test('any kind: a spawn error inside the window is a failure, whatever the expectation', async () => {
+  for (const kind of ['codex-cli', 'codex-interactive']) {
+    const spec = launchSpec(kind, base, env, deps);
+    const job = await launch(spec, {
+      spawn: () => fakeChild({ noPid: true, errorAfterMs: 0, error: new Error('spawn ENOENT') }),
+      windowMs: 200,
+    });
+    assert.equal(job.failed, true, kind);
+    assert.ok(job.reason.includes('ENOENT'), kind);
+  }
+});
+
+const EXPECTATION = {
+  'codex-app-headless': false,
+  'agy-headless': false,
+  'agy-interactive': true,
+  'codex-interactive': true,
+  'codex-cli': false,
+  'codex-cli-runner': false,
+  haiku: false,
+};
+for (const kind of KINDS) {
+  test(`roster kind ${kind} declares expectsLauncherExit = ${EXPECTATION[kind]}`, () => {
+    assert.ok(kind in EXPECTATION, `no expectation written for ${kind}`);
+    assert.equal(launchSpec(kind, base, env, deps).expectsLauncherExit, EXPECTATION[kind]);
+  });
+}
 
 test('a visible launch that fails removes the script directory it created', async () => {
   const spec = launchSpec('codex-interactive', base, env, deps);
@@ -791,6 +862,20 @@ test('resolveExecutable skips empty, "." and relative PATH entries, so a codex.c
   const env = { PATH: ';.;relative\\dir;C:\\npm', PATHEXT: '.EXE;.CMD' };
   const planted = { '.\\codex.cmd': NPM_CMD_SHIM, 'relative\\dir\\codex.cmd': NPM_CMD_SHIM, 'C:\\npm\\codex.exe': 'MZ' };
   const r = resolveExecutable('codex', { env, platform: 'win32', cwd: CWD, avoid: [], ...execFs(planted) });
+  assert.deepEqual(r, { command: 'C:\\npm\\codex.exe', prefixArgs: [] });
+});
+
+test('resolveExecutable never probes a relative PATH entry, even when a relative copy exists', () => {
+  const present = new Set(['relative\\bin\\codex.exe', 'C:\\npm\\codex.exe']);
+  const probes = [];
+  const exists = (p) => {
+    if (!win32.isAbsolute(p)) probes.push(p);
+    return present.has(p);
+  };
+  const r = resolveExecutable('codex', {
+    env: { PATH: 'relative\\bin;C:\\npm', PATHEXT: '.EXE' }, platform: 'win32', cwd: CWD, avoid: [], exists, readFile: () => '',
+  });
+  assert.deepEqual(probes, [], `relative paths were probed: ${probes.join(', ')}`);
   assert.deepEqual(r, { command: 'C:\\npm\\codex.exe', prefixArgs: [] });
 });
 
