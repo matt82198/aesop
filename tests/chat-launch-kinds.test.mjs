@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
-import { dirname, isAbsolute, join, resolve as resolvePath } from 'node:path';
+import { dirname, join, resolve as resolvePath, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { PassThrough } from 'node:stream';
@@ -755,7 +755,7 @@ function execFs(files) {
 test('resolveExecutable uses a real .exe on PATH directly and the result is absolute', () => {
   const r = resolveWin(execFs({ 'C:\\npm\\codex.exe': 'MZ' }));
   assert.deepEqual(r, { command: 'C:\\npm\\codex.exe', prefixArgs: [] });
-  assert.ok(isAbsolute(r.command));
+  assert.ok(win32.isAbsolute(r.command));
 });
 
 test('resolveExecutable resolves a .cmd npm shim to node plus its JavaScript entry, never to the shim', () => {
