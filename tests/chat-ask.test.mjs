@@ -87,6 +87,37 @@ test('--json prints one object {ok, provider, model, text, elapsed_ms}', async (
   });
 });
 
+// Finding f-c850a8af backstop, ruling 5: a window-full reply printed its text before the refusal, so the --json
+// object must say it is refused (refused: true) and carry the reason in error, next to the streamed text.
+function ndjsonWindowFull(req, body, res) {
+  res.writeHead(200, { 'content-type': 'application/x-ndjson' });
+  res.write(`${JSON.stringify({ message: { role: 'assistant', content: 'hel' }, done: false })}\n`);
+  res.write(`${JSON.stringify({ message: { role: 'assistant', content: 'lo' }, done: false })}\n`);
+  res.end(`${JSON.stringify({ message: { role: 'assistant', content: '' }, done: true, prompt_eval_count: 8192, eval_count: 2 })}\n`);
+}
+
+for (const backend of ['harness', 'driver']) {
+  test(`--json refusal after streamed text (${backend} backend): ok false, refused true, text kept, exit 4`, async () => {
+    const fake = await startFake(ndjsonWindowFull);
+    const dir = tmp();
+    try {
+      const config = writeConfig(dir, { ollama: { type: 'ollama', base_url: fake.url, models: 'any', is_local: true, timeout_ms: 5000 } }, { default: 'ollama/m1' });
+      const r = await ask(['--json', 'say hi'], { cwd: dir, config, env: { AESOP_ASK_BACKEND: backend } });
+      assert.equal(r.code, 4, r.stderr);
+      const obj = JSON.parse(r.stdout);
+      assert.deepEqual(Object.keys(obj).sort(), ['elapsed_ms', 'error', 'model', 'ok', 'provider', 'refused', 'text']);
+      assert.equal(obj.ok, false);
+      assert.equal(obj.refused, true);
+      assert.equal(obj.text, 'hello');
+      assert.match(obj.error, /^error: ollama: window: server reported a full window/);
+      assert.match(r.stderr, /^error: ollama: window: server reported a full window/m);
+    } finally {
+      await fake.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
 test('piped stdin is appended as context and --system is sent', async () => {
   await withFake((req, body, res) => sse(res, ['ok']), async ({ fake, dir, config }) => {
     const r = await ask(['--system', 'be terse', 'review this'], { cwd: dir, config, stdin: 'def add(a,b): return a+b' });

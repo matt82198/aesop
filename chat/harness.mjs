@@ -246,10 +246,11 @@ export function validateProviderConfig(config) {
  * accepted; comments, keepalives and other lines yield ''. Returns DONE on the SSE terminal frame.
  * @param {string} line line without its trailing CR
  * @param {(usage: object) => void} [onUsage] receives a frame's `usage` object when it carries one (H-R22)
+ * @param {(count: unknown) => void} [onCount] receives a done frame's `prompt_eval_count` raw, whatever its type
  * @returns {string|typeof DONE}
  * @throws {TurnFailure} bad-response when a frame is not JSON
  */
-function parseStreamLine(line, onUsage) {
+function parseStreamLine(line, onUsage, onCount) {
   const text = line.trim();
   if (text === '' || text.startsWith(':')) return '';
   let payload;
@@ -268,6 +269,7 @@ function parseStreamLine(line, onUsage) {
     throw new TurnFailure('bad-response', 'malformed stream frame');
   }
   if (obj && typeof obj.usage === 'object' && obj.usage !== null && onUsage) onUsage(obj.usage);
+  if (obj && obj.done === true && obj.prompt_eval_count !== undefined && onCount) onCount(obj.prompt_eval_count);
   if (obj && obj.done === true && typeof obj.prompt_eval_count === 'number' && onUsage) {
     onUsage({ prompt_tokens: obj.prompt_eval_count, completion_tokens: Number(obj.eval_count) || 0 });
   }
@@ -573,8 +575,13 @@ export function harnessSource(registry, getSelection, env = process.env, options
   // An abort on `signal` destroys the request, so the server sees the connection close (H-R21).
   async function* streamOnce(entry, model, line, signal, prior = []) {
     const id = entry.id;
-    const outcome = { ok: false, yielded: 0, failure: null, usage: null, text: '' };
+    const outcome = { ok: false, yielded: 0, failure: null, usage: null, text: '', refused: false };
     const reportOwn = (u) => { outcome.usage = u; };
+    // Every done frame's prompt_eval_count of this turn, raw: any one at or above the sent window refuses the turn.
+    const promptCounts = [];
+    const reportCount = (c) => { promptCounts.push(c); };
+    // The window sent with this request (native Ollama only); the reported prompt counts are checked against it at the end.
+    let sentNumCtx = null;
     try {
       assertProviderAllowed({ ...entry.raw, id }, model);
     } catch (err) {
@@ -613,6 +620,7 @@ export function harnessSource(registry, getSelection, env = process.env, options
       if (last !== undefined && sized.numCtx < last && last <= sized.cap) sized.numCtx = last;
       else if (last !== undefined && sized.numCtx > last) notify(`growing model window to ${sized.numCtx} (Ollama reloads the model; this can take ~20 s)`);
       lastNumCtx.set(key, sized.numCtx);
+      sentNumCtx = sized.numCtx;
       payload = { model, stream: true, messages, options: { num_ctx: sized.numCtx } };
       if (options.responseSchema) payload.format = options.responseSchema;
     }
@@ -694,7 +702,7 @@ export function harnessSource(registry, getSelection, env = process.env, options
           pending += decoder.write(chunk);
           let nl = pending.indexOf('\n');
           while (nl >= 0) {
-            const delta = parseStreamLine(pending.slice(0, nl).replace(/\r$/, ''), reportOwn);
+            const delta = parseStreamLine(pending.slice(0, nl).replace(/\r$/, ''), reportOwn, reportCount);
             pending = pending.slice(nl + 1);
             if (delta === DONE) { done = true; break; }
             if (delta !== '') {
@@ -710,7 +718,7 @@ export function harnessSource(registry, getSelection, env = process.env, options
         if (!done) {
           pending += decoder.end();
           if (pending.trim() !== '') {
-            const delta = parseStreamLine(pending.replace(/\r$/, ''), reportOwn);
+            const delta = parseStreamLine(pending.replace(/\r$/, ''), reportOwn, reportCount);
             if (delta !== DONE && delta !== '') {
               noteFirst();
               outcome.yielded += 1;
@@ -721,7 +729,15 @@ export function harnessSource(registry, getSelection, env = process.env, options
         }
       }
       clearTimeout(timer);
-      outcome.ok = true;
+      // Finding f-c850a8af backstop: a reply whose reported prompt count filled its window is refused, never answered.
+      const counts = [...promptCounts, outcome.usage?.prompt_tokens];
+      const windowRefusal = counts.map((c) => reportedCountRefusal(c, sentNumCtx)).find((r) => r) ?? null;
+      if (windowRefusal) {
+        outcome.refused = true;
+        outcome.failure = new TurnFailure('window', windowRefusal);
+      } else {
+        outcome.ok = true;
+      }
     } catch (err) {
       clearTimeout(timer);
       if (err instanceof TurnFailure) outcome.failure = err;
@@ -776,6 +792,11 @@ export function harnessSource(registry, getSelection, env = process.env, options
         return;
       }
       const failure = outcome.failure;
+      if (outcome.refused) {
+        // A window-full reply is refused even after its text was printed: it is never a result, and never sent on to another provider.
+        notify(`error: ${cand.provider}: window: ${failure.reason}`);
+        return;
+      }
       if (outcome.yielded > 0) {
         // A failure after the first chunk is never re-sent to another provider (H-R14).
         recordFailure(cand.provider);
@@ -791,6 +812,61 @@ export function harnessSource(registry, getSelection, env = process.env, options
     }
     if (attempted === 0) notify(`error: ${ordered[0].provider}: server: no candidate available, circuit open`);
   };
+}
+
+/** A decimal number as text: the same pattern as driver/turn_context.py _NUMERIC_TEXT_RE. */
+const NUMERIC_TEXT = /^[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/;
+
+/**
+ * The server-reported prompt count as a number, or null when it is no usable count (mirrors
+ * driver/turn_context.py reported_count). A number is that number, +Infinity included (it refuses); a string is
+ * that number when it reads as a finite decimal number; booleans, lists, objects, null and anything else are
+ * no usable count. Nothing here throws.
+ * @param {unknown} value
+ * @returns {number|null}
+ */
+export function reportedCount(value) {
+  if (typeof value === 'number') return Number.isNaN(value) ? null : value;
+  if (typeof value === 'string') {
+    const text = value.trim();
+    if (!NUMERIC_TEXT.test(text)) return null;
+    const n = Number(text);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+/**
+ * The reason to refuse a reply whose one server-reported prompt count (native Ollama `prompt_eval_count`) fills
+ * the window it was sent with, so truncation cannot be ruled out (finding f-c850a8af). Null when the count is
+ * not usable (reportedCount) or comfortably below the window. Mirrors driver/turn_context.py reported_window_refusal.
+ * @param {unknown} rawCount the count as the frame carried it
+ * @param {number|null} numCtx the window sent with the request, or null when no window was sent
+ * @returns {string|null}
+ */
+export function reportedCountRefusal(rawCount, numCtx) {
+  if (numCtx === null || numCtx === undefined) return null;
+  const count = reportedCount(rawCount);
+  if (count === null) return null;
+  let shown;
+  if (count === Infinity) {
+    shown = 'Infinity';
+  } else if (count < numCtx) {
+    return null;
+  } else {
+    shown = String(Math.trunc(count));
+  }
+  return `server reported a full window (${shown} prompt tokens >= num_ctx ${numCtx}); the answer may cover only part of the input. Use a smaller input, or a model with a bigger context window.`;
+}
+
+/**
+ * The refusal for a usage report's prompt count (see reportedCountRefusal).
+ * @param {{prompt_tokens?: unknown}|null|undefined} usage usage reported for the reply
+ * @param {number|null} numCtx the window sent with the request, or null when no window was sent
+ * @returns {string|null}
+ */
+export function reportedWindowRefusal(usage, numCtx) {
+  return reportedCountRefusal(usage?.prompt_tokens, numCtx);
 }
 
 /**

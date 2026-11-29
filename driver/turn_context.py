@@ -30,6 +30,7 @@ stdlib-only, ASCII-only, Windows + Linux safe.
 """
 
 import math
+import re
 import threading
 from dataclasses import dataclass
 from typing import Optional
@@ -149,6 +150,54 @@ def refusal_reason(estimate: int, window: int) -> str:
     return (
         f"input ~{estimate} tokens ({DENSE_CHARS_PER_TOKEN} characters per token) does not fit the model window {window}; "
         "the answer would cover only part of the input. Use a smaller input, or a model with a bigger context window."
+    )
+
+
+_NUMERIC_TEXT_RE = re.compile(r"[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+
+
+def reported_count(value):
+    """The server-reported prompt count as a number, or None when it is no usable count.
+
+    A JSON number is that number, +Infinity included (it refuses); NaN is no usable count. A string is that
+    number when it reads as a finite decimal number, and no usable count otherwise. Booleans, lists, objects
+    and null are no usable count. Nothing here raises.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return None if math.isnan(value) else value
+    if isinstance(value, str):
+        text = value.strip()
+        if not _NUMERIC_TEXT_RE.fullmatch(text):
+            return None
+        number = float(text)
+        return number if math.isfinite(number) else None
+    return None
+
+
+def reported_window_refusal(prompt_tokens, num_ctx) -> Optional[str]:
+    """The reason to refuse a reply whose server-reported prompt count fills the window it was sent with.
+
+    Ollama reports the prompt tokens it actually evaluated (`prompt_eval_count`, or `usage.prompt_tokens`).
+    A count at or above `num_ctx` means the window was full, so truncation cannot be ruled out and the
+    answer is refused (backstop to the estimate, finding f-c850a8af). +Infinity refuses too. None when the
+    count is absent, not usable (see reported_count) or comfortably below the window.
+    """
+    count = reported_count(prompt_tokens)
+    if count is None:
+        return None
+    if count == math.inf:
+        shown = "Infinity"
+    elif count < num_ctx:
+        return None
+    else:
+        shown = str(math.trunc(count))
+    return (
+        f"server reported a full window ({shown} prompt tokens >= num_ctx {num_ctx}); "
+        "the answer may cover only part of the input. Use a smaller input, or a model with a bigger context window."
     )
 
 
