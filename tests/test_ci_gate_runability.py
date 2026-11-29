@@ -1303,5 +1303,84 @@ class TestHostedCheckoutShape(unittest.TestCase):
         self.assertEqual(code, 0, out)
 
 
+def _two_commit_upstream(base: Path) -> tuple:
+    """An upstream whose main lacks the verifier at the tip; its parent holds it. Returns (upstream, parent_sha)."""
+    upstream = base / 'upstream'
+    upstream.mkdir()
+    _git(upstream, 'init', '-q')
+    _git(upstream, 'symbolic-ref', 'HEAD', 'refs/heads/main')
+    _write_tree(upstream, {_VERIFIER: '# verifier\n', '.github/workflows/ci.yml': _EXPR_BASE_WORKFLOW,
+                           'tools/required-checks.json': _REQUIRED_CHECKS})
+    _git(upstream, 'add', '-A')
+    _git(upstream, 'commit', '-q', '-m', 'parent: verifier present')
+    parent = _git(upstream, 'rev-parse', 'HEAD')
+    (upstream / _VERIFIER).unlink()
+    _git(upstream, 'add', '-A')
+    _git(upstream, 'commit', '-q', '-m', 'main: verifier removed')
+    return upstream, parent
+
+
+def _pr_checkout(base: Path, upstream: Path, workflow: str) -> Path:
+    """A clone of upstream with a pr branch carrying `workflow` as its ci.yml (origin/HEAD unset, as on CI)."""
+    root = base / 'pr'
+    _git(base, 'clone', '-q', str(upstream), str(root))
+    _git(root, 'remote', 'set-head', 'origin', '-d')
+    _git(root, 'checkout', '-q', '-b', 'pr')
+    _write_tree(root, {'.github/workflows/ci.yml': workflow, 'tools/required-checks.json': _REQUIRED_CHECKS})
+    _git(root, 'add', '-A')
+    _git(root, 'commit', '-q', '--allow-empty', '-m', 'head')
+    return root
+
+
+class TestRefNameResolution(unittest.TestCase):
+    """A checkout ref is resolved only as refs/heads/<name>, refs/remotes/origin/<name>, or a full 40-hex sha.
+
+    A bare name is never handed to git: git would read a short hex name as an abbreviated object, and
+    `HEAD` as the checked-out commit, so the answer could come from something other than the named branch."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.tmp = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_branch_named_like_an_object_prefix_is_never_read_as_the_object(self):
+        """Control: branch `p4` exists only as refs/remotes/origin/p4 (tip lacks the verifier), and `p4` is also
+        the abbreviated sha of the parent commit (which holds the verifier). The answer must come from the
+        branch tip (a finding: absent) and never from the object (a pass)."""
+        base = Path(tempfile.mkdtemp(dir=self.tmp))
+        upstream, parent = _two_commit_upstream(base)
+        name = parent[:4]
+        _git(upstream, 'branch', name, 'HEAD')
+        root = _pr_checkout(base, upstream, _EXPR_BASE_WORKFLOW.replace('${{ github.base_ref }}', name))
+        code, out = _run_gate_for_env(root, GITHUB_REF='refs/heads/main')
+        self.assertEqual(code, 1, out)
+        self.assertIn('absent from ref', out)
+
+    def test_head_is_refused_not_read_as_the_checked_out_commit(self):
+        """`ref: HEAD` would name the checkout's own commit. The pr head here carries the verifier, so a pass
+        would mean HEAD was resolved; it must be refused and named as unresolvable."""
+        base = Path(tempfile.mkdtemp(dir=self.tmp))
+        upstream, _parent = _two_commit_upstream(base)
+        root = _pr_checkout(base, upstream, _EXPR_BASE_WORKFLOW.replace('${{ github.base_ref }}', 'HEAD'))
+        _write_tree(root, {_VERIFIER: '# verifier\n'})
+        _git(root, 'add', '-A')
+        _git(root, 'commit', '-q', '-m', 'head with verifier')
+        code, out = _run_gate_for_env(root, GITHUB_REF='refs/heads/main')
+        self.assertEqual(code, 1, out)
+        self.assertIn("ref 'HEAD'", out)
+        self.assertIn('cannot be resolved locally', out)
+
+    def test_hex_named_branch_resolves_from_its_remote_tracking_ref(self):
+        """Control: a branch whose name is hex (`dead`) is still a branch: it resolves from refs/remotes/origin/dead."""
+        base = Path(tempfile.mkdtemp(dir=self.tmp))
+        upstream, parent = _two_commit_upstream(base)
+        _git(upstream, 'branch', 'dead', parent)
+        root = _pr_checkout(base, upstream, _EXPR_BASE_WORKFLOW.replace('${{ github.base_ref }}', 'dead'))
+        code, out = _run_gate_for_env(root, GITHUB_REF='refs/heads/main')
+        self.assertEqual(code, 0, out)
+
+
 if __name__ == '__main__':
     unittest.main()
