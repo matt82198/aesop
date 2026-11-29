@@ -487,8 +487,9 @@ def build_request(entry: dict, model: str, messages: list, env, *, sizer=None, n
 
     A provider with id or type `ollama` goes to the native `/api/chat` route
     with `options.num_ctx` from `sizer` (turn_context.ContextSizer); its
-    growth notice and over-window warning go to `notify` before anything is
-    sent. Every other provider gets the OpenAI `/chat/completions` request.
+    growth notice goes to `notify` before anything is sent. An input that does
+    not fit the largest window raises TurnFailure('window') and sends nothing
+    (finding f-c850a8af). Every other provider gets the OpenAI `/chat/completions` request.
 
     Raises TurnFailure('no-key') when the provider names a key variable that is
     unset and the provider is not local.
@@ -503,6 +504,9 @@ def build_request(entry: dict, model: str, messages: list, env, *, sizer=None, n
     payload = {"model": model, "stream": True, "messages": messages}
     if native:
         plan = (sizer or DEFAULT_SIZER).plan(entry["id"], base, model, messages, raw)
+        if plan.refusal:
+            # Fail closed (finding f-c850a8af): an input that does not fit is never sent, so no answer is shown.
+            raise TurnFailure("window", plan.refusal)
         payload["options"] = {"num_ctx": plan.num_ctx}
         for note in plan.notes:
             if notify:
