@@ -83,7 +83,7 @@ writeFileSync(stubEntry, [
 /** A sibling linked worktree on the real disk: .git is a FILE. */
 function makeWorktree(dir) {
   mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, '.git'), 'gitdir: C:/Users/Mattt/Desktop/aesop/.git/worktrees/x\n');
+  writeFileSync(join(dir, '.git'), 'gitdir: ' + join(root, 'primary', '.git', 'worktrees', 'x') + '\n');
   return dir;
 }
 const worktree = makeWorktree(join(root, 'aesop-wt-chat-launch-kinds'));
@@ -464,13 +464,13 @@ test('renderShellScript quotes every argument for bash, adds the EXIT trap, and 
   const text = renderShellScript({
     program: ['C:\\Program Files\\nodejs\\node.exe', 'C:\\npm\\x.js'],
     args: ["it's", '$(boom)', 'a "b" | c'],
-    cwd: 'C:\\Users\\Mattt\\wt one',
+    cwd: 'C:\\work\\wt one',
     trapDir: 'C:\\state\\run-ab',
   });
   assert.equal(text, [
     '#!/usr/bin/env bash',
     "trap 'rm -rf -- '\\''C:/state/run-ab'\\'' 2>/dev/null; true' EXIT",
-    "cd -- 'C:/Users/Mattt/wt one' || exit 1",
+    "cd -- 'C:/work/wt one' || exit 1",
     "'C:/Program Files/nodejs/node.exe' 'C:/npm/x.js' 'it'\\''s' '$(boom)' 'a \"b\" | c'",
     '',
   ].join('\n'));
