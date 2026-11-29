@@ -319,6 +319,8 @@ export function renderShellScript({ program, args, cwd, trapDir, handle }) {
   lines.push(`${command} 0<&0 &`);
   lines.push('worker_pid=$!');
   lines.push('winpid=$(cat "/proc/$worker_pid/winpid" 2>/dev/null)');
+  // On native Linux $! is already the process id, so it is used there; Git Bash always has a winpid file.
+  lines.push('if [ -z "$winpid" ] && [ "$(uname -s)" = Linux ]; then winpid=$worker_pid; fi');
   lines.push(`if [ -n "$winpid" ]; then ( set -C; printf '%s,"pid":%s}\\n' ${quote(prefix)} "$winpid" > ${quote(posixPath(handle.tmp))} ) && mv -f -- ${quote(posixPath(handle.tmp))} ${quote(posixPath(handle.file))}; fi`);
   lines.push('wait "$worker_pid"');
   lines.push('exit $?');
