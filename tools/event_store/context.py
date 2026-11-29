@@ -21,8 +21,9 @@ the marker's encoded length raises ValueError naming the minimum.
 
 Strictly read-only: no writes, no git, no claims or watch imports. It does take the
 append lock for the store.json read inside Store() (store.py Store.__init__): a reader waits
-for an in-flight append, at most LOCK_TIMEOUT_SECONDS in total. A store that cannot be
-locked (read-only location or sidecar) is read unlocked, with Store.locked False.
+for an in-flight append, at most LOCK_TIMEOUT_SECONDS in total. Only a store with positive
+proof that no writer can exist (EROFS, a read-only sidecar, or an unwritable POSIX directory)
+is read unlocked, with Store.locked False; a busy lock file is retried, never skipped.
 No CLI in this module.
 """
 import json

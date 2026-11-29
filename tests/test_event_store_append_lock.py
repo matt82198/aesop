@@ -7,9 +7,12 @@ nothing ever judges a live holder stale.
 """
 import errno
 import json
+import os
+import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -65,6 +68,25 @@ def start_holder(root, seconds, flag_path=""):
         proc.communicate()
         raise AssertionError("holder did not take the lock: %r" % line)
     return proc
+
+
+SHARE_HOLDER = REPO / "tests" / "event_store_share_holder.py"
+
+
+def start_share_holder(lock_path, seconds):
+    """Start a process holding the sidecar with share mode 0 (Windows only); returns at READY."""
+    proc = subprocess.Popen([sys.executable, str(SHARE_HOLDER), str(lock_path), repr(seconds)],
+                            cwd=str(REPO), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    line = proc.stdout.readline().decode("utf-8", "replace").strip()
+    if line != "READY":
+        proc.kill()
+        proc.communicate()
+        raise AssertionError("share holder did not take the sidecar: %r" % line)
+    return proc
+
+
+def running_as_root():
+    return hasattr(os, "geteuid") and os.geteuid() == 0
 
 
 class RaceTest(unittest.TestCase):
@@ -463,7 +485,16 @@ class ReadOnlyFallbackTest(unittest.TestCase):
         self.root = make_store(Path(self.tmp.name) / "store")
 
     def tearDown(self):
+        lock = self.root / store_mod.LOCK_NAME
+        if lock.exists():
+            os.chmod(str(lock), stat.S_IREAD | stat.S_IWRITE)  # so the temp dir can be removed
         self.tmp.cleanup()
+
+    def _make_read_only_sidecar(self):
+        """Create the sidecar and mark it read-only for real (mode bits; Windows read-only attr)."""
+        lock = self.root / store_mod.LOCK_NAME
+        lock.write_bytes(b"")
+        os.chmod(str(lock), stat.S_IREAD)
 
     def _fail_open_for_lock(self, exc):
         real_open = store_mod._open_lock_fd
@@ -475,9 +506,10 @@ class ReadOnlyFallbackTest(unittest.TestCase):
 
         return mock.patch.object(store_mod, "_open_lock_fd", new=fake_open)
 
+    @unittest.skipIf(running_as_root(), "root opens read-only files; the mode bit is not a barrier")
     def test_read_only_sidecar_opens_unlocked(self):
-        with self._fail_open_for_lock(PermissionError(13, "Permission denied")):
-            st = Store(self.root)
+        self._make_read_only_sidecar()
+        st = Store(self.root)
         self.assertEqual(st.project, "race")
         self.assertFalse(st.locked)
 
@@ -500,9 +532,9 @@ class ReadOnlyFallbackTest(unittest.TestCase):
                 raise PermissionError(13, "Permission denied", str(path_obj))
             return real_read(path_obj, *args, **kwargs)
 
+        self._make_read_only_sidecar()
         started = time.monotonic()
-        with self._fail_open_for_lock(PermissionError(13, "Permission denied")), \
-                mock.patch.object(Path, "read_text", new=locked_read):
+        with mock.patch.object(Path, "read_text", new=locked_read):
             with self.assertRaises(StoreError):
                 Store(self.root)
         self.assertLess(time.monotonic() - started, 2.0)
@@ -510,6 +542,113 @@ class ReadOnlyFallbackTest(unittest.TestCase):
     def test_writable_store_is_locked(self):
         st = Store(self.root)
         self.assertTrue(st.locked)
+
+
+class BusyLockTest(unittest.TestCase):
+    # A PermissionError with no proof of a read-only location is a busy lock file (on Windows a
+    # sharing violation is also a PermissionError). It is retried under the shared deadline and
+    # never turns into an unlocked store.
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = make_store(Path(self.tmp.name) / "store")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_busy_lock_file_is_retried_then_raises_never_unlocked(self):
+        def always_busy(lock):
+            raise PermissionError(13, "Permission denied", str(lock))
+
+        started = time.monotonic()
+        with mock.patch.object(store_mod, "_open_lock_fd", new=always_busy), \
+                mock.patch.object(store_mod, "LOCK_TIMEOUT_SECONDS", 0.5):
+            with self.assertRaises(StoreError) as cm:
+                Store(self.root)
+        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertIn("busy lock", str(cm.exception))
+
+    def test_winerror_32_sharing_violation_retries_then_locks(self):
+        real_open = store_mod._open_lock_fd
+        calls = []
+
+        def sharing_violation_then_ok(lock):
+            calls.append(lock)
+            if len(calls) <= 2:
+                exc = PermissionError(13, "The process cannot access the file", str(lock))
+                exc.winerror = 32
+                raise exc
+            return real_open(lock)
+
+        with mock.patch.object(store_mod, "_open_lock_fd", new=sharing_violation_then_ok):
+            st = Store(self.root)
+        self.assertTrue(st.locked)
+        self.assertEqual(len(calls), 3)
+
+
+@unittest.skipUnless(os.name == "nt", "share-mode holder uses Windows CreateFileW")
+class ExclusiveHolderTest(unittest.TestCase):
+    # A real other process holds the sidecar with share mode 0. The constructor must wait for
+    # the release and then lock, or raise within the bound. It must never return unlocked.
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = make_store(Path(self.tmp.name) / "store")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_constructor_waits_for_exclusive_holder_then_locks(self):
+        holder = start_share_holder(self.root / store_mod.LOCK_NAME, 1.0)
+        try:
+            started = time.monotonic()
+            with mock.patch.object(store_mod, "LOCK_TIMEOUT_SECONDS", 10.0):
+                st = Store(self.root)
+            elapsed = time.monotonic() - started
+        finally:
+            holder.communicate(timeout=60)
+        self.assertTrue(st.locked)
+        self.assertGreaterEqual(elapsed, 0.5)
+        self.assertEqual(holder.returncode, 0)
+
+    def test_exclusive_holder_longer_than_bound_raises_never_unlocked(self):
+        holder = start_share_holder(self.root / store_mod.LOCK_NAME, 3.0)
+        try:
+            started = time.monotonic()
+            with mock.patch.object(store_mod, "LOCK_TIMEOUT_SECONDS", 0.5):
+                with self.assertRaises(StoreError) as cm:
+                    Store(self.root)
+            elapsed = time.monotonic() - started
+        finally:
+            holder.kill()
+            holder.communicate(timeout=60)
+        self.assertLess(elapsed, 1.5)
+        self.assertIn("busy lock", str(cm.exception))
+
+
+class HolderNoteTest(unittest.TestCase):
+    # The timeout names whether the holder is another thread of this same process.
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = make_store(Path(self.tmp.name) / "store")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_child_thread_timeout_names_same_process_holder(self):
+        outcome = {}
+
+        def child():
+            try:
+                Store(self.root)
+                outcome["result"] = "constructed"
+            except StoreError as exc:
+                outcome["result"] = str(exc)
+
+        with mock.patch.object(store_mod, "LOCK_TIMEOUT_SECONDS", 0.3):
+            with store_mod._append_lock(self.root):
+                worker = threading.Thread(target=child)
+                worker.start()
+                worker.join()
+        self.assertIn("another thread of this process", outcome["result"])
 
 
 class MetaShapeTest(unittest.TestCase):

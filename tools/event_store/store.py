@@ -138,9 +138,38 @@ def _open_lock_fd(lock):
     return os.open(str(lock), os.O_CREAT | os.O_RDWR)
 
 
-def _is_read_only_error(exc):
-    """True for the errors that mean no writer can use this location (permission or EROFS)."""
-    return isinstance(exc, PermissionError) or getattr(exc, "errno", None) == errno.EROFS
+def _proves_unwritable(lock, exc):
+    """True only on positive evidence that no writer can open this sidecar through this path.
+
+    Evidence, checked only after the open failed: EROFS (read-only filesystem); or the sidecar
+    exists and is marked read-only (os.access W_OK is False: mode bits on POSIX, the read-only
+    file attribute on Windows); or, on POSIX only, the store directory is not writable. Windows
+    directory permissions are not reflected in os.access, so the directory test is not used
+    there. Any other PermissionError, including a sharing violation (winerror 32 or 33), is
+    NOT evidence: it is a busy lock file and the caller retries it.
+    """
+    if getattr(exc, "errno", None) == errno.EROFS:
+        return True
+    if not isinstance(exc, PermissionError):
+        return False
+    try:
+        if lock.exists() and not os.access(str(lock), os.W_OK):
+            return True
+        if os.name != "nt" and not os.access(str(lock.parent), os.W_OK | os.X_OK):
+            return True
+    except OSError:
+        return False
+    return False
+
+
+def _holder_note(key):
+    """Who holds the lock, as far as this process can tell (for timeout messages)."""
+    path, me = key
+    others = sorted(t for p, t in list(_HELD_LOCKS) if p == path and t != me)
+    if others:
+        return ("held by another thread of this process (thread id %s)"
+                % ", ".join(str(t) for t in others))
+    return "no thread of this process holds it; another process does"
 
 
 def _lock_key(store_root):
@@ -159,9 +188,11 @@ def _append_lock(store_root, started=None, limit=None, allow_unlocked=False):
     is refused at once (it would only wait on itself). With allow_unlocked=True (the
     constructor's read), the read happens under the section already held and yields True.
 
-    With allow_unlocked=True, a sidecar that cannot be opened because the location is read-only
-    (permission or EROFS) yields False: no writer can exist there, so the caller reads unlocked.
-    Any other open error is raised.
+    With allow_unlocked=True, the sidecar may be opened unlocked (yields False) only when
+    _proves_unwritable finds positive evidence that no writer can use it (EROFS, a read-only
+    sidecar, or on POSIX an unwritable directory). Any other PermissionError, including a
+    sharing violation on Windows, is a busy lock file: it is retried until the shared deadline,
+    then StoreError is raised. A busy lock never yields False. Other open errors are raised.
     """
     lock = Path(store_root) / LOCK_NAME
     key = _lock_key(store_root)
@@ -175,18 +206,27 @@ def _append_lock(store_root, started=None, limit=None, allow_unlocked=False):
         started = time.monotonic()
     if limit is None:
         limit = LOCK_TIMEOUT_SECONDS
-    try:
-        fd = _open_lock_fd(lock)
-    except OSError as exc:
-        if allow_unlocked and _is_read_only_error(exc):
-            yield False
-            return
-        raise
+    deadline = started + limit
+    fd = None
+    while fd is None:
+        try:
+            fd = _open_lock_fd(lock)
+        except OSError as exc:
+            if allow_unlocked and _proves_unwritable(lock, exc):
+                yield False
+                return
+            if not isinstance(exc, PermissionError):
+                raise
+            if time.monotonic() >= deadline:
+                raise StoreError("cannot open append lock %s after %.1fs: %s (a busy lock file "
+                                 "is retried, not skipped)"
+                                 % (lock, time.monotonic() - started, exc))
+            time.sleep(LOCK_POLL_SECONDS)  # sleep-ok: busy lock file, bounded by the deadline
     try:
         while not _try_lock(fd):
-            if time.monotonic() >= started + limit:
-                raise StoreError("timed out after %.1fs waiting for append lock %s"
-                                 % (time.monotonic() - started, lock))
+            if time.monotonic() >= deadline:
+                raise StoreError("timed out after %.1fs waiting for append lock %s: %s"
+                                 % (time.monotonic() - started, lock, _holder_note(key)))
             time.sleep(LOCK_POLL_SECONDS)  # sleep-ok: lock poll, bounded by the deadline
         _HELD_LOCKS.add(key)
         try:
