@@ -12,6 +12,7 @@ Offline only (fake server on 127.0.0.1). stdlib-only (unittest), ASCII-only.
 
 import io
 import json
+import random
 import sys
 import unittest
 from pathlib import Path
@@ -165,6 +166,24 @@ class FindingDb2dd2faTests(unittest.TestCase):
             self.assertEqual((code, out), (0, "mango\n"))
             self.assertEqual(fake.posts()[0]["body"]["options"], {"num_ctx": 32768})
             self.assertRegex(err, r"^warning: input ~\d+ tokens exceeds the model window 32768; the start will be cut\n$")
+
+    def test_dense_input_that_may_not_fit_warns_and_keeps_its_first_line(self):
+        # Hex digits tokenize far denser than 3.5 characters per token, so the estimate alone says it fits.
+        # The head must not be dropped without a visible warning (finding f-db2dd2fa, dense input).
+        rng = random.Random(7)
+        lines = [SECRET_LINE]
+        size = 0
+        while size < 100 * 1024:
+            line = "".join(rng.choice("0123456789abcdef") for _ in range(120))
+            lines.append(line)
+            size += len(line) + 1
+        with FakeServer(ndjson_reply) as fake:
+            code, out, err = run_cli(["--base-url", fake.url, "--model", "ollama/m", "What is the secret code?"], "\n".join(lines) + "\n")
+            post = fake.posts()[0]
+            self.assertEqual((code, out), (0, "mango\n"))
+            self.assertEqual(post["body"]["options"], {"num_ctx": 32768})
+            self.assertTrue(post["body"]["messages"][-1]["content"].startswith(SECRET_LINE))
+            self.assertEqual(err, "warning: input may exceed the model window 32768 (dense text); the start may be cut\n")
 
     def test_json_mode_uses_the_same_route_and_keeps_stdout_one_object(self):
         paste = self.paste(150 * 1024)

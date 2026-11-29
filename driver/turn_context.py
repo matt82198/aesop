@@ -31,6 +31,8 @@ import threading
 from dataclasses import dataclass
 
 CHARS_PER_TOKEN = 3.5
+# Pessimistic density for the dense-text warning only (sizing keeps CHARS_PER_TOKEN).
+DENSE_CHARS_PER_TOKEN = 2
 OLLAMA_REPLY_RESERVE = 1024
 OLLAMA_NUM_CTX_MAX = 32768
 OLLAMA_NUM_CTX_BUCKETS = (8192, 16384, 32768)
@@ -119,6 +121,15 @@ def size_ollama_context(messages, raw=None) -> SizedContext:
     return SizedContext(num_ctx=num_ctx, prompt_tokens=prompt_tokens, truncates=prompt_tokens > num_ctx, cap=cap)
 
 
+def may_exceed_window(messages, num_ctx: int) -> bool:
+    """Conservative check for dense input (hex, base64, minified code), which tokenizes far denser than
+    CHARS_PER_TOKEN, so the estimate can say it fits when it does not (finding f-db2dd2fa). True when the
+    input may need more tokens than the window even at DENSE_CHARS_PER_TOKEN; the caller warns, never truncates.
+    """
+    chars = sum(js_length(message.get("content") if isinstance(message, dict) else None) for message in messages)
+    return math.ceil(chars / DENSE_CHARS_PER_TOKEN) > num_ctx
+
+
 class ContextSizer:
     """Sticky window memory: per (provider, base_url, model) the window only grows.
 
@@ -145,6 +156,8 @@ class ContextSizer:
             self._last[key] = num_ctx
         if sized.truncates:
             notes.append(f"warning: input ~{sized.prompt_tokens} tokens exceeds the model window {num_ctx}; the start will be cut")
+        elif may_exceed_window(messages, num_ctx):
+            notes.append(f"warning: input may exceed the model window {num_ctx} (dense text); the start may be cut")
         return ContextPlan(num_ctx=num_ctx, notes=tuple(notes))
 
 
