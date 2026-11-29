@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Deterministic gate that verifies a worker lane hand-back before orchestrator intake.
 
-INDEX: Deterministic lane hand-back verifier gate (`verify_handback()` + CLI): rejects a worker hand-back before orchestrator intake unless (1) signed receipt verifies via `verify_receipt.verify()`, (2) git worktree is clean including untracked files, (3) all committed diff paths in `<base_ref>...<head>` match non-empty declared scope globs, and (4) recorded `test_run` command exited 0; emits typed verdict JSON (`ACCEPT`/`REJECT`/`ERROR`, exit 0/1/2, fail-closed); Python 3.10+ stdlib only.
+INDEX: Deterministic lane hand-back verifier gate (`verify_handback()` + CLI): rejects a worker hand-back before orchestrator intake unless (1) signed receipt verifies via `verify_receipt.verify()`, (2) git worktree is clean including untracked files, (3) all committed diff paths in `<base_ref>...<head>` match non-empty declared scope globs, and (4) recorded `test_run` command and exit 0 bound to a signed runner part of the receipt, with any `tests_run` count required to equal that part's `test_count` (every other count field REJECTED as unverified); emits typed verdict JSON (`ACCEPT`/`REJECT`/`ERROR`, exit 0/1/2, fail-closed); Python 3.10+ stdlib only.
 """
 
 import argparse
@@ -535,7 +535,13 @@ def _check_scope(repo_path: Path, base_ref: str, head_sha: str, raw_scope):
 
 
 def _check_recorded_tests(handback: dict, signed_receipt=None):
-    """Run check 4 (bind reported test_run command and exit_code==0 to verified signed runner parts)."""
+    """Run check 4 (bind reported test_run command and exit_code==0 to verified signed runner parts).
+
+    Count claims are checked the same way. A `tests_run` count is accepted only when the signed
+    runner part(s) carrying the same command have an integer `test_count` whose sum equals it.
+    Every other count-like field (passed, failed, ...) has no signed binding and is REJECTED as an
+    unverified count. A count with no verified receipt, or a receipt that disagrees, is REJECTED.
+    """
     if "test_run" not in handback or handback["test_run"] is None:
         msg = "tests: missing test_run in handback"
         return {
@@ -606,6 +612,44 @@ def _check_recorded_tests(handback: dict, signed_receipt=None):
             else:
                 attested_cmd = matching_parts[0]["command"]
                 attested_code = part_codes[0]
+
+    count_fields = sorted(
+        key for key, value in test_run.items()
+        if key not in ("command", "exit_code") and value is not None
+    )
+    for field in count_fields:
+        claimed = test_run[field]
+        if field != "tests_run":
+            reasons.append(
+                f"tests: test_run.{field} is an unverified count "
+                "(only tests_run can be bound to a signed runner part)"
+            )
+        elif not isinstance(signed_receipt, dict) or not valid_cmd:
+            reasons.append(
+                f"tests: test_run.{field} is an unverified count "
+                "(no verified receipt binds counts to the recorded command)"
+            )
+        else:
+            count_parts = [
+                part
+                for part in signed_receipt.get("parts", [])
+                if isinstance(part, dict) and part.get("command") == command
+            ]
+            part_counts = [part.get("test_count") for part in count_parts]
+            if not part_counts or any(
+                isinstance(c, bool) or not isinstance(c, int) for c in part_counts
+            ):
+                reasons.append(
+                    f"tests: test_run.{field} is an unverified count "
+                    f"(signed runner part for {command!r} has no integer test_count)"
+                )
+            else:
+                receipt_total = sum(part_counts)
+                if isinstance(claimed, bool) or not isinstance(claimed, int) or claimed != receipt_total:
+                    reasons.append(
+                        f"tests: test_run.{field} count disagrees with receipt "
+                        f"(claimed {claimed!r}, signed runner total {receipt_total})"
+                    )
 
     clean_cmd = command if isinstance(command, str) else None
     clean_code = exit_code if valid_int_code else None

@@ -587,6 +587,86 @@ class TestCheck4RecordedTests(HandbackFixtureBase):
         self.assertIs(conflicting["checks"]["tests"]["ok"], False)
 
 
+class TestCheck4CountClaims(HandbackFixtureBase):
+    """Check 4 count claims and self-reported exit codes.
+
+    A tests_run count is accepted only when the signed runner part with the same command carries
+    an equal test_count. Every other count-like field has no signed binding and is REJECTED.
+    """
+
+    def _claim(self, **counts):
+        return self.make_handback(
+            test_run={"command": "python -m unittest tests.test_new_gate -v", "exit_code": 0, **counts}
+        )
+
+    def test_count_claim_without_receipt_is_rejected_as_unverified(self):
+        for field, value in (("tests_run", 500), ("passed", 31), ("failed", 0), ("tests_run", "31")):
+            verdict = self.verify(handback=self._claim(**{field: value}), receipt_envelope=None)
+            tests = verdict["checks"]["tests"]
+            self.assertEqual(verdict["verdict"], "REJECT", f"{field}={value!r}")
+            self.assertIs(tests["ok"], False)
+            self.assertTrue(
+                any(f"test_run.{field}" in r and "unverified count" in r for r in tests["reasons"]),
+                tests["reasons"],
+            )
+
+    def test_count_claim_disagreeing_with_receipt_is_rejected(self):
+        # The fixture's signed part for this command carries test_count 4.
+        verdict = self.verify(handback=self._claim(tests_run=500))
+        tests = verdict["checks"]["tests"]
+        self.assertEqual(verdict["verdict"], "REJECT")
+        self.assertIs(tests["ok"], False)
+        self.assertTrue(
+            any("test_run.tests_run" in r and "count disagrees with receipt" in r for r in tests["reasons"]),
+            tests["reasons"],
+        )
+
+    def test_count_claim_matching_signed_part_is_accepted(self):
+        verdict = self.verify(handback=self._claim(tests_run=4))
+        tests = verdict["checks"]["tests"]
+        self.assertEqual(verdict["verdict"], "ACCEPT", verdict["reasons"])
+        self.assertIs(tests["ok"], True)
+        self.assertEqual(tests["status"], "PASS")
+
+    def test_non_tests_run_count_field_is_rejected_even_when_it_matches(self):
+        verdict = self.verify(handback=self._claim(passed=4))
+        tests = verdict["checks"]["tests"]
+        self.assertEqual(verdict["verdict"], "REJECT")
+        self.assertIs(tests["ok"], False)
+        self.assertTrue(
+            any("test_run.passed" in r and "unverified count" in r for r in tests["reasons"]),
+            tests["reasons"],
+        )
+
+    def test_count_verdicts_are_deterministic(self):
+        envelope = self.make_envelope()
+        cases = [
+            self._claim(tests_run=500),
+            self._claim(tests_run=8),
+            self._claim(tests_run=500, passed=31),
+            self.make_handback(),
+        ]
+        for hb in cases:
+            for env in (envelope, None):
+                first = self.verify(handback=hb, receipt_envelope=env)
+                second = self.verify(handback=hb, receipt_envelope=env)
+                self.assertEqual(first, second)
+                self.assertEqual(vh.exit_code_for_verdict(first), vh.exit_code_for_verdict(second))
+
+    def test_exit_code_without_signed_receipt_is_not_accepted(self):
+        verdict = self.verify(handback=self.make_handback(), receipt_envelope=None)
+        tests = verdict["checks"]["tests"]
+        self.assertEqual(verdict["verdict"], "REJECT")
+        self.assertIs(tests["ok"], False)
+        self.assertTrue(any("cannot attest test_run" in r for r in tests["reasons"]), tests["reasons"])
+
+    def test_tests_check_passes_only_with_signed_runner_part_for_reported_command(self):
+        tests = self.verify()["checks"]["tests"]
+        self.assertEqual(tests["status"], "PASS")
+        self.assertEqual(tests["command"], "python -m unittest tests.test_new_gate -v")
+        self.assertEqual(tests["exit_code"], 0)
+
+
 class TestFailClosedErrors(HandbackFixtureBase):
     """Exit-2 ERROR conditions: malformed inputs, unreadable repos, and git errors."""
 
