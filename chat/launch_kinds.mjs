@@ -8,8 +8,8 @@
 // argument, never inlined. Option values are passed as `--name=value` so a value that starts with a dash
 // cannot be read as an option. Executables are resolved to an absolute file (a .exe, or node plus an npm
 // shim's JavaScript entry) and started with shell:false. Zero dependencies: Node built-ins only.
-import { spawn as nodeSpawn } from 'node:child_process';
-import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, statSync, writeSync } from 'node:fs';
+import { execFileSync, spawn as nodeSpawn } from 'node:child_process';
+import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, posix, win32 } from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -59,6 +59,10 @@ const LINE_BREAK = new RegExp('[\\r\\n\\u2028\\u2029]');
 const CODEX_HANDSHAKE_MS = 30000;
 /** How long launch() watches a fresh child before it reports the launch as started. */
 export const LAUNCH_WINDOW_MS = 300;
+/** Tombstones (<run id>.ended.json) older than this are removed on the next visible launch. */
+export const TOMBSTONE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+/** Start-time fingerprint probe timeout. */
+const PROBE_TIMEOUT_MS = 10000;
 /** How much of the log file a failed launch reports. */
 const LOG_TAIL_BYTES = 2000;
 /** Lifetime of a codex app-server started this way: its stdio pipes belong to the launching process. */
@@ -289,6 +293,24 @@ function logDirFor(env) {
 }
 
 /**
+ * Shell text the EXIT trap runs first for a handle: $rc is the worker's exit code. It appends one line to the
+ * launcher log ({"type":"worker-exit", runId, exitCode, endedAt}) and writes the tombstone
+ * ({"type":"worker-ended", runId, logFile, exitCode, endedAt}) through a temp name and mv, so a reader never sees
+ * a partial tombstone. Built with JSON.stringify for each prefix, so a hostile path cannot break the JSON.
+ * @returns {string}
+ */
+function endRecord(handle, quote, posixPath) {
+  const logPrefix = JSON.stringify({ type: 'worker-exit', runId: handle.runId }).slice(0, -1);
+  const tombPrefix = JSON.stringify({ type: 'worker-ended', runId: handle.runId, logFile: handle.logFile }).slice(0, -1);
+  return [
+    'rc=$?; ts=$(date -u +%Y-%m-%dT%H:%M:%SZ); ',
+    `printf '%s,"exitCode":%s,"endedAt":"%s"}\\n' ${quote(logPrefix)} "$rc" "$ts" >> ${quote(posixPath(handle.logFile))}; `,
+    `printf '%s,"exitCode":%s,"endedAt":"%s"}\\n' ${quote(tombPrefix)} "$rc" "$ts" > ${quote(posixPath(handle.tombstoneTmp))} `,
+    `&& mv -f -- ${quote(posixPath(handle.tombstoneTmp))} ${quote(posixPath(handle.tombstone))}; `,
+  ].join('');
+}
+
+/**
  * Renders the bash script a visible window runs. Every argument is single-quoted (embedded quotes escaped),
  * so nothing expands. When trapDir is given, an EXIT trap removes that directory after the worker ends. The
  * script is not exec'd, so the trap runs. Backslashes become forward slashes only in program, cwd and trapDir.
@@ -300,8 +322,13 @@ export function renderShellScript({ program, args, cwd, trapDir, handle }) {
   const posixPath = (p) => p.replace(/\\/g, '/');
   const lines = ['#!/usr/bin/env bash'];
   if (trapDir !== undefined) {
-    const removals = [trapDir, ...(handle ? [handle.file, handle.tmp] : [])];
-    lines.push(`trap ${quote(`rm -rf -- ${removals.map((p) => quote(posixPath(p))).join(' ')} 2>/dev/null; true`)} EXIT`);
+    // With a handle, the trap first records the worker's exit code in the launcher log and in a tombstone (the
+    // tombstone is what a later reader sees as "ended"), then removes the run directory and the handle files, and
+    // exits with the worker's code. Without one, it only removes the run directory.
+    const removals = [trapDir, ...(handle ? [handle.file, handle.tmp, handle.fp] : [])];
+    const record = handle ? endRecord(handle, quote, posixPath) : '';
+    const exit = handle ? '; exit "$rc"' : '';
+    lines.push(`trap ${quote(`${record}rm -rf -- ${removals.map((p) => quote(posixPath(p))).join(' ')} 2>/dev/null; true${exit}`)} EXIT`);
   }
   lines.push(`cd -- ${quote(posixPath(cwd))} || exit 1`);
   const command = [...program.map((p) => quote(posixPath(p))), ...args.map(quote)].join(' ');
@@ -315,7 +342,9 @@ export function renderShellScript({ program, args, cwd, trapDir, handle }) {
   // If that cannot be read, no handle is written: a guessed pid is never recorded. The handle is written to a
   // temp name with noclobber and moved into place, so readers never see a partial file. Then the script waits
   // for the worker so the window stays attached, and exits, which runs the trap.
-  const prefix = JSON.stringify({ runId: handle.runId, kind: handle.kind, title: handle.title, startedAt: handle.startedAt }).slice(0, -1);
+  const prefix = JSON.stringify({
+    runId: handle.runId, kind: handle.kind, title: handle.title, startedAt: handle.startedAt, logFile: handle.logFile,
+  }).slice(0, -1);
   lines.push(`${command} 0<&0 &`);
   lines.push('worker_pid=$!');
   lines.push('winpid=$(cat "/proc/$worker_pid/winpid" 2>/dev/null)');
@@ -377,6 +406,7 @@ export function launchSpec(kind, opts = {}, env = process.env, deps = {}) {
     // The handle lives under the same log directory but outside the run directory, so the EXIT trap removes
     // it explicitly. Its name comes only from the random run id.
     const handleFile = join(logDir, 'handles', `${runId}.json`);
+    const tombstoneFile = join(logDir, 'handles', `${runId}.ended.json`);
     return {
       ...common,
       route: 'visible',
@@ -389,12 +419,23 @@ export function launchSpec(kind, opts = {}, env = process.env, deps = {}) {
       runId,
       handleFile,
       handleTmp: `${handleFile}.tmp`,
+      tombstoneFile,
       script: {
         program: [worker.command, ...worker.prefixArgs],
         args: innerArgs,
         cwd: worktree,
         trapDir: scriptDir,
-        handle: { file: handleFile, tmp: `${handleFile}.tmp`, runId, kind, title },
+        handle: {
+          file: handleFile,
+          tmp: `${handleFile}.tmp`,
+          fp: `${handleFile}.fp`,
+          tombstone: tombstoneFile,
+          tombstoneTmp: `${tombstoneFile}.tmp`,
+          logFile: common.logFile,
+          runId,
+          kind,
+          title,
+        },
       },
     };
   };
@@ -471,7 +512,7 @@ export function formatOrchestratorRequest(request) {
  */
 function writeScriptExclusive(spec) {
   mkdirSync(dirname(spec.handleFile), { recursive: true });
-  for (const p of [spec.handleFile, spec.handleTmp]) {
+  for (const p of [spec.handleFile, spec.handleTmp, spec.tombstoneFile]) {
     if (existsSync(p)) throw new LaunchError('SCRIPT_EXISTS', `handle file already exists, refusing to write: ${p}`);
   }
   try {
@@ -556,7 +597,10 @@ export async function launch(spec, { spawn = nodeSpawn, now = () => new Date(), 
   }
   mkdirSync(dirname(spec.logFile), { recursive: true });
   const visibleSpec = spec.route === 'visible';
-  if (visibleSpec) writeScriptExclusive(spec);
+  if (visibleSpec) {
+    pruneTombstones(dirname(spec.handleFile), Date.now(), TOMBSTONE_MAX_AGE_MS);
+    writeScriptExclusive(spec);
+  }
   const fail = (exitCode, reason) => {
     if (visibleSpec) rmSync(spec.scriptDir, { recursive: true, force: true });
     return { failed: true, kind: spec.kind, exitCode, logTail: readLogTail(spec.logFile), reason, logFile: spec.logFile };
@@ -608,24 +652,121 @@ export async function launch(spec, { spawn = nodeSpawn, now = () => new Date(), 
   return { pid: child.pid, tracked: true, logFile: spec.logFile, kind: spec.kind, startedAt };
 }
 
-/** Handle files this process has seen present. A file that was present and is now gone means the worker ended. */
+/**
+ * Start-time fingerprint of one process, in the same format as the job registry (chat/job_control.mjs in PR 1516,
+ * matched here by hand, not imported, so this module has no dependency on an unmerged file):
+ *   Windows: powershell.exe, Get-Process start time as ToUniversalTime().ToString("o"); "GONE" when absent, "ERR" when unreadable.
+ *   Elsewhere: `ps -o lstart= -p <pid>`, the trimmed start-time text.
+ * Returns {alive: true, fingerprint} | {alive: false} (positive evidence: the process list was read and the pid is absent)
+ * | {alive: null} (the probe failed, or the start time could not be read). A failed probe is never "dead".
+ * @param {number} pid
+ * @returns {{alive: boolean|null, fingerprint?: string|null}}
+ */
+export function probeProcess(pid) {
+  const win = process.platform === 'win32';
+  try {
+    if (win) {
+      const script = `$p = Get-Process -Id ${pid} -ErrorAction SilentlyContinue; if ($null -eq $p) { "${pid}|GONE" } else { try { "${pid}|" + $p.StartTime.ToUniversalTime().ToString("o") } catch { "${pid}|ERR" } }`;
+      const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script],
+        { encoding: 'utf8', timeout: PROBE_TIMEOUT_MS, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+      for (const line of out.split(/\r?\n/)) {
+        const m = /^(\d+)\|(.*)$/.exec(line.trim());
+        if (!m || Number(m[1]) !== pid) continue;
+        if (m[2] === 'GONE') return { alive: false };
+        if (m[2] === 'ERR' || m[2] === '') return { alive: null };
+        return { alive: true, fingerprint: m[2] };
+      }
+      return { alive: null };
+    }
+    const out = execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)],
+      { encoding: 'utf8', timeout: PROBE_TIMEOUT_MS, stdio: ['ignore', 'pipe', 'ignore'] });
+    const text = out.trim();
+    return text === '' ? { alive: null } : { alive: true, fingerprint: text };
+  } catch (err) {
+    // ps exits 1 with no output when the pid does not exist: positive evidence it is gone.
+    if (!win && err.status === 1 && String(err.stdout ?? '').trim() === '') return { alive: false };
+    return { alive: null };
+  }
+}
+
+/** The tombstone path for a handle: <run id>.json -> <run id>.ended.json, in the same directory. */
+function tombstoneOf(handleFile) {
+  return handleFile.replace(/\.json$/, '.ended.json');
+}
+
+/** The worker-exit line the trap appended to the launcher log for this run, or undefined. */
+function findExitLine(logFile, runId) {
+  if (!existsSync(logFile)) return undefined;
+  for (const line of readFileSync(logFile, 'utf8').split('\n')) {
+    if (!line.includes('"type":"worker-exit"')) continue;
+    try {
+      const rec = JSON.parse(line);
+      if (rec.type === 'worker-exit' && rec.runId === runId) return rec;
+    } catch { /* not a JSON line */ }
+  }
+  return undefined;
+}
+
+/** The ended result from a tombstone. The exit line in the launcher log is preferred when it exists. */
+function endedFromTombstone(tombFile) {
+  let t;
+  try {
+    t = JSON.parse(readFileSync(tombFile, 'utf8'));
+  } catch (err) {
+    throw new LaunchError('HANDLE_MALFORMED', `tombstone ${tombFile} is not JSON (${err.message})`);
+  }
+  const line = typeof t.logFile === 'string' ? findExitLine(t.logFile, t.runId) : undefined;
+  return {
+    state: 'ended',
+    exitCode: line ? line.exitCode : (t.exitCode ?? null),
+    endedAt: t.endedAt,
+    exitLine: line !== undefined,
+  };
+}
+
+/**
+ * Removes tombstones older than maxAgeMs (by file mtime). Runs on each visible launch.
+ * @returns {number} how many were removed
+ */
+export function pruneTombstones(dir, nowMs, maxAgeMs) {
+  if (!existsSync(dir)) return 0;
+  let removed = 0;
+  for (const name of readdirSync(dir)) {
+    if (!name.endsWith('.ended.json')) continue;
+    const file = join(dir, name);
+    if (nowMs - statSync(file).mtimeMs > maxAgeMs) {
+      rmSync(file, { force: true });
+      removed += 1;
+    }
+  }
+  return removed;
+}
+
+/** Handle files this process has seen running. Used only when the trap could not write a tombstone. */
 const seenHandles = new Set();
 
 /**
- * Reads a visible worker's handle. It is written by the generated script once the worker has started.
- *  {state: 'pending'}                                  not written yet
- *  {state: 'running', pid, startedAt, kind, title, runId}  the worker's Windows pid
- *  {state: 'ended'}                                    the file was present and has been removed by the EXIT trap
- * "ended" is remembered per process, so poll from the process that launched the worker.
+ * Reads a visible worker's handle. The generated script writes the handle once the worker has started, and the
+ * EXIT trap writes a tombstone and removes the handle when the worker ends.
+ *  pending   no handle and no tombstone yet
+ *  running   the handle's pid is alive AND its start time equals the fingerprint recorded on the first read
+ *  unknown   the pid is alive but its start time cannot be read, or differs from the recorded fingerprint (pid reuse)
+ *  ended     a tombstone exists (exitCode, endedAt, exitLine), or the pid is dead
+ * The fingerprint is captured on the first successful read while the handle exists (the worker is still alive then,
+ * so its pid cannot have been reused) and stored beside the handle as <handle>.fp. Exposure: only if the script
+ * dies without running its trap after the worker has exited, so the pid could be reused before the first read.
  * @param {string} handleFile the handleFile from a visible launch
- * @returns {{state: string, pid?: number, startedAt?: string, kind?: string, title?: string, runId?: string}}
- * @throws {LaunchError} HANDLE_MALFORMED when the file is present but not a handle
+ * @param {{probe?: (pid: number) => {alive: boolean|null, fingerprint?: string|null}}} [deps]
+ * @returns {object} {state, ...}
+ * @throws {LaunchError} HANDLE_MALFORMED when a handle or tombstone is present but not valid
  */
-export function readHandle(handleFile) {
+export function readHandle(handleFile, { probe = probeProcess } = {}) {
+  const tomb = tombstoneOf(handleFile);
+  if (existsSync(tomb)) return endedFromTombstone(tomb);
   if (!existsSync(handleFile)) {
     if (seenHandles.has(handleFile)) {
       seenHandles.delete(handleFile);
-      return { state: 'ended' };
+      return { state: 'ended', exitCode: null, exitLine: false };
     }
     return { state: 'pending' };
   }
@@ -637,6 +778,27 @@ export function readHandle(handleFile) {
   }
   if (!obj || !Number.isInteger(obj.pid) || obj.pid <= 0 || typeof obj.kind !== 'string' || typeof obj.title !== 'string') {
     throw new LaunchError('HANDLE_MALFORMED', `handle ${handleFile} lacks a valid pid, kind or title`);
+  }
+  const now = probe(obj.pid);
+  if (now.alive === false) return { state: 'ended', exitCode: null, exitLine: false };
+  if (now.alive !== true || typeof now.fingerprint !== 'string' || now.fingerprint === '') {
+    return { state: 'unknown', reason: 'the pid is alive but its start time could not be read' };
+  }
+  const fpFile = `${handleFile}.fp`;
+  let recorded;
+  if (existsSync(fpFile)) {
+    recorded = readFileSync(fpFile, 'utf8').trim();
+  } else {
+    try {
+      writeFileSync(fpFile, now.fingerprint, { flag: 'wx' });
+      recorded = now.fingerprint;
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+      recorded = readFileSync(fpFile, 'utf8').trim();
+    }
+  }
+  if (now.fingerprint !== recorded) {
+    return { state: 'unknown', reason: 'the pid is alive but is a different process than the recorded worker (start time differs)' };
   }
   seenHandles.add(handleFile);
   return { state: 'running', pid: obj.pid, startedAt: obj.startedAt, kind: obj.kind, title: obj.title, runId: obj.runId };

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
 import { dirname, join, resolve as resolvePath, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,6 +18,7 @@ import {
   launch,
   launchCodexApp,
   launchSpec,
+  TOMBSTONE_MAX_AGE_MS,
   readHandle,
   renderShellScript,
   resolveExecutable,
@@ -634,21 +635,86 @@ test('blocker: a visible launcher that exited 0 is untracked, and never reports 
   assert.equal(job.handleFile, spec.handleFile);
 });
 
-test('readHandle: pending before any write, running with the worker pid once written, ended after it was removed', () => {
+/** A handle directory for unit tests: a handle file with a pid, and an injectable probe. */
+function unitHandle(name, pid = 31337) {
   const dir = join(root, 'handles-unit');
   mkdirSync(dir, { recursive: true });
-  const file = join(dir, 'run-unit.json');
-  assert.deepEqual(readHandle(file), { state: 'pending' });
-  writeFileSync(file, JSON.stringify({ runId: 'run-unit', kind: 'codex-interactive', title: 'a "t"', startedAt: '2026-11-29T00:00:00.000Z', pid: 31337 }));
-  const running = readHandle(file);
+  const file = join(dir, `${name}.json`);
+  rmSync(file, { force: true });
+  rmSync(`${file}.fp`, { force: true });
+  rmSync(join(dir, `${name}.ended.json`), { force: true });
+  writeFileSync(file, JSON.stringify({ runId: name, kind: 'codex-interactive', title: 'a "t"', startedAt: '2026-11-29T00:00:00.000Z', pid }));
+  return file;
+}
+const alive = (fingerprint) => () => ({ alive: true, fingerprint });
+
+test('readHandle: pending before any write; running with the worker pid once written; a missing handle with no tombstone is pending', () => {
+  const dir = join(root, 'handles-unit');
+  mkdirSync(dir, { recursive: true });
+  const absent = join(dir, 'run-absent.json');
+  assert.deepEqual(readHandle(absent, { probe: alive('FP-A') }), { state: 'pending' });
+  const file = unitHandle('run-running');
+  const running = readHandle(file, { probe: alive('FP-A') });
   assert.equal(running.state, 'running');
   assert.equal(running.pid, 31337);
   assert.equal(running.title, 'a "t"');
   assert.equal(running.kind, 'codex-interactive');
   assert.equal(running.startedAt, '2026-11-29T00:00:00.000Z');
-  rmSync(file);
-  assert.deepEqual(readHandle(file), { state: 'ended' });
-  assert.deepEqual(readHandle(file), { state: 'pending' }, 'ended is reported once');
+});
+
+test('a live pid whose recorded fingerprint differs is unknown, never running', () => {
+  const file = unitHandle('run-reused');
+  writeFileSync(`${file}.fp`, 'FP-A');
+  const r = readHandle(file, { probe: alive('FP-B') });
+  assert.equal(r.state, 'unknown');
+  assert.notEqual(r.state, 'running');
+});
+
+test('a handle with no fingerprint yet becomes running and records the fingerprint it saw', () => {
+  const file = unitHandle('run-first-read');
+  assert.equal(readHandle(file, { probe: alive('FP-A') }).state, 'running');
+  assert.equal(readFileSync(`${file}.fp`, 'utf8'), 'FP-A');
+  assert.equal(readHandle(file, { probe: alive('FP-A') }).state, 'running', 'the same process stays running');
+  assert.equal(readHandle(file, { probe: alive('FP-B') }).state, 'unknown', 'a later different fingerprint is unknown');
+});
+
+test('a live pid whose start time cannot be read is unknown, and no fingerprint is recorded from it', () => {
+  const file = unitHandle('run-unreadable');
+  assert.equal(readHandle(file, { probe: () => ({ alive: null, fingerprint: null }) }).state, 'unknown');
+  assert.equal(existsSync(`${file}.fp`), false);
+});
+
+test('a dead pid is ended', () => {
+  const file = unitHandle('run-dead');
+  const r = readHandle(file, { probe: () => ({ alive: false, fingerprint: null }) });
+  assert.equal(r.state, 'ended');
+});
+
+test('a tombstone makes ended visible to a reader that never saw the handle (second process), with the exit code and end time', () => {
+  const file = unitHandle('run-tomb');
+  rmSync(file, { force: true });
+  const tomb = join(dirname(file), 'run-tomb.ended.json');
+  writeFileSync(tomb, JSON.stringify({ runId: 'run-tomb', exitCode: 5, endedAt: '2026-11-29T01:02:03Z' }));
+  const r = readHandle(file, { probe: alive('FP-A') });
+  assert.equal(r.state, 'ended');
+  assert.equal(r.exitCode, 5);
+  assert.equal(r.endedAt, '2026-11-29T01:02:03Z');
+});
+
+test('tombstones older than the maximum age are removed on the next visible launch; fresh ones stay', async () => {
+  const handlesDir = join(root, 'state', 'launch-logs', 'handles');
+  mkdirSync(handlesDir, { recursive: true });
+  const old = join(handlesDir, 'run-old.ended.json');
+  const fresh = join(handlesDir, 'run-fresh.ended.json');
+  writeFileSync(old, '{"exitCode":0}');
+  writeFileSync(fresh, '{"exitCode":0}');
+  const longAgo = new Date(Date.now() - TOMBSTONE_MAX_AGE_MS - 60_000);
+  utimesSync(old, longAgo, longAgo);
+  const spec = launchSpec('codex-interactive', base, env, deps);
+  await launch(spec, { spawn: () => fakeChild({ exitAfterMs: 0, exitCode: 0 }), windowMs: 100 });
+  assert.equal(existsSync(old), false, 'the old tombstone was not pruned');
+  assert.equal(existsSync(fresh), true, 'a fresh tombstone was pruned');
+  rmSync(fresh, { force: true });
 });
 
 test('readHandle refuses a present file that is not a valid handle', () => {
@@ -702,6 +768,31 @@ test('a visible worker writes a handle with its live Windows pid, readHandle rep
   assert.equal(isAlive(stubPid), false, 'the handle pid is gone after the worker exits');
   assert.equal(readHandle(spec.handleFile).state, 'ended');
   assert.equal(existsSync(spec.scriptDir), false);
+});
+
+test('a worker that exits 5 leaves exitCode 5 in the launcher log line and in the tombstone, and readHandle reports it', async () => {
+  const pidFile = join(root, 'exit5-stub.pid');
+  const exit5Stub = join(root, 'exit5-stub.mjs');
+  writeFileSync(exit5Stub, [
+    "import { writeFileSync } from 'node:fs';",
+    'writeFileSync(process.env.STUB_PID_FILE, String(process.pid));',
+    'setTimeout(() => process.exit(5), 300);',
+    '',
+  ].join('\n'));
+  const shim = { codex: { command: process.execPath, prefixArgs: [exit5Stub] } };
+  const spec = launchSpec('codex-interactive', base, env, { resolve: (n) => shim[n] ?? fakeResolve(n) });
+  await launch(spec, { spawn: () => fakeChild({ exitAfterMs: 0, exitCode: 0 }), windowMs: 100 });
+  const bash = spawn('bash', [spec.scriptPath], { env: { ...process.env, STUB_PID_FILE: pidFile }, stdio: 'ignore' });
+  const code = await new Promise((resolveExit) => bash.on('exit', resolveExit));
+  assert.equal(code, 5, 'the window script exits with the worker code');
+  const logLines = readFileSync(spec.logFile, 'utf8').split('\n').filter((l) => l.includes('"type":"worker-exit"'));
+  assert.equal(logLines.length, 1, 'exactly one worker-exit line in the launcher log');
+  assert.equal(JSON.parse(logLines[0]).exitCode, 5);
+  const r = readHandle(spec.handleFile);
+  assert.equal(r.state, 'ended');
+  assert.equal(r.exitCode, 5);
+  assert.equal(r.exitLine, true);
+  assert.equal(existsSync(spec.handleFile), false);
 });
 
 /** Polls fn every 50 ms until it returns a non-null value, or fails after timeoutMs. */
