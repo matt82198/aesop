@@ -36,7 +36,7 @@ from openai_compatible_driver import (  # noqa: E402
     guard_ollama_v1,
     make_openai_compatible_transport,
 )
-from turn_context import ContextSizer, WindowRefusal, is_ollama  # noqa: E402
+from turn_context import ContextSizer, WindowRefusal, declared_ollama  # noqa: E402
 
 EXIT_OK = 0
 EXIT_USAGE = 2
@@ -198,8 +198,9 @@ def _run_turn_core(provider: TurnProvider, messages, *, transport=None, timeout_
         validate_base_url(provider.base_url)
     except ValueError as exc:
         return _fail(provider, EXIT_USAGE, f"invalid base url: {exc}", started)
-    # Ruling 3: the provider name is this route's declaration, so it decides (only "ollama" is guarded, on any URL).
-    ollama = is_ollama({"id": provider.name, "raw": {}})
+    # Ruling 3: the provider name is this route's declaration, so it decides ("ollama" in any case is guarded on any URL;
+    # a blank name is no declaration and the host and port rules decide: declared_ollama, PR 1512 round 3).
+    ollama = declared_ollama(provider.name)
     if transport is None:
         transport = make_openai_compatible_transport(
             base_url=provider.base_url,

@@ -64,6 +64,7 @@ from urllib.parse import urlparse
 import turn_gate as _turn_gate
 from agent_driver import AgentDriver, ROLE_WORKER
 from claude_code_driver import ClaudeCodeDriver
+from turn_context import declared_ollama
 
 
 def _codex_model_map(config: dict) -> dict:
@@ -752,9 +753,9 @@ def build_driver(config: Optional[dict] = None) -> AgentDriver:
             max_owned_bytes=config.get("max_owned_bytes", 200_000),
             max_retries=config.get("max_retries", 2),
             timeout_s=config.get("timeout_s", 120.0),
-            # Ruling 3: a declared provider decides (True only for "ollama", False for any other declared provider);
-            # None (no provider declared) leaves the host and port rules in place.
-            ollama=None if provider is None else provider == "ollama",
+            # Ruling 3: a declared provider decides (True for "ollama" in any case, False for any other declared provider);
+            # None (no provider declared, or a blank declaration) leaves the host and port rules in place (declared_ollama).
+            ollama=declared_ollama(provider),
         )
 
     if backend_name == "anthropic":
