@@ -515,8 +515,28 @@ def _is_unknown_expression(ref_expr: str) -> bool:
     return match is None or match.group(1) not in (_BASE_REF_CONTEXT, _PR_BASE_SHA_CONTEXT)
 
 
+_FULL_SHA_RE = re.compile(r"[0-9a-f]{40}")
+_PLAIN_BRANCH_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]*")
+
+
+def _is_plain_ref(ref: str) -> bool:
+    """True for a value this checker may hand to git: a full 40-hex sha or a plain branch name.
+
+    Revision syntax (`main~1`, `main^`, `main@{1}`, `main:x`), `..`, a doubled or trailing `/`, a trailing
+    `.` or `.lock`, and option-shaped names are refused: git would resolve them to a commit other than the
+    one the checkout names, so they must fail closed instead of passing against a different tree.
+    """
+    if _FULL_SHA_RE.fullmatch(ref):
+        return True
+    if not _PLAIN_BRANCH_RE.fullmatch(ref) or ".." in ref or "//" in ref:
+        return False
+    return not ref.endswith(("/", ".", ".lock"))
+
+
 def _ref_commit(repo_root: str, ref: str) -> Optional[str]:
-    """The commit `ref` names in the repo at repo_root, or None when it is not present locally."""
+    """The commit `ref` names in the repo at repo_root, or None when it is not present locally or is refused."""
+    if not _is_plain_ref(ref):
+        return None
     for candidate in (ref, "refs/remotes/origin/" + ref):
         try:
             result = subprocess.run(

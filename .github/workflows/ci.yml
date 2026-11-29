@@ -495,6 +495,21 @@ jobs:
           # On pull_request, check out the PR HEAD commit (not the merge commit).
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.ref }}
 
+      # The runability check (tests/test_ci_gate_runability.py) resolves each base-pinned checkout ref
+      # (ref: github.base_ref, ref: github.event.pull_request.base.sha) against this checkout. Hosted evidence:
+      # a pull_request checkout fetches only the PR head sha at depth 1 (windows-shard, CI run 46306812260),
+      # so neither the base branch nor the base commit exists here and the check failed closed. A push
+      # checkout already has refs/remotes/origin/<branch> (run 46261327447), so this is pull_request only.
+      - name: Fetch the PR base for the runability check
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git fetch --no-tags --depth=1 origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+          git fetch --no-tags --depth=1 origin "${BASE_SHA}"
+
       - name: Setup Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
