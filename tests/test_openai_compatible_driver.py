@@ -15,6 +15,7 @@ Windows + Linux safe. No dependencies: no openai, no requests, no pytest.
 """
 
 import json
+import math
 import os
 import sys
 
@@ -947,21 +948,24 @@ class OllamaV1WindowDetectionTests(unittest.TestCase):
 class OllamaV1PreRequestWindowTests(unittest.TestCase):
     """Ruling 1: over the fixed /v1 window (4096 tokens at 2 chars/token) is refused before any request."""
 
-    # 8192 chars at 2 chars/token = 4096 tokens = exactly the window (sent).
-    # 8193 chars = 4097 tokens = one over (refused).
+    # Boundary (rulings 1 and 2): the largest content length whose serialized request (json.dumps of the whole
+    # payload) at 2 chars/token plus the 1024 reply reserve fits 4096 is 6083 characters for this payload. One more is refused.
 
     def test_exactly_at_window_is_sent(self):
+        fit = _largest_fitting_chars(lambda n: {"model": "m", "messages": _messages(n)})
+        self.assertEqual(fit, 6083)
         inner = CountingTransport(_reply())
         guarded = ocd.guard_ollama_v1(inner, OLLAMA_V1)
-        reply = guarded({"model": "m", "messages": _messages(8192)})
+        reply = guarded({"model": "m", "messages": _messages(fit)})
         self.assertEqual(reply, _reply())
         self.assertEqual(len(inner.payloads), 1)
 
     def test_one_over_window_is_refused_with_zero_transport_calls(self):
+        fit = _largest_fitting_chars(lambda n: {"model": "m", "messages": _messages(n)})
         inner = CountingTransport(_reply())
         guarded = ocd.guard_ollama_v1(inner, OLLAMA_V1)
         with self.assertRaises(ocd.OllamaWindowRefusal) as caught:
-            guarded({"model": "m", "messages": _messages(8193)})
+            guarded({"model": "m", "messages": _messages(fit + 1)})
         self.assertEqual(inner.payloads, [])
         message = str(caught.exception)
         self.assertIn("OpenAI-compatible Ollama route has a fixed window", message)
@@ -1023,6 +1027,211 @@ class OllamaV1PostResponseBackstopTests(unittest.TestCase):
         reply = _reply(prompt_tokens=9000)
         guarded = ocd.guard_ollama_v1(CountingTransport(reply), NON_OLLAMA)
         self.assertEqual(guarded({"model": "m", "messages": _messages(10)}), reply)
+
+
+# Base URL table (review section C). guarded=True means the route is treated as Ollama (ruling 3a).
+OLLAMA_V1_URL_TABLE = (
+    ("http://127.0.0.1:11434/v1", True),
+    ("http://localhost:11434/v1", True),
+    ("http://[::1]:11434/v1", True),
+    ("http://0.0.0.0:11434/v1", True),
+    ("http://192.168.1.20:11434/v1", True),
+    ("http://127.0.0.1:8080/v1", False),
+    ("http://ollama.internal:11434/v1", True),
+    ("https://ollama.example.com/v1", True),
+    ("http://127.0.0.1:11434/some-prefix/v1", True),
+    ("HTTP://LOCALHOST:11434/v1", True),
+    ("https://127.0.0.1:11434/v1", True),
+)
+
+
+def _payload(content_chars):
+    return {"model": "m", "messages": _messages(content_chars)}
+
+
+def _largest_fitting_chars(make_payload, reserve=1024):
+    """Largest content length whose serialized request fits: ceil(len(json.dumps(payload)) / 2) + reserve <= 4096.
+
+    json.dumps(payload) is exactly the body make_openai_compatible_transport POSTs (ruling 1), and 1024 is the
+    native route's reply reserve (driver/turn_context.py:40, ruling 2). Binary search over the content length.
+    """
+    lo, hi = 0, 20000
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        estimate = math.ceil(len(json.dumps(make_payload(mid))) / 2)
+        if estimate + reserve <= ocd.OLLAMA_V1_FIXED_WINDOW:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
+class OllamaV1EstimateScopeTests(unittest.TestCase):
+    """Ruling 1: the estimate counts everything the server tokenizes (the whole serialized request)."""
+
+    def test_tool_call_arguments_are_counted_and_refused_with_zero_calls(self):
+        # Review section A4: content 202 characters, tool_calls arguments 30000 characters.
+        inner = CountingTransport(_reply())
+        guarded = ocd.guard_ollama_v1(inner, OLLAMA_V1)
+        messages = [
+            {"role": "user", "content": "a" * 100},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "x" * 30000}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+        ]
+        with self.assertRaises(ocd.OllamaWindowRefusal):
+            guarded({"model": "m", "messages": messages})
+        self.assertEqual(inner.payloads, [])
+
+    def test_large_tools_schema_with_tiny_messages_is_refused(self):
+        inner = CountingTransport(_reply())
+        guarded = ocd.guard_ollama_v1(inner, OLLAMA_V1)
+        tools = [{"type": "function", "function": {"name": "f", "description": "d" * 9000, "parameters": {}}}]
+        with self.assertRaises(ocd.OllamaWindowRefusal):
+            guarded({"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": tools})
+        self.assertEqual(inner.payloads, [])
+
+    def test_response_format_schema_is_counted_and_refused(self):
+        inner = CountingTransport(_reply())
+        guarded = ocd.guard_ollama_v1(inner, OLLAMA_V1)
+        response_format = {"type": "json_schema", "json_schema": {
+            "name": "S", "strict": True, "schema": {"type": "object", "description": "d" * 9000}}}
+        with self.assertRaises(ocd.OllamaWindowRefusal):
+            guarded({"model": "m", "messages": [{"role": "user", "content": "hi"}], "response_format": response_format})
+        self.assertEqual(inner.payloads, [])
+
+    def test_small_tools_schema_is_sent(self):
+        inner = CountingTransport(_reply())
+        guarded = ocd.guard_ollama_v1(inner, OLLAMA_V1)
+        tools = [{"type": "function", "function": {"name": "f", "parameters": {}}}]
+        guarded({"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": tools})
+        self.assertEqual(len(inner.payloads), 1)
+
+    def test_text_parts_in_a_list_are_counted(self):
+        inner = CountingTransport(_reply())
+        guarded = ocd.guard_ollama_v1(inner, OLLAMA_V1)
+        content = [{"type": "text", "text": "a" * 7000}, {"type": "text", "text": "b" * 2000}]
+        with self.assertRaises(ocd.OllamaWindowRefusal):
+            guarded({"model": "m", "messages": [{"role": "user", "content": content}]})
+        self.assertEqual(inner.payloads, [])
+
+    def test_image_part_is_refused_fail_closed_with_zero_calls(self):
+        inner = CountingTransport(_reply())
+        guarded = ocd.guard_ollama_v1(inner, OLLAMA_V1)
+        content = [{"type": "text", "text": "describe"},
+                   {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]
+        with self.assertRaises(ocd.OllamaWindowRefusal) as caught:
+            guarded({"model": "m", "messages": [{"role": "user", "content": content}]})
+        self.assertIn("non-text parts cannot be sized on this route", str(caught.exception))
+        self.assertEqual(inner.payloads, [])
+
+
+class OllamaV1ReplyReserveTests(unittest.TestCase):
+    """Ruling 2: refuse when estimate + reserve > window; reserve = max_tokens when set and positive, else 1024."""
+
+    def test_reserve_constant_matches_the_native_route(self):
+        self.assertEqual(ocd.OLLAMA_REPLY_RESERVE, 1024)
+
+    def test_default_reserve_exact_fit_is_sent_and_one_over_is_refused(self):
+        fit = _largest_fitting_chars(lambda n: _payload(n))
+        inner = CountingTransport(_reply())
+        guarded = ocd.guard_ollama_v1(inner, OLLAMA_V1)
+        guarded(_payload(fit))
+        self.assertEqual(len(inner.payloads), 1)
+        with self.assertRaises(ocd.OllamaWindowRefusal):
+            guarded(_payload(fit + 1))
+        self.assertEqual(len(inner.payloads), 1)
+
+    def test_max_tokens_is_the_reserve_when_set(self):
+        make = lambda n: {"model": "m", "messages": _messages(n), "max_tokens": 2000}
+        fit = _largest_fitting_chars(make, reserve=2000)
+        inner = CountingTransport(_reply())
+        guarded = ocd.guard_ollama_v1(inner, OLLAMA_V1)
+        guarded(make(fit))
+        self.assertEqual(len(inner.payloads), 1)
+        with self.assertRaises(ocd.OllamaWindowRefusal):
+            guarded(make(fit + 1))
+        self.assertEqual(len(inner.payloads), 1)
+        # Without max_tokens the 1024 default applies, so the same content length is sent.
+        guarded(_payload(fit + 1))
+        self.assertEqual(len(inner.payloads), 2)
+
+    def test_non_positive_max_tokens_falls_back_to_the_constant(self):
+        make = lambda n: {"model": "m", "messages": _messages(n), "max_tokens": 0}
+        fit = _largest_fitting_chars(make)
+        inner = CountingTransport(_reply())
+        guarded = ocd.guard_ollama_v1(inner, OLLAMA_V1)
+        guarded(make(fit))
+        with self.assertRaises(ocd.OllamaWindowRefusal):
+            guarded(make(fit + 1))
+
+
+class OllamaV1DetectionTests(unittest.TestCase):
+    """Ruling 3: the route is Ollama on port 11434 (any host), a hostname containing 'ollama', or a declaration."""
+
+    def test_detection_table(self):
+        for base, guarded in OLLAMA_V1_URL_TABLE:
+            with self.subTest(base=base):
+                self.assertEqual(ocd.is_ollama_base_url(base), guarded)
+
+    def test_pre_request_guard_table(self):
+        for base, guarded in OLLAMA_V1_URL_TABLE:
+            with self.subTest(base=base):
+                inner = CountingTransport(_reply())
+                wrapped = ocd.guard_ollama_v1(inner, base)
+                if guarded:
+                    with self.assertRaises(ocd.OllamaWindowRefusal):
+                        wrapped(_payload(22220))
+                    self.assertEqual(inner.payloads, [])
+                else:
+                    self.assertIs(wrapped, inner)
+                    wrapped(_payload(22220))
+                    self.assertEqual(len(inner.payloads), 1)
+
+    def test_usage_backstop_table(self):
+        for base, guarded in OLLAMA_V1_URL_TABLE:
+            with self.subTest(base=base):
+                reply = _reply(prompt_tokens=4096)
+                wrapped = ocd.guard_ollama_v1(CountingTransport(reply), base)
+                if guarded:
+                    with self.assertRaises(ocd.OllamaWindowRefusal):
+                        wrapped(_payload(10))
+                else:
+                    self.assertEqual(wrapped(_payload(10)), reply)
+
+    def test_declared_ollama_on_a_non_ollama_url_is_guarded(self):
+        inner = CountingTransport(_reply())
+        driver = OpenAICompatibleDriver(base_url="https://93.184.216.34/v1", model="m", ollama=True, transport=inner)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result = driver.dispatch_worker(
+                WorkerRequest(prompt="a" * 22220, owned_files=(), workdir=tmpdir, label="window")
+            )
+        self.assertFalse(result.ok)
+        self.assertEqual(inner.payloads, [])
+        self.assertIn("OpenAI-compatible Ollama route has a fixed window", result.error or "")
+
+    def test_build_driver_provider_ollama_declares_the_guard(self):
+        import unittest.mock as mock
+        import backend_config as bc
+
+        base = {"backend": "openai-compatible", "base_url": "https://93.184.216.34/v1", "model": "m"}
+        with mock.patch("openai_compatible_driver.OpenAICompatibleDriver") as factory:
+            bc.build_driver(dict(base, provider="ollama"))
+        self.assertTrue(factory.call_args.kwargs["ollama"])
+        with mock.patch("openai_compatible_driver.OpenAICompatibleDriver") as factory:
+            bc.build_driver(dict(base))
+        self.assertFalse(factory.call_args.kwargs["ollama"])
+
+
+class OllamaV1NoUsagePinTests(unittest.TestCase):
+    """Ruling 4: a reply with no usage on a route treated as Ollama is returned unchanged (the pre-request guard ran)."""
+
+    def test_no_usage_reply_on_ollama_routes_is_returned_unchanged(self):
+        for base in (OLLAMA_V1, "http://ollama.internal:11434/v1"):
+            with self.subTest(base=base):
+                reply = _reply()
+                wrapped = ocd.guard_ollama_v1(CountingTransport(reply), base)
+                self.assertEqual(wrapped(_payload(10)), reply)
 
 
 if __name__ == "__main__":

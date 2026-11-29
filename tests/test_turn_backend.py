@@ -9,6 +9,8 @@ and the explicit proxy-ignoring option of the shared OpenAI-compatible transport
 stdlib-only (unittest), ASCII-only, Windows + Linux safe.
 """
 
+import json
+import math
 import os
 import socket
 import sys
@@ -28,6 +30,7 @@ if str(DRIVER_DIR) not in sys.path:
     sys.path.insert(0, str(DRIVER_DIR))
 
 import turn_backend as tb  # noqa: E402
+import openai_compatible_driver as ocd  # noqa: E402
 from openai_compatible_driver import make_openai_compatible_transport  # noqa: E402
 
 OK_REPLY = {"choices": [{"message": {"role": "assistant", "content": "ok"}}]}
@@ -228,14 +231,67 @@ class OllamaV1WindowTests(unittest.TestCase):
 
     Ruling 4 (finding f-c850a8af follow-up): run_turn never claims the 32768 streamed window here. The threshold is
     the shared OLLAMA_V1_FIXED_WINDOW (4096), the same value the driver uses, and no options.num_ctx is sent.
-    Boundary: the dense estimate is ceil(chars / 2), so 8192 characters is exactly 4096 tokens (sent) and 8193 is
-    one over (refused before any transport call).
+    Boundary (rulings 1 and 2): the estimate is ceil(len(json.dumps(payload)) / 2) over the whole request run_turn
+    sends (model, messages, stream), plus the 1024 reply reserve, must fit 4096. For this payload that is 6052
+    content characters (sent); one more is refused before any transport call.
     """
 
-    LIMIT_CHARS = 8192
+    LIMIT_CHARS = 6052
 
     def _messages(self, chars):
         return [{"role": "user", "content": "a" * chars}]
+
+    def test_boundary_is_derived_from_the_serialized_request(self):
+        def payload(chars):
+            return {"model": "qwen3-coder:30b", "messages": self._messages(chars), "stream": False}
+
+        fit = math.ceil(len(json.dumps(payload(self.LIMIT_CHARS))) / 2)
+        self.assertLessEqual(fit + 1024, 4096)
+        over = math.ceil(len(json.dumps(payload(self.LIMIT_CHARS + 1))) / 2)
+        self.assertGreater(over + 1024, 4096)
+
+    def test_tool_call_arguments_over_window_refused_with_zero_calls(self):
+        # Ruling 1 (review section A4): content is short but tool_calls arguments are 30000 characters.
+        fake = FakeTransport(reply=OK_REPLY)
+        provider = tb.TurnProvider("ollama", LOCAL_BASE, "qwen3-coder:30b")
+        messages = [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "x" * 30000}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+        ]
+        result = tb.run_turn(provider, messages, transport=fake)
+        self.assertEqual(fake.payloads, [])
+        self.assertEqual(result.exit_code, 4)
+        self.assertTrue(result.error.startswith("ollama: window:"), result.error)
+
+    def test_over_window_refusal_matches_guard_refusal(self):
+        # Restored from main (review section F1), re-pointed: the expected text is now the guard's own refusal
+        # for the same request, not the streamed sizer's reason.
+        messages = self._messages(self.LIMIT_CHARS + 1)
+        payload = {"model": "qwen3-coder:30b", "messages": messages, "stream": False}
+        try:
+            ocd.guard_ollama_v1(FakeTransport(reply=OK_REPLY), LOCAL_BASE)(payload)
+            expected = None
+        except ocd.OllamaWindowRefusal as exc:
+            expected = str(exc)
+        self.assertIsNotNone(expected)
+        result = tb.run_turn(
+            tb.TurnProvider("ollama", LOCAL_BASE, "qwen3-coder:30b"), messages, transport=FakeTransport(reply=OK_REPLY),
+        )
+        self.assertEqual(result.error, f"ollama: window: {expected}")
+
+    def test_in_window_input_is_sent_unchanged_without_num_ctx(self):
+        # Restored from main (review section F2), re-pointed: small input is sent with no options and the
+        # boundary is the new threshold (LIMIT_CHARS) instead of 8192.
+        fake = FakeTransport(reply=OK_REPLY)
+        provider = tb.TurnProvider("ollama", LOCAL_BASE, "qwen3-coder:30b")
+        messages = self._messages(1000)
+        result = tb.run_turn(provider, messages, transport=fake)
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual(fake.payloads[0]["messages"], messages)
+        self.assertNotIn("options", fake.payloads[0])
+        self.assertEqual(self.LIMIT_CHARS, 6052)
 
     def test_over_window_input_makes_zero_transport_calls_and_refuses(self):
         fake = FakeTransport(reply=OK_REPLY)
