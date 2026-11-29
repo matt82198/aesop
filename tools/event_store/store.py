@@ -6,6 +6,31 @@ and seq counts store-wide. The first event has prev "".
 
 Schema 1 (frozen stores written by conductor3): every day file restarts the chain at
 prev "". Verified under those rules only.
+
+Append lock (full rules; tools/CLAUDE.md carries the summary):
+- Store.append runs read-tail, line append and head update under <store>/.append.lock, an OS
+  advisory lock on a never-deleted sidecar (msvcrt.locking on Windows, fcntl.flock elsewhere).
+  It retries up to 60s, then raises StoreError having written nothing. There is no pid or age
+  rule: a crashed holder frees the lock at exit. Local disks only; network filesystems are not
+  supported.
+- Store.__init__ reads store.json under the same append lock. One deadline is taken at entry
+  for the lock wait and the read together: total at most LOCK_TIMEOUT_SECONDS, then StoreError
+  with the total elapsed time. A lock-timeout message says whether the holder is another thread
+  of the same process.
+- Same-thread re-entry of _append_lock raises at once. The constructor reads under a section its
+  own thread already holds.
+- The sidecar is read unlocked (short UNLOCKED_READ_SECONDS retry, Store.locked False) only on
+  positive evidence that no writer can exist: EROFS, a read-only sidecar (os.access W_OK False:
+  mode bits, or the Windows read-only attribute), or on POSIX an unwritable store directory
+  (_proves_unwritable).
+- Any other PermissionError, including a Windows sharing violation (winerror 32/33), is a busy
+  lock file. It is retried until the shared deadline, then StoreError ("a busy lock file is
+  retried, not skipped"), never an unlocked store. Other open errors raise.
+- A store.json that is not a JSON object raises StoreError.
+- _replace_with_retry keeps REPLACE_RETRIES=5 for the head replace. A replace races only locked
+  writers and unlocked claims.py/watch.py readers.
+- Tests: tests/test_event_store_append_lock.py (StoreInitLockTest, ConstructorDeadlineTest,
+  ReentryTest, ReadOnlyFallbackTest, MetaShapeTest).
 """
 import contextlib
 import errno
