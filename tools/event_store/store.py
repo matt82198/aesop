@@ -49,13 +49,21 @@ def _replace_with_retry(src, dst):
 
 
 def _read_meta_with_retry(meta_path):
-    """Read store.json UTF-8 text, retrying transient Windows PermissionError during os.replace."""
-    for attempt in range(1, REPLACE_RETRIES + 1):
+    """Read store.json UTF-8 text, retrying transient Windows PermissionError during os.replace.
+
+    Retries every REPLACE_RETRY_SECONDS for at most LOCK_TIMEOUT_SECONDS (the same bound a
+    lock waiter gets), then raises StoreError naming the path and the elapsed time. It never
+    returns empty or stale text: the caller either gets the bytes or an error.
+    """
+    started = time.monotonic()
+    while True:
         try:
             return meta_path.read_text(encoding="utf-8")
-        except PermissionError:
-            if attempt == REPLACE_RETRIES:
-                raise
+        except PermissionError as exc:
+            elapsed = time.monotonic() - started
+            if elapsed >= LOCK_TIMEOUT_SECONDS:
+                raise StoreError("cannot read %s after %.1fs (PermissionError): %s"
+                                 % (meta_path, elapsed, exc)) from exc
             time.sleep(REPLACE_RETRY_SECONDS)
 
 
@@ -153,8 +161,13 @@ class Store:
             self.schema = 1
             self.read_only = True
             return
+        # store.json is replaced under the append lock, so the read takes the same lock: it can
+        # never observe a replace in flight (the old lock-free read failed with StoreError in
+        # the 8-process race, CI run 45652771221). A reader waits at most LOCK_TIMEOUT_SECONDS.
         try:
-            meta = json.loads(_read_meta_with_retry(meta_path))
+            with _append_lock(self.path):
+                text = _read_meta_with_retry(meta_path)
+            meta = json.loads(text)
         except (OSError, ValueError) as exc:
             raise StoreError("cannot read %s: %s" % (meta_path, exc))
         self._meta = meta
@@ -233,8 +246,9 @@ class Store:
                 fh.write(encoded + b"\n")
             try:
                 self._write_head(line_sha(encoded))
-            except OSError as exc:
+            except (OSError, StoreError) as exc:
                 # The line above is already durable; a retry would append a duplicate.
+                # StoreError covers the bounded store.json read in _write_head giving up.
                 cls = HeadPermissionError if isinstance(exc, PermissionError) else HeadWriteError
                 raise cls("store.json head update failed after the line was appended "
                           "(event durable at seq %d; do not retry): %s"

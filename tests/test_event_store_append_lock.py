@@ -302,9 +302,71 @@ class MetaReadRetryTest(unittest.TestCase):
                 raise PermissionError(13, "Permission denied", str(path_obj))
             return self.real_read_text(path_obj, *args, **kwargs)
 
-        with mock.patch.object(Path, "read_text", new=locked_read):
-            with self.assertRaises(StoreError):
+        with mock.patch.object(Path, "read_text", new=locked_read), \
+                mock.patch.object(store_mod, "LOCK_TIMEOUT_SECONDS", 0.5):
+            with self.assertRaises(StoreError) as cm:
                 Store(self.root)
+        self.assertIn("after", str(cm.exception))
+
+
+class StoreInitLockTest(unittest.TestCase):
+    # Store.__init__ reads store.json. Writers replace store.json under the append lock, so a
+    # constructor that reads without the lock can observe the replace in flight (CI run
+    # 45652771221: StoreError from Store(...) in an 8-process race). The constructor must wait
+    # for the append lock like every other store.json writer, and its PermissionError retry
+    # must cover a longer window than the old 5 x 0.1 s budget, bounded by LOCK_TIMEOUT_SECONDS.
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = make_store(Path(self.tmp.name) / "store")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_store_init_waits_for_append_lock_holder(self):
+        holder = start_holder(self.root, 5.0)
+        try:
+            started = time.monotonic()
+            with mock.patch.object(store_mod, "LOCK_TIMEOUT_SECONDS", 0.5):
+                with self.assertRaises(StoreError) as cm:
+                    Store(self.root)
+            self.assertLess(time.monotonic() - started, 4.0)
+            self.assertIn("timed out", str(cm.exception))
+        finally:
+            holder.kill()
+            holder.communicate(timeout=60)
+
+    def test_store_init_survives_more_failures_than_old_budget(self):
+        calls = []
+        real_read = Path.read_text
+
+        def flaky_read(path_obj, *args, **kwargs):
+            if path_obj.name == "store.json":
+                calls.append(path_obj)
+                if len(calls) <= 6:
+                    raise PermissionError(13, "Permission denied", str(path_obj))
+            return real_read(path_obj, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", new=flaky_read):
+            st = Store(self.root)
+        self.assertEqual(st.project, "race")
+        self.assertEqual(len(calls), 7)
+
+    def test_store_init_read_that_never_succeeds_raises_within_bound(self):
+        real_read = Path.read_text
+
+        def locked_read(path_obj, *args, **kwargs):
+            if path_obj.name == "store.json":
+                raise PermissionError(13, "Permission denied", str(path_obj))
+            return real_read(path_obj, *args, **kwargs)
+
+        started = time.monotonic()
+        with mock.patch.object(Path, "read_text", new=locked_read), \
+                mock.patch.object(store_mod, "LOCK_TIMEOUT_SECONDS", 0.5):
+            with self.assertRaises(StoreError) as cm:
+                Store(self.root)
+        self.assertLess(time.monotonic() - started, 5.0)
+        self.assertIn("after", str(cm.exception))
+        self.assertIn("store.json", str(cm.exception))
 
 
 if __name__ == "__main__":
