@@ -511,12 +511,21 @@ class OllamaWindowBackstopTests(unittest.TestCase):
                 self.assertEqual(result.refused, refused, lines)
                 self.assertEqual(result.ok, not refused, lines)
 
-    def test_a_string_that_is_not_a_finite_number_means_no_usable_count(self):
-        for literal in ('"abc"', '"NaN"', '"Infinity"', '"1e400"', '""'):
+    def test_a_string_that_is_not_a_non_negative_number_means_no_usable_count(self):
+        for literal in ('"abc"', '"NaN"', '"-Infinity"', '"-1e400"', '""'):
             with self.subTest(count=literal):
                 result, _, lines = self.run_raw(self.done_line(literal))
                 self.assertEqual((result.ok, result.exit_code, result.refused), (True, 0, False))
                 self.assertEqual(lines, [])
+
+    def test_an_infinite_numeric_string_refuses_like_plus_infinity(self):
+        # PR 1512 round 3, ruling 3: "+Infinity", "Infinity", "inf" and an overflowing literal denote +infinity.
+        for literal in ('"+Infinity"', '"Infinity"', '"inf"', '"1e400"'):
+            with self.subTest(count=literal):
+                result, _, lines = self.run_raw(self.done_line(literal))
+                self.assertEqual((result.ok, result.exit_code, result.refused), (False, 4, True))
+                self.assertEqual(len(lines), 1, lines)
+                self.assertTrue(lines[0].startswith("error: ollama: window: server reported a full window (Infinity"), lines[0])
 
     def test_booleans_lists_and_objects_mean_no_usable_count(self):
         for literal in ("true", "false", "[8192]", '{"n": 8192}'):
@@ -548,7 +557,12 @@ class ReportedWindowRefusalUnitTests(unittest.TestCase):
         self.assertIsNone(refuse(float("-inf"), 8192))
         self.assertIsNone(refuse(-5, 8192))
         self.assertIsNone(refuse("nan", 8192))
-        self.assertIsNone(refuse("inf", 8192))
+        self.assertIsNone(refuse("-inf", 8192))
+        self.assertIsNone(refuse("-1e400", 8192))
+        self.assertIsNone(refuse(-float("inf"), 8192))
+        self.assertIsNotNone(refuse("inf", 8192))
+        self.assertIsNotNone(refuse("+Infinity", 8192))
+        self.assertIsNotNone(refuse("1e400", 8192))
         self.assertIsNone(refuse(True, 8192))
         self.assertIsNone(refuse([8192], 8192))
         self.assertIsNone(refuse(None, 8192))

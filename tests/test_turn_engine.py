@@ -327,6 +327,20 @@ class OllamaWindowRefusalTests(unittest.TestCase):
                 self.assertEqual(run.lines, [])
                 self.assertEqual(run.result.text, "hello")
 
+    def test_a_pre_request_window_refusal_is_final_and_never_falls_back(self):
+        """Ruling 1 on the routed engine: an input that fits no window is refused before any request, and even
+        fallback_on "any" does not send it to another provider (no fallback past a window refusal)."""
+        with FakeServer(echo_count) as a, FakeServer(echo_count) as b:
+            registry = {
+                "providers": {"ollama": raw_for(a.url, type="ollama", num_ctx_buckets=[8192]), "B": raw_for(b.url)},
+                "routes": {"code": route(pick("ollama"), fallback=[pick("B")], fallback_on="any")},
+            }
+            run = Run(turn_engine.TurnEngine(), registry, pick("ollama"), "x" * 20000, task="code")
+            self.assertEqual((run.result.ok, run.result.exit_code, run.result.refused), (False, 4, True))
+            self.assertEqual(len(run.lines), 1, run.lines)
+            self.assertTrue(run.lines[0].startswith("error: ollama: window: input ~"), run.lines)
+            self.assertEqual((a.posts(), b.posts()), ([], []))
+
 
 if __name__ == "__main__":
     unittest.main()
