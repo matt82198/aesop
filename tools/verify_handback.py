@@ -534,6 +534,41 @@ def _check_scope(repo_path: Path, base_ref: str, head_sha: str, raw_scope):
     }, False
 
 
+def _predates_command_binding(receipt: dict) -> bool:
+    """True when the receipt is unversioned or schema_version 1: its parts carry no command binding."""
+    version = receipt.get("schema_version")
+    if version is None:
+        return True
+    return not (isinstance(version, int) and not isinstance(version, bool) and version >= 2)
+
+
+def _signed_part_integrity_reasons(receipt: dict) -> list:
+    """Reasons for signed runner parts whose test_count or command_sha256 is malformed.
+
+    A non-null test_count must be a non-negative integer (bool is not one). A non-null
+    command_sha256 must be 64 lower-case hex digits.
+    """
+    reasons = []
+    parts = receipt.get("parts")
+    for part in parts if isinstance(parts, list) else []:
+        if not isinstance(part, dict):
+            continue
+        name = part.get("name")
+        count = part.get("test_count")
+        if count is not None and (isinstance(count, bool) or not isinstance(count, int) or count < 0):
+            reasons.append(
+                f"tests: signed runner part {name!r} has invalid test_count {count!r} "
+                "(must be a non-negative integer)"
+            )
+        digest = part.get("command_sha256")
+        if digest is not None and not (isinstance(digest, str) and re.match(r"^[0-9a-f]{64}$", digest)):
+            reasons.append(
+                f"tests: signed runner part {name!r} has a malformed command_sha256 "
+                "(must be 64 lower-case hex digits)"
+            )
+    return reasons
+
+
 def _check_recorded_tests(handback: dict, signed_receipt=None):
     """Run check 4 (bind reported test_run command and exit_code==0 to verified signed runner parts).
 
@@ -584,15 +619,22 @@ def _check_recorded_tests(handback: dict, signed_receipt=None):
 
     attested_cmd = None
     attested_code = None
+    notes = []
+    if isinstance(signed_receipt, dict):
+        reasons.extend(_signed_part_integrity_reasons(signed_receipt))
     if not isinstance(signed_receipt, dict):
         reasons.append("tests: cannot attest test_run without a verified Ed25519 receipt")
+    elif _predates_command_binding(signed_receipt):
+        reasons.append(
+            f"tests: receipt predates command binding (schema_version "
+            f"{signed_receipt.get('schema_version')!r}); it cannot attest test_run command or counts"
+        )
     elif valid_cmd:
+        command_sha256 = receipt_common.command_digest(command)
         matching_parts = [
             part
             for part in signed_receipt.get("parts", [])
-            if isinstance(part, dict)
-            and isinstance(part.get("command"), str)
-            and part.get("command") == command
+            if isinstance(part, dict) and part.get("command_sha256") == command_sha256
         ]
         if not matching_parts:
             reasons.append(
@@ -610,7 +652,7 @@ def _check_recorded_tests(handback: dict, signed_receipt=None):
             elif valid_int_code and any(c != exit_code for c in part_codes):
                 reasons.append("tests: test_run.exit_code disagrees with signed runner part")
             else:
-                attested_cmd = matching_parts[0]["command"]
+                attested_cmd = command
                 attested_code = part_codes[0]
 
     count_fields = sorted(
@@ -624,7 +666,11 @@ def _check_recorded_tests(handback: dict, signed_receipt=None):
                 f"tests: test_run.{field} is an unverified count "
                 "(only tests_run can be bound to a signed runner part)"
             )
-        elif not isinstance(signed_receipt, dict) or not valid_cmd:
+        elif (
+            not isinstance(signed_receipt, dict)
+            or _predates_command_binding(signed_receipt)
+            or not valid_cmd
+        ):
             reasons.append(
                 f"tests: test_run.{field} is an unverified count "
                 "(no verified receipt binds counts to the recorded command)"
@@ -633,7 +679,8 @@ def _check_recorded_tests(handback: dict, signed_receipt=None):
             count_parts = [
                 part
                 for part in signed_receipt.get("parts", [])
-                if isinstance(part, dict) and part.get("command") == command
+                if isinstance(part, dict)
+                and part.get("command_sha256") == receipt_common.command_digest(command)
             ]
             part_counts = [part.get("test_count") for part in count_parts]
             if not part_counts or any(
@@ -649,6 +696,10 @@ def _check_recorded_tests(handback: dict, signed_receipt=None):
                     reasons.append(
                         f"tests: test_run.{field} count disagrees with receipt "
                         f"(claimed {claimed!r}, signed runner total {receipt_total})"
+                    )
+                elif receipt_total == 0:
+                    notes.append(
+                        f"tests: note: zero tests ran (test_run.{field} and the signed runner total are 0)"
                     )
 
     clean_cmd = command if isinstance(command, str) else None
@@ -668,7 +719,7 @@ def _check_recorded_tests(handback: dict, signed_receipt=None):
         "status": "PASS",
         "command": attested_cmd,
         "exit_code": attested_code,
-        "reasons": [],
+        "reasons": notes,
     }, False
 
 

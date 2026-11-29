@@ -80,7 +80,7 @@ def _good_parts(names=None, test_command=TEST_COMMAND) -> list:
     for idx, name in enumerate(part_names):
         entry = {"name": name, "exit_code": 0, "test_count": 4, "duration_s": 0.5}
         if idx == 0 and test_command is not None:
-            entry["command"] = test_command
+            entry["command_sha256"] = rc.command_digest(test_command)
         parts.append(entry)
     return parts
 
@@ -563,7 +563,7 @@ class TestCheck4RecordedTests(HandbackFixtureBase):
 
         failing_cmd = "python -m unittest tests.failing_suite -v"
         parts_with_fail = list(unattested_parts) + [
-            {"name": "lane-suite", "command": failing_cmd, "exit_code": 1, "duration_s": 0.2}
+            {"name": "lane-suite", "command_sha256": rc.command_digest(failing_cmd), "exit_code": 1, "duration_s": 0.2}
         ]
         claimed_green = self.make_handback(test_run={"command": failing_cmd, "exit_code": 0})
         falsified = self.verify(
@@ -576,8 +576,8 @@ class TestCheck4RecordedTests(HandbackFixtureBase):
 
         dup_cmd = "python -m unittest tests.test_new_gate -v"
         conflicting_parts = list(unattested_parts) + [
-            {"name": "run-1", "command": dup_cmd, "exit_code": 0, "duration_s": 0.1},
-            {"name": "run-2", "command": dup_cmd, "exit_code": 1, "duration_s": 0.1},
+            {"name": "run-1", "command_sha256": rc.command_digest(dup_cmd), "exit_code": 0, "duration_s": 0.1},
+            {"name": "run-2", "command_sha256": rc.command_digest(dup_cmd), "exit_code": 1, "duration_s": 0.1},
         ]
         conflicting = self.verify(
             handback=self.make_handback(test_run={"command": dup_cmd, "exit_code": 0}),
@@ -665,6 +665,64 @@ class TestCheck4CountClaims(HandbackFixtureBase):
         self.assertEqual(tests["status"], "PASS")
         self.assertEqual(tests["command"], "python -m unittest tests.test_new_gate -v")
         self.assertEqual(tests["exit_code"], 0)
+
+
+class TestSignedCountsNotesAndVersion(HandbackFixtureBase):
+    """Signed count range, zero-test note, sum-versus-max, nonzero verify code, receipt version."""
+
+    def _claim(self, **counts):
+        return self.make_handback(test_run={"command": TEST_COMMAND, "exit_code": 0, **counts})
+
+    def _two_parts(self, first, second):
+        return self.make_envelope(
+            parts=[
+                {"name": "py-shard-0", "command_sha256": rc.command_digest(TEST_COMMAND), "exit_code": 0, "test_count": first, "duration_s": 0.5},
+                {"name": "py-shard-1", "command_sha256": rc.command_digest(TEST_COMMAND), "exit_code": 0, "test_count": second, "duration_s": 0.5},
+            ]
+        )
+
+    def test_claim_equal_to_sum_of_same_command_parts_is_accepted(self):
+        verdict = self.verify(handback=self._claim(tests_run=7), receipt_envelope=self._two_parts(3, 4))
+        self.assertEqual(verdict["verdict"], "ACCEPT", verdict["reasons"])
+
+    def test_claim_equal_to_max_part_but_not_sum_is_rejected(self):
+        verdict = self.verify(handback=self._claim(tests_run=4), receipt_envelope=self._two_parts(3, 4))
+        self.assertEqual(verdict["verdict"], "REJECT")
+        reasons = verdict["checks"]["tests"]["reasons"]
+        self.assertTrue(any("count disagrees with receipt" in r for r in reasons), reasons)
+
+    def test_negative_signed_test_counts_are_rejected_naming_the_part(self):
+        verdict = self.verify(handback=self._claim(tests_run=-31), receipt_envelope=self._two_parts(-10, -21))
+        self.assertEqual(verdict["verdict"], "REJECT")
+        reasons = verdict["checks"]["tests"]["reasons"]
+        self.assertTrue(any("py-shard-0" in r and "invalid test_count -10" in r for r in reasons), reasons)
+
+    def test_bool_and_float_signed_test_counts_are_rejected_naming_the_part(self):
+        for bad in (True, 2.5):
+            verdict = self.verify(handback=self._claim(tests_run=4), receipt_envelope=self._two_parts(bad, 4))
+            self.assertEqual(verdict["verdict"], "REJECT", repr(bad))
+            reasons = verdict["checks"]["tests"]["reasons"]
+            self.assertTrue(any("py-shard-0" in r and "invalid test_count" in r for r in reasons), reasons)
+
+    def test_zero_test_claim_against_zero_signed_total_is_accepted_with_visible_note(self):
+        verdict = self.verify(handback=self._claim(tests_run=0), receipt_envelope=self._two_parts(0, 0))
+        self.assertEqual(verdict["verdict"], "ACCEPT", verdict["reasons"])
+        self.assertTrue(any("zero tests ran" in r for r in verdict["reasons"]), verdict["reasons"])
+
+    def test_nonzero_verify_code_without_reasons_still_rejects_receipt(self):
+        with patch.object(vh.verify_receipt, "verify", return_value=(1, [])):
+            verdict = self.verify()
+        self.assertEqual(verdict["verdict"], "REJECT")
+        self.assertIs(verdict["checks"]["receipt"]["ok"], False)
+        self.assertIn("receipt: verification failed", verdict["checks"]["receipt"]["reasons"])
+
+    def test_schema_version_1_receipt_still_verifies_but_cannot_attest_command_or_counts(self):
+        old = self.make_envelope(schema_version=1)
+        verdict = self.verify(handback=self._claim(tests_run=4), receipt_envelope=old)
+        self.assertIs(verdict["checks"]["receipt"]["ok"], True, verdict["checks"]["receipt"]["reasons"])
+        self.assertEqual(verdict["verdict"], "REJECT")
+        reasons = verdict["checks"]["tests"]["reasons"]
+        self.assertTrue(any("predates command binding" in r for r in reasons), reasons)
 
 
 class TestFailClosedErrors(HandbackFixtureBase):
@@ -1000,7 +1058,10 @@ class TestAcceptanceContractAudit(HandbackFixtureBase):
         self.assertIs(observation["chain_check"]["ok"], True)
         cmd = observation["result"]["command"]
         self.assertTrue(
-            any(part.get("command") == cmd and part.get("exit_code") == 0 for part in observation["signed_parts"])
+            any(
+                part.get("command_sha256") == rc.command_digest(cmd) and part.get("exit_code") == 0
+                for part in observation["signed_parts"]
+            )
         )
 
     def test_cross_lane_receipt_replay_is_rejected(self):
