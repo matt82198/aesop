@@ -7,10 +7,6 @@ One command to clear the PR backlog. No serial merge trains.
 Modes:
   python tools/auto_merge.py <n> [<n>...]  Merge specific PR(s) by number
   python tools/auto_merge.py --all          Merge all green PRs (board-wide mode)
-  python tools/auto_merge.py <n> --arm --head <full-sha> [--repo <owner/name>]
-      Arm native squash auto-merge for one PR, including while checks are pending.
-      Verify the current head before reporting ARMED or an immediate MERGED result.
-      --repo selects the repository for every arm-mode call. No local git operations.
 
 Options:
   --no-fix         Only merge green PRs, skip fixing broken branches
@@ -23,7 +19,7 @@ Usage:
     python tools/auto_merge.py 806 807 809   Merge PRs #806, #807, #809
     python tools/auto_merge.py --all         Merge all open green PRs
 
-Exit codes: 0=all merged (or verified ARMED in arm mode), 1=blocked or unverified, 2=usage error
+Exit codes: 0=all merged, 1=some blocked (scoped mode: 0 only if every named PR is gh-verified MERGED), 2=error
 """
 import argparse
 import json
@@ -195,7 +191,7 @@ def _is_armed(data):
 
 def arm_pr(number, head, repo):
     pr = str(number)
-    repo_args = ['--repo', repo] if repo else []
+    repo_args = ['--repo', repo]
     try:
         before = _arm_view(pr, repo_args, _ARM_FIELDS)
         if before.get('headRefOid') != head:
@@ -333,13 +329,18 @@ def fix_branch(branch):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
     if '--arm' in sys.argv[1:]:
+        parser = argparse.ArgumentParser(description=(
+            'Arm native squash auto-merge for one PR, including while checks are pending. '
+            'Verify the current head before reporting ARMED or an immediate MERGED result. '
+            '--repo selects the repository for every arm-mode call. No local git operations.'))
         parser.add_argument('pr_number', type=int)
         parser.add_argument('--arm', action='store_true', required=True)
         parser.add_argument('--head', required=True, help='Full 40-digit PR head SHA')
-        parser.add_argument('--repo', metavar='OWNER/NAME')
+        parser.add_argument('--repo', required=True, metavar='OWNER/NAME')
         args = parser.parse_args()
+        if not re.fullmatch(r'[^/\s]+/[^/\s]+', args.repo):
+            parser.error('--repo requires OWNER/NAME')
         if not _FULL_SHA.fullmatch(args.head):
             parser.error('--head requires the full 40-digit hexadecimal commit SHA')
         if args.pr_number < 1:
@@ -348,6 +349,7 @@ def main():
             return 1
         return arm_pr(args.pr_number, args.head.lower(), args.repo)
 
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('pr_numbers', nargs='*', type=int,
                         help='PR number(s) to merge (required unless --all is given)')
     parser.add_argument('--all', action='store_true',

@@ -11,6 +11,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -59,6 +60,61 @@ class FakeGitHub:
 
 
 class ScopedVerdictTests(unittest.TestCase):
+
+    def test_legacy_help_matches_main_bytes(self):
+        # Golden stdout from main's CLI with an 80-column terminal.
+        expected = b"""usage: auto_merge.py [-h] [--all] [--dry-run] [--no-fix] [--loop] [--json]
+                     [--wait WAIT]
+                     [pr_numbers ...]
+
+Batch auto-merge: fix conflicts, merge green PRs, loop until done. INDEX:
+Batch PR merge tool (fix-by-default: merge main into broken branches + merge
+green PRs; `--no-fix`/`--loop`/`--dry-run`/`--json`/`--wait`); uses
+subprocess_common.py for timeouts + encoding; MERGED-state verification gate
+at lines 101-105; run with `--loop` to continuously merge all green PRs; use
+merge_train.py for one-shot serial CI-gated queues. `fix_branch()` auto-
+resolves merge conflicts by taking `--theirs` ONLY over paths listed by
+`generated_paths.py` -- the single registry of repo-generated files. It
+imports that module and calls `generated_paths()` at CALL time rather than re-
+typing the list, because a copy silently drifts the moment a path is
+registered: this tool held its own two-entry copy while PR #757 was adding
+`tools/INDEX.md` to the registry, and a batch conflicting on that path would
+have gone unresolved here. Never `git stash` (the stash stack is shared across
+worktrees) and never a blanket `git checkout .`; resolution stays path-by-path
+and registry-bounded, so an unregistered conflicted file still aborts the
+merge rather than being discarded. Enforced by
+`tests/test_auto_merge_registry.py`, which injects a sentinel into the
+registry and asserts this tool acts on it, plus an AST source scan failing any
+module under `tools/` that re-types the registry as a literal collection One
+command to clear the PR backlog. No serial merge trains. Modes: python
+tools/auto_merge.py <n> [<n>...] Merge specific PR(s) by number python
+tools/auto_merge.py --all Merge all green PRs (board-wide mode) Options: --no-
+fix Only merge green PRs, skip fixing broken branches --loop Fix + merge in a
+loop until done (max 3 rounds) --dry-run Show plan without acting --json JSON
+output Usage: python tools/auto_merge.py 806 Merge PR #806 python
+tools/auto_merge.py 806 807 809 Merge PRs #806, #807, #809 python
+tools/auto_merge.py --all Merge all open green PRs Exit codes: 0=all merged,
+1=some blocked (scoped mode: 0 only if every named PR is gh-verified MERGED),
+2=error
+
+positional arguments:
+  pr_numbers   PR number(s) to merge (required unless --all is given)
+
+options:
+  -h, --help   show this help message and exit
+  --all        Merge all open green PRs (board-wide mode)
+  --dry-run
+  --no-fix     Skip fixing non-green branches (default: fix is ON)
+  --loop       Loop: fix -> wait -> merge until done (max 3 rounds)
+  --json
+  --wait WAIT  Seconds to wait for CI between loop rounds (default 180)
+"""
+        tool = Path(auto_merge.__file__).resolve()
+        env = dict(os.environ, COLUMNS='80', PYTHONIOENCODING='cp1252', NO_COLOR='1')
+        result = subprocess.run([sys.executable, str(tool), '--help'], env=env,
+                                capture_output=True, timeout=10)
+        self.assertEqual((result.returncode, result.stderr), (0, b''))
+        self.assertEqual(result.stdout, expected.replace(b'\n', os.linesep.encode('ascii')))
 
     def _run(self, argv, open_prs, gh_stub):
         out, err = io.StringIO(), io.StringIO()
@@ -130,10 +186,11 @@ class ArmTests(unittest.TestCase):
     head = 'a1' * 20
     other = 'b2' * 20
     fields = 'state,isDraft,headRefOid,mergeStateStatus,autoMergeRequest,statusCheckRollup'
-    view = ['pr', 'view', '921', '--json', fields]
-    verify = ['pr', 'view', '921', '--json', fields + ',mergeCommit']
-    merge = ['pr', 'merge', '921', '--auto', '--squash', '--match-head-commit', head]
-    argv = ['921', '--arm', '--head', head]
+    repo = ['--repo', 'owner/example']
+    view = ['pr', 'view', '921', '--json', fields] + repo
+    verify = ['pr', 'view', '921', '--json', fields + ',mergeCommit'] + repo
+    merge = ['pr', 'merge', '921', '--auto', '--squash', '--match-head-commit', head] + repo
+    argv = ['921', '--arm', '--head', head] + repo
 
     def pr(self, **updates):
         data = dict(state='OPEN', isDraft=False, headRefOid=self.head,
@@ -155,11 +212,17 @@ class ArmTests(unittest.TestCase):
         return rc, out.getvalue(), err.getvalue(), [c.args[0] for c in gh.call_args_list]
 
     def test_pending_arms_and_verifies_in_selected_repo(self):
-        repo = ['--repo', 'owner/example']
         armed = self.pr(autoMergeRequest={'mergeMethod': 'SQUASH'})
-        rc, out, err, calls = self.invoke([self.pr(), _ok(), armed], self.argv + repo)
+        rc, out, err, calls = self.invoke([self.pr(), _ok(), armed])
         self.assertEqual((rc, out, err), (0, 'ARMED 921 a1a1a1a1 squash\n', ''))
-        self.assertEqual(calls, [cmd + repo for cmd in (self.view, self.merge, self.verify)])
+        self.assertEqual(calls, [self.view, self.merge, self.verify])
+
+    def test_arm_requires_explicit_owner_and_repo_before_gh(self):
+        for repo_args in ([], ['--repo', ''], ['--repo', 'example'], ['--repo', 'owner/']):
+            with self.subTest(repo_args=repo_args):
+                rc, out, err, calls = self.invoke([_fail()], ['921', '--arm', '--head', self.head] + repo_args)
+                self.assertEqual((rc, out, calls), (2, '', []))
+                self.assertIn('--repo', err)
 
     def test_immediate_merge_reports_merge_commit(self):
         merged = self.pr(state='MERGED', mergeCommit={'oid': self.other})
@@ -199,9 +262,23 @@ class ArmTests(unittest.TestCase):
         self.assertEqual((rc, out, len(err.splitlines()), calls), (1, '', 1, [self.view, self.merge]))
         self.assertIn('head changed', err)
 
+    def test_arm_read_write_sequence(self):
+        confirmed = self.pr(autoMergeRequest={'mergeMethod': 'SQUASH'})
+        for case, initial, write, expected_rc, expected_calls in (
+                ('wrong head', self.pr(headRefOid=self.other), _ok(), 1, [self.view]),
+                ('write refused', self.pr(), _fail(), 1, [self.view, self.merge]),
+                ('success', self.pr(), _ok(), 0, [self.view, self.merge, self.verify])):
+            with self.subTest(case=case):
+                replies = {tuple(self.view): initial, tuple(self.merge): write,
+                           tuple(self.verify): confirmed}
+                rc, _, _, calls = self.invoke(lambda args, **kw: replies[tuple(args)])
+                self.assertEqual(calls, expected_calls)
+                self.assertEqual(rc, expected_rc)
+
     def test_invalid_combinations_are_usage_errors_before_gh(self):
-        for argv in (['--arm'], ['921', '--arm'], ['921', '--arm', '--head', 'abc'],
-                     ['--arm', '--head', self.head], self.argv + ['922'],
+        for argv in (['--arm'] + self.repo, ['921', '--arm'] + self.repo,
+                     ['921', '--arm', '--head', 'abc'] + self.repo,
+                     ['--arm', '--head', self.head] + self.repo, self.argv + ['922'],
                      self.argv + ['--loop'], self.argv + ['--no-fix'], self.argv + ['--all'],
                      self.argv + ['--dry-run'], self.argv + ['--wait', '2'], self.argv + ['--json'],
                      ['921', '--head', self.head], ['921', '--repo', 'owner/example']):
