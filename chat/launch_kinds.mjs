@@ -5,15 +5,16 @@
 //   codex-app    codex app-server over stdio with a JSON-RPC handshake that returns a thread id (launchCodexApp())
 //   orchestrator a Claude Agent call the TUI cannot run itself; the request is handed to the orchestrator
 // launchSpec() validates and returns data only; nothing runs. The brief is always a one-line pointer
-// argument, never inlined. Executables are resolved to a real file (a .exe, or node plus an npm shim's
-// JavaScript entry) and started with shell:false. Zero dependencies: Node built-ins only.
+// argument, never inlined. Option values are passed as `--name=value` so a value that starts with a dash
+// cannot be read as an option. Executables are resolved to an absolute file (a .exe, or node plus an npm
+// shim's JavaScript entry) and started with shell:false. Zero dependencies: Node built-ins only.
 import { spawn as nodeSpawn } from 'node:child_process';
-import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, statSync, writeSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, posix, win32 } from 'node:path';
 import { randomBytes } from 'node:crypto';
 
-/** Every kind this module knows. Each maps to exactly one roster row (see ROSTER_LABEL). */
+/** Every kind this module knows. Each maps to exactly one roster row (see ROSTER_LABELS). */
 export const KINDS = Object.freeze([
   'codex-app-headless',
   'agy-headless',
@@ -25,7 +26,7 @@ export const KINDS = Object.freeze([
 ]);
 
 /** Roster table row label (first cell) for each kind. The roster file is the authority that the kind exists. */
-const ROSTER_LABEL = Object.freeze({
+export const ROSTER_LABELS = Object.freeze({
   'codex-app-headless': 'codex app headless',
   'agy-headless': 'agy headless',
   'agy-interactive': 'agy',
@@ -34,7 +35,19 @@ const ROSTER_LABEL = Object.freeze({
   'codex-cli-runner': 'codex cli (launched through agent)',
   haiku: 'haiku',
 });
-const KIND_BY_LABEL = new Map(Object.entries(ROSTER_LABEL).map(([kind, label]) => [label, kind]));
+
+/** The route each kind takes. Tests check this table against the roster snapshot in both directions. */
+export const KIND_ROUTES = Object.freeze({
+  'codex-app-headless': 'codex-app',
+  'agy-headless': 'process',
+  'agy-interactive': 'visible',
+  'codex-interactive': 'visible',
+  'codex-cli': 'process',
+  'codex-cli-runner': 'orchestrator',
+  haiku: 'orchestrator',
+});
+
+const KIND_BY_LABEL = new Map(Object.entries(ROSTER_LABELS).map(([kind, label]) => [label, kind]));
 
 const AGY_DEFAULT_MODEL = 'gemini-4-carbon-high';
 const AGY_DEFAULT_TIMEOUT = '30m';
@@ -44,12 +57,26 @@ const FORBIDDEN_NAME = /ilure|task-f/i;
 /** Line breaks a one-line pointer must not contain: CR, LF, and the Unicode line and paragraph separators. */
 const LINE_BREAK = new RegExp('[\\r\\n\\u2028\\u2029]');
 const CODEX_HANDSHAKE_MS = 30000;
+/** How long launch() watches a fresh child before it reports the launch as started. */
+export const LAUNCH_WINDOW_MS = 300;
+/** How much of the log file a failed launch reports. */
+const LOG_TAIL_BYTES = 2000;
+/** Lifetime of a codex app-server started this way: its stdio pipes belong to the launching process. */
+export const TUI_BOUND_LIFETIME = 'lives only while the TUI is open';
 const CLIENT_INFO = Object.freeze({ name: 'aesop-chat', version: '0' });
 /** npm shims: the .cmd names its JavaScript entry as %dp0%\...\x.js, the .ps1 and sh shims as $basedir/...\x.js. */
 const SHIM_CMD = /%dp0%\\([^"\r\n]+?\.(?:c|m)?js)"/i;
 const SHIM_SH = /\$basedir\/([^"\r\n]+?\.(?:c|m)?js)"/;
 
-/** Typed refusal. `code` is a stable code: UNKNOWN_KIND, BRIEF_MISSING, WORKTREE_PRIMARY, SPAWN_FAILED, ... */
+/** Filesystem reads the module makes. Tests inject a fake through deps.fs. */
+const realFs = Object.freeze({
+  exists: (p) => existsSync(p),
+  lstat: (p) => lstatSync(p),
+  isDirectory: (p) => statSync(p).isDirectory(),
+  realpath: (p) => realpathSync(p),
+});
+
+/** Typed refusal. `code` is a stable code: UNKNOWN_KIND, BRIEF_MISSING, WORKTREE_PRIMARY, SCRIPT_EXISTS, ... */
 export class LaunchError extends Error {
   /**
    * @param {string} code stable refusal code
@@ -94,7 +121,7 @@ function assertRosterKind(kind, env) {
   } catch (err) {
     throw new LaunchError('ROSTER_UNREADABLE', `cannot read worker roster ${file} (${err.message}); nothing launched`);
   }
-  const label = ROSTER_LABEL[kind];
+  const label = ROSTER_LABELS[kind];
   const found = text.split(/\r?\n/).some((line) => line.startsWith('|') && line.split('|')[1]?.trim() === label);
   if (!found) throw new LaunchError('ROSTER_KIND_MISSING', `roster ${file} has no row "${label}" for kind ${kind}`);
 }
@@ -116,25 +143,41 @@ function assertBrief(brief) {
   }
 }
 
-/** The worktree must be an existing sibling linked worktree (.git is a file), not a primary checkout. */
-function assertWorktree(worktree) {
+/**
+ * The worktree must be a linked worktree. The path is resolved to its real location first (a symlink or
+ * junction is followed), then decided by what sits at that real location:
+ *   .git is a DIRECTORY -> primary checkout, refused (WORKTREE_PRIMARY)
+ *   .git is a FILE      -> linked worktree, allowed
+ *   no .git at all      -> not a worktree, refused (WORKTREE_NOT_WORKTREE)
+ * A name containing "ilure" or "task-f" is refused in any letter case, checked on both the given path and the real one.
+ * @param {string} worktree
+ * @param {typeof realFs} fs injected filesystem reads
+ */
+function assertWorktree(worktree, fs) {
   requireLine(worktree, 'worktree');
   if (!isAbsolute(worktree)) throw new LaunchError('BAD_ARG', `worktree must be an absolute path: ${worktree}`);
-  if (!existsSync(worktree) || !statSync(worktree).isDirectory()) {
-    throw new LaunchError('WORKTREE_MISSING', `worktree directory does not exist: ${worktree}`);
+  if (!fs.exists(worktree)) throw new LaunchError('WORKTREE_MISSING', `worktree directory does not exist: ${worktree}`);
+  let real;
+  try {
+    real = fs.realpath(worktree);
+  } catch (err) {
+    throw new LaunchError('WORKTREE_MISSING', `cannot resolve worktree ${worktree} (${err.message})`);
   }
-  if (FORBIDDEN_NAME.test(basename(worktree))) {
-    throw new LaunchError('WORKTREE_NAME', `worktree name contains "ilure" or "task-f" (lane guard rejects it): ${worktree}`);
+  for (const name of new Set([basename(worktree), basename(real)])) {
+    if (FORBIDDEN_NAME.test(name)) {
+      throw new LaunchError('WORKTREE_NAME', `worktree name contains "ilure" or "task-f" (lane guard rejects it): ${worktree}`);
+    }
   }
-  const gitPath = join(worktree, '.git');
-  if (!existsSync(gitPath)) {
-    throw new LaunchError('WORKTREE_NOT_WORKTREE', `${worktree} has no .git entry; it is not a sibling worktree`);
+  if (!fs.isDirectory(real)) throw new LaunchError('WORKTREE_MISSING', `worktree resolves to a non-directory: ${real}`);
+  const gitPath = join(real, '.git');
+  if (!fs.exists(gitPath)) {
+    throw new LaunchError('WORKTREE_NOT_WORKTREE', `${real} has no .git entry; it is not a linked worktree`);
   }
-  const st = lstatSync(gitPath);
+  const st = fs.lstat(gitPath);
   if (st.isDirectory()) {
-    throw new LaunchError('WORKTREE_PRIMARY', `${worktree} is a primary checkout (.git is a directory); use a sibling worktree`);
+    throw new LaunchError('WORKTREE_PRIMARY', `${real} is a primary checkout (.git is a directory); use a linked worktree`);
   }
-  if (!st.isFile()) throw new LaunchError('WORKTREE_NOT_WORKTREE', `${worktree}: .git is not a worktree pointer file`);
+  if (!st.isFile()) throw new LaunchError('WORKTREE_NOT_WORKTREE', `${real}: .git is not a worktree pointer file`);
 }
 
 /** agy headless needs a settings allow-list file (bash, cd and each CLI the worker runs). */
@@ -149,40 +192,59 @@ function assertSettings(settings) {
 }
 
 /**
- * Finds the file a command name runs. On Windows it searches each PATH directory for .exe, .com, .cmd,
- * .bat, .ps1 and then the bare name (npm's sh shim). A binary is used directly. An npm shim is replaced
- * by process.execPath plus the JavaScript entry the shim names, so it runs as `node <entry> ...` with no
- * shell. On POSIX the first PATH match is used directly. Never falls back to a shell or a cmd.exe string.
+ * Finds the file a command name runs. PATH entries are filtered first: an entry that is empty, relative
+ * (including "."), or inside the current working directory or one of `avoid` (the target worktree) is
+ * skipped, so a codex.cmd planted in a worktree is never chosen. On Windows the usable directories are
+ * searched for .exe, .com, .cmd, .bat, .ps1 and then the bare name (npm's sh shim). A binary is used
+ * directly. An npm shim becomes process.execPath plus the JavaScript entry it names, so it runs with no
+ * shell. The result is always an absolute path.
  * @param {string} name command name, e.g. 'codex'
- * @param {{env?: object, platform?: string, exists?: (p: string) => boolean, readFile?: (p: string) => string}} [o]
- * @returns {{command: string, prefixArgs: string[]}} the command and the arguments that come before the caller's
- * @throws {LaunchError} EXECUTABLE_NOT_FOUND (names the PATH entries and extensions searched) or EXECUTABLE_UNRESOLVED
+ * @param {{env?: object, platform?: string, exists?: (p: string) => boolean, readFile?: (p: string) => string,
+ *   cwd?: string, avoid?: string[]}} [o]
+ * @returns {{command: string, prefixArgs: string[]}}
+ * @throws {LaunchError} EXECUTABLE_NOT_FOUND (names what was searched) or EXECUTABLE_UNRESOLVED
  */
 export function resolveExecutable(name, {
   env = process.env,
   platform = process.platform,
   exists = existsSync,
   readFile = (p) => readFileSync(p, 'utf8'),
+  cwd = process.cwd(),
+  avoid = [],
 } = {}) {
   const win = platform === 'win32';
   const P = win ? win32 : posix;
+  const norm = (p) => (win ? P.normalize(p).toLowerCase() : P.normalize(p));
+  const roots = [cwd, ...avoid];
+  const insideRoot = (dir) => roots.some((root) => {
+    const rel = P.relative(norm(root), norm(dir));
+    return rel === '' || (rel !== '..' && !rel.startsWith(`..${P.sep}`) && !P.isAbsolute(rel));
+  });
   const pathKey = Object.keys(env).find((k) => k.toUpperCase() === 'PATH');
   const rawPath = pathKey ? env[pathKey] : '';
-  const dirs = rawPath.split(win ? ';' : ':')
-    .map((d) => d.trim().replace(/^"(.*)"$/, '$1'))
-    .filter((d) => d !== '');
+  const usable = [];
+  let skipped = 0;
+  for (const raw of rawPath.split(win ? ';' : ':')) {
+    const dir = raw.trim().replace(/^"(.*)"$/, '$1');
+    if (dir === '' || !P.isAbsolute(dir) || insideRoot(dir)) {
+      skipped += 1;
+      continue;
+    }
+    usable.push(dir);
+  }
   const exts = win ? ['.exe', '.com', '.cmd', '.bat', '.ps1', ''] : [''];
-  for (const dir of dirs) {
+  for (const dir of usable) {
     for (const ext of exts) {
       const candidate = P.join(dir, `${name}${ext}`);
-      if (!exists(candidate)) continue;
+      if (!P.isAbsolute(candidate) || !exists(candidate)) continue;
       if (!win || ext === '.exe' || ext === '.com') return { command: candidate, prefixArgs: [] };
       return shimTarget(candidate, P, exists, readFile);
     }
   }
   const names = exts.map((e) => `${name}${e}`).join(', ');
   throw new LaunchError('EXECUTABLE_NOT_FOUND',
-    `cannot resolve "${name}": searched PATH entries [${dirs.join(' ; ')}] for ${names}; nothing launched`);
+    `cannot resolve "${name}": searched ${usable.length} PATH entries [${usable.join(' ; ')}] `
+    + `(skipped ${skipped} empty, relative or inside ${roots.join(' ; ')}) for ${names}; nothing launched`);
 }
 
 /** The node-plus-entry form of an npm shim. Refuses when the shim names no entry or the entry is absent. */
@@ -198,7 +260,7 @@ function shimTarget(shimPath, P, exists, readFile) {
     throw new LaunchError('EXECUTABLE_UNRESOLVED', `found shim ${shimPath} but it names no JavaScript entry; nothing launched`);
   }
   const entry = P.join(P.dirname(shimPath), ...match[1].split(/[\\/]/));
-  if (!exists(entry)) {
+  if (!P.isAbsolute(entry) || !exists(entry)) {
     throw new LaunchError('EXECUTABLE_UNRESOLVED', `shim ${shimPath} names ${entry}, which does not exist; nothing launched`);
   }
   return { command: process.execPath, prefixArgs: [entry] };
@@ -214,41 +276,41 @@ function pointerPrompt(brief, title) {
   return `Worker "${title}": read your brief at ${brief} and carry it out.`;
 }
 
-/** Log path without extension: <AESOP_STATE_ROOT>/launch-logs/<kind>-<title>-<stamp> (else ~/.aesop). */
-function logBaseFor(kind, title, env) {
-  const dir = env.AESOP_STATE_ROOT
+/** Launch log directory: <AESOP_STATE_ROOT>/launch-logs (else ~/.aesop/launch-logs). */
+function logDirFor(env) {
+  return env.AESOP_STATE_ROOT
     ? join(env.AESOP_STATE_ROOT, 'launch-logs')
     : join(homedir(), '.aesop', 'launch-logs');
-  const safe = title.replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'worker';
-  return join(dir, `${kind}-${safe}-${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`);
 }
 
 /**
- * Renders the bash script a visible window runs. Every argument is single-quoted (embedded quotes
- * escaped), so nothing expands. Backslashes become forward slashes only in the program and cwd paths.
- * @param {{program: string[], args: string[], cwd: string}} s
+ * Renders the bash script a visible window runs. Every argument is single-quoted (embedded quotes escaped),
+ * so nothing expands. When trapDir is given, an EXIT trap removes that directory after the worker ends. The
+ * script is not exec'd, so the trap runs. Backslashes become forward slashes only in program, cwd and trapDir.
+ * @param {{program: string[], args: string[], cwd: string, trapDir?: string}} s
  * @returns {string}
  */
-export function renderShellScript({ program, args, cwd }) {
+export function renderShellScript({ program, args, cwd, trapDir }) {
   const quote = (s) => `'${s.replace(/'/g, "'\\''")}'`;
   const posixPath = (p) => p.replace(/\\/g, '/');
-  return [
-    '#!/usr/bin/env bash',
-    `cd -- ${quote(posixPath(cwd))} || exit 1`,
-    `exec ${[...program.map((p) => quote(posixPath(p))), ...args.map(quote)].join(' ')}`,
-    '',
-  ].join('\n');
+  const lines = ['#!/usr/bin/env bash'];
+  if (trapDir !== undefined) {
+    lines.push(`trap ${quote(`rm -rf -- ${quote(posixPath(trapDir))} 2>/dev/null; true`)} EXIT`);
+  }
+  lines.push(`cd -- ${quote(posixPath(cwd))} || exit 1`);
+  lines.push([...program.map((p) => quote(posixPath(p))), ...args.map(quote)].join(' '));
+  lines.push('');
+  return lines.join('\n');
 }
 
 /**
  * Builds the spec for one roster kind. Pure: it validates inputs and returns data, nothing runs.
+ * Option values are passed as --name=value. Positional values are prompts that begin with literal text,
+ * so they can never start with a dash; codex exec also gets a `--` terminator (verified from its help).
  * @param {string} kind one of KINDS
  * @param {{brief: string, worktree: string, title?: string, model?: string, timeout?: string, settings?: string}} opts
- *   brief: absolute brief path (a pointer, never inlined). worktree: absolute sibling linked worktree.
- *   title: worker title (default 'worker'). model: agy interactive only (default gemini-4-carbon-high).
- *   timeout: agy headless --print-timeout (default 30m; ignored for other kinds). settings: agy headless allow-list.
  * @param {NodeJS.ProcessEnv} [env] WORKER_ROSTER_FILE, AESOP_STATE_ROOT, AESOP_LAUNCH_TUI
- * @param {{resolve?: (name: string) => {command: string, prefixArgs: string[]}}} [deps] executable resolver
+ * @param {{resolve?: (name: string) => {command: string, prefixArgs: string[]}, fs?: typeof realFs}} [deps]
  * @returns {object} a spec with route 'process' | 'visible' | 'codex-app', or {via: 'orchestrator', request}
  * @throws {LaunchError} typed refusal
  */
@@ -259,14 +321,16 @@ export function launchSpec(kind, opts = {}, env = process.env, deps = {}) {
   assertRosterKind(kind, env);
   const { brief, worktree, title = 'worker', model, timeout, settings } = opts;
   assertBrief(brief);
-  assertWorktree(worktree);
+  assertWorktree(worktree, deps.fs ?? realFs);
   requireLine(title, 'title');
   if (model !== undefined && kind !== 'agy-interactive') {
     throw new LaunchError('BAD_ARG', `model applies to agy interactive only, not ${kind}`);
   }
-  const resolve = deps.resolve ?? ((name) => resolveExecutable(name, { env }));
+  const resolve = deps.resolve ?? ((name) => resolveExecutable(name, { env, avoid: [worktree] }));
   const prompt = pointerPrompt(brief, title);
-  const logBase = logBaseFor(kind, title, env);
+  const logDir = logDirFor(env);
+  const safe = title.replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'worker';
+  const logBase = join(logDir, `${kind}-${safe}-${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`);
   const common = {
     kind,
     cwd: worktree,
@@ -274,7 +338,7 @@ export function launchSpec(kind, opts = {}, env = process.env, deps = {}) {
     logFile: `${logBase}.log`,
   };
 
-  /** A window: launch_tui.py runs the generated script, which runs the worker in the worktree. */
+  /** A window: launch_tui.py runs a script that this module writes into a directory it creates for itself. */
   const visible = (name, innerArgs) => {
     const launcher = env.AESOP_LAUNCH_TUI || join(homedir(), 'scripts', 'launch_tui.py');
     if (!existsSync(launcher)) {
@@ -282,15 +346,17 @@ export function launchSpec(kind, opts = {}, env = process.env, deps = {}) {
     }
     const py = resolve('python');
     const worker = resolve(name);
-    const scriptPath = `${logBase}.sh`;
+    const scriptDir = join(logDir, `run-${randomBytes(16).toString('hex')}`);
+    const scriptPath = join(scriptDir, 'launch.sh');
     return {
       ...common,
       route: 'visible',
       visible: true,
       command: py.command,
-      args: [...py.prefixArgs, launcher, '--script', scriptPath, '--title', title],
+      args: [...py.prefixArgs, launcher, `--script=${scriptPath}`, `--title=${title}`],
+      scriptDir,
       scriptPath,
-      script: { program: [worker.command, ...worker.prefixArgs], args: innerArgs, cwd: worktree },
+      script: { program: [worker.command, ...worker.prefixArgs], args: innerArgs, cwd: worktree, trapDir: scriptDir },
     };
   };
 
@@ -302,13 +368,14 @@ export function launchSpec(kind, opts = {}, env = process.env, deps = {}) {
 
   switch (kind) {
     case 'codex-cli':
-      return plain('codex', ['exec', '-s', 'workspace-write', '-C', worktree, prompt]);
+      return plain('codex', ['exec', '-s', 'workspace-write', `--cd=${worktree}`, '--', prompt]);
     case 'codex-app-headless': {
       const r = resolve('codex');
       return {
         ...common,
         route: 'codex-app',
         visible: false,
+        lifetime: TUI_BOUND_LIFETIME,
         command: r.command,
         args: [...r.prefixArgs, 'app-server', '--listen', 'stdio://'],
         prompt,
@@ -317,14 +384,14 @@ export function launchSpec(kind, opts = {}, env = process.env, deps = {}) {
     case 'codex-interactive':
       return visible('codex', ['--yolo', prompt]);
     case 'agy-interactive':
-      return visible('agy', ['-i', prompt, '--model', requireLine(model ?? AGY_DEFAULT_MODEL, 'model')]);
+      return visible('agy', [`--prompt-interactive=${prompt}`, `--model=${requireLine(model ?? AGY_DEFAULT_MODEL, 'model')}`]);
     case 'agy-headless': {
       assertSettings(settings);
       const duration = timeout ?? AGY_DEFAULT_TIMEOUT;
       if (typeof duration !== 'string' || !DURATION.test(duration)) {
         throw new LaunchError('BAD_ARG', `timeout must look like 30m, 90s or 2h: ${duration}`);
       }
-      return plain('agy', ['-p', prompt, '--output-format', 'json', '--print-timeout', duration, '--settings', settings]);
+      return plain('agy', [`--print=${prompt}`, '--output-format=json', `--print-timeout=${duration}`, `--settings=${settings}`]);
     }
     case 'codex-cli-runner':
     case 'haiku':
@@ -350,14 +417,81 @@ export function formatOrchestratorRequest(request) {
 }
 
 /**
- * Starts the spec's process detached, with stdout and stderr going to spec.logFile. Never waits.
- * For a visible spec it first writes the generated script to spec.scriptPath.
- * @param {object} spec a 'process' or 'visible' spec from launchSpec()
- * @param {{spawn?: Function, now?: () => Date}} [deps] spawn defaults to child_process.spawn with shell:false
- * @returns {{pid: number, logFile: string, kind: string, startedAt: string}}
- * @throws {LaunchError} USE_DRIVER, NOT_A_PROCESS, BAD_ARG or SPAWN_FAILED
+ * Writes a visible spec's script into the directory launchSpec named. Both the directory (mkdir without
+ * recursion) and the file (open with the exclusive flag) must be new, so nothing existing is overwritten
+ * or followed through a symlink. A pre-existing path is refused with SCRIPT_EXISTS and left untouched.
+ * @returns {void}
  */
-export function launch(spec, { spawn = nodeSpawn, now = () => new Date() } = {}) {
+function writeScriptExclusive(spec) {
+  try {
+    mkdirSync(spec.scriptDir, { mode: 0o700 });
+  } catch (err) {
+    if (err.code === 'EEXIST') throw new LaunchError('SCRIPT_EXISTS', `script directory already exists, refusing to write: ${spec.scriptDir}`);
+    throw err;
+  }
+  let fd;
+  try {
+    fd = openSync(spec.scriptPath, 'wx', 0o700);
+  } catch (err) {
+    rmSync(spec.scriptDir, { recursive: true, force: true });
+    if (err.code === 'EEXIST') throw new LaunchError('SCRIPT_EXISTS', `script file already exists, refusing to write: ${spec.scriptPath}`);
+    throw err;
+  }
+  try {
+    writeSync(fd, renderShellScript(spec.script));
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** The last LOG_TAIL_BYTES of a log file, or '' when there is none yet. */
+function readLogTail(file) {
+  try {
+    const text = readFileSync(file, 'utf8');
+    return text.length > LOG_TAIL_BYTES ? text.slice(-LOG_TAIL_BYTES) : text;
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Watches a fresh child for up to windowMs. Resolves {kind:'exit', code} if it exits first,
+ * {kind:'error', error} on a spawn error, or {kind:'running'} when the window ends with the child alive.
+ * @returns {Promise<{kind: string, code?: number|null, error?: Error}>}
+ */
+function observeWindow(child, windowMs) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (outcome) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.removeListener?.('exit', onExit);
+      child.removeListener?.('error', onError);
+      resolve(outcome);
+    };
+    const onExit = (code) => done({ kind: 'exit', code });
+    const onError = (error) => done({ kind: 'error', error });
+    const timer = setTimeout(() => done({ kind: 'running' }), windowMs);
+    child.on?.('exit', onExit);
+    child.on?.('error', onError);
+  });
+}
+
+/**
+ * Starts the spec's process detached, with stdout and stderr going to spec.logFile. For a visible spec it
+ * first writes the script exclusively. Then it watches the child for LAUNCH_WINDOW_MS (or deps.windowMs):
+ *  - a child still running at the end of the window is a started job, returned as {pid, logFile, kind, startedAt};
+ *  - a child that exits inside the window with a non-zero code, or any spawn error (ENOENT included),
+ *    returns {failed: true, exitCode, logTail, reason} and the visible script directory is removed;
+ *  - a visible launcher that exits 0 inside the window has opened its window, so it is a started job.
+ * The worker itself is never waited on beyond the window.
+ * @param {object} spec a 'process' or 'visible' spec from launchSpec()
+ * @param {{spawn?: Function, now?: () => Date, windowMs?: number}} [deps]
+ * @returns {Promise<object>} the job, or the failure object
+ * @throws {LaunchError} USE_DRIVER, NOT_A_PROCESS, BAD_ARG or SCRIPT_EXISTS (nothing is spawned)
+ */
+export async function launch(spec, { spawn = nodeSpawn, now = () => new Date(), windowMs = LAUNCH_WINDOW_MS } = {}) {
   if (!spec || typeof spec !== 'object') throw new LaunchError('BAD_ARG', 'launch needs a spec object');
   if (spec.via === 'orchestrator') {
     throw new LaunchError('NOT_A_PROCESS', 'orchestrator requests go to the orchestrator channel, not a process');
@@ -369,7 +503,13 @@ export function launch(spec, { spawn = nodeSpawn, now = () => new Date() } = {})
     throw new LaunchError('BAD_ARG', 'spec needs a command, an args array and a logFile');
   }
   mkdirSync(dirname(spec.logFile), { recursive: true });
-  if (spec.route === 'visible') writeFileSync(spec.scriptPath, renderShellScript(spec.script), { mode: 0o755 });
+  const visibleSpec = spec.route === 'visible';
+  if (visibleSpec) writeScriptExclusive(spec);
+  const fail = (exitCode, reason) => {
+    if (visibleSpec) rmSync(spec.scriptDir, { recursive: true, force: true });
+    return { failed: true, kind: spec.kind, exitCode, logTail: readLogTail(spec.logFile), reason, logFile: spec.logFile };
+  };
+
   const fd = openSync(spec.logFile, 'a');
   let child;
   try {
@@ -382,19 +522,22 @@ export function launch(spec, { spawn = nodeSpawn, now = () => new Date() } = {})
       stdio: ['ignore', fd, fd],
     });
   } catch (err) {
-    throw new LaunchError('SPAWN_FAILED', `spawn of ${spec.command} threw: ${err.message}`);
-  } finally {
     closeSync(fd);
+    return fail(null, `spawn of ${spec.command} threw: ${err.message}`);
   }
-  if (!child || !Number.isInteger(child.pid)) {
-    throw new LaunchError('SPAWN_FAILED', `spawn of ${spec.command} gave no pid`);
+  closeSync(fd);
+  if (!child) return fail(null, `spawn of ${spec.command} returned no child`);
+  child.on?.('error', (err) => {
+    try { appendFileSync(spec.logFile, `spawn error: ${err.message}\n`); } catch { /* log is best effort */ }
+  });
+
+  const outcome = await observeWindow(child, windowMs);
+  if (outcome.kind === 'error') return fail(null, `spawn of ${spec.command} failed: ${outcome.error.message}`);
+  if (!Number.isInteger(child.pid)) return fail(null, `spawn of ${spec.command} gave no pid`);
+  if (outcome.kind === 'exit') {
+    if (!(visibleSpec && outcome.code === 0)) return fail(outcome.code, `${spec.command} exited ${outcome.code} within ${windowMs} ms`);
   }
-  if (typeof child.on === 'function') {
-    child.on('error', (err) => {
-      try { appendFileSync(spec.logFile, `spawn error: ${err.message}\n`); } catch { /* log is best effort */ }
-    });
-  }
-  if (typeof child.unref === 'function') child.unref();
+  child.unref?.();
   return { pid: child.pid, logFile: spec.logFile, kind: spec.kind, startedAt: now().toISOString() };
 }
 
@@ -500,9 +643,11 @@ function handshake(child, spec, timeoutMs) {
 }
 
 /**
- * Launches a codex-app spec: spawns `codex app-server --listen stdio://` (shell:false, detached, output to
- * the log file) and runs the JSON-RPC handshake that starts a thread with the pointer prompt. The child
- * is left running on success so the thread can take follow-ups.
+ * Launches a codex-app spec: spawns `codex app-server --listen stdio://` (shell:false, detached, stderr to
+ * the log file) and runs the JSON-RPC handshake that starts a thread with the pointer prompt.
+ * Lifetime: the JSON-RPC channel is the child's stdin and stdout pipes, which cannot be redirected to a
+ * file after spawn. The server exits when its stdin closes, which happens when the launching process exits
+ * (observed live). So the worker lives only while the TUI is open; the spec says so in its `lifetime` field.
  * @param {object} spec a 'codex-app' spec from launchSpec()
  * @param {{spawn?: Function, timeoutMs?: number}} [deps]
  * @returns {Promise<{pid: number, threadId: string, logFile: string}>}

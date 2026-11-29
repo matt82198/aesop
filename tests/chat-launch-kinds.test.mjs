@@ -1,14 +1,18 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
-import { join, resolve as resolvePath } from 'node:path';
-import { PassThrough } from 'node:stream';
+import { dirname, isAbsolute, join, resolve as resolvePath } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
+import { PassThrough } from 'node:stream';
 import {
+  KIND_ROUTES,
   KINDS,
   LaunchError,
+  ROSTER_LABELS,
+  TUI_BOUND_LIFETIME,
   formatOrchestratorRequest,
   kindForRosterLabel,
   launch,
@@ -18,21 +22,15 @@ import {
   resolveExecutable,
 } from '../chat/launch_kinds.mjs';
 
-// Launch lane for the aesop chat TUI: builds a spawn spec per worker kind from the roster and
-// launches it. Nothing here starts a real worker: launch() and launchCodexApp() use fake spawns, and
-// the generated visible-window script is run by bash against a node stub that records its argv.
+// Launch lane for the aesop chat TUI. Nothing here starts a real worker: launch() and launchCodexApp()
+// use fake children, the visible script is run by bash against a node stub that records its argv and
+// cwd, and the launch_tui.py argument forms are parsed by a stand-in with the same options.
 // Run: node --import ./tests/helpers/isolated-env.mjs --test --test-force-exit tests/chat-launch-kinds.test.mjs
 
-const LABELS = [
-  'codex app headless',
-  'agy headless',
-  'agy',
-  'codex',
-  'codex cli',
-  'codex cli (launched through agent)',
-  'haiku',
-];
+const here = dirname(fileURLToPath(import.meta.url));
+const SNAPSHOT = JSON.parse(readFileSync(join(here, 'fixtures', 'roster-kinds.json'), 'utf8'));
 const BRIEF_BODY = 'SECRET-BRIEF-BODY-DO-NOT-INLINE';
+const DASH_VALUES = ['-x', '--help', '-'];
 
 const root = mkdtempSync(join(tmpdir(), 'aesop-launch-kinds-'));
 process.on('exit', () => { try { rmSync(root, { recursive: true, force: true }); } catch { /* best effort */ } });
@@ -44,7 +42,7 @@ function writeRoster(name, labels) {
     ...labels.map((l) => `| ${l} | invoke | when |`)].join('\n') + '\n');
   return file;
 }
-const rosterFile = writeRoster('worker-roster.md', LABELS);
+const rosterFile = writeRoster('worker-roster.md', Object.values(ROSTER_LABELS));
 
 const briefDir = join(root, 'briefs');
 mkdirSync(briefDir, { recursive: true });
@@ -57,6 +55,19 @@ writeFileSync(settings, '{"allow":["bash","cd"]}\n');
 const tuiLauncher = join(root, 'launch_tui.py');
 writeFileSync(tuiLauncher, '# fixture stand-in for ~/scripts/launch_tui.py\n');
 
+/** Stand-in for launch_tui.py's options (--script, --title, --pidfile): prints what argparse parsed. */
+const argparseMimic = join(root, 'argparse_mimic.py');
+writeFileSync(argparseMimic, [
+  'import argparse, json',
+  'p = argparse.ArgumentParser()',
+  "p.add_argument('--script', required=True)",
+  "p.add_argument('--title')",
+  "p.add_argument('--pidfile')",
+  'a = p.parse_args()',
+  "print(json.dumps({'script': a.script, 'title': a.title}))",
+  '',
+].join('\n'));
+
 /** Node stub used as the resolved worker: records its argv and cwd into STUB_RECORD. */
 const stubEntry = join(root, 'stub-worker.mjs');
 writeFileSync(stubEntry, [
@@ -65,17 +76,13 @@ writeFileSync(stubEntry, [
   '',
 ].join('\n'));
 
-/** A sibling linked worktree: .git is a FILE, as git writes for linked worktrees. */
+/** A sibling linked worktree on the real disk: .git is a FILE. */
 function makeWorktree(dir) {
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, '.git'), 'gitdir: C:/Users/Mattt/Desktop/aesop/.git/worktrees/x\n');
   return dir;
 }
 const worktree = makeWorktree(join(root, 'aesop-wt-chat-launch-kinds'));
-
-/** A primary checkout: .git is a DIRECTORY. */
-const primary = join(root, 'aesop');
-mkdirSync(join(primary, '.git'), { recursive: true });
 
 const env = {
   WORKER_ROSTER_FILE: rosterFile,
@@ -88,6 +95,23 @@ const base = { brief, worktree, title: 'chat-launch', timeout: '30m', settings }
 const fakeResolve = (name) => ({ command: `R:${name}`, prefixArgs: [] });
 const deps = { resolve: fakeResolve };
 
+/**
+ * A fake filesystem for the worktree checks. entries: path -> 'dir' | 'file'. links: path -> real path.
+ * Every method mirrors the real one: exists follows nothing, realpath follows links, lstat does not.
+ */
+function fakeFs({ entries = {}, links = {} }) {
+  // Keys go through join() so they match the separators the module builds on this platform.
+  const E = new Map(Object.entries(entries).map(([p, v]) => [join(p), v]));
+  const L = new Map(Object.entries(links).map(([p, v]) => [join(p), join(v)]));
+  const kindOf = (p) => E.get(join(p));
+  return {
+    exists: (p) => E.has(join(p)) || L.has(join(p)),
+    realpath: (p) => (L.has(join(p)) ? L.get(join(p)) : join(p)),
+    isDirectory: (p) => kindOf(p) === 'dir',
+    lstat: (p) => ({ isDirectory: () => kindOf(p) === 'dir', isFile: () => kindOf(p) === 'file' }),
+  };
+}
+
 /** Asserts fn throws a LaunchError with the given code and a non-empty message. */
 function assertRefused(fn, code) {
   let caught;
@@ -99,24 +123,29 @@ function assertRefused(fn, code) {
 }
 
 /** The single argv element that carries the pointer line (the brief path is inside it). */
-const promptOf = (spec, briefPath = brief) => spec.args.find((a) => a.includes(briefPath));
+const promptOf = (args, briefPath = brief) => args.find((a) => a.includes(briefPath));
 
-/** A fake spawn: records each call, returns a child with a pid and records listeners. */
-function fakeSpawn({ pid = 4242, throws = null } = {}) {
+/** A fake child: pid, unref and kill recorded; optional timed exit or spawn error. Timers are unref'd. */
+function fakeChild({ pid = 4242, exitAfterMs = null, exitCode = 0, errorAfterMs = null, error = new Error('spawn ENOENT'), noPid = false } = {}) {
+  const child = new EventEmitter();
+  child.pid = noPid ? undefined : pid;
+  child.unrefCalled = false;
+  child.killed = false;
+  child.unref = () => { child.unrefCalled = true; };
+  child.kill = () => { child.killed = true; };
+  if (exitAfterMs !== null) setTimeout(() => child.emit('exit', exitCode), exitAfterMs).unref();
+  if (errorAfterMs !== null) setTimeout(() => child.emit('error', error), errorAfterMs).unref();
+  return child;
+}
+
+/** A spawn that records each call and returns the child made by makeChild(). */
+function recordingSpawn(makeChild = () => fakeChild()) {
   const calls = [];
-  const listeners = [];
-  const child = {
-    pid,
-    unrefCalled: false,
-    unref() { this.unrefCalled = true; },
-    on(event) { listeners.push(event); },
-  };
   const spawn = (command, args, opts) => {
     calls.push({ command, args, opts });
-    if (throws) throw throws;
-    return child;
+    return makeChild({ command, args, opts });
   };
-  return { spawn, calls, child, listeners };
+  return { spawn, calls };
 }
 
 /** Classifies a spec by the route it takes; 'UNHANDLED' means no route. */
@@ -128,14 +157,16 @@ function classify(spec) {
   return 'UNHANDLED';
 }
 
-test('codex cli builds a process spec from the resolved executable and the roster invoke', () => {
+test('codex cli: resolved command, then --cd= for the worktree, then a -- terminator before the prompt', () => {
   const spec = launchSpec('codex-cli', base, env, deps);
   assert.equal(Object.getPrototypeOf(spec), Object.prototype);
   assert.equal(spec.kind, 'codex-cli');
   assert.equal(spec.route, 'process');
   assert.equal(spec.command, 'R:codex');
+  assert.deepEqual(spec.args.slice(0, 4), ['exec', '-s', 'workspace-write', `--cd=${worktree}`]);
+  assert.equal(spec.args[4], '--');
+  assert.equal(spec.args[5], promptOf(spec.args));
   assert.equal(spec.args.length, 6);
-  assert.deepEqual(spec.args.slice(0, 5), ['exec', '-s', 'workspace-write', '-C', worktree]);
   assert.equal(spec.cwd, worktree);
   assert.equal(spec.visible, false);
   assert.ok(spec.logFile.startsWith(join(root, 'state', 'launch-logs')));
@@ -146,50 +177,56 @@ test('a resolved JavaScript shim puts its entry before the roster arguments, wit
   const spec = launchSpec('codex-cli', base, env, { resolve: (n) => shim[n] });
   assert.equal(spec.command, process.execPath);
   assert.equal(spec.args[0], stubEntry);
-  assert.deepEqual(spec.args.slice(1, 5), ['exec', '-s', 'workspace-write', '-C']);
+  assert.deepEqual(spec.args.slice(1, 5), ['exec', '-s', 'workspace-write', `--cd=${worktree}`]);
 });
 
-test('codex interactive is a visible spec: launch_tui.py runs a generated script that runs codex --yolo', () => {
+test('codex interactive is visible: launch_tui.py gets --script= and --title= forms for a script in its own directory', () => {
   const spec = launchSpec('codex-interactive', base, env, deps);
   assert.equal(spec.route, 'visible');
   assert.equal(spec.visible, true);
   assert.equal(spec.command, 'R:python');
-  assert.equal(spec.args[0], tuiLauncher);
-  assert.equal(spec.args[1], '--script');
-  assert.equal(spec.args[2], spec.scriptPath);
-  assert.equal(spec.args[3], '--title');
-  assert.equal(spec.args[4], base.title);
-  assert.equal(spec.args.length, 5);
-  assert.ok(spec.scriptPath.endsWith('.sh') && spec.logFile.endsWith('.log'));
+  assert.deepEqual(spec.args, [tuiLauncher, `--script=${spec.scriptPath}`, `--title=${base.title}`]);
+  assert.equal(dirname(spec.scriptPath), spec.scriptDir);
+  assert.ok(spec.scriptDir.startsWith(join(root, 'state', 'launch-logs')));
   assert.deepEqual(spec.script.program, ['R:codex']);
-  assert.equal(spec.script.args[0], '--yolo');
-  assert.equal(spec.script.args[1], promptOf({ args: spec.script.args }));
+  assert.deepEqual(spec.script.args, ['--yolo', promptOf(spec.script.args)]);
   assert.equal(spec.script.cwd, worktree);
+  assert.equal(spec.script.trapDir, spec.scriptDir);
 });
 
-test('agy interactive is visible and defaults to gemini-4-carbon-high; a model override reaches the worker', () => {
+test('the script directory name carries 128 bits of randomness (32 hex digits) and differs per launch', () => {
+  const a = launchSpec('codex-interactive', base, env, deps);
+  const b = launchSpec('codex-interactive', base, env, deps);
+  assert.match(a.scriptDir, /[\\/]run-[0-9a-f]{32}$/);
+  assert.notEqual(a.scriptDir, b.scriptDir);
+});
+
+test('agy interactive is visible; the prompt and model use the --name= form and the model defaults', () => {
   const spec = launchSpec('agy-interactive', base, env, deps);
   assert.equal(spec.route, 'visible');
   assert.deepEqual(spec.script.program, ['R:agy']);
-  assert.deepEqual(spec.script.args, ['-i', promptOf({ args: spec.script.args }), '--model', 'gemini-4-carbon-high']);
+  assert.deepEqual(spec.script.args, [promptOf(spec.script.args), '--model=gemini-4-carbon-high']);
+  assert.ok(promptOf(spec.script.args).startsWith('--prompt-interactive='));
   const other = launchSpec('agy-interactive', { ...base, model: 'gemini-other' }, env, deps);
-  assert.deepEqual(other.script.args.slice(2), ['--model', 'gemini-other']);
+  assert.deepEqual(other.script.args.slice(1), ['--model=gemini-other']);
 });
 
-test('agy headless builds -p with json output, print-timeout and the settings allow-list', () => {
+test('agy headless is a process spec: every option uses the --name=value form', () => {
   const spec = launchSpec('agy-headless', base, env, deps);
   assert.equal(spec.route, 'process');
   assert.equal(spec.command, 'R:agy');
   assert.deepEqual(spec.args, [
-    '-p', promptOf(spec), '--output-format', 'json', '--print-timeout', '30m', '--settings', settings,
+    promptOf(spec.args), '--output-format=json', '--print-timeout=30m', `--settings=${settings}`,
   ]);
+  assert.ok(promptOf(spec.args).startsWith('--print='));
   assert.equal(spec.visible, false);
   assert.equal(spec.cwd, worktree);
 });
 
-test('codex app headless is a codex-app spec: app-server over stdio plus the pointer prompt for the driver', () => {
+test('codex app headless is a codex-app spec that says it lives only while the TUI is open', () => {
   const spec = launchSpec('codex-app-headless', base, env, deps);
   assert.equal(spec.route, 'codex-app');
+  assert.equal(spec.lifetime, TUI_BOUND_LIFETIME);
   assert.equal(spec.command, 'R:codex');
   assert.deepEqual(spec.args, ['app-server', '--listen', 'stdio://']);
   assert.ok(spec.prompt.includes(brief) && !spec.prompt.includes('\n'));
@@ -204,11 +241,12 @@ test('codex cli through the runner and haiku are orchestrator requests with a we
   }
 });
 
-test('the brief is a pointer line: the brief body is never inlined into any argument or request', () => {
+test('the brief is a pointer line: the brief body is never inlined into any argument, script or request', () => {
   for (const kind of KINDS) {
     const spec = launchSpec(kind, base, env, deps);
     assert.ok(!JSON.stringify(spec).includes(BRIEF_BODY), `${kind}: brief body inlined`);
-    const prompt = spec.args ? promptOf(spec) : undefined;
+    const args = spec.args ?? spec.script?.args ?? [];
+    const prompt = promptOf(args);
     if (prompt !== undefined) assert.ok(!prompt.includes('\n') && !prompt.includes('\r'), `${kind}: one line`);
   }
 });
@@ -220,29 +258,36 @@ test('KINDS lists exactly the seven roster kinds', () => {
   ]);
 });
 
-test('every kind on the roster is handled by exactly one route', () => {
-  // The live roster (WORKER_ROSTER_FILE or the home roster) is parsed when it exists, and must list exactly
-  // the kinds this test knows: a roster row added later fails here until it has a route and is added below.
-  // CI has no live roster, so the test then iterates its own list of the seven rows.
-  const liveRoster = process.env.WORKER_ROSTER_FILE || join(userInfo().homedir, '.claude', 'docs', 'worker-roster.md');
-  const labels = existsSync(liveRoster)
-    ? readFileSync(liveRoster, 'utf8').split(/\r?\n/)
-      .filter((line) => line.startsWith('|'))
-      .map((line) => line.split('|')[1].trim())
-      .filter((cell) => cell !== 'kind' && !cell.startsWith('---'))
-    : LABELS;
-  assert.deepEqual([...labels].sort(), [...LABELS].sort(), `roster ${liveRoster} lists kinds this test does not cover`);
-  const realEnv = { ...env, WORKER_ROSTER_FILE: existsSync(liveRoster) ? liveRoster : rosterFile };
-  for (const label of labels) {
+test('every roster snapshot label maps to a kind, and that kind has a route in KIND_ROUTES (every run)', () => {
+  assert.deepEqual([...SNAPSHOT.labels].sort(), Object.values(ROSTER_LABELS).sort(), 'snapshot and module labels differ');
+  for (const label of SNAPSHOT.labels) {
     const kind = kindForRosterLabel(label);
-    const spec = launchSpec(kind, base, realEnv, deps);
-    assert.notEqual(classify(spec), 'UNHANDLED', `roster row "${label}" (${kind}) has no route`);
-    assert.equal(spec.unsupported, undefined, `${kind}: unsupported is not a route`);
+    assert.ok(KIND_ROUTES[kind], `snapshot kind "${label}" (${kind}) has no route`);
+    const spec = launchSpec(kind, base, env, deps);
+    assert.equal(classify(spec), KIND_ROUTES[kind], `${kind} takes a different route than KIND_ROUTES says`);
   }
 });
 
-test('a roster label with no kind handler is refused with UNHANDLED_ROSTER_KIND', () => {
-  assertRefused(() => kindForRosterLabel('claude code agent'), 'UNHANDLED_ROSTER_KIND');
+test('every route names a snapshot kind (every run)', () => {
+  const routed = new Set(SNAPSHOT.labels.map((label) => kindForRosterLabel(label)));
+  for (const kind of Object.keys(KIND_ROUTES)) {
+    assert.ok(routed.has(kind), `route for ${kind} names no roster label in the snapshot`);
+  }
+  assert.deepEqual(Object.keys(KIND_ROUTES).sort(), [...KINDS].sort());
+});
+
+test('the live roster, when present, lists exactly the snapshot kinds; absent, this check is SKIPPED', (t) => {
+  const live = process.env.WORKER_ROSTER_FILE || join(userInfo().homedir, '.claude', 'docs', 'worker-roster.md');
+  if (!existsSync(live)) {
+    t.skip(`no live roster at ${live}; the snapshot checks above still run`);
+    return;
+  }
+  const labels = readFileSync(live, 'utf8').split(/\r?\n/)
+    .filter((line) => line.startsWith('|'))
+    .map((line) => line.split('|')[1].trim())
+    .filter((cell) => cell !== 'kind' && !cell.startsWith('---'));
+  assert.deepEqual([...labels].sort(), [...SNAPSHOT.labels].sort(),
+    `live roster ${live} changed: update tests/fixtures/roster-kinds.json, chat/launch_kinds.mjs and KIND_ROUTES together`);
 });
 
 test('an unknown kind is refused with UNKNOWN_KIND', () => {
@@ -255,22 +300,56 @@ test('a missing or nonexistent or directory brief is refused with BRIEF_MISSING'
   assertRefused(() => launchSpec('codex-cli', { ...base, brief: undefined }, env, deps), 'BAD_ARG');
 });
 
-test('a worktree that is the primary checkout is refused with WORKTREE_PRIMARY', () => {
-  assertRefused(() => launchSpec('codex-cli', { ...base, worktree: primary }, env, deps), 'WORKTREE_PRIMARY');
-});
-
-test('a directory that is not a linked worktree is refused, and a nonexistent one too', () => {
-  const plain = join(root, 'aesop-wt-plain');
-  mkdirSync(plain);
-  assertRefused(() => launchSpec('codex-cli', { ...base, worktree: plain }, env, deps), 'WORKTREE_NOT_WORKTREE');
+test('a worktree path that does not exist is refused with WORKTREE_MISSING', () => {
   assertRefused(() => launchSpec('codex-cli', { ...base, worktree: join(root, 'aesop-wt-missing') }, env, deps), 'WORKTREE_MISSING');
 });
 
-test('worktree names containing ilure or task-f are refused with WORKTREE_NAME', () => {
-  const failure = makeWorktree(join(root, 'aesop-wt-Failure-retry'));
-  const taskF = makeWorktree(join(root, 'aesop-wt-task-f-9'));
-  assertRefused(() => launchSpec('codex-cli', { ...base, worktree: failure }, env, deps), 'WORKTREE_NAME');
-  assertRefused(() => launchSpec('codex-cli', { ...base, worktree: taskF }, env, deps), 'WORKTREE_NAME');
+test('a primary checkout (.git is a directory) is refused with WORKTREE_PRIMARY', () => {
+  const fs = fakeFs({ entries: { '/fx/aesop': 'dir', '/fx/aesop/.git': 'dir' } });
+  assertRefused(() => launchSpec('codex-cli', { ...base, worktree: '/fx/aesop' }, env, { ...deps, fs }), 'WORKTREE_PRIMARY');
+});
+
+test('a real linked worktree (.git is a file) is accepted', () => {
+  const fs = fakeFs({ entries: { '/fx/aesop-wt-ok': 'dir', '/fx/aesop-wt-ok/.git': 'file' } });
+  const spec = launchSpec('codex-cli', { ...base, worktree: '/fx/aesop-wt-ok' }, env, { ...deps, fs });
+  assert.equal(spec.cwd, '/fx/aesop-wt-ok');
+});
+
+test('a directory with no .git at all is refused with WORKTREE_NOT_WORKTREE', () => {
+  const fs = fakeFs({ entries: { '/fx/aesop-wt-plain': 'dir' } });
+  assertRefused(() => launchSpec('codex-cli', { ...base, worktree: '/fx/aesop-wt-plain' }, env, { ...deps, fs }), 'WORKTREE_NOT_WORKTREE');
+});
+
+test('a symlink or junction is resolved first: one whose real path is a primary is refused with WORKTREE_PRIMARY', () => {
+  const fs = fakeFs({
+    entries: { '/fx/aesop': 'dir', '/fx/aesop/.git': 'dir' },
+    links: { '/fx/looks-like-a-worktree': '/fx/aesop' },
+  });
+  assertRefused(() => launchSpec('codex-cli', { ...base, worktree: '/fx/looks-like-a-worktree' }, env, { ...deps, fs }), 'WORKTREE_PRIMARY');
+});
+
+test('a symlink to a real linked worktree is accepted', () => {
+  const fs = fakeFs({
+    entries: { '/fx/aesop-wt-real': 'dir', '/fx/aesop-wt-real/.git': 'file' },
+    links: { '/fx/alias': '/fx/aesop-wt-real' },
+  });
+  assert.equal(launchSpec('codex-cli', { ...base, worktree: '/fx/alias' }, env, { ...deps, fs }).kind, 'codex-cli');
+});
+
+test('worktree names containing ilure or task-f are refused with WORKTREE_NAME in any letter case', () => {
+  const names = ['/fx/aesop-wt-Failure-retry', '/fx/aesop-wt-TaSk-F-9', '/fx/aesop-wt-ILURE', '/fx/aesop-wt-Task-f'];
+  for (const name of names) {
+    const fs = fakeFs({ entries: { [name]: 'dir', [`${name}/.git`]: 'file' } });
+    assertRefused(() => launchSpec('codex-cli', { ...base, worktree: name }, env, { ...deps, fs }), 'WORKTREE_NAME');
+  }
+});
+
+test('a symlink with a clean name whose real path is named task-f is refused with WORKTREE_NAME', () => {
+  const fs = fakeFs({
+    entries: { '/fx/aesop-wt-Task-F-real': 'dir', '/fx/aesop-wt-Task-F-real/.git': 'file' },
+    links: { '/fx/clean-name': '/fx/aesop-wt-Task-F-real' },
+  });
+  assertRefused(() => launchSpec('codex-cli', { ...base, worktree: '/fx/clean-name' }, env, { ...deps, fs }), 'WORKTREE_NAME');
 });
 
 test('agy headless without a settings allow-list file is refused with SETTINGS_MISSING', () => {
@@ -294,9 +373,37 @@ test('an unreadable roster fails closed with ROSTER_UNREADABLE', () => {
 });
 
 test('a kind with no exact roster row is refused with ROSTER_KIND_MISSING', () => {
-  const noCodexCli = writeRoster('roster-no-codex-cli.md', LABELS.filter((l) => l !== 'codex cli'));
+  const labels = Object.values(ROSTER_LABELS).filter((l) => l !== 'codex cli');
+  const noCodexCli = writeRoster('roster-no-codex-cli.md', labels);
   // 'codex cli (launched through agent)' is a different row and must not satisfy 'codex cli'.
   assertRefused(() => launchSpec('codex-cli', base, { ...env, WORKER_ROSTER_FILE: noCodexCli }, deps), 'ROSTER_KIND_MISSING');
+});
+
+test('a model is refused for kinds that take none, and a multi-line model is refused', () => {
+  assertRefused(() => launchSpec('codex-cli', { ...base, model: 'x' }, env, deps), 'BAD_ARG');
+  assertRefused(() => launchSpec('agy-interactive', { ...base, model: 'a\nb' }, env, deps), 'BAD_ARG');
+});
+
+test('a dash-leading title or model reaches launch_tui.py and the worker as one --name=value token', () => {
+  for (const value of DASH_VALUES) {
+    const spec = launchSpec('codex-interactive', { ...base, title: value }, env, deps);
+    assert.ok(spec.args.includes(`--title=${value}`), `title ${JSON.stringify(value)} not in --title= form`);
+    assert.ok(!spec.args.includes(value), `title ${JSON.stringify(value)} passed as its own token`);
+    const parsed = spawnSync('python', ['-I', argparseMimic, ...spec.args.slice(1)], { encoding: 'utf8' });
+    assert.equal(parsed.status, 0, `argparse refused title ${JSON.stringify(value)}: ${parsed.stderr}`);
+    assert.deepEqual(JSON.parse(parsed.stdout), { script: spec.scriptPath, title: value });
+
+    const agy = launchSpec('agy-interactive', { ...base, model: value }, env, deps);
+    assert.ok(agy.script.args.includes(`--model=${value}`), `model ${JSON.stringify(value)} not in --model= form`);
+    assert.ok(!agy.script.args.includes(value));
+  }
+});
+
+test('codex exec terminates options before the prompt, so a prompt that begins with a dash is a prompt', () => {
+  const spec = launchSpec('codex-cli', { ...base, title: '-x' }, env, deps);
+  const dashIndex = spec.args.indexOf('--');
+  assert.equal(dashIndex, spec.args.length - 2);
+  assert.equal(spec.args[spec.args.length - 1], promptOf(spec.args));
 });
 
 test('hostile brief path, worktree and title come through as single literal arguments', () => {
@@ -309,26 +416,19 @@ test('hostile brief path, worktree and title come through as single literal argu
   const hostile = { brief: hostileBrief, worktree: hostileWt, title, settings, timeout: '5m' };
 
   const cli = launchSpec('codex-cli', hostile, env, deps);
-  assert.equal(cli.args.length, 6);
-  assert.equal(cli.args[4], hostileWt);
+  assert.equal(cli.args[3], `--cd=${hostileWt}`);
   assert.ok(cli.args[5].includes(hostileBrief));
 
   const agy = launchSpec('agy-headless', hostile, env, deps);
-  assert.equal(agy.args.length, 8);
-  assert.ok(agy.args[1].includes(hostileBrief));
-  assert.equal(agy.args[7], settings);
-
-  const fake = fakeSpawn();
-  launch(cli, { spawn: fake.spawn });
-  assert.deepEqual(fake.calls[0].args, cli.args);
-  assert.equal(fake.calls[0].opts.shell, false);
+  assert.ok(agy.args[0].includes(hostileBrief));
+  assert.equal(agy.args[3], `--settings=${settings}`);
 
   const orch = launchSpec('haiku', { ...hostile, title }, env, deps);
   assert.equal(orch.request.title, title);
   assert.equal(orch.request.brief, hostileBrief);
 });
 
-test('the generated visible script passes hostile brief, worktree and title through bash as literal argv', () => {
+test('the generated visible script passes hostile brief, worktree and title through bash as literal argv', async () => {
   const hostileDir = join(root, 'vis ; & $(echo PWNED) `x` \'q\'');
   mkdirSync(hostileDir, { recursive: true });
   const hostileBrief = join(hostileDir, 'brief ; & $(echo PWNED) `x`.md');
@@ -339,78 +439,154 @@ test('the generated visible script passes hostile brief, worktree and title thro
   const spec = launchSpec('codex-interactive', { brief: hostileBrief, worktree: hostileWt, title }, env,
     { resolve: (n) => shim[n] ?? fakeResolve(n) });
 
-  const fake = fakeSpawn();
-  launch(spec, { spawn: fake.spawn });
-  assert.ok(existsSync(spec.scriptPath), 'launch writes the generated script before spawning');
+  const rec = recordingSpawn();
+  const job = await launch(spec, { spawn: rec.spawn, windowMs: 30 });
+  assert.equal(job.failed, undefined, `launch failed: ${job.reason}`);
+  assert.ok(existsSync(spec.scriptPath), 'the script exists while its window has not run yet');
   assert.ok(readFileSync(spec.scriptPath, 'utf8').startsWith('#!/usr/bin/env bash\n'));
-  assert.equal(fake.calls[0].command, 'R:python');
+  assert.equal(rec.calls[0].command, 'R:python');
 
   const record = join(root, 'stub-record.json');
-  const run = spawnSync('bash', [spec.scriptPath], {
-    encoding: 'utf8',
-    env: { ...process.env, STUB_RECORD: record },
-  });
+  const run = spawnSync('bash', [spec.scriptPath], { encoding: 'utf8', env: { ...process.env, STUB_RECORD: record } });
   assert.equal(run.status, 0, `script exited ${run.status}: ${run.stderr}`);
   const seen = JSON.parse(readFileSync(record, 'utf8'));
   const prompt = `Worker "${title}": read your brief at ${hostileBrief} and carry it out.`;
   assert.deepEqual(seen.argv, ['--yolo', prompt]);
   assert.equal(resolvePath(seen.cwd), resolvePath(hostileWt));
+  assert.equal(existsSync(spec.scriptDir), false, 'the script trap removes its directory when the worker ends');
 });
 
-test('renderShellScript quotes every argument for bash and normalises only the program and cwd paths', () => {
+test('renderShellScript quotes every argument for bash, adds the EXIT trap, and normalises only program, cwd and trap paths', () => {
   const text = renderShellScript({
     program: ['C:\\Program Files\\nodejs\\node.exe', 'C:\\npm\\x.js'],
     args: ["it's", '$(boom)', 'a "b" | c'],
     cwd: 'C:\\Users\\Mattt\\wt one',
+    trapDir: 'C:\\state\\run-ab',
   });
   assert.equal(text, [
     '#!/usr/bin/env bash',
+    "trap 'rm -rf -- '\\''C:/state/run-ab'\\'' 2>/dev/null; true' EXIT",
     "cd -- 'C:/Users/Mattt/wt one' || exit 1",
-    "exec 'C:/Program Files/nodejs/node.exe' 'C:/npm/x.js' 'it'\\''s' '$(boom)' 'a \"b\" | c'",
+    "'C:/Program Files/nodejs/node.exe' 'C:/npm/x.js' 'it'\\''s' '$(boom)' 'a \"b\" | c'",
     '',
   ].join('\n'));
 });
 
-test('launch starts a process spec detached through the injected spawn and returns synchronously', () => {
+test('a script path that already exists is refused with SCRIPT_EXISTS and nothing is written through it', async () => {
+  const spec = launchSpec('codex-interactive', base, env, deps);
+  mkdirSync(spec.scriptDir);
+  writeFileSync(spec.scriptPath, 'attacker content\n');
+  const rec = recordingSpawn();
+  await assert.rejects(() => launch(spec, { spawn: rec.spawn, windowMs: 10 }),
+    (err) => err instanceof LaunchError && err.code === 'SCRIPT_EXISTS');
+  assert.equal(readFileSync(spec.scriptPath, 'utf8'), 'attacker content\n', 'the existing file was overwritten');
+  assert.equal(rec.calls.length, 0, 'nothing was spawned');
+  rmSync(spec.scriptDir, { recursive: true, force: true });
+});
+
+test('a symlink or junction at the predicted script directory is refused, and its target is untouched', async () => {
+  const spec = launchSpec('codex-interactive', base, env, deps);
+  const victim = join(root, 'victim-dir');
+  mkdirSync(victim, { recursive: true });
+  writeFileSync(join(victim, 'keep.txt'), 'victim\n');
+  symlinkSync(victim, spec.scriptDir, 'junction');
+  const rec = recordingSpawn();
+  await assert.rejects(() => launch(spec, { spawn: rec.spawn, windowMs: 10 }),
+    (err) => err instanceof LaunchError && err.code === 'SCRIPT_EXISTS');
+  assert.equal(readFileSync(join(victim, 'keep.txt'), 'utf8'), 'victim\n');
+  assert.equal(existsSync(join(victim, 'launch.sh')), false, 'a script was written through the link');
+  assert.equal(rec.calls.length, 0);
+});
+
+test('a script directory cannot be created because a file already sits there: refused with SCRIPT_EXISTS', async () => {
+  const spec = launchSpec('codex-interactive', base, env, deps);
+  mkdirSync(dirname(spec.scriptDir), { recursive: true });
+  writeFileSync(spec.scriptDir, 'not a directory\n');
+  await assert.rejects(() => launch(spec, { spawn: recordingSpawn().spawn, windowMs: 10 }),
+    (err) => err instanceof LaunchError && err.code === 'SCRIPT_EXISTS');
+  assert.equal(readFileSync(spec.scriptDir, 'utf8'), 'not a directory\n');
+});
+
+test('launch starts a process spec detached and reports a job when the child is still running after the window', async () => {
   const spec = launchSpec('codex-cli', base, env, deps);
-  const fake = fakeSpawn({ pid: 4242 });
-  const result = launch(spec, { spawn: fake.spawn });
-  assert.notEqual(typeof result.then, 'function', 'launch must not return a promise');
-  assert.equal(result.pid, 4242);
-  assert.equal(result.logFile, spec.logFile);
-  assert.equal(result.kind, 'codex-cli');
-  assert.ok(!Number.isNaN(Date.parse(result.startedAt)));
-  assert.equal(fake.calls.length, 1);
-  const { command, args, opts } = fake.calls[0];
+  const rec = recordingSpawn(() => fakeChild({ pid: 4242 }));
+  const started = Date.now();
+  const job = await launch(spec, { spawn: rec.spawn, windowMs: 40 });
+  assert.ok(Date.now() - started < 2000, 'launch waited longer than its window');
+  assert.notEqual(typeof job.then, 'function');
+  assert.equal(job.failed, undefined);
+  assert.equal(job.pid, 4242);
+  assert.equal(job.logFile, spec.logFile);
+  assert.equal(job.kind, 'codex-cli');
+  assert.ok(!Number.isNaN(Date.parse(job.startedAt)));
+  const { command, args, opts } = rec.calls[0];
   assert.equal(command, 'R:codex');
   assert.deepEqual(args, spec.args);
   assert.equal(opts.shell, false);
   assert.equal(opts.detached, true);
   assert.equal(opts.cwd, worktree);
-  assert.equal(typeof opts.stdio[1], 'number');
   assert.equal(opts.stdio[1], opts.stdio[2], 'stdout and stderr share the log file');
-  assert.ok(existsSync(spec.logFile), 'log file is created before spawn');
-  assert.equal(fake.child.unrefCalled, true);
+  assert.ok(existsSync(spec.logFile));
 });
 
-test('launch never waits on the worker: no exit or close listener is attached', () => {
-  const fake = fakeSpawn();
-  launch(launchSpec('agy-headless', base, env, deps), { spawn: fake.spawn });
-  assert.ok(!fake.listeners.includes('exit') && !fake.listeners.includes('close'));
+test('a child that is still running after the window keeps no exit listener from the launch', async () => {
+  const child = fakeChild();
+  await launch(launchSpec('agy-headless', base, env, deps), { spawn: recordingSpawn(() => child).spawn, windowMs: 20 });
+  assert.equal(child.listenerCount('exit'), 0);
+  assert.equal(child.unrefCalled, true);
 });
 
-test('launch refuses codex-app and orchestrator specs: they never spawn as a plain process', () => {
-  const fake = fakeSpawn();
-  assertRefused(() => launch(launchSpec('codex-app-headless', base, env, deps), { spawn: fake.spawn }), 'USE_DRIVER');
-  assertRefused(() => launch(launchSpec('haiku', base, env, deps), { spawn: fake.spawn }), 'NOT_A_PROCESS');
-  assert.equal(fake.calls.length, 0);
-});
-
-test('launch reports SPAWN_FAILED when spawn throws or returns no pid', () => {
+test('a child that exits non-zero inside the window is a failed launch with exitCode and logTail', async () => {
   const spec = launchSpec('codex-cli', base, env, deps);
-  assertRefused(() => launch(spec, { spawn: fakeSpawn({ throws: new Error('ENOENT') }).spawn }), 'SPAWN_FAILED');
-  // null, not undefined: a destructuring default would turn undefined back into pid 4242.
-  assertRefused(() => launch(spec, { spawn: fakeSpawn({ pid: null }).spawn }), 'SPAWN_FAILED');
+  const spawn = (command, args, opts) => {
+    writeFileSync(spec.logFile, 'error: unrecognized argument\n');
+    return fakeChild({ exitAfterMs: 0, exitCode: 2 });
+  };
+  const job = await launch(spec, { spawn, windowMs: 200 });
+  assert.equal(job.failed, true);
+  assert.equal(job.exitCode, 2);
+  assert.ok(job.logTail.includes('unrecognized argument'));
+  assert.equal(job.pid, undefined);
+});
+
+test('a spawn error (ENOENT: no pid, error event) is a failed launch, not a job', async () => {
+  const spec = launchSpec('codex-cli', base, env, deps);
+  const child = fakeChild({ noPid: true, errorAfterMs: 0, error: new Error('spawn R:codex ENOENT') });
+  const job = await launch(spec, { spawn: () => child, windowMs: 200 });
+  assert.equal(job.failed, true);
+  assert.equal(job.exitCode, null);
+  assert.ok(job.reason.includes('ENOENT'), job.reason);
+});
+
+test('a spawn that throws synchronously is a failed launch', async () => {
+  const spec = launchSpec('codex-cli', base, env, deps);
+  const job = await launch(spec, { spawn: () => { throw new Error('EACCES'); }, windowMs: 50 });
+  assert.equal(job.failed, true);
+  assert.ok(job.reason.includes('EACCES'));
+});
+
+test('a visible launch whose launcher exits 0 inside the window has opened its window: a job, script kept for the trap', async () => {
+  const spec = launchSpec('codex-interactive', base, env, deps);
+  const job = await launch(spec, { spawn: () => fakeChild({ exitAfterMs: 0, exitCode: 0 }), windowMs: 200 });
+  assert.equal(job.failed, undefined);
+  assert.equal(job.pid, 4242);
+  assert.ok(existsSync(spec.scriptPath));
+});
+
+test('a visible launch that fails removes the script directory it created', async () => {
+  const spec = launchSpec('codex-interactive', base, env, deps);
+  const job = await launch(spec, { spawn: () => fakeChild({ exitAfterMs: 0, exitCode: 1 }), windowMs: 200 });
+  assert.equal(job.failed, true);
+  assert.equal(existsSync(spec.scriptDir), false, 'the failed launch left its script directory behind');
+});
+
+test('launch refuses codex-app and orchestrator specs before spawning anything', async () => {
+  const rec = recordingSpawn();
+  await assert.rejects(() => launch(launchSpec('codex-app-headless', base, env, deps), { spawn: rec.spawn }),
+    (err) => err instanceof LaunchError && err.code === 'USE_DRIVER');
+  await assert.rejects(() => launch(launchSpec('haiku', base, env, deps), { spawn: rec.spawn }),
+    (err) => err instanceof LaunchError && err.code === 'NOT_A_PROCESS');
+  assert.equal(rec.calls.length, 0);
 });
 
 test('formatOrchestratorRequest renders one pointer line and JSON-quotes hostile values', () => {
@@ -485,11 +661,12 @@ function appSpawn(child) {
 
 const appSpec = () => launchSpec('codex-app-headless', base, env, deps);
 
-test('launchCodexApp runs initialize, initialized, thread/start, turn/start and returns the thread id', async () => {
+test('launchCodexApp runs initialize, initialized, thread/start, turn/start and returns exactly pid, threadId, logFile', async () => {
   const child = fakeAppServer('ok');
   const fake = appSpawn(child);
   const spec = appSpec();
   const result = await launchCodexApp(spec, { spawn: fake.spawn, timeoutMs: 2000 });
+  assert.deepEqual(Object.keys(result).sort(), ['logFile', 'pid', 'threadId']);
   assert.deepEqual(result, { pid: 777, threadId: 'thr-1', logFile: spec.logFile });
   assert.equal(fake.calls[0].command, 'R:codex');
   assert.deepEqual(fake.calls[0].args, ['app-server', '--listen', 'stdio://']);
@@ -545,14 +722,6 @@ test('launchCodexApp reports a child that exits before answering as CHILD_EXITED
   assert.equal(child.killed, true);
 });
 
-/** A fake filesystem: only the listed absolute paths exist, and readFile returns their text. */
-function fakeFs(files) {
-  return {
-    exists: (p) => Object.prototype.hasOwnProperty.call(files, p),
-    readFile: (p) => files[p],
-  };
-}
-
 const NPM_CMD_SHIM = [
   '@ECHO off',
   'IF EXIST "%dp0%\\node.exe" (',
@@ -567,34 +736,44 @@ const NPM_PS1_SHIM = [
   '& "$basedir/node$exe"  "$basedir/node_modules/@openai/codex/bin/codex.js" $args',
   '',
 ].join('\n');
-const WIN_ENV = { PATH: 'C:\\Program Files\\Tool Dir;C:\\npm', PATHEXT: '.COM;.EXE;.BAT;.CMD' };
+const WIN_PATH = 'C:\\Program Files\\Tool Dir;C:\\npm';
+const WIN_ENV = { PATH: WIN_PATH, PATHEXT: '.COM;.EXE;.BAT;.CMD' };
 const CODEX_ENTRY = 'C:\\npm\\node_modules\\@openai\\codex\\bin\\codex.js';
+const CWD = 'C:\\proj';
+const resolveWin = (fs, extra = {}) => resolveExecutable('codex', {
+  env: WIN_ENV, platform: 'win32', cwd: CWD, avoid: ['C:\\wt'], ...fs, ...extra,
+});
 
-test('resolveExecutable uses a real .exe on PATH directly', () => {
-  const fs = fakeFs({ 'C:\\npm\\codex.exe': 'MZ' });
-  assert.deepEqual(resolveExecutable('codex', { env: WIN_ENV, platform: 'win32', ...fs }),
-    { command: 'C:\\npm\\codex.exe', prefixArgs: [] });
+/** A fake filesystem for resolveExecutable: only the listed paths exist, and readFile returns their text. */
+function execFs(files) {
+  return {
+    exists: (p) => Object.prototype.hasOwnProperty.call(files, p),
+    readFile: (p) => files[p],
+  };
+}
+
+test('resolveExecutable uses a real .exe on PATH directly and the result is absolute', () => {
+  const r = resolveWin(execFs({ 'C:\\npm\\codex.exe': 'MZ' }));
+  assert.deepEqual(r, { command: 'C:\\npm\\codex.exe', prefixArgs: [] });
+  assert.ok(isAbsolute(r.command));
 });
 
 test('resolveExecutable resolves a .cmd npm shim to node plus its JavaScript entry, never to the shim', () => {
-  const fs = fakeFs({ 'C:\\npm\\codex.cmd': NPM_CMD_SHIM, [CODEX_ENTRY]: '// entry' });
-  assert.deepEqual(resolveExecutable('codex', { env: WIN_ENV, platform: 'win32', ...fs }),
-    { command: process.execPath, prefixArgs: [CODEX_ENTRY] });
+  const r = resolveWin(execFs({ 'C:\\npm\\codex.cmd': NPM_CMD_SHIM, [CODEX_ENTRY]: '// entry' }));
+  assert.deepEqual(r, { command: process.execPath, prefixArgs: [CODEX_ENTRY] });
 });
 
 test('resolveExecutable resolves a .ps1 npm shim the same way', () => {
-  const fs = fakeFs({ 'C:\\npm\\codex.ps1': NPM_PS1_SHIM, [CODEX_ENTRY]: '// entry' });
-  assert.deepEqual(resolveExecutable('codex', { env: WIN_ENV, platform: 'win32', ...fs }),
-    { command: process.execPath, prefixArgs: [CODEX_ENTRY] });
+  const r = resolveWin(execFs({ 'C:\\npm\\codex.ps1': NPM_PS1_SHIM, [CODEX_ENTRY]: '// entry' }));
+  assert.deepEqual(r, { command: process.execPath, prefixArgs: [CODEX_ENTRY] });
 });
 
 test('resolveExecutable prefers .exe, then .cmd, then .ps1 within one PATH directory', () => {
-  const fs = fakeFs({
+  const r = resolveWin(execFs({
     'C:\\npm\\codex.ps1': NPM_PS1_SHIM,
     'C:\\npm\\codex.cmd': NPM_CMD_SHIM,
     [CODEX_ENTRY]: '// entry',
-  });
-  const r = resolveExecutable('codex', { env: WIN_ENV, platform: 'win32', ...fs });
+  }));
   assert.equal(r.command, process.execPath);
   assert.deepEqual(r.prefixArgs, [CODEX_ENTRY]);
 });
@@ -602,30 +781,57 @@ test('resolveExecutable prefers .exe, then .cmd, then .ps1 within one PATH direc
 test('resolveExecutable finds a shim in a PATH entry that contains spaces', () => {
   const entry = 'C:\\Program Files\\Tool Dir\\node_modules\\agy\\bin\\agy.js';
   const shim = NPM_CMD_SHIM.replace('@openai\\codex\\bin\\codex.js', 'agy\\bin\\agy.js');
-  const fs = fakeFs({ 'C:\\Program Files\\Tool Dir\\agy.cmd': shim, [entry]: '// entry' });
-  assert.deepEqual(resolveExecutable('agy', { env: WIN_ENV, platform: 'win32', ...fs }),
-    { command: process.execPath, prefixArgs: [entry] });
+  const r = resolveExecutable('agy', {
+    env: WIN_ENV, platform: 'win32', cwd: CWD, avoid: [], ...execFs({ 'C:\\Program Files\\Tool Dir\\agy.cmd': shim, [entry]: '// entry' }),
+  });
+  assert.deepEqual(r, { command: process.execPath, prefixArgs: [entry] });
 });
 
-test('resolveExecutable refuses with EXECUTABLE_NOT_FOUND and names what it searched', () => {
-  const fs = fakeFs({});
+test('resolveExecutable skips empty, "." and relative PATH entries, so a codex.cmd there is never chosen', () => {
+  const env = { PATH: ';.;relative\\dir;C:\\npm', PATHEXT: '.EXE;.CMD' };
+  const planted = { '.\\codex.cmd': NPM_CMD_SHIM, 'relative\\dir\\codex.cmd': NPM_CMD_SHIM, 'C:\\npm\\codex.exe': 'MZ' };
+  const r = resolveExecutable('codex', { env, platform: 'win32', cwd: CWD, avoid: [], ...execFs(planted) });
+  assert.deepEqual(r, { command: 'C:\\npm\\codex.exe', prefixArgs: [] });
+});
+
+test('resolveExecutable never chooses a codex planted inside the target worktree', () => {
+  const planted = { 'C:\\wt\\codex.cmd': NPM_CMD_SHIM, [CODEX_ENTRY]: '// entry', 'C:\\npm\\codex.exe': 'MZ' };
+  const env = { PATH: 'C:\\wt;C:\\npm', PATHEXT: '.EXE;.CMD' };
+  const r = resolveExecutable('codex', { env, platform: 'win32', cwd: CWD, avoid: ['C:\\wt'], ...execFs(planted) });
+  assert.deepEqual(r, { command: 'C:\\npm\\codex.exe', prefixArgs: [] });
+});
+
+test('resolveExecutable never chooses a codex planted inside the current working directory', () => {
+  const planted = { 'C:\\proj\\bin\\codex.exe': 'MZ', 'C:\\npm\\codex.exe': 'MZ' };
+  const env = { PATH: 'C:\\proj\\bin;C:\\npm', PATHEXT: '.EXE' };
+  const r = resolveExecutable('codex', { env, platform: 'win32', cwd: 'C:\\proj', avoid: [], ...execFs(planted) });
+  assert.equal(r.command, 'C:\\npm\\codex.exe');
+});
+
+test('resolveExecutable refuses when only a planted copy exists, and names what it skipped', () => {
+  const env = { PATH: 'C:\\wt', PATHEXT: '.EXE' };
   let caught;
-  try { resolveExecutable('codex', { env: WIN_ENV, platform: 'win32', ...fs }); } catch (err) { caught = err; }
+  try {
+    resolveExecutable('codex', { env, platform: 'win32', cwd: CWD, avoid: ['C:\\wt'], ...execFs({ 'C:\\wt\\codex.exe': 'MZ' }) });
+  } catch (err) { caught = err; }
   assert.ok(caught instanceof LaunchError);
   assert.equal(caught.code, 'EXECUTABLE_NOT_FOUND');
-  assert.ok(caught.message.includes('C:\\Program Files\\Tool Dir'), caught.message);
-  assert.ok(caught.message.includes('C:\\npm'), caught.message);
-  assert.ok(caught.message.includes('codex.cmd') && caught.message.includes('codex.exe'), caught.message);
+  assert.ok(caught.message.includes('skipped 1'), caught.message);
+});
+
+test('resolveExecutable on POSIX takes the first usable absolute PATH match as the command', () => {
+  const r = resolveExecutable('codex', {
+    env: { PATH: ':relative:/usr/local/bin' }, platform: 'linux', cwd: '/home/x/proj', avoid: [], ...execFs({ '/usr/local/bin/codex': '#!/bin/sh\n' }),
+  });
+  assert.deepEqual(r, { command: '/usr/local/bin/codex', prefixArgs: [] });
 });
 
 test('resolveExecutable refuses a shim whose JavaScript entry is missing with EXECUTABLE_UNRESOLVED', () => {
-  const fs = fakeFs({ 'C:\\npm\\codex.cmd': NPM_CMD_SHIM });
-  assert.throws(() => resolveExecutable('codex', { env: WIN_ENV, platform: 'win32', ...fs }),
+  assert.throws(() => resolveWin(execFs({ 'C:\\npm\\codex.cmd': NPM_CMD_SHIM })),
     (err) => err instanceof LaunchError && err.code === 'EXECUTABLE_UNRESOLVED');
 });
 
-test('resolveExecutable on POSIX takes the bare name found on PATH as the command', () => {
-  const fs = fakeFs({ '/usr/local/bin/codex': '#!/bin/sh\n' });
-  assert.deepEqual(resolveExecutable('codex', { env: { PATH: '/usr/local/bin' }, platform: 'linux', ...fs }),
-    { command: '/usr/local/bin/codex', prefixArgs: [] });
+test('resolveExecutable refuses a shim that names no JavaScript entry with EXECUTABLE_UNRESOLVED', () => {
+  assert.throws(() => resolveWin(execFs({ 'C:\\npm\\codex.cmd': '@echo off\r\nrem nothing here\r\n' })),
+    (err) => err instanceof LaunchError && err.code === 'EXECUTABLE_UNRESOLVED');
 });
