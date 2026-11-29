@@ -220,15 +220,19 @@ test('KINDS lists exactly the seven roster kinds', () => {
   ]);
 });
 
-test('every kind parsed from the real roster file is handled by exactly one route', () => {
-  const realRoster = process.env.WORKER_ROSTER_FILE || join(userInfo().homedir, '.claude', 'docs', 'worker-roster.md');
-  assert.ok(existsSync(realRoster), `real roster must exist: ${realRoster}`);
-  const labels = readFileSync(realRoster, 'utf8').split(/\r?\n/)
-    .filter((line) => line.startsWith('|'))
-    .map((line) => line.split('|')[1].trim())
-    .filter((cell) => cell !== 'kind' && !cell.startsWith('---'));
-  assert.ok(labels.length >= 7, `expected at least 7 roster kinds, parsed ${labels.length}`);
-  const realEnv = { ...env, WORKER_ROSTER_FILE: realRoster };
+test('every kind on the roster is handled by exactly one route', () => {
+  // The live roster (WORKER_ROSTER_FILE or the home roster) is parsed when it exists, and must list exactly
+  // the kinds this test knows: a roster row added later fails here until it has a route and is added below.
+  // CI has no live roster, so the test then iterates its own list of the seven rows.
+  const liveRoster = process.env.WORKER_ROSTER_FILE || join(userInfo().homedir, '.claude', 'docs', 'worker-roster.md');
+  const labels = existsSync(liveRoster)
+    ? readFileSync(liveRoster, 'utf8').split(/\r?\n/)
+      .filter((line) => line.startsWith('|'))
+      .map((line) => line.split('|')[1].trim())
+      .filter((cell) => cell !== 'kind' && !cell.startsWith('---'))
+    : LABELS;
+  assert.deepEqual([...labels].sort(), [...LABELS].sort(), `roster ${liveRoster} lists kinds this test does not cover`);
+  const realEnv = { ...env, WORKER_ROSTER_FILE: existsSync(liveRoster) ? liveRoster : rosterFile };
   for (const label of labels) {
     const kind = kindForRosterLabel(label);
     const spec = launchSpec(kind, base, realEnv, deps);
