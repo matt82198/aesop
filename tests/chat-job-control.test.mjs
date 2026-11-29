@@ -498,6 +498,152 @@ test('a failing kill is reported and recorded as not stopped', async () => {
   assert.equal(jc.get(job.id, { file }).stopOk, false);
 });
 
+// Captured 2026-11-29 on this Windows host through the module's runWindowsQuery([61204, 4, 999999]):
+// 61204 is a live process, 4 is the System process (start time unreadable: access denied), 999999 does not exist.
+const WIN_CAPTURED_IDS = [61204, 4, 999999];
+const WIN_CAPTURED_STDOUT = '61204|2026-11-29T19:08:23.0138713Z\r\n4|ERR\r\n999999|GONE\r\n';
+
+test('captured Windows output maps per pid: found process alive, System pid 4 unknown (never EXITED), missing pid EXITED', async () => {
+  const jc = await load();
+  const table = jc.mapWindowsProbe(WIN_CAPTURED_IDS, { code: 0, stdout: WIN_CAPTURED_STDOUT });
+  assert.deepEqual(table.get(61204), { alive: true, fingerprint: '2026-11-29T19:08:23.0138713Z' });
+  assert.deepEqual(table.get(4), { alive: null, fingerprint: null });
+  assert.deepEqual(table.get(999999), { alive: false, fingerprint: null });
+});
+
+test('Windows mapper: an access-denied start time (ERR) for a live pid is alive:null, never alive:false', async () => {
+  const jc = await load();
+  assert.deepEqual(jc.mapWindowsProbe([4], { code: 0, stdout: '4|ERR\r\n' }).get(4), { alive: null, fingerprint: null });
+});
+
+test('Windows mapper: a non-zero query exit makes every pid unknown', async () => {
+  const jc = await load();
+  const table = jc.mapWindowsProbe(WIN_CAPTURED_IDS, { code: 1, stdout: WIN_CAPTURED_STDOUT });
+  for (const id of WIN_CAPTURED_IDS) assert.equal(table.get(id).alive, null);
+});
+
+test('Windows mapper: an empty result (exit 0, no lines) makes every pid unknown', async () => {
+  const jc = await load();
+  const table = jc.mapWindowsProbe([61204, 999999], { code: 0, stdout: '' });
+  assert.equal(table.get(61204).alive, null);
+  assert.equal(table.get(999999).alive, null);
+});
+
+test('Windows mapper: malformed lines are ignored; a pid with only malformed output is unknown', async () => {
+  const jc = await load();
+  const table = jc.mapWindowsProbe([61204, 77], { code: 0, stdout: 'not a line\r\n61204|2026-11-29T19:08:23.0Z\r\n77|\r\n' });
+  assert.deepEqual(table.get(61204), { alive: true, fingerprint: '2026-11-29T19:08:23.0Z' });
+  assert.equal(table.get(77).alive, null);
+});
+
+test('Windows mapper: a batch with some pids missing from the output: missing pids are unknown, GONE pids are EXITED', async () => {
+  const jc = await load();
+  const table = jc.mapWindowsProbe([61204, 555, 999999], { code: 0, stdout: '61204|2026-11-29T19:08:23.0Z\r\n999999|GONE\r\n' });
+  assert.equal(table.get(61204).alive, true);
+  assert.equal(table.get(555).alive, null, 'a pid with no line at all is not evidence of death');
+  assert.equal(table.get(999999).alive, false);
+});
+
+// POSIX fixtures are FORMAT-DERIVED: written from the documented `ps -o pid=,lstart= -p` output format.
+// They were not captured on this host, because the host runs Windows.
+test('POSIX mapper (FORMAT-DERIVED): listed pid alive, absent pid EXITED under a successful ps', async () => {
+  const jc = await load();
+  const table = jc.mapPosixProbe([4242, 999999], { code: 0, stdout: '  4242 Sat Nov 29 19:08:23 2026\n', stderr: '' });
+  assert.deepEqual(table.get(4242), { alive: true, fingerprint: 'Sat Nov 29 19:08:23 2026' });
+  assert.deepEqual(table.get(999999), { alive: false, fingerprint: null });
+});
+
+test('POSIX mapper (FORMAT-DERIVED): exit 1 with no output means none listed (EXITED); other failures are unknown', async () => {
+  const jc = await load();
+  const none = jc.mapPosixProbe([5, 6], { code: 1, stdout: '', stderr: '' });
+  assert.equal(none.get(5).alive, false);
+  assert.equal(none.get(6).alive, false);
+  const broken = jc.mapPosixProbe([5, 6], { code: 2, stdout: '', stderr: 'ps: bad option' });
+  assert.equal(broken.get(5).alive, null);
+  assert.equal(broken.get(6).alive, null);
+  const spawnFailed = jc.mapPosixProbe([5], { code: null, stdout: '', stderr: '' });
+  assert.equal(spawnFailed.get(5).alive, null);
+});
+
+test('POSIX mapper (FORMAT-DERIVED): one unparseable line makes the whole answer unknown (fail closed)', async () => {
+  const jc = await load();
+  const table = jc.mapPosixProbe([4242, 999999], { code: 0, stdout: '4242 Sat Nov 29 19:08:23 2026\nwhat is this\n', stderr: '' });
+  assert.equal(table.get(4242).alive, null);
+  assert.equal(table.get(999999).alive, null);
+});
+
+test('two jobs on the same pid with different fingerprints: statusAll gives [RUNNING, UNKNOWN]', async () => {
+  const jc = await load();
+  const jobA = { id: 'job-a', pid: 4242, kind: 'agy', logFile: 'x', startFingerprint: 'fpA' };
+  const jobB = { id: 'job-b', pid: 4242, kind: 'agy', logFile: 'x', startFingerprint: 'fpB' };
+  const s = await jc.statusAll([jobA, jobB], { probeAll: batch(alive('fpA')) });
+  assert.deepEqual(s, ['RUNNING', 'UNKNOWN']);
+});
+
+test('watch: a log rewritten in place (same file, truncated, grown past the old offset) restarts at 0 with reset', async () => {
+  const jc = await load();
+  const logFile = join(tmp(), 'job.log');
+  writeFileSync(logFile, 'first line\n');
+  const job = { id: 'j1', pid: 4242, logFile };
+  const first = jc.watch(job, { from: 0 });
+  const rewritten = `${'Z'.repeat(40)}\n`;
+  writeFileSync(logFile, rewritten);
+  const after = jc.watch(job, { from: first.next, id: first.id, anchor: first.anchor });
+  assert.equal(after.id, first.id, 'identity is unchanged here: only the content check can see this');
+  assert.equal(after.reset, true);
+  assert.equal(after.text, rewritten);
+  assert.equal(after.next, Buffer.byteLength(rewritten));
+});
+
+test('watch: a log truncated to a shorter file restarts at 0 with reset', async () => {
+  const jc = await load();
+  const logFile = join(tmp(), 'job.log');
+  writeFileSync(logFile, 'first line\n');
+  const job = { id: 'j1', pid: 4242, logFile };
+  const first = jc.watch(job, { from: 0 });
+  writeFileSync(logFile, 'x\n');
+  const after = jc.watch(job, { from: first.next, id: first.id, anchor: first.anchor });
+  assert.equal(after.reset, true);
+  assert.equal(after.text, 'x\n');
+});
+
+test('watch: a plain append with the anchor passed does not reset', async () => {
+  const jc = await load();
+  const logFile = join(tmp(), 'job.log');
+  writeFileSync(logFile, 'first line\n');
+  const job = { id: 'j1', pid: 4242, logFile };
+  const first = jc.watch(job, { from: 0 });
+  appendFileSync(logFile, 'second\n');
+  const after = jc.watch(job, { from: first.next, id: first.id, anchor: first.anchor });
+  assert.equal(after.reset, undefined);
+  assert.equal(after.text, 'second\n');
+});
+
+test('watch: an empty file reads as OK with empty text and a zero-length anchor; growth after that does not reset', async () => {
+  const jc = await load();
+  const logFile = join(tmp(), 'job.log');
+  writeFileSync(logFile, '');
+  const job = { id: 'j1', pid: 4242, logFile };
+  const first = jc.watch(job, { from: 0 });
+  assert.deepEqual([first.state, first.text, first.next], ['OK', '', 0]);
+  assert.equal(first.anchor.len, 0);
+  appendFileSync(logFile, 'abc');
+  const after = jc.watch(job, { from: first.next, id: first.id, anchor: first.anchor });
+  assert.equal(after.reset, undefined);
+  assert.equal(after.text, 'abc');
+});
+
+test('watch: an offset of 0 never triggers the content check and returns the whole file', async () => {
+  const jc = await load();
+  const logFile = join(tmp(), 'job.log');
+  writeFileSync(logFile, 'whole file\n');
+  const job = { id: 'j1', pid: 4242, logFile };
+  const first = jc.watch(job, { from: 0 });
+  const again = jc.watch(job, { from: 0, id: first.id, anchor: first.anchor });
+  assert.equal(again.reset, undefined);
+  assert.equal(again.text, 'whole file\n');
+});
+
 test('stop with the default kill and probe stops a child this test spawned, tree included, and records it', async () => {
   const jc = await load();
   const file = join(tmp(), 'jobs.jsonl');

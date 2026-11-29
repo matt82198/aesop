@@ -18,7 +18,7 @@ import { execFile, execFileSync } from 'node:child_process';
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 
 /** Job statuses returned by {@link statusAll} and {@link status}. */
 export const STATUS = Object.freeze({ RUNNING: 'RUNNING', EXITED: 'EXITED', UNKNOWN: 'UNKNOWN' });
@@ -27,6 +27,8 @@ export const STATUS = Object.freeze({ RUNNING: 'RUNNING', EXITED: 'EXITED', UNKN
 const RESERVED_PIDS = new Set([0, 1]);
 
 const WATCH_DEFAULT_MAX_BYTES = 1024 * 1024;
+/** Bytes ending at the watch offset that the content anchor hashes. */
+const ANCHOR_BYTES = 64;
 const PROBE_TIMEOUT_MS = 10000;
 
 /**
@@ -55,6 +57,95 @@ function runCommand(cmd, args) {
   });
 }
 
+/** The Windows probe script: one PowerShell pass over the process list, one output line per pid. */
+export function windowsProbeScript(ids) {
+  return [
+    `$ids = @(${ids.join(',')})`,
+    '$all = Get-Process -ErrorAction SilentlyContinue',
+    'if (-not $all) { exit 3 }',
+    'foreach ($id in $ids) { $p = $all | Where-Object { $_.Id -eq $id } | Select-Object -First 1; if ($null -eq $p) { "$id|GONE" } else { try { "$id|" + $p.StartTime.ToUniversalTime().ToString("o") } catch { "$id|ERR" } } }',
+  ].join('; ');
+}
+
+/**
+ * Runs the Windows query (one powershell.exe call). Returns the raw {code, stdout, stderr}; no interpretation.
+ * @param {number[]} ids positive integers
+ */
+export function runWindowsQuery(ids) {
+  return runCommand('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', windowsProbeScript(ids)]);
+}
+
+/**
+ * PURE. Maps the Windows query's exit status and stdout to Map(pid -> {alive, fingerprint}) for EVERY requested pid.
+ * - non-zero exit, or no output at all: every pid is alive:null (unknown).
+ * - "<pid>|GONE": alive:false (positive evidence: the list was read and the pid is absent).
+ * - "<pid>|ERR" (start time could not be read, e.g. the System process): alive:null, never false.
+ * - "<pid>|<ISO time>": alive:true with that fingerprint.
+ * - a requested pid with no valid line (missing or malformed): alive:null.
+ * @param {number[]} ids
+ * @param {{code: number|null, stdout: string}} r
+ * @returns {Map<number, {alive: boolean|null, fingerprint: string|null}>}
+ */
+export function mapWindowsProbe(ids, { code, stdout }) {
+  const table = new Map();
+  const unknown = { alive: null, fingerprint: null };
+  if (code !== 0) {
+    for (const id of ids) table.set(id, unknown);
+    return table;
+  }
+  for (const line of stdout.split(/\r?\n/)) {
+    const m = /^(\d+)\|(.*)$/.exec(line.trim());
+    if (!m) continue;
+    const id = Number(m[1]);
+    const v = m[2];
+    if (v === 'GONE') table.set(id, { alive: false, fingerprint: null });
+    else if (v === 'ERR' || v === '') table.set(id, unknown);
+    else table.set(id, { alive: true, fingerprint: v });
+  }
+  for (const id of ids) {
+    if (!table.has(id)) table.set(id, unknown);
+  }
+  return table;
+}
+
+/** Runs the POSIX query (one `ps` call). Returns the raw {code, stdout, stderr}; no interpretation. */
+export function runPosixQuery(ids) {
+  return runCommand('ps', ['-o', 'pid=,lstart=', '-p', ids.join(',')]);
+}
+
+/**
+ * PURE. Maps `ps -o pid=,lstart= -p ...` exit status and stdout to Map(pid -> {alive, fingerprint}).
+ * - exit 1 with empty stdout and stderr means none of the pids exist: every pid is alive:false.
+ * - any other non-zero exit: every pid is alive:null (unknown).
+ * - a line that does not parse makes the whole answer unknown (fail closed: it could hide a live pid).
+ * - a listed pid is alive:true with its start time; an absent pid under a successful ps is alive:false.
+ * @param {number[]} ids
+ * @param {{code: number|null, stdout: string, stderr: string}} r
+ * @returns {Map<number, {alive: boolean|null, fingerprint: string|null}>}
+ */
+export function mapPosixProbe(ids, { code, stdout, stderr }) {
+  const table = new Map();
+  const unknown = { alive: null, fingerprint: null };
+  const noneListed = code === 1 && stderr.trim() === '' && stdout.trim() === '';
+  if (code !== 0 && !noneListed) {
+    for (const id of ids) table.set(id, unknown);
+    return table;
+  }
+  for (const line of stdout.split(/\r?\n/)) {
+    if (line.trim() === '') continue;
+    const m = /^\s*(\d+)\s+(\S.*)$/.exec(line);
+    if (!m) {
+      for (const id of ids) table.set(id, unknown);
+      return table;
+    }
+    table.set(Number(m[1]), { alive: true, fingerprint: m[2].trim() });
+  }
+  for (const id of ids) {
+    if (!table.has(id)) table.set(id, { alive: false, fingerprint: null });
+  }
+  return table;
+}
+
 /**
  * Start-time probe for many pids in ONE process query. Returns Map(pid -> {alive, fingerprint}).
  * alive:true with the start time; alive:false only on positive evidence (the process list was read and the
@@ -66,40 +157,9 @@ function runCommand(cmd, args) {
  */
 export async function defaultProbeAll(pids) {
   const ids = [...new Set(pids)].filter((p) => Number.isInteger(p) && p > 0);
-  const table = new Map();
-  if (ids.length === 0) return table;
-  if (process.platform === 'win32') {
-    const script = [
-      `$ids = @(${ids.join(',')})`,
-      '$all = Get-Process -ErrorAction SilentlyContinue',
-      'if (-not $all) { exit 3 }',
-      'foreach ($id in $ids) { $p = $all | Where-Object { $_.Id -eq $id } | Select-Object -First 1; if ($null -eq $p) { "$id|GONE" } else { try { "$id|" + $p.StartTime.ToUniversalTime().ToString("o") } catch { "$id|ERR" } } }',
-    ].join('; ');
-    const r = await runCommand('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script]);
-    if (r.code !== 0) return table;
-    for (const line of r.stdout.split(/\r?\n/)) {
-      const m = /^(\d+)\|(.*)$/.exec(line.trim());
-      if (!m) continue;
-      const id = Number(m[1]);
-      const v = m[2];
-      if (v === 'GONE') table.set(id, { alive: false, fingerprint: null });
-      else if (v === 'ERR' || v === '') table.set(id, { alive: null, fingerprint: null });
-      else table.set(id, { alive: true, fingerprint: v });
-    }
-    return table;
-  }
-  const r = await runCommand('ps', ['-o', 'pid=,lstart=', '-p', ids.join(',')]);
-  // ps exits 1 with no output when none of the pids exist; any other failure is unknown.
-  const listedNone = r.code === 1 && r.stderr.trim() === '' && r.stdout.trim() === '';
-  if (r.code !== 0 && !listedNone) return table;
-  for (const line of r.stdout.split(/\r?\n/)) {
-    const m = /^\s*(\d+)\s+(\S.*)$/.exec(line);
-    if (m) table.set(Number(m[1]), { alive: true, fingerprint: m[2].trim() });
-  }
-  for (const id of ids) {
-    if (!table.has(id)) table.set(id, { alive: false, fingerprint: null });
-  }
-  return table;
+  if (ids.length === 0) return new Map();
+  if (process.platform === 'win32') return mapWindowsProbe(ids, await runWindowsQuery(ids));
+  return mapPosixProbe(ids, await runPosixQuery(ids));
 }
 
 /**
@@ -310,17 +370,56 @@ function completeUtf8Length(buf) {
   return buf.length;
 }
 
+/** SHA-256 hex of a byte run. */
+function digest(bytes) {
+  return createHash('sha256').update(bytes).digest('hex');
+}
+
 /**
- * Returns new log bytes since an offset plus the cursor to pass back next time: {next, id}.
- * Replacement is detected by file identity (device, inode or Windows file index, and birth time), not by size:
- * when the caller's `id` differs from the file's current identity, the log was replaced and the read restarts at 0
- * with reset:true. An offset past the end also restarts at 0 with reset:true. A missing log is state MISSING.
- * Partial UTF-8 characters at the end are left for the next poll.
- * @param {{logFile: string}} job
- * @param {{from?: number, id?: string, maxBytes?: number}} [o]
- * @returns {{state: 'OK'|'MISSING', text?: string, next: number, id?: string, reset?: true}}
+ * One read that covers the data to return AND up to ANCHOR_BYTES before the offset, so the content check costs
+ * no extra syscall. Returns {lead, buf}: buf[0..lead) are the bytes before the offset, buf[lead..) is the data.
  */
-export function watch(job, { from = 0, id, maxBytes = WATCH_DEFAULT_MAX_BYTES } = {}) {
+function readWindow(file, start, size, maxBytes) {
+  const lead = Math.min(ANCHOR_BYTES, start);
+  const want = Math.min(Math.max(0, size - start), maxBytes);
+  const len = lead + want;
+  const buf = Buffer.alloc(len);
+  let got = 0;
+  if (len > 0) {
+    const fd = openSync(file, 'r');
+    try {
+      got = readSync(fd, buf, 0, len, start - lead);
+    } finally {
+      closeSync(fd);
+    }
+  }
+  return { lead, buf: buf.subarray(0, got) };
+}
+
+/** True when the bytes just before the offset still hash to the anchor the caller stored. */
+function anchorHolds(win, start, anchor) {
+  const len = anchor?.len;
+  if (!Number.isInteger(len) || len < 0 || len > start || len > win.lead || typeof anchor.hash !== 'string') return false;
+  const prefix = win.buf.subarray(win.lead - len, win.lead);
+  return prefix.length === len && digest(prefix) === anchor.hash;
+}
+
+/**
+ * Returns new log bytes since an offset plus the cursor to pass back next time: {next, id, anchor}.
+ * Three checks decide whether the bytes under the cursor are still the bytes the caller read:
+ *  - identity: the caller's `id` (device, inode or Windows file index, birth time) differs from the file's; a
+ *    rename-over or a replaced file restarts at 0 with reset:true.
+ *  - size: the offset is past the end (shrunk); restarts at 0 with reset:true.
+ *  - content anchor: `anchor` is {len, hash} of up to 64 bytes ending at the offset, stored by the previous call.
+ *    If those bytes no longer hash the same (a file truncated and rewritten in place, then grown past the old
+ *    offset), restarts at 0 with reset:true. Costs no extra syscall: the same read is widened by up to 64 bytes.
+ * An offset of 0 has no anchor to check. A missing log is state MISSING. Partial UTF-8 characters at the end
+ * are left for the next poll.
+ * @param {{logFile: string}} job
+ * @param {{from?: number, id?: string, anchor?: {len: number, hash: string}, maxBytes?: number}} [o]
+ * @returns {{state: 'OK'|'MISSING', text?: string, next: number, id?: string, anchor?: object, reset?: true}}
+ */
+export function watch(job, { from = 0, id, anchor, maxBytes = WATCH_DEFAULT_MAX_BYTES } = {}) {
   const file = job.logFile;
   if (typeof file !== 'string' || !existsSync(file)) return { state: 'MISSING', next: from };
   const st = statSync(file);
@@ -331,18 +430,24 @@ export function watch(job, { from = 0, id, maxBytes = WATCH_DEFAULT_MAX_BYTES } 
     start = 0;
     reset = true;
   }
-  const want = Math.min(st.size - start, maxBytes);
-  const buf = Buffer.alloc(Math.max(0, want));
-  if (want > 0) {
-    const fd = openSync(file, 'r');
-    try {
-      readSync(fd, buf, 0, want, start);
-    } finally {
-      closeSync(fd);
-    }
+  let win = readWindow(file, start, st.size, maxBytes);
+  if (!reset && start > 0 && anchor !== undefined && !anchorHolds(win, start, anchor)) {
+    start = 0;
+    reset = true;
+    win = readWindow(file, start, st.size, maxBytes);
   }
-  const keep = completeUtf8Length(buf);
-  const result = { state: 'OK', text: buf.subarray(0, keep).toString('utf8'), next: start + keep, id: current };
+  const data = win.buf.subarray(win.lead);
+  const keep = completeUtf8Length(data);
+  const end = win.lead + keep;
+  const anchorStart = Math.max(0, end - ANCHOR_BYTES);
+  const next = start + keep;
+  const result = {
+    state: 'OK',
+    text: data.subarray(0, keep).toString('utf8'),
+    next,
+    id: current,
+    anchor: { len: end - anchorStart, hash: digest(win.buf.subarray(anchorStart, end)) },
+  };
   if (reset) result.reset = true;
   return result;
 }
