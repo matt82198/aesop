@@ -33,6 +33,7 @@ if str(DRIVER_DIR) not in sys.path:
 from activity_feed import ActivityFeed, prompt_and_context, status_for  # noqa: E402
 from backend_config import validate_base_url  # noqa: E402
 from openai_compatible_driver import make_openai_compatible_transport  # noqa: E402
+from turn_context import DEFAULT_SIZER, ContextSizer, is_ollama  # noqa: E402
 
 EXIT_OK = 0
 EXIT_USAGE = 2
@@ -154,7 +155,7 @@ def _fail(provider: TurnProvider, exit_code: int, message: str, started: float) 
     )
 
 
-def run_turn(provider: TurnProvider, messages, *, transport=None, timeout_s=300) -> TurnResult:
+def run_turn(provider: TurnProvider, messages, *, transport=None, timeout_s=300, sizer: Optional[ContextSizer] = None) -> TurnResult:
     """Send one chat turn and return a TurnResult. Never raises for transport failures.
 
     Every call is mirrored to the shared activity feed (driver/activity_feed.py): start
@@ -165,7 +166,7 @@ def run_turn(provider: TurnProvider, messages, *, transport=None, timeout_s=300)
     feed = ActivityFeed()
     prompt, context = prompt_and_context(messages)
     feed.start(model=f"{provider.name}/{provider.model}", prompt=prompt, stdin=context)
-    result = _run_turn_core(provider, messages, transport=transport, timeout_s=timeout_s)
+    result = _run_turn_core(provider, messages, transport=transport, timeout_s=timeout_s, sizer=sizer)
     if result.ok:
         feed.chunk(result.text)
     feed.end(
@@ -175,8 +176,14 @@ def run_turn(provider: TurnProvider, messages, *, transport=None, timeout_s=300)
     return result
 
 
-def _run_turn_core(provider: TurnProvider, messages, *, transport=None, timeout_s=300) -> TurnResult:
-    """The turn itself: refusal, base-URL guard, one transport call, reply mapping."""
+def _run_turn_core(provider: TurnProvider, messages, *, transport=None, timeout_s=300,
+                   sizer: Optional[ContextSizer] = None) -> TurnResult:
+    """The turn itself: refusal, base-URL guard, window sizing, one transport call, reply mapping.
+
+    Ollama input is sized by the same ContextSizer.plan the streamed path uses (turn_stream.build_request).
+    An input that does not fit the largest window is refused here, before the transport is built or called,
+    with the streamed path's refusal shape (`ollama: window: <reason>`, exit 4) (finding f-c850a8af).
+    """
     started = time.monotonic()
     reason = refusal_reason(provider.name, provider.model, provider.base_url)
     if reason:
@@ -185,6 +192,14 @@ def _run_turn_core(provider: TurnProvider, messages, *, transport=None, timeout_
         validate_base_url(provider.base_url)
     except ValueError as exc:
         return _fail(provider, EXIT_USAGE, f"invalid base url: {exc}", started)
+    options = None
+    if is_ollama({"id": provider.name, "raw": {}}):
+        plan = (sizer or DEFAULT_SIZER).plan(
+            provider.name, provider.base_url.rstrip("/"), provider.model, messages,
+        )
+        if plan.refusal:
+            return _fail(provider, EXIT_PROVIDER, f"{provider.name}: window: {plan.refusal}", started)
+        options = {"num_ctx": plan.num_ctx}
     if transport is None:
         transport = make_openai_compatible_transport(
             base_url=provider.base_url,
@@ -194,6 +209,8 @@ def _run_turn_core(provider: TurnProvider, messages, *, transport=None, timeout_
             ignore_env_proxy=True,
         )
     payload = {"model": provider.model, "messages": list(messages), "stream": False}
+    if options is not None:
+        payload["options"] = options
     try:
         reply = transport(payload)
     except Exception as exc:  # classified below; never escapes as an exception

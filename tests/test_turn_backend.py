@@ -28,6 +28,7 @@ if str(DRIVER_DIR) not in sys.path:
     sys.path.insert(0, str(DRIVER_DIR))
 
 import turn_backend as tb  # noqa: E402
+import turn_context as tc  # noqa: E402
 from openai_compatible_driver import make_openai_compatible_transport  # noqa: E402
 
 OK_REPLY = {"choices": [{"message": {"role": "assistant", "content": "ok"}}]}
@@ -221,6 +222,68 @@ class ProxyIgnoreTests(unittest.TestCase):
         self.assertTrue(kwargs["ignore_env_proxy"])
         self.assertTrue(kwargs["is_local"])
         self.assertEqual(kwargs["timeout_s"], 9)
+
+
+class OllamaWindowTests(unittest.TestCase):
+    """run_turn sizes Ollama input with the streamed path's ContextSizer and refuses over-window input (f-c850a8af).
+
+    Boundary: the dense estimate is ceil(chars / 2); the largest bucket is 32768 and the reply reserve is 1024,
+    so 63488 characters is exactly the limit (estimate 31744 + 1024 = 32768) and 63489 is one over.
+    """
+
+    LIMIT_CHARS = 63488
+
+    def setUp(self):
+        self.sizer = tc.ContextSizer()
+
+    def _messages(self, chars):
+        return [{"role": "user", "content": "a" * chars}]
+
+    def test_over_window_input_makes_zero_transport_calls_and_refuses(self):
+        fake = FakeTransport(reply=OK_REPLY)
+        provider = tb.TurnProvider("ollama", LOCAL_BASE, "qwen3-coder:30b")
+        result = tb.run_turn(provider, self._messages(self.LIMIT_CHARS + 1), transport=fake, sizer=self.sizer)
+        self.assertEqual(fake.payloads, [])
+        self.assertFalse(result.ok)
+        self.assertEqual(result.text, "")
+        self.assertEqual(result.exit_code, 4)
+        self.assertTrue(result.error.startswith("ollama: window:"), result.error)
+        self.assertIn("does not fit the model window 32768", result.error)
+
+    def test_over_window_refusal_matches_streamed_refusal_reason(self):
+        messages = self._messages(self.LIMIT_CHARS + 1)
+        expected = tc.ContextSizer().plan("ollama", LOCAL_BASE, "qwen3-coder:30b", messages).refusal
+        self.assertIsNotNone(expected)
+        result = tb.run_turn(
+            tb.TurnProvider("ollama", LOCAL_BASE, "qwen3-coder:30b"), messages,
+            transport=FakeTransport(reply=OK_REPLY), sizer=self.sizer,
+        )
+        self.assertEqual(result.error, f"ollama: window: {expected}")
+
+    def test_exactly_at_limit_is_sent_with_largest_window(self):
+        fake = FakeTransport(reply=OK_REPLY)
+        provider = tb.TurnProvider("ollama", LOCAL_BASE, "qwen3-coder:30b")
+        result = tb.run_turn(provider, self._messages(self.LIMIT_CHARS), transport=fake, sizer=self.sizer)
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual(len(fake.payloads), 1)
+        self.assertEqual(fake.payloads[0]["options"], {"num_ctx": 32768})
+
+    def test_in_window_input_is_sent_with_options_num_ctx_from_the_sizer(self):
+        fake = FakeTransport(reply=OK_REPLY)
+        provider = tb.TurnProvider("ollama", LOCAL_BASE, "qwen3-coder:30b")
+        messages = self._messages(1000)
+        expected = tc.ContextSizer().plan("ollama", LOCAL_BASE, "qwen3-coder:30b", messages).num_ctx
+        result = tb.run_turn(provider, messages, transport=fake, sizer=self.sizer)
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual(fake.payloads[0]["options"], {"num_ctx": expected})
+        self.assertEqual(expected, 8192)
+
+    def test_non_ollama_provider_is_not_sized(self):
+        fake = FakeTransport(reply=OK_REPLY)
+        provider = tb.TurnProvider("gateway", "http://127.0.0.1:8080/v1", "gpt-x")
+        result = tb.run_turn(provider, self._messages(self.LIMIT_CHARS + 1), transport=fake, sizer=self.sizer)
+        self.assertTrue(result.ok, result.error)
+        self.assertNotIn("options", fake.payloads[0])
 
 
 if __name__ == "__main__":
