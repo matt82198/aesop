@@ -605,8 +605,136 @@ test('roster cells with ESC or BEL never reach the printed /peers output', async
   await runPeerCommand({ command: 'peers', env, notify: (t) => lines.push(t) });
   const text = lines.join('\n');
   assert.equal(/\x1b|\x07/.test(text), false, JSON.stringify(text));
-  assert.ok(text.includes('[hostile-0-pwnkind] hostile ]0;pwnkind - when bell.'), text);
+  // Round 2: a cell with any control or escape character is a malformed row. It is skipped and reported, never repaired into a kind.
+  assert.equal(text.includes('[hostile'), false, text);
+  assert.ok(text.includes('skipped roster rows: 1 (lines 11)'), text);
   const cli = spawnSync(process.execPath, [cliPath, 'peers'], { env, encoding: 'utf8' });
   assert.equal(cli.status, 0, cli.stderr);
   assert.equal(/\x1b|\x07/.test(cli.stdout), false, JSON.stringify(cli.stdout));
+});
+
+// ---- Round 2 (PR 1496): bidi and zero-width characters, whole ANSI sequences, malformed roster rows,
+// all-malformed rosters, sender prefixes, and inbox symlinks.
+
+test('bidi and zero-width characters are stripped from a /use task, and a bidi-bearing roster kind is cleaned', async () => {
+  const { runPeerCommand } = await load('chat/peer_bus.mjs');
+  const d = tmp();
+  const { env, inbox } = inboxEnvFor(d);
+  env.WORKER_ROSTER_FILE = writeRoster(d, ['| ev\u202eil | `run` | bidi kind. |']);
+  const task = 'ship \u202eevil\u202c now\u2066x\u2069 \u200bzw\u200dw\u2060\ufeff\u200eq\u200f\u061cz';
+  const res = await runPeerCommand({ command: 'use', arg: `haiku ${task}`, env, notify: () => {} });
+  assert.equal(res.ok, true);
+  const text = readFileSync(inbox, 'utf8');
+  assert.equal(/[\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c\u200b-\u200d\u2060\ufeff]/.test(text), false, JSON.stringify(text));
+  assert.ok(text.includes('use haiku (haiku): ship evil nowx zwwqz'), JSON.stringify(text));
+  const notes = [];
+  await runPeerCommand({ command: 'peers', env, notify: (t) => notes.push(t) });
+  const shown = notes.join('\n');
+  assert.ok(shown.includes('[evil] evil - bidi kind.'), shown);
+  assert.equal(/[\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c\u200b-\u200d\u2060\ufeff]/.test(shown), false, JSON.stringify(shown));
+});
+
+test('a whole ANSI escape sequence is removed from a task, not only its ESC byte', async () => {
+  const { runPeerCommand } = await load('chat/peer_bus.mjs');
+  const d = tmp();
+  const { env, inbox } = inboxEnvFor(d);
+  const res = await runPeerCommand({ command: 'use', arg: 'haiku red \u001b[31mtext\u001b[0m done \u001b]0;title\u0007 end', env, notify: () => {} });
+  assert.equal(res.ok, true);
+  const text = readFileSync(inbox, 'utf8');
+  assert.ok(text.includes('use haiku (haiku): red text done  end'), JSON.stringify(text));
+  assert.equal(text.includes('[31m'), false, 'the CSI parameters must not survive as text');
+  assert.equal(text.includes('[0m'), false);
+  assert.equal(text.includes('title'), false, 'the OSC payload must not survive as text');
+});
+
+test('a roster cell containing a control or escape character makes the whole row malformed: never listed, never routable', async () => {
+  const { runPeerCommand, parseWorkerRoster } = await load('chat/peer_bus.mjs');
+  const d = tmp();
+  const { env, inbox } = inboxEnvFor(d);
+  // Row 11 would leave "[2J" once its ESC byte is gone; row 12 would leave "abcd" if BEL were just dropped.
+  env.WORKER_ROSTER_FILE = writeRoster(d, ['| \u0007\u001b[2J | `run` | evil row. |', '| ab\u0007cd | `run` | residue row. |']);
+  const { rows, skipped } = parseWorkerRoster(readFileSync(env.WORKER_ROSTER_FILE, 'utf8'));
+  assert.equal(rows.some((r) => r.id === '2j' || r.id.includes('2j')), false, JSON.stringify(rows.map((r) => r.id)));
+  assert.equal(rows.some((r) => r.id === 'abcd'), false, JSON.stringify(rows.map((r) => r.id)));
+  assert.deepEqual(skipped.map((s) => s.line), [11, 12]);
+  const notes = [];
+  assert.equal(await runPeerCommand({ command: 'use', arg: '2j do x', env, notify: (t) => notes.push(t) }), null);
+  assert.equal(await runPeerCommand({ command: 'use', arg: 'abcd do x', env, notify: (t) => notes.push(t) }), null);
+  assert.ok(notes.some((t) => t.startsWith('refused:') && t.includes('unknown worker kind')), notes.join('\n'));
+  assert.equal(readFileSync(inbox, 'utf8'), '');
+  const shown = [];
+  await runPeerCommand({ command: 'peers', env, notify: (t) => shown.push(t) });
+  const text = shown.join('\n');
+  assert.equal(text.includes('[2j]') || text.includes('2J') || text.includes('[abcd]'), false, text);
+  assert.ok(text.includes('skipped roster rows: 2 (lines 11, 12)'), text);
+});
+
+test('a roster file with rows but no valid kind row says so, with the path, the skipped count and the line numbers', async () => {
+  const { runPeerCommand } = await load('chat/peer_bus.mjs');
+  const d = tmp();
+  const env = peerEnv();
+  const file = join(d, 'all-bad.md');
+  writeFileSync(file, ['# Worker roster', '| kind | invoke | when |', '|---|---|---|', '| a | b |', '| \u0007x | y | z |', ''].join('\n'), 'utf8');
+  env.WORKER_ROSTER_FILE = file;
+  const expected = `ROSTER-EMPTY: worker roster at ${file} has no valid kind rows; 2 rows skipped (lines 4, 5)`;
+  const lines = [];
+  assert.equal(await runPeerCommand({ command: 'peers', env, notify: (t) => lines.push(t) }), null);
+  assert.ok(lines.includes(expected), lines.join('\n'));
+  assert.equal(lines.some((t) => t.includes('unavailable')), false, 'a present file is not reported as unavailable');
+  const cli = spawnSync(process.execPath, [cliPath, 'peers'], { env, encoding: 'utf8' });
+  assert.equal(cli.status, 1, cli.stdout);
+  assert.ok(cli.stderr.includes(expected), cli.stderr);
+  const prose = join(d, 'prose.md');
+  writeFileSync(prose, '# Worker roster\nNo table here.\n', 'utf8');
+  env.WORKER_ROSTER_FILE = prose;
+  const proseLines = [];
+  await runPeerCommand({ command: 'peers', env, notify: (t) => proseLines.push(t) });
+  assert.ok(proseLines.includes(`ROSTER-EMPTY: worker roster at ${prose} has no valid kind rows; 0 rows skipped`), proseLines.join('\n'));
+});
+
+test('the sender prefix "cod" is refused for --to orchestrator: a roster id must match exactly', () => {
+  const d = tmp();
+  const { env, inbox } = inboxEnvFor(d);
+  const r = spawnSync(process.execPath, [cliPath, 'post', '--to', 'orchestrator', '--from', 'cod', 'prefix forge'], { env, encoding: 'utf8' });
+  assert.equal(r.status, 2, r.stdout);
+  assert.ok(r.stderr.includes('"cod"'), r.stderr);
+  assert.equal(readFileSync(inbox, 'utf8'), '');
+});
+
+test('the help text calls the sender name an unverified label', async () => {
+  const { peersCli } = await load('chat/peer_bus.mjs');
+  let out = '';
+  const code = await peersCli({ argv: ['--help'], env: peerEnv(), stdout: { write: (s) => { out += s; } }, stderr: { write() {} } });
+  assert.equal(code, 0);
+  assert.match(out, /unverified label/);
+});
+
+test('an orchestrator inbox that is a symbolic link is refused, never followed, and nothing is appended', async () => {
+  const { postToOrchestrator } = await load('chat/peer_bus.mjs');
+  const d = tmp();
+  const inbox = join(d, 'ui-inbox.md');
+  const env = peerEnv({ AESOP_ORCHESTRATOR_INBOX: inbox });
+  let appended = 0;
+  const fake = { lstatSync: () => ({ isSymbolicLink: () => true, isFile: () => false }), appendFileSync: () => { appended += 1; } };
+  const res = postToOrchestrator({ text: 'x', env, fs: fake });
+  assert.equal(res.ok, false);
+  assert.equal(appended, 0, 'a symlink must not be written through');
+  assert.ok(res.reason.includes(inbox) && /symbolic link/.test(res.reason), res.reason);
+});
+
+test('an orchestrator inbox that is a directory or another non-regular entry is refused the same way', async () => {
+  const { postToOrchestrator } = await load('chat/peer_bus.mjs');
+  const d = tmp();
+  const inbox = join(d, 'ui-inbox.md');
+  const env = peerEnv({ AESOP_ORCHESTRATOR_INBOX: inbox });
+  let appended = 0;
+  const fake = { lstatSync: () => ({ isSymbolicLink: () => false, isFile: () => false }), appendFileSync: () => { appended += 1; } };
+  const res = postToOrchestrator({ text: 'x', env, fs: fake });
+  assert.equal(res.ok, false);
+  assert.equal(appended, 0);
+  assert.ok(res.reason.includes(inbox) && /not a regular file/.test(res.reason), res.reason);
+  const regular = { lstatSync: () => ({ isSymbolicLink: () => false, isFile: () => true }), appendFileSync: () => { appended += 1; } };
+  const ok = postToOrchestrator({ text: 'x', env, fs: regular });
+  assert.equal(ok.ok, true);
+  assert.equal(appended, 1);
 });

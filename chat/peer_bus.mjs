@@ -5,7 +5,7 @@
 // Sender command paths are env-overridable (AESOP_PEER_PYTHON, AESOP_PEER_CODEX_SEND, AESOP_PEER_CONSOLE_SEND,
 // AESOP_PEER_LAUNCH_TUI) so tests drive the real code path against stubs. Stdlib only.
 import { spawn } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -30,6 +30,8 @@ export class PeersConfigError extends Error {}
 export class PeerRefused extends Error {}
 /** A missing, unreadable, or empty worker roster file; the message starts with "ROSTER-MISSING:". */
 export class RosterError extends Error {}
+/** The roster file exists and was read, but none of its rows is a valid kind; the message names the path and the skipped rows. */
+export class RosterEmptyError extends RosterError {}
 
 const homeOf = (env = process.env) => env.HOME || env.USERPROFILE || homedir();
 export const peersConfigPath = (env = process.env) => env.AESOP_PEERS || join(homeOf(env), '.aesop', 'peers.json');
@@ -44,9 +46,18 @@ export const slugifyKind = (kind) => String(kind).trim().toLowerCase().replace(/
  */
 export function sanitizeText(text) {
   return String(text)
+    .replace(ANSI_SEQUENCE, '')
+    .replace(BIDI_AND_ZERO_WIDTH, '')
     .replace(/[\r\n\v\f\u0085\u2028\u2029\t]/g, ' ')
     .replace(/[\x00-\x08\x0e-\x1f\x7f-\x9f]/g, '');
 }
+
+/** A whole ANSI escape sequence: CSI, OSC (to BEL or ST), or a two-byte Fe/Fp escape. */
+const ANSI_SEQUENCE = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/g;
+/** Bidirectional controls (ALM, LRM/RLM, embeddings, overrides, isolates) and zero-width characters. */
+const BIDI_AND_ZERO_WIDTH = /[\u061c\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/g;
+/** Any control or escape character: a roster cell that contains one is a malformed row. */
+const CONTROL_CHAR = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/;
 
 /**
  * Splits one markdown table row on unescaped pipes; `\|` is a literal pipe inside a cell.
@@ -84,6 +95,8 @@ export function parseWorkerRoster(text) {
     if (!trimmed.startsWith('|')) continue;
     const cells = splitRowCells(trimmed);
     if (cells.every((c) => /^:?-{2,}:?$/.test(c))) continue;
+    // A control or escape character anywhere in the row makes the whole row malformed: it is reported, never repaired.
+    if (cells.some((c) => CONTROL_CHAR.test(c))) { skipped.push({ line: n + 1, reason: 'a cell has a control or escape character (whole row malformed)' }); continue; }
     const [rawKind, rawInvoke, rawWhen] = cells.map((c) => sanitizeText(c).trim());
     if (rawKind.toLowerCase() === 'kind' && rawInvoke.toLowerCase() === 'invoke') continue;
     if (cells.length !== 3) { skipped.push({ line: n + 1, reason: `${cells.length} cells, expected 3 (write a literal pipe as \\|)` }); continue; }
@@ -99,20 +112,20 @@ export function loadWorkerRoster(env = process.env) {
   let text;
   try { text = readFileSync(file, 'utf8'); } catch { throw new RosterError(`ROSTER-MISSING: cannot read worker roster at ${file}`); }
   const { direction, rows, skipped } = parseWorkerRoster(text);
-  if (rows.length === 0) throw new RosterError(`ROSTER-MISSING: worker roster has no kind rows at ${file}${skippedNote(skipped)}`);
+  if (rows.length === 0) throw new RosterEmptyError(`ROSTER-EMPTY: worker roster at ${file} has no valid kind rows; ${skippedSummary(skipped)}`);
   return { file, direction, rows, skipped };
+}
+
+/** "N rows skipped (lines a, b)" for a roster whose rows are all malformed or absent. */
+function skippedSummary(skipped) {
+  const n = skipped.length;
+  return `${n} ${n === 1 ? 'row' : 'rows'} skipped${n > 0 ? ` (lines ${skipped.map((s) => s.line).join(', ')})` : ''}`;
 }
 
 /** The skipped-row report line, or null when every row parsed. */
 function skippedLine(skipped) {
   if (skipped.length === 0) return null;
   return `skipped roster rows: ${skipped.length} (lines ${skipped.map((s) => s.line).join(', ')})`;
-}
-
-/** "; skipped roster rows: N (lines ...)" appended to an error, or "" when every row parsed. */
-function skippedNote(skipped) {
-  const line = skippedLine(skipped);
-  return line ? `; ${line}` : '';
 }
 
 /**
@@ -369,10 +382,25 @@ export function orchestratorInboxPath(env = process.env) {
  * inbox is a failure that names the path, and the file is never created here.
  * @returns {{ok: true} | {ok: false, reason: string}}
  */
-function appendInboxLine(inbox, isoTs, from, text) {
-  if (!existsSync(inbox.file)) return { ok: false, reason: `orchestrator inbox absent: ${inbox.file} (create it or set AESOP_ORCHESTRATOR_INBOX); nothing sent` };
+const DEFAULT_INBOX_FS = { lstatSync, appendFileSync };
+
+/**
+ * The inbox is written only when lstat says it is a regular file. A symbolic link or any other entry is
+ * refused and never followed. (The check and the append are two calls, so a swap between them is not
+ * closed here; the lstat check refuses every link present when the write starts.)
+ */
+function appendInboxLine(inbox, isoTs, from, text, fsImpl = DEFAULT_INBOX_FS) {
+  let st;
   try {
-    appendFileSync(inbox.file, `${sanitizeText(`- [${isoTs}] ${from}: ${String(text)}`).trim()}\n`, 'utf8');
+    st = fsImpl.lstatSync(inbox.file);
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return { ok: false, reason: `orchestrator inbox absent: ${inbox.file} (create it or set AESOP_ORCHESTRATOR_INBOX); nothing sent` };
+    return { ok: false, reason: `orchestrator inbox cannot be inspected at ${inbox.file}: ${err && err.code ? err.code : (err && err.message)}; nothing sent` };
+  }
+  if (st.isSymbolicLink()) return { ok: false, reason: `orchestrator inbox is a symbolic link, not followed: ${inbox.file}; nothing sent` };
+  if (!st.isFile()) return { ok: false, reason: `orchestrator inbox is not a regular file: ${inbox.file}; nothing sent` };
+  try {
+    fsImpl.appendFileSync(inbox.file, `${sanitizeText(`- [${isoTs}] ${from}: ${String(text)}`).trim()}\n`, 'utf8');
     return { ok: true };
   } catch (err) {
     return { ok: false, reason: `orchestrator inbox write failed at ${inbox.file}: ${err && err.code ? err.code : (err && err.message)}; nothing sent` };
@@ -384,12 +412,12 @@ function appendInboxLine(inbox, isoTs, from, text) {
  * outcome (one end record, no start row, so no row reads as running). Nothing is launched.
  * @returns {{job: string, peer: 'orchestrator', ok: boolean, status: string, exit: number, elapsedMs: number, sent?: string, reason?: string, file: string}}
  */
-export function postToOrchestrator({ from = HUMAN_SENDER, text, env = process.env, now = Date.now }) {
+export function postToOrchestrator({ from = HUMAN_SENDER, text, env = process.env, now = Date.now, fs: fsImpl = DEFAULT_INBOX_FS }) {
   const job = newJobId('orchestrator');
   const started = now();
   const isoTs = new Date(started).toISOString();
   const inbox = orchestratorInboxPath(env);
-  const written = appendInboxLine(inbox, isoTs, from, text);
+  const written = appendInboxLine(inbox, isoTs, from, text, fsImpl);
   const ev = {
     job, type: 'end', kind: 'peer', to: 'orchestrator', status: written.ok ? 'ok' : 'failed', exit: written.ok ? 0 : 1,
     elapsed_ms: Math.max(0, now() - started),
@@ -488,7 +516,8 @@ export function peerStatusLines(env = process.env, { createConfig = true } = {})
     const skipped = skippedLine(roster.skipped);
     if (skipped) lines.push(skipped);
   } catch (err) {
-    if (err instanceof RosterError) lines.push(`worker roster: unavailable (${rosterPath(env)})`);
+    if (err instanceof RosterEmptyError) lines.push(err.message);
+    else if (err instanceof RosterError) lines.push(`worker roster: unavailable (${rosterPath(env)})`);
     else throw err;
   }
   const cfg = loadPeersConfig(env, { createIfMissing: createConfig });
@@ -503,7 +532,7 @@ export function peerStatusLines(env = process.env, { createConfig = true } = {})
 
 const PEERS_HELP = [
   'Usage: aesop peers [--json] | aesop peers use <kind> "<task>" | aesop post --to orchestrator [--from <name>] "<msg>"',
-  'The sender name on lines written to the orchestrator inbox is a label, not proof of who wrote the line.',
+  'The sender name is an unverified label, not proof of who wrote the line: the inbox is a plain file any local process can append to.',
   'For the orchestrator inbox, --from must be "matt" or a roster kind id. The task limit is 8192 bytes (no truncation).',
   'Inside `aesop chat`: /peers | /use <kind> <task> | /codex <task> | /codex-app <msg> | /agy <msg>',
 ].join('\n');

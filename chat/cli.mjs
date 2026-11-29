@@ -124,7 +124,7 @@ const HELP_TEXT = [
   '  /codex <task>          Codex CLI task in a visible window; start and end shown in the feed',
   '  /codex-app <msg>       send one message to the Codex app thread from peers config',
   '  /agy <msg>             send one printable ASCII line to the agy CLI pid from peers config',
-  '  /use <kind> <task>     direct the orchestrator over the peer bus to use a roster worker kind',
+  '  /use <kind> <task>     request a roster worker kind from the orchestrator inbox (sender "matt" is an unverified label)',
   '  /peers                 worker roster, peer-bus commands, peers config, and last peer status',
   '  /exit, /quit           leave chat (ctrl-c twice also quits)',
   '',
