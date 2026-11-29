@@ -1,27 +1,33 @@
 // Job control for workers the chat TUI launched: a durable registry, status, log watch, follow-up and stop.
 // Node built-ins only (zero dependencies). Every process probe, kill and sender is injectable so tests use
-// fakes; the default probe and kill touch only the pid they are given.
+// fakes; the default probe is one batched query and the default kill touches only the pid it is given.
 //
-// Pid-reuse guard: each job records the process start time at registration. A live pid whose start time
-// differs is a different process, so its status is UNKNOWN and it is never stopped. A job whose pid is gone
-// is EXITED. A probe that cannot answer is UNKNOWN (fail closed).
+// Status is decided from a start-time fingerprint recorded at registration (pid-reuse guard):
+//   RUNNING  pid alive AND its start time equals the recorded fingerprint.
+//   EXITED   the probe reported positive evidence that the pid does not exist.
+//   UNKNOWN  the probe failed or could not answer, the pid is alive but a different process (fingerprint
+//            differs), or no fingerprint was recorded. EXITED is never inferred from a failed probe.
+//
+// followUp and stop share one guard (guardJob): registered, same pid, not reserved, not our own pid,
+// and status RUNNING.
 //
 // Unwired: chat/peer_bus.mjs and chat/cli.mjs do not import this module yet. Slash commands (/jobs, /watch,
 // /send, /stop) are a later lane, after PR 1496 lands.
 
-import { execFileSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, openSync, closeSync, readFileSync, readSync, statSync } from 'node:fs';
+import { execFile, execFileSync } from 'node:child_process';
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 
-/** Job statuses returned by {@link status}. */
+/** Job statuses returned by {@link statusAll} and {@link status}. */
 export const STATUS = Object.freeze({ RUNNING: 'RUNNING', EXITED: 'EXITED', UNKNOWN: 'UNKNOWN' });
 
-/** Pids that are never stopped: 0 (process group), 1 (init), and the caller's own pid (checked at stop time). */
+/** Pids that are never signalled: 0 (process group) and 1 (init). The caller's own pid is checked per call. */
 const RESERVED_PIDS = new Set([0, 1]);
 
 const WATCH_DEFAULT_MAX_BYTES = 1024 * 1024;
+const PROBE_TIMEOUT_MS = 10000;
 
 /**
  * Registry path: AESOP_JOBS_FILE, else <HOME || USERPROFILE || homedir()>/.aesop/state/chat/jobs.jsonl.
@@ -35,33 +41,70 @@ export function jobsPath(env = process.env) {
   return join(home, '.aesop', 'state', 'chat', 'jobs.jsonl');
 }
 
-/**
- * Reads the start-time fingerprint of a pid. Returns alive:false when the pid is gone, alive:null when the
- * question could not be answered (fail closed). Only the integer pid reaches the command line.
- * @param {number} pid
- * @returns {{alive: boolean|null, fingerprint: string|null}}
- */
-export function defaultProbe(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return { alive: false, fingerprint: null };
-  const opts = { encoding: 'utf8', timeout: 8000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] };
-  try {
-    const out = process.platform === 'win32'
-      ? execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-        `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().ToString('o')`], opts)
-      : execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], opts);
-    const fingerprint = out.trim();
-    return fingerprint === '' ? { alive: false, fingerprint: null } : { alive: true, fingerprint };
-  } catch (err) {
-    // A command that ran and returned non-zero means no such process. Anything else (spawn failure, timeout)
-    // is unknown, never "dead".
-    if (typeof err.status === 'number') return { alive: false, fingerprint: null };
-    return { alive: null, fingerprint: null };
-  }
+/** Runs a command without a shell. Resolves {code, stdout, stderr}; code is null when it never ran to an exit. */
+function runCommand(cmd, args) {
+  return new Promise((resolve) => {
+    execFile(cmd, args, { encoding: 'utf8', timeout: PROBE_TIMEOUT_MS, windowsHide: true, maxBuffer: 1 << 20 },
+      (err, stdout, stderr) => {
+        if (!err) {
+          resolve({ code: 0, stdout: stdout || '', stderr: stderr || '' });
+          return;
+        }
+        resolve({ code: typeof err.code === 'number' ? err.code : null, stdout: stdout || '', stderr: stderr || '' });
+      });
+  });
 }
 
 /**
- * Stops a process. Default: on Windows `taskkill /T /F` (whole tree); elsewhere SIGTERM to the process group
- * when the pid leads one, else to the pid. Throws when the stop fails.
+ * Start-time probe for many pids in ONE process query. Returns Map(pid -> {alive, fingerprint}).
+ * alive:true with the start time; alive:false only on positive evidence (the process list was read and the
+ * pid is absent); alive:null when the probe failed or that pid's start time could not be read (for example
+ * the System process, pid 4). A pid missing from the map is unknown to the caller.
+ * Windows: one powershell.exe call over the process list. Elsewhere: one `ps` call.
+ * @param {number[]} pids
+ * @returns {Promise<Map<number, {alive: boolean|null, fingerprint: string|null}>>}
+ */
+export async function defaultProbeAll(pids) {
+  const ids = [...new Set(pids)].filter((p) => Number.isInteger(p) && p > 0);
+  const table = new Map();
+  if (ids.length === 0) return table;
+  if (process.platform === 'win32') {
+    const script = [
+      `$ids = @(${ids.join(',')})`,
+      '$all = Get-Process -ErrorAction SilentlyContinue',
+      'if (-not $all) { exit 3 }',
+      'foreach ($id in $ids) { $p = $all | Where-Object { $_.Id -eq $id } | Select-Object -First 1; if ($null -eq $p) { "$id|GONE" } else { try { "$id|" + $p.StartTime.ToUniversalTime().ToString("o") } catch { "$id|ERR" } } }',
+    ].join('; ');
+    const r = await runCommand('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script]);
+    if (r.code !== 0) return table;
+    for (const line of r.stdout.split(/\r?\n/)) {
+      const m = /^(\d+)\|(.*)$/.exec(line.trim());
+      if (!m) continue;
+      const id = Number(m[1]);
+      const v = m[2];
+      if (v === 'GONE') table.set(id, { alive: false, fingerprint: null });
+      else if (v === 'ERR' || v === '') table.set(id, { alive: null, fingerprint: null });
+      else table.set(id, { alive: true, fingerprint: v });
+    }
+    return table;
+  }
+  const r = await runCommand('ps', ['-o', 'pid=,lstart=', '-p', ids.join(',')]);
+  // ps exits 1 with no output when none of the pids exist; any other failure is unknown.
+  const listedNone = r.code === 1 && r.stderr.trim() === '' && r.stdout.trim() === '';
+  if (r.code !== 0 && !listedNone) return table;
+  for (const line of r.stdout.split(/\r?\n/)) {
+    const m = /^\s*(\d+)\s+(\S.*)$/.exec(line);
+    if (m) table.set(Number(m[1]), { alive: true, fingerprint: m[2].trim() });
+  }
+  for (const id of ids) {
+    if (!table.has(id)) table.set(id, { alive: false, fingerprint: null });
+  }
+  return table;
+}
+
+/**
+ * Stops a process tree. Default: on Windows `taskkill /T /F`; elsewhere SIGTERM to the process group when the
+ * pid leads one, else to the pid. Throws when the stop fails.
  * @param {number} pid
  * @param {{tree: boolean}} o
  */
@@ -81,44 +124,68 @@ export function defaultKill(pid, { tree }) {
   process.kill(pid, 'SIGTERM');
 }
 
-/** Appends one JSON line in a single write. Each line is far below the atomic append size. */
-function appendLine(file, record) {
-  mkdirSync(dirname(file), { recursive: true });
-  appendFileSync(file, `${JSON.stringify(record)}\n`);
+/** True when the file exists, is non-empty, and its last byte is not a newline. */
+function endsWithoutNewline(file) {
+  if (!existsSync(file)) return false;
+  const size = statSync(file).size;
+  if (size === 0) return false;
+  const fd = openSync(file, 'r');
+  try {
+    const b = Buffer.alloc(1);
+    readSync(fd, b, 0, 1, size - 1);
+    return b[0] !== 0x0a;
+  } finally {
+    closeSync(fd);
+  }
 }
 
-/** Parses the registry into job and stop records; malformed or torn lines are skipped. */
-function readRecords(file) {
-  if (!existsSync(file)) return [];
-  const out = [];
-  for (const line of readFileSync(file, 'utf8').split('\n')) {
-    if (line.trim() === '') continue;
+/** Appends one JSON line in a single write. A torn tail (no final newline) is terminated first. */
+function appendLine(file, record) {
+  mkdirSync(dirname(file), { recursive: true });
+  const lead = endsWithoutNewline(file) ? '\n' : '';
+  appendFileSync(file, `${lead}${JSON.stringify(record)}\n`);
+}
+
+/** Parses the registry. Lines that are not job or stop records are damaged: counted and numbered, never silent. */
+function readRegistry(file) {
+  const damaged = { count: 0, lines: [] };
+  if (!existsSync(file)) return { records: [], damaged };
+  const records = [];
+  readFileSync(file, 'utf8').split('\n').forEach((line, index) => {
+    if (line.trim() === '') return;
+    let rec = null;
     try {
-      const rec = JSON.parse(line);
-      if (rec && typeof rec === 'object' && (rec.type === 'job' || rec.type === 'stop')) out.push(rec);
-    } catch { /* torn or foreign line: skip */ }
-  }
-  return out;
+      rec = JSON.parse(line);
+    } catch { /* not JSON */ }
+    if (rec && typeof rec === 'object' && (rec.type === 'job' || rec.type === 'stop')) {
+      records.push(rec);
+    } else {
+      damaged.count += 1;
+      damaged.lines.push(index + 1);
+    }
+  });
+  return { records, damaged };
 }
 
 /**
- * Lists every registered job, with stop results merged in (stoppedAt, stopOk).
+ * Lists registered jobs with stop results merged in (stoppedAt, stopOk), and the damaged-line report.
  * @param {{file?: string}} [o]
- * @returns {object[]}
+ * @returns {{jobs: object[], damaged: {count: number, lines: number[]}}}
  */
 export function list({ file = jobsPath() } = {}) {
+  const { records, damaged } = readRegistry(file);
   const jobs = new Map();
-  for (const rec of readRecords(file)) {
-    if (rec.type === 'job') jobs.set(rec.id, { ...rec });
+  for (const r of records) {
+    if (r.type === 'job') jobs.set(r.id, { ...r });
   }
-  for (const rec of readRecords(file)) {
-    if (rec.type === 'stop' && jobs.has(rec.id)) {
-      const job = jobs.get(rec.id);
-      job.stoppedAt = rec.at;
-      job.stopOk = rec.ok;
+  for (const r of records) {
+    if (r.type === 'stop' && jobs.has(r.id)) {
+      const job = jobs.get(r.id);
+      job.stoppedAt = r.at;
+      job.stopOk = r.ok;
     }
   }
-  return [...jobs.values()];
+  return { jobs: [...jobs.values()], damaged };
 }
 
 /**
@@ -127,23 +194,38 @@ export function list({ file = jobsPath() } = {}) {
  * @param {{file?: string}} [o]
  */
 export function get(id, o = {}) {
-  return list(o).find((j) => j.id === id);
+  return list(o).jobs.find((j) => j.id === id);
 }
 
 /**
- * Registers a launched job. Records the process start-time fingerprint now, for the pid-reuse guard.
+ * Registers a launched job and records its start-time fingerprint for the pid-reuse guard.
+ * Choice on a failed probe: register THROWS and stores nothing. A job that cannot be fingerprinted is never
+ * stored, so it cannot be stranded as UNKNOWN. A pid the probe reports as not running is stored (EXITED).
  * @param {{pid: number, kind: string, logFile: string, startedAt: number, title: string, threadId?: string}} entry
- * @param {{file?: string, probe?: Function}} [o]
- * @returns {object} the stored job record
+ * @param {{file?: string, probeAll?: Function}} [o]
+ * @returns {Promise<object>} the stored job record
  */
-export function register(entry, { file = jobsPath(), probe = defaultProbe } = {}) {
+export async function register(entry, { file = jobsPath(), probeAll = defaultProbeAll } = {}) {
   const { pid, kind, logFile, startedAt, title, threadId } = entry;
   if (!Number.isInteger(pid) || pid <= 0 || RESERVED_PIDS.has(pid)) {
     throw new Error(`register: pid must be a positive integer other than 1, got ${String(pid)}`);
   }
   if (typeof kind !== 'string' || kind === '') throw new Error('register: kind must be a non-empty string');
   if (typeof logFile !== 'string' || logFile === '') throw new Error('register: logFile must be a non-empty string');
-  const probed = probe(pid);
+  let answer;
+  try {
+    answer = (await probeAll([pid])).get(pid);
+  } catch {
+    answer = undefined;
+  }
+  let startFingerprint;
+  if (answer && answer.alive === false) {
+    startFingerprint = null;
+  } else if (answer && answer.alive === true && typeof answer.fingerprint === 'string' && answer.fingerprint !== '') {
+    startFingerprint = answer.fingerprint;
+  } else {
+    throw new Error(`register: could not read the start time of pid ${pid}; job not stored (retry when the probe answers)`);
+  }
   const job = {
     type: 'job',
     id: `job-${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`,
@@ -152,7 +234,7 @@ export function register(entry, { file = jobsPath(), probe = defaultProbe } = {}
     logFile,
     startedAt,
     title,
-    startFingerprint: probed.alive === true && typeof probed.fingerprint === 'string' ? probed.fingerprint : null,
+    startFingerprint,
     ...(threadId === undefined ? {} : { threadId }),
   };
   appendLine(file, job);
@@ -160,20 +242,61 @@ export function register(entry, { file = jobsPath(), probe = defaultProbe } = {}
 }
 
 /**
- * Status of a job from its pid and the start fingerprint recorded at registration.
- * RUNNING: pid alive and its start time matches. EXITED: pid gone. UNKNOWN: pid alive but a different process
- * (or no fingerprint recorded), or the probe could not answer.
- * @param {{pid: number, startFingerprint: string|null}} job
- * @param {{probe?: Function}} [o]
- * @returns {string}
+ * Status for many jobs from ONE batched probe call. A probe that throws, or a pid missing from its answer,
+ * is UNKNOWN for that job (never EXITED).
+ * @param {object[]} jobs
+ * @param {{probeAll?: Function}} [o]
+ * @returns {Promise<string[]>} one status per job, in order
  */
-export function status(job, { probe = defaultProbe } = {}) {
-  const p = probe(job.pid);
-  if (p.alive === null || p.alive === undefined) return STATUS.UNKNOWN;
-  if (p.alive === false) return STATUS.EXITED;
-  if (typeof job.startFingerprint !== 'string' || job.startFingerprint === '') return STATUS.UNKNOWN;
-  if (p.fingerprint !== job.startFingerprint) return STATUS.UNKNOWN;
-  return STATUS.RUNNING;
+export async function statusAll(jobs, { probeAll = defaultProbeAll } = {}) {
+  let table;
+  try {
+    table = await probeAll([...new Set(jobs.map((j) => j.pid))]);
+  } catch {
+    table = new Map();
+  }
+  return jobs.map((job) => {
+    const p = table.get(job.pid);
+    if (!p || p.alive === null || p.alive === undefined) return STATUS.UNKNOWN;
+    if (p.alive === false) return STATUS.EXITED;
+    if (typeof job.startFingerprint !== 'string' || job.startFingerprint === '') return STATUS.UNKNOWN;
+    return p.fingerprint === job.startFingerprint ? STATUS.RUNNING : STATUS.UNKNOWN;
+  });
+}
+
+/**
+ * Status of one job. Thin wrapper over {@link statusAll} (one batched probe).
+ * @param {object} job
+ * @param {{probeAll?: Function}} [o]
+ * @returns {Promise<string>}
+ */
+export async function status(job, o = {}) {
+  const [s] = await statusAll([job], o);
+  return s;
+}
+
+/**
+ * The single guard for every action that touches a registered process (followUp and stop both call it).
+ * Refuses unless: the job is registered; the job's pid is the registered pid; the pid is not reserved (0, 1);
+ * the pid is not this process's own pid; and the status is RUNNING for that same process.
+ * @param {{id: string, pid: number}} job
+ * @param {{file: string, probeAll: Function, selfPid: number}} o
+ * @returns {Promise<{ok: true, reg: object} | {ok: false, reason: string}>}
+ */
+export async function guardJob(job, { file, probeAll, selfPid }) {
+  const reg = get(job?.id, { file });
+  if (!reg) return { ok: false, reason: 'job is not registered in this registry' };
+  if (job.pid !== reg.pid) return { ok: false, reason: 'job pid does not match the registered pid' };
+  if (RESERVED_PIDS.has(reg.pid)) return { ok: false, reason: `pid ${reg.pid} is reserved` };
+  if (reg.pid === selfPid) return { ok: false, reason: "pid is the TUI's own pid" };
+  const [st] = await statusAll([reg], { probeAll });
+  if (st !== STATUS.RUNNING) return { ok: false, reason: `status is ${st}, not RUNNING` };
+  return { ok: true, reg };
+}
+
+/** Identity of a file for replacement detection: device, inode (file index on Windows) and birth time. */
+export function identityOf(st) {
+  return `${st.dev}:${st.ino}:${st.birthtimeMs}`;
 }
 
 /** Keeps only whole UTF-8 sequences: returns the byte length that ends on a character boundary. */
@@ -188,25 +311,28 @@ function completeUtf8Length(buf) {
 }
 
 /**
- * Returns new log bytes since an offset. A missing log is state MISSING (text undefined, next unchanged).
- * An offset past the end (truncated or replaced file) restarts at 0 with reset:true. Partial UTF-8 characters
- * at the end are left for the next poll.
+ * Returns new log bytes since an offset plus the cursor to pass back next time: {next, id}.
+ * Replacement is detected by file identity (device, inode or Windows file index, and birth time), not by size:
+ * when the caller's `id` differs from the file's current identity, the log was replaced and the read restarts at 0
+ * with reset:true. An offset past the end also restarts at 0 with reset:true. A missing log is state MISSING.
+ * Partial UTF-8 characters at the end are left for the next poll.
  * @param {{logFile: string}} job
- * @param {{from?: number, maxBytes?: number}} [o]
- * @returns {{state: 'OK'|'MISSING', text?: string, next: number, reset?: boolean}}
+ * @param {{from?: number, id?: string, maxBytes?: number}} [o]
+ * @returns {{state: 'OK'|'MISSING', text?: string, next: number, id?: string, reset?: true}}
  */
-export function watch(job, { from = 0, maxBytes = WATCH_DEFAULT_MAX_BYTES } = {}) {
+export function watch(job, { from = 0, id, maxBytes = WATCH_DEFAULT_MAX_BYTES } = {}) {
   const file = job.logFile;
   if (typeof file !== 'string' || !existsSync(file)) return { state: 'MISSING', next: from };
-  const size = statSync(file).size;
+  const st = statSync(file);
+  const current = identityOf(st);
   let start = from;
   let reset = false;
-  if (start > size) {
+  if ((id !== undefined && id !== current) || start > st.size) {
     start = 0;
     reset = true;
   }
-  const want = Math.min(size - start, maxBytes);
-  const buf = Buffer.alloc(want);
+  const want = Math.min(st.size - start, maxBytes);
+  const buf = Buffer.alloc(Math.max(0, want));
   if (want > 0) {
     const fd = openSync(file, 'r');
     try {
@@ -216,7 +342,7 @@ export function watch(job, { from = 0, maxBytes = WATCH_DEFAULT_MAX_BYTES } = {}
     }
   }
   const keep = completeUtf8Length(buf);
-  const result = { state: 'OK', text: buf.subarray(0, keep).toString('utf8'), next: start + keep };
+  const result = { state: 'OK', text: buf.subarray(0, keep).toString('utf8'), next: start + keep, id: current };
   if (reset) result.reset = true;
   return result;
 }
@@ -224,73 +350,76 @@ export function watch(job, { from = 0, maxBytes = WATCH_DEFAULT_MAX_BYTES } = {}
 const PRINTABLE_ASCII = /^[\x20-\x7e]+$/;
 
 /**
- * Plan for sending a follow-up message to a job. Pure: it returns the command and an argv array. The caller
- * runs it with no shell. For agy the text goes to a file (console_send.py takes a file), returned as
- * `message: {path, content}`; the caller writes it before running and deletes it after.
- *
- * Kinds: codex-app (codex_send.py --thread <threadId> --message <text>); agy (console_send.py send <pid>
- * <file>, one printable ASCII line, multi-line or non-ASCII is REFUSED, not split). codex-exec (headless
- * one-shot) and any unknown kind return {unsupported: true, reason}.
- *
- * @param {{id: string, pid: number, kind: string, threadId?: string}} job
+ * Plan for sending a follow-up message to a registered, RUNNING job. Runs the shared guard first. Returns a
+ * command and an argv array for the caller to run with no shell.
+ * codex-app: codex_send.py --thread <threadId> --message=<text> (the `=` form keeps text that starts with "-"
+ * from being parsed as a flag).
+ * agy: console_send.py send <pid> <file>. console_send takes a file, so the plan returns
+ * `message: {path, content}`; the caller writes it before running and deletes it after. Multi-line and non-ASCII
+ * text is REFUSED, not split.
+ * codex-exec (headless one-shot) and unknown kinds return {unsupported: true, reason}.
+ * @param {{id: string, pid: number}} job
  * @param {string} text
- * @param {{env?: object, messagePath?: string}} [o]
- * @returns {{command?: string, args?: string[], unsupported?: true, refused?: true, reason?: string,
- *   message?: {path: string, content: string}}}
+ * @param {{file?: string, probeAll?: Function, selfPid?: number, env?: object, messagePath?: string}} [o]
+ * @returns {Promise<{command?: string, args?: string[], unsupported?: true, refused?: true, reason?: string,
+ *   message?: {path: string, content: string}}>}
  */
-export function followUp(job, text, { env = process.env, messagePath } = {}) {
+export async function followUp(job, text, {
+  file = jobsPath(),
+  probeAll = defaultProbeAll,
+  selfPid = process.pid,
+  env = process.env,
+  messagePath,
+} = {}) {
   if (typeof text !== 'string' || text.trim() === '') return { refused: true, reason: 'message is empty; nothing sent' };
+  const g = await guardJob(job, { file, probeAll, selfPid });
+  if (!g.ok) return { refused: true, reason: `${g.reason}; nothing sent` };
+  const reg = g.reg;
   const py = env.AESOP_PEER_PYTHON || 'python';
   const scriptFor = (key, name) => env[key] || join(homedir(), 'scripts', name);
-  if (job.kind === 'codex-app') {
-    if (!job.threadId) return { refused: true, reason: 'codex-app job has no threadId recorded; nothing sent' };
+  if (reg.kind === 'codex-app') {
+    if (!reg.threadId) return { refused: true, reason: 'codex-app job has no threadId recorded; nothing sent' };
     return {
       command: py,
-      args: [scriptFor('AESOP_PEER_CODEX_SEND', 'codex_send.py'), '--thread', job.threadId, '--message', text],
+      args: [scriptFor('AESOP_PEER_CODEX_SEND', 'codex_send.py'), '--thread', reg.threadId, `--message=${text}`],
     };
   }
-  if (job.kind === 'agy') {
+  if (reg.kind === 'agy') {
     if (/[\r\n]/.test(text)) {
       return { refused: true, reason: 'agy takes one printable ASCII line (no newlines); nothing sent' };
     }
     if (!PRINTABLE_ASCII.test(text)) {
       return { refused: true, reason: 'agy takes one printable ASCII line (no non-ASCII); nothing sent' };
     }
-    const path = messagePath || join(tmpdir(), `aesop-job-msg-${job.id}.txt`);
+    const path = messagePath || join(tmpdir(), `aesop-job-msg-${reg.id}.txt`);
     return {
       command: py,
-      args: [scriptFor('AESOP_PEER_CONSOLE_SEND', 'console_send.py'), 'send', String(job.pid), path],
+      args: [scriptFor('AESOP_PEER_CONSOLE_SEND', 'console_send.py'), 'send', String(reg.pid), path],
       message: { path, content: text },
     };
   }
-  if (job.kind === 'codex-exec') {
+  if (reg.kind === 'codex-exec') {
     return { unsupported: true, reason: 'codex-exec is a headless one-shot worker with no follow-up channel' };
   }
-  return { unsupported: true, reason: `kind ${String(job.kind)} has no follow-up channel` };
+  return { unsupported: true, reason: `kind ${String(reg.kind)} has no follow-up channel` };
 }
 
 /**
- * Stops a job this registry started. Refuses (never kills) when: the job is not registered; its pid differs
- * from the registered pid; the pid is 0, 1 or the TUI's own pid; or its status is not RUNNING (UNKNOWN covers
- * pid reuse). Records the stop in the registry.
+ * Stops a job this registry started, through the shared guard. Records the stop in the registry.
  * @param {{id: string, pid: number}} job
- * @param {{file?: string, probe?: Function, kill?: Function, selfPid?: number, now?: Function}} [o]
- * @returns {{stopped: boolean, reason?: string}}
+ * @param {{file?: string, probeAll?: Function, kill?: Function, selfPid?: number, now?: Function}} [o]
+ * @returns {Promise<{stopped: boolean, reason?: string}>}
  */
-export function stop(job, {
+export async function stop(job, {
   file = jobsPath(),
-  probe = defaultProbe,
+  probeAll = defaultProbeAll,
   kill = defaultKill,
   selfPid = process.pid,
   now = Date.now,
 } = {}) {
-  const reg = get(job?.id, { file });
-  if (!reg) return { stopped: false, reason: 'job is not registered in this registry; nothing stopped' };
-  if (job.pid !== reg.pid) return { stopped: false, reason: 'job pid does not match the registered pid; nothing stopped' };
-  if (RESERVED_PIDS.has(reg.pid)) return { stopped: false, reason: `pid ${reg.pid} is reserved; nothing stopped` };
-  if (reg.pid === selfPid) return { stopped: false, reason: "pid is the TUI's own pid; nothing stopped" };
-  const st = status(reg, { probe });
-  if (st !== STATUS.RUNNING) return { stopped: false, reason: `status is ${st}, not RUNNING; nothing stopped` };
+  const g = await guardJob(job, { file, probeAll, selfPid });
+  if (!g.ok) return { stopped: false, reason: `${g.reason}; nothing stopped` };
+  const { reg } = g;
   let ok = true;
   let reason;
   try {
