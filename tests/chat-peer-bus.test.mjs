@@ -616,7 +616,7 @@ test('roster cells with ESC or BEL never reach the printed /peers output', async
 // ---- Round 2 (PR 1496): bidi and zero-width characters, whole ANSI sequences, malformed roster rows,
 // all-malformed rosters, sender prefixes, and inbox symlinks.
 
-test('bidi and zero-width characters are stripped from a /use task, and a bidi-bearing roster kind is cleaned', async () => {
+test('bidi and zero-width characters are stripped from a /use task (joiners kept); a bidi-bearing roster kind is malformed', async () => {
   const { runPeerCommand } = await load('chat/peer_bus.mjs');
   const d = tmp();
   const { env, inbox } = inboxEnvFor(d);
@@ -625,12 +625,14 @@ test('bidi and zero-width characters are stripped from a /use task, and a bidi-b
   const res = await runPeerCommand({ command: 'use', arg: `haiku ${task}`, env, notify: () => {} });
   assert.equal(res.ok, true);
   const text = readFileSync(inbox, 'utf8');
-  assert.equal(/[\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c\u200b-\u200d\u2060\ufeff]/.test(text), false, JSON.stringify(text));
-  assert.ok(text.includes('use haiku (haiku): ship evil nowx zwwqz'), JSON.stringify(text));
+  assert.equal(/[\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c\u200b\u2060\ufeff]/.test(text), false, JSON.stringify(text));
+  assert.ok(text.includes('use haiku (haiku): ship evil nowx zw\u200dwqz'), JSON.stringify(text));
   const notes = [];
   await runPeerCommand({ command: 'peers', env, notify: (t) => notes.push(t) });
   const shown = notes.join('\n');
-  assert.ok(shown.includes('[evil] evil - bidi kind.'), shown);
+  // Round 3: any bidi or zero-width character in a roster cell makes the row malformed (identifiers allow none).
+  assert.equal(shown.includes('[evil]'), false, shown);
+  assert.ok(shown.includes('skipped roster rows: 1 (lines 11)'), shown);
   assert.equal(/[\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c\u200b-\u200d\u2060\ufeff]/.test(shown), false, JSON.stringify(shown));
 });
 
@@ -698,6 +700,11 @@ test('the sender prefix "cod" is refused for --to orchestrator: a roster id must
   const r = spawnSync(process.execPath, [cliPath, 'post', '--to', 'orchestrator', '--from', 'cod', 'prefix forge'], { env, encoding: 'utf8' });
   assert.equal(r.status, 2, r.stdout);
   assert.ok(r.stderr.includes('"cod"'), r.stderr);
+  // Round 3: sender names are identifiers and follow the same strict rule as kinds: no invisible characters, joiners included.
+  for (const bad of ['co\u200ddex', 'co\u200cdex', 'co\u202edex', 'codex\u200b']) {
+    const r2 = spawnSync(process.execPath, [cliPath, 'post', '--to', 'orchestrator', '--from', bad, 'x'], { env, encoding: 'utf8' });
+    assert.equal(r2.status, 2, JSON.stringify(bad));
+  }
   assert.equal(readFileSync(inbox, 'utf8'), '');
 });
 
@@ -737,4 +744,65 @@ test('an orchestrator inbox that is a directory or another non-regular entry is 
   const ok = postToOrchestrator({ text: 'x', env, fs: regular });
   assert.equal(ok.ok, true);
   assert.equal(appended, 1);
+});
+
+// ---- Round 3 (PR 1496): task text keeps joiners; identifiers (kinds, senders) allow no invisible characters.
+
+test('task text keeps emoji joiners, flags, skin tones, the Persian joiner spelling and other scripts byte-identical', async () => {
+  const { runPeerCommand } = await load('chat/peer_bus.mjs');
+  const d = tmp();
+  const { env, inbox } = inboxEnvFor(d);
+  const samples = [
+    '\u{1F468}\u200d\u{1F469}\u200d\u{1F467}', // family: ZWJ sequence
+    '\u{1F1EF}\u{1F1F5}', // flag: regional indicators
+    '\u{1F44D}\u{1F3FD}', // skin tone modifier
+    'می\u200cخواهم', // Persian, with ZWNJ in the middle
+    '日本語のテキスト',
+    'مرحبا بالعالم',
+    'שלום עולם',
+  ];
+  for (const s of samples) {
+    const res = await runPeerCommand({ command: 'use', arg: `haiku ${s}`, env, notify: () => {} });
+    assert.equal(res.ok, true, s);
+  }
+  const lines = readFileSync(inbox, 'utf8').split('\n').filter((l) => l.startsWith('- ['));
+  assert.equal(lines.length, samples.length);
+  samples.forEach((s, i) => assert.ok(lines[i].endsWith(`(haiku): ${s}`), `${JSON.stringify(s)} in ${JSON.stringify(lines[i])}`));
+});
+
+test('zero-width space, word joiner, BOM and bidi overrides are still stripped from task text', async () => {
+  const { runPeerCommand } = await load('chat/peer_bus.mjs');
+  const d = tmp();
+  const { env, inbox } = inboxEnvFor(d);
+  const res = await runPeerCommand({ command: 'use', arg: 'haiku zw\u200bspace \u202eover\u2060word\ufeff end', env, notify: () => {} });
+  assert.equal(res.ok, true);
+  assert.ok(readFileSync(inbox, 'utf8').includes('use haiku (haiku): zwspace overword end'), readFileSync(inbox, 'utf8'));
+});
+
+test('roster cells with bidi or zero-width characters (joiners included) are malformed: reported, never cleaned into a kind', async () => {
+  const { runPeerCommand, parseWorkerRoster } = await load('chat/peer_bus.mjs');
+  const d = tmp();
+  const { env, inbox } = inboxEnvFor(d);
+  env.WORKER_ROSTER_FILE = writeRoster(d, [
+    '| co\u202edex | `run` | override. |',
+    '| co\u200bdex | `run` | zero-width space. |',
+    '| co\u200cdex | `run` | non-joiner. |',
+    '| co\u200ddex | `run` | joiner. |',
+  ]);
+  const { rows, skipped } = parseWorkerRoster(readFileSync(env.WORKER_ROSTER_FILE, 'utf8'));
+  assert.deepEqual(skipped.map((s) => s.line), [11, 12, 13, 14]);
+  assert.equal(rows.filter((r) => r.id === 'codex').length, 1);
+  assert.equal(rows.length, 6, JSON.stringify(rows.map((r) => r.id)));
+  const res = await runPeerCommand({ command: 'use', arg: 'codex do x', env, notify: () => {} });
+  assert.equal(res.ok, true);
+  assert.equal(res.id, 'codex');
+  const lines = readFileSync(inbox, 'utf8').trim().split('\n');
+  assert.equal(lines.length, 1);
+  assert.ok(lines[0].endsWith('(codex): do x'), lines[0]);
+  const shown = [];
+  await runPeerCommand({ command: 'peers', env, notify: (t) => shown.push(t) });
+  const text = shown.join('\n');
+  assert.equal(text.split('\n').filter((l) => l.startsWith('[codex]')).length, 1, text);
+  assert.ok(text.includes('skipped roster rows: 4 (lines 11, 12, 13, 14)'), text);
+  assert.equal(/[\u200b-\u200d\u202a-\u202e\u2066-\u2069]/.test(text), false, JSON.stringify(text));
 });

@@ -54,8 +54,15 @@ export function sanitizeText(text) {
 
 /** A whole ANSI escape sequence: CSI, OSC (to BEL or ST), or a two-byte Fe/Fp escape. */
 const ANSI_SEQUENCE = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/g;
-/** Bidirectional controls (ALM, LRM/RLM, embeddings, overrides, isolates) and zero-width characters. */
-const BIDI_AND_ZERO_WIDTH = /[\u061c\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/g;
+// Two rules for invisible characters, stated once for the constants below:
+// - Task text keeps U+200C and U+200D (zero-width non-joiner and joiner), because people write with them
+//   (family and other ZWJ emoji, Persian spelling). Bidi controls, U+200B, U+2060 and U+FEFF are removed from task text.
+// - Identifiers (roster kinds and sender names) allow no invisible characters at all: a roster cell that has one
+//   is a malformed row, skipped and reported, never cleaned into a kind.
+/** Task-text removals: bidi controls (ALM, LRM/RLM, embeddings, overrides, isolates), U+200B, U+2060, U+FEFF. Joiners are kept. */
+const BIDI_AND_ZERO_WIDTH = /[\u061c\u200b\u200e\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/g;
+/** Identifier rule: any bidi or zero-width character, joiners included. A roster cell that matches is malformed. */
+const INVISIBLE_IDENTIFIER = /[\u061c\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/;
 /** Any control or escape character: a roster cell that contains one is a malformed row. */
 const CONTROL_CHAR = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/;
 
@@ -96,7 +103,7 @@ export function parseWorkerRoster(text) {
     const cells = splitRowCells(trimmed);
     if (cells.every((c) => /^:?-{2,}:?$/.test(c))) continue;
     // A control or escape character anywhere in the row makes the whole row malformed: it is reported, never repaired.
-    if (cells.some((c) => CONTROL_CHAR.test(c))) { skipped.push({ line: n + 1, reason: 'a cell has a control or escape character (whole row malformed)' }); continue; }
+    if (cells.some((c) => CONTROL_CHAR.test(c) || INVISIBLE_IDENTIFIER.test(c))) { skipped.push({ line: n + 1, reason: 'a cell has a control, escape, bidi or zero-width character (whole row malformed)' }); continue; }
     const [rawKind, rawInvoke, rawWhen] = cells.map((c) => sanitizeText(c).trim());
     if (rawKind.toLowerCase() === 'kind' && rawInvoke.toLowerCase() === 'invoke') continue;
     if (cells.length !== 3) { skipped.push({ line: n + 1, reason: `${cells.length} cells, expected 3 (write a literal pipe as \\|)` }); continue; }
