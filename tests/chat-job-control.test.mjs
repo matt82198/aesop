@@ -85,18 +85,158 @@ test('register refuses pid 0, pid 1 and non-integer pids', async () => {
   assert.equal(existsSync(file), false);
 });
 
-test('register with a probe that cannot answer throws and stores nothing (no stranded job)', async () => {
+/** A clock that returns the given values in order (the last one repeats). */
+const clock = (values) => {
+  let i = 0;
+  return () => values[Math.min(i++, values.length - 1)];
+};
+const T0 = Date.parse('2026-11-29T19:00:00.000Z');
+const isoAt = (ms) => new Date(ms).toISOString();
+const captureLines = (file) => readFileSync(file, 'utf8').split('\n').filter((l) => l.trim() !== '')
+  .map((l) => JSON.parse(l)).filter((r) => r.type === 'capture');
+
+test('register stores the job pending when the probe throws or cannot answer: it never throws and never loses the job', async () => {
   const jc = await load();
   const file = join(tmp(), 'jobs.jsonl');
-  await assert.rejects(
-    jc.register({ pid: 4242, kind: 'agy', logFile: 'x', startedAt: 1, title: 't' }, { file, probeAll: async () => { throw new Error('boom'); } }),
-    /could not read the start time of pid 4242/,
-  );
-  await assert.rejects(
-    jc.register({ pid: 4242, kind: 'agy', logFile: 'x', startedAt: 1, title: 't' }, { file, probeAll: batch(unknown) }),
-    /could not read the start time/,
-  );
-  assert.equal(existsSync(file), false);
+  const thrown = await jc.register({ pid: 4242, kind: 'agy', logFile: 'x', startedAt: T0, title: 't' },
+    { file, probeAll: async () => { throw new Error('boom'); }, now: clock([0, 20000]) });
+  assert.equal(thrown.startFingerprint, null);
+  assert.equal(thrown.fingerprintPending, true);
+  const unk = await jc.register({ pid: 4243, kind: 'agy', logFile: 'x', startedAt: T0, title: 'u' },
+    { file, probeAll: batch(unknown), now: clock([0, 20000]) });
+  assert.equal(unk.fingerprintPending, true);
+  const listed = jc.list({ file });
+  assert.deepEqual(listed.jobs.map((j) => j.id), [thrown.id, unk.id], 'both jobs are listed');
+  assert.equal(listed.jobs[0].fingerprintPending, true);
+  assert.equal(await jc.status(thrown, { file, probeAll: batch(unknown) }), 'UNKNOWN', 'pending is UNKNOWN, never RUNNING or EXITED');
+});
+
+test('register retries the probe once inside the total bound when the first answer is unknown', async () => {
+  const jc = await load();
+  const file = join(tmp(), 'jobs.jsonl');
+  const seen = [];
+  const probeAll = async (pids, opts) => {
+    seen.push(opts?.timeoutMs);
+    return seen.length === 1
+      ? new Map(pids.map((p) => [p, { alive: null, fingerprint: null }]))
+      : new Map(pids.map((p) => [p, { alive: true, fingerprint: isoAt(T0 - 60000) }]));
+  };
+  const job = await jc.register({ pid: 4242, kind: 'agy', logFile: 'x', startedAt: T0, title: 't' },
+    { file, probeAll, now: clock([0, 2000]) });
+  assert.deepEqual(seen, [jc.PROBE_TIMEOUT_MS, jc.REGISTER_PROBE_TOTAL_MS - 2000], 'second attempt gets what is left of the total bound');
+  assert.equal(job.fingerprintPending, false);
+  assert.equal(job.startFingerprint, isoAt(T0 - 60000));
+});
+
+test('register does not retry when the pid is reported dead (positive evidence)', async () => {
+  const jc = await load();
+  const file = join(tmp(), 'jobs.jsonl');
+  let calls = 0;
+  const probeAll = async (pids) => { calls += 1; return new Map(pids.map((p) => [p, { alive: false, fingerprint: null }])); };
+  const job = await jc.register({ pid: 4242, kind: 'agy', logFile: 'x', startedAt: T0, title: 't' }, { file, probeAll, now: clock([0]) });
+  assert.equal(calls, 1);
+  assert.equal(job.fingerprintPending, true);
+});
+
+test('capture: an earlier start time (not after registration) makes a pending job RUNNING, recorded once', async () => {
+  const jc = await load();
+  const file = join(tmp(), 'jobs.jsonl');
+  const job = await jc.register({ pid: 4242, kind: 'agy', logFile: 'x', startedAt: T0, title: 't' }, { file, probeAll: batch(unknown) });
+  const early = isoAt(T0 - 60000);
+  assert.equal(await jc.status(job, { file, probeAll: batch(alive(early)) }), 'RUNNING');
+  assert.equal(await jc.status(job, { file, probeAll: batch(alive(early)) }), 'RUNNING');
+  assert.equal(await jc.status(job, { file, probeAll: batch(alive(early)) }), 'RUNNING');
+  const caps = captureLines(file);
+  assert.equal(caps.length, 1, 'the capture is recorded once, not per status call');
+  assert.equal(caps[0].verdict, 'captured');
+  assert.equal(caps[0].fingerprint, early);
+  const listed = jc.get(job.id, { file });
+  assert.equal(listed.startFingerprint, early);
+  assert.equal(listed.fingerprintPending, false);
+});
+
+test('capture: a start time after registration is a permanent EXITED-UNKNOWN verdict, never RUNNING, and stop refuses it', async () => {
+  const jc = await load();
+  const file = join(tmp(), 'jobs.jsonl');
+  const job = await jc.register({ pid: 4242, kind: 'agy', logFile: 'x', startedAt: T0, title: 't' }, { file, probeAll: batch(unknown) });
+  assert.equal(await jc.status(job, { file, probeAll: batch(alive(isoAt(T0 + 60000))) }), 'EXITED-UNKNOWN');
+  // Later the pid reports an early start time: the verdict is permanent, the job is never captured.
+  assert.equal(await jc.status(job, { file, probeAll: batch(alive(isoAt(T0 - 60000))) }), 'EXITED-UNKNOWN');
+  assert.equal(captureLines(file)[0].verdict, 'foreign');
+  const kills = [];
+  const r = await jc.stop(job, { file, probeAll: batch(alive(isoAt(T0 - 60000))), selfPid: 1234, kill: (pid) => kills.push(pid) });
+  assert.equal(r.stopped, false);
+  assert.match(r.reason, /EXITED-UNKNOWN/);
+  assert.equal(kills.length, 0);
+});
+
+test('capture: the tolerance boundary is inclusive (startedAt + tolerance accepted, one millisecond later refused)', async () => {
+  const jc = await load();
+  const file = join(tmp(), 'jobs.jsonl');
+  const atEdge = await jc.register({ pid: 4242, kind: 'agy', logFile: 'x', startedAt: T0, title: 'edge' }, { file, probeAll: batch(unknown) });
+  const pastEdge = await jc.register({ pid: 4243, kind: 'agy', logFile: 'x', startedAt: T0, title: 'past' }, { file, probeAll: batch(unknown) });
+  assert.equal(await jc.status(atEdge, { file, probeAll: batch(alive(isoAt(T0 + jc.CAPTURE_TOLERANCE_MS))) }), 'RUNNING');
+  assert.equal(await jc.status(pastEdge, { file, probeAll: batch(alive(isoAt(T0 + jc.CAPTURE_TOLERANCE_MS + 1))) }), 'EXITED-UNKNOWN');
+});
+
+test('capture: a pid dead before capture is EXITED, the verdict is recorded, and a later live pid cannot be captured', async () => {
+  const jc = await load();
+  const file = join(tmp(), 'jobs.jsonl');
+  const job = await jc.register({ pid: 4242, kind: 'agy', logFile: 'x', startedAt: T0, title: 't' }, { file, probeAll: batch(unknown) });
+  assert.equal(await jc.status(job, { file, probeAll: batch(dead) }), 'EXITED');
+  assert.equal(await jc.status(job, { file, probeAll: batch(alive(isoAt(T0 - 60000))) }), 'EXITED');
+  assert.equal(captureLines(file)[0].verdict, 'exited');
+});
+
+test('a pending job is refused by stop and followUp until its identity is confirmed', async () => {
+  const jc = await load();
+  const file = join(tmp(), 'jobs.jsonl');
+  const job = await jc.register({ pid: 4242, kind: 'agy', logFile: 'x', startedAt: T0, title: 't' }, { file, probeAll: batch(unknown) });
+  const kills = [];
+  const r = await jc.stop(job, { file, probeAll: batch(unknown), selfPid: 1234, kill: (pid) => kills.push(pid) });
+  assert.equal(r.stopped, false);
+  assert.match(r.reason, /job identity is not yet confirmed/);
+  const f = await jc.followUp(job, 'hello', { file, probeAll: batch(unknown), env: {} });
+  assert.equal(f.refused, true);
+  assert.match(f.reason, /job identity is not yet confirmed/);
+  assert.equal(kills.length, 0);
+});
+
+test('two processes racing to capture leave one capture record, a valid registry, and a consistent status', async () => {
+  const jc = await load();
+  const file = join(tmp(), 'jobs.jsonl');
+  const job = await jc.register({ pid: 4242, kind: 'agy', logFile: 'x', startedAt: T0, title: 'race' }, { file, probeAll: batch(unknown) });
+  const modSource = pathToFileURL(join(root, 'chat', 'job_control.mjs')).href;
+  const code = [
+    `const jc = await import(${JSON.stringify(modSource)});`,
+    `const job = jc.get(${JSON.stringify(job.id)}, { file: ${JSON.stringify(file)} });`,
+    `const probeAll = async (pids) => new Map(pids.map((p) => [p, { alive: true, fingerprint: ${JSON.stringify(isoAt(T0 - 60000))} }]));`,
+    `const [s] = await jc.statusAll([job], { file: ${JSON.stringify(file)}, probeAll });`,
+    'process.stdout.write(s);',
+  ].join('\n');
+  const run = () => new Promise((resolve, reject) => {
+    const c = spawn(process.execPath, ['--input-type=module', '-e', code], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+    let out = '';
+    c.stdout.on('data', (d) => { out += d; });
+    c.once('error', reject);
+    c.once('exit', (exitCode) => resolve({ exitCode, out }));
+  });
+  const results = await Promise.all([run(), run()]);
+  assert.deepEqual(results.map((r) => r.exitCode), [0, 0]);
+  for (const r of results) assert.ok(['RUNNING', 'UNKNOWN'].includes(r.out), `racer saw ${r.out}`);
+  const listed = jc.list({ file });
+  assert.equal(listed.damaged.count, 0, 'no damaged lines');
+  assert.equal(captureLines(file).length, 1, 'exactly one capture record');
+  assert.equal(listed.jobs[0].startFingerprint, isoAt(T0 - 60000));
+  assert.equal(await jc.status(job, { file, probeAll: batch(alive(isoAt(T0 - 60000))) }), 'RUNNING');
+});
+
+test('register with a probe that cannot answer and a pid that is not running are both stored, never thrown', async () => {
+  const jc = await load();
+  const file = join(tmp(), 'jobs.jsonl');
+  const job = await jc.register({ pid: 4242, kind: 'agy', logFile: 'x', startedAt: T0, title: 't' }, { file, probeAll: batch(unknown) });
+  assert.equal(job.fingerprintPending, true);
+  assert.equal(existsSync(file), true);
 });
 
 test('two processes appending at once leave every line intact and unique', async () => {
@@ -209,16 +349,33 @@ test('statusAll: 20 jobs cost exactly one batched probe call that asks for all 2
   assert.deepEqual(statuses, new Array(20).fill('RUNNING'));
 });
 
-test('status with the default probe: own child is RUNNING, then EXITED once it is gone', async () => {
+// The ONLY test that runs the real probe (PowerShell or ps). It asserts invariants, not timings: while the child is
+// alive the answer is RUNNING or UNKNOWN (never EXITED); once the child is gone the answer becomes EXITED. The
+// bound is generous on purpose, because a cold PowerShell start on a loaded runner can exceed one probe timeout.
+const REAL_PROBE_BOUND_MS = 90000;
+const pause = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+test('real probe: own child is RUNNING or UNKNOWN while alive (never EXITED), and EXITED once it is gone', async () => {
   const jc = await load();
   const file = join(tmp(), 'jobs.jsonl');
   const child = spawnSleeper();
   try {
-    const job = await jc.register({ pid: child.pid, kind: 'agy', logFile: 'x', startedAt: 1, title: 'sleeper' }, { file });
-    assert.equal(await jc.status(job), 'RUNNING');
+    const job = await jc.register({ pid: child.pid, kind: 'agy', logFile: 'x', startedAt: Date.now(), title: 'sleeper' }, { file });
+    const until = Date.now() + REAL_PROBE_BOUND_MS;
+    let s = await jc.status(job, { file });
+    while (s !== 'RUNNING' && Date.now() < until) {
+      await pause(250);
+      s = await jc.status(job, { file });
+    }
+    assert.ok(s === 'RUNNING' || s === 'UNKNOWN', `a live child must never read as ${s}`);
     child.kill();
     await exited(child);
-    assert.equal(await jc.status(job), 'EXITED');
+    const gone = Date.now() + REAL_PROBE_BOUND_MS;
+    let after = await jc.status(job, { file });
+    while (after !== 'EXITED' && Date.now() < gone) {
+      await pause(250);
+      after = await jc.status(job, { file });
+    }
+    assert.equal(after, 'EXITED');
   } finally {
     if (child.exitCode === null && child.signalCode === null) child.kill();
   }
@@ -646,16 +803,15 @@ test('watch: an offset of 0 never triggers the content check and returns the who
   assert.equal(again.text, 'whole file\n');
 });
 
-test('stop with the default kill and probe stops a child this test spawned, tree included, and records it', async () => {
+test('stop with the default kill stops a child this test spawned, tree included, and records it (probe injected)', async () => {
   const jc = await load();
   const file = join(tmp(), 'jobs.jsonl');
   const child = spawnSleeper();
   try {
-    const job = await jc.register({ pid: child.pid, kind: 'agy', logFile: 'x', startedAt: 1, title: 'sleeper' }, { file });
-    const r = await jc.stop(job, { file });
+    const job = await jc.register({ pid: child.pid, kind: 'agy', logFile: 'x', startedAt: 1, title: 'sleeper' }, { file, probeAll: ALIVE_FP });
+    const r = await jc.stop(job, { file, probeAll: ALIVE_FP, selfPid: 1234 });
     assert.equal(r.stopped, true);
     await exited(child);
-    assert.equal(await jc.status(job), 'EXITED');
     assert.equal(jc.get(job.id, { file }).stopOk, true);
   } finally {
     if (child.exitCode === null && child.signalCode === null) child.kill();

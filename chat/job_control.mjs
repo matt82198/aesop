@@ -2,26 +2,42 @@
 // Node built-ins only (zero dependencies). Every process probe, kill and sender is injectable so tests use
 // fakes; the default probe is one batched query and the default kill touches only the pid it is given.
 //
-// Status is decided from a start-time fingerprint recorded at registration (pid-reuse guard):
-//   RUNNING  pid alive AND its start time equals the recorded fingerprint.
-//   EXITED   the probe reported positive evidence that the pid does not exist.
-//   UNKNOWN  the probe failed or could not answer, the pid is alive but a different process (fingerprint
-//            differs), or no fingerprint was recorded. EXITED is never inferred from a failed probe.
+// Identity. A job's fingerprint is the process start time. register() tries to read it within a total bound
+// (REGISTER_PROBE_TOTAL_MS: one attempt, then one retry with what is left). If it cannot, the job is STORED with
+// fingerprintPending:true. It is never lost and never guessed.
 //
-// followUp and stop share one guard (guardJob): registered, same pid, not reserved, not our own pid,
-// and status RUNNING.
+// Status (decided from the fingerprint; EXITED is never inferred from a failed probe):
+//   RUNNING         pid alive AND its start time equals the job's confirmed fingerprint.
+//   EXITED          positive evidence the pid is gone (or a recorded 'exited' verdict).
+//   EXITED-UNKNOWN  a pending job whose pid is alive with a start time AFTER registration: that process is not the
+//                   one we registered, the original was never observed. Permanent (a recorded 'foreign' verdict).
+//   UNKNOWN         the probe failed, a pid is missing from its answer, the start time is unreadable, or a pending job
+//                   has no decision yet. Also: alive with a different fingerprint (pid reuse).
+//
+// Capturing a pending job's fingerprint: on a later status call, if the pid is alive and its start time is not later
+// than startedAt + CAPTURE_TOLERANCE_MS, the start time is captured (the worker started before we registered it).
+// A later start time, or a pid found dead, is recorded as a permanent verdict. Each decision is appended once as a
+// 'capture' record, under a per-job claim file so two processes racing to capture make one decision.
+//
+// followUp and stop share one guard (guardJob): registered, same pid, not reserved (0, 1), not our own pid,
+// status RUNNING (so a pending job is refused until its identity is confirmed).
 //
 // Unwired: chat/peer_bus.mjs and chat/cli.mjs do not import this module yet. Slash commands (/jobs, /watch,
 // /send, /stop) are a later lane, after PR 1496 lands.
 
 import { execFile, execFileSync } from 'node:child_process';
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync, unlinkSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 
 /** Job statuses returned by {@link statusAll} and {@link status}. */
-export const STATUS = Object.freeze({ RUNNING: 'RUNNING', EXITED: 'EXITED', UNKNOWN: 'UNKNOWN' });
+export const STATUS = Object.freeze({
+  RUNNING: 'RUNNING',
+  EXITED: 'EXITED',
+  EXITED_UNKNOWN: 'EXITED-UNKNOWN',
+  UNKNOWN: 'UNKNOWN',
+});
 
 /** Pids that are never signalled: 0 (process group) and 1 (init). The caller's own pid is checked per call. */
 const RESERVED_PIDS = new Set([0, 1]);
@@ -29,7 +45,25 @@ const RESERVED_PIDS = new Set([0, 1]);
 const WATCH_DEFAULT_MAX_BYTES = 1024 * 1024;
 /** Bytes ending at the watch offset that the content anchor hashes. */
 const ANCHOR_BYTES = 64;
-const PROBE_TIMEOUT_MS = 10000;
+
+/**
+ * Time limit for one probe call (one powershell.exe or one ps run). The process is killed when it expires and the
+ * answer is unknown. Cold PowerShell starts on a loaded Windows runner have exceeded this in CI, which is why a
+ * registration that hits it is stored pending instead of failing.
+ */
+export const PROBE_TIMEOUT_MS = 10000;
+/**
+ * Total time register() may spend reading a start time: one attempt at PROBE_TIMEOUT_MS, then one retry with
+ * whatever is left. Bounds how long a TUI launch can wait; beyond it the job is stored pending.
+ */
+export const REGISTER_PROBE_TOTAL_MS = 15000;
+/**
+ * A captured start time may be this much later than the job's startedAt and still count as "started before we
+ * registered it". Covers the spawn-to-start gap and the one-second granularity of `ps lstart`.
+ */
+export const CAPTURE_TOLERANCE_MS = 5000;
+/** A capture claim older than this with no decision is treated as left by a crashed holder and broken once. */
+const STALE_CLAIM_MS = 60000;
 
 /**
  * Registry path: AESOP_JOBS_FILE, else <HOME || USERPROFILE || homedir()>/.aesop/state/chat/jobs.jsonl.
@@ -44,9 +78,9 @@ export function jobsPath(env = process.env) {
 }
 
 /** Runs a command without a shell. Resolves {code, stdout, stderr}; code is null when it never ran to an exit. */
-function runCommand(cmd, args) {
+function runCommand(cmd, args, timeoutMs = PROBE_TIMEOUT_MS) {
   return new Promise((resolve) => {
-    execFile(cmd, args, { encoding: 'utf8', timeout: PROBE_TIMEOUT_MS, windowsHide: true, maxBuffer: 1 << 20 },
+    execFile(cmd, args, { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, maxBuffer: 1 << 20 },
       (err, stdout, stderr) => {
         if (!err) {
           resolve({ code: 0, stdout: stdout || '', stderr: stderr || '' });
@@ -55,6 +89,23 @@ function runCommand(cmd, args) {
         resolve({ code: typeof err.code === 'number' ? err.code : null, stdout: stdout || '', stderr: stderr || '' });
       });
   });
+}
+
+/**
+ * Start-time probe for many pids in ONE process query. Returns Map(pid -> {alive, fingerprint}).
+ * alive:true with the start time; alive:false only on positive evidence (the process list was read and the
+ * pid is absent); alive:null when the probe failed or that pid's start time could not be read (for example
+ * the System process, pid 4). A pid missing from the map is unknown to the caller.
+ * Windows: one powershell.exe call over the process list. Elsewhere: one `ps` call.
+ * @param {number[]} pids
+ * @param {{timeoutMs?: number}} [o] time limit for the one query (default PROBE_TIMEOUT_MS)
+ * @returns {Promise<Map<number, {alive: boolean|null, fingerprint: string|null}>>}
+ */
+export async function defaultProbeAll(pids, { timeoutMs = PROBE_TIMEOUT_MS } = {}) {
+  const ids = [...new Set(pids)].filter((p) => Number.isInteger(p) && p > 0);
+  if (ids.length === 0) return new Map();
+  if (process.platform === 'win32') return mapWindowsProbe(ids, await runWindowsQuery(ids, timeoutMs));
+  return mapPosixProbe(ids, await runPosixQuery(ids, timeoutMs));
 }
 
 /** The Windows probe script: one PowerShell pass over the process list, one output line per pid. */
@@ -70,9 +121,10 @@ export function windowsProbeScript(ids) {
 /**
  * Runs the Windows query (one powershell.exe call). Returns the raw {code, stdout, stderr}; no interpretation.
  * @param {number[]} ids positive integers
+ * @param {number} [timeoutMs]
  */
-export function runWindowsQuery(ids) {
-  return runCommand('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', windowsProbeScript(ids)]);
+export function runWindowsQuery(ids, timeoutMs = PROBE_TIMEOUT_MS) {
+  return runCommand('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', windowsProbeScript(ids)], timeoutMs);
 }
 
 /**
@@ -109,8 +161,8 @@ export function mapWindowsProbe(ids, { code, stdout }) {
 }
 
 /** Runs the POSIX query (one `ps` call). Returns the raw {code, stdout, stderr}; no interpretation. */
-export function runPosixQuery(ids) {
-  return runCommand('ps', ['-o', 'pid=,lstart=', '-p', ids.join(',')]);
+export function runPosixQuery(ids, timeoutMs = PROBE_TIMEOUT_MS) {
+  return runCommand('ps', ['-o', 'pid=,lstart=', '-p', ids.join(',')], timeoutMs);
 }
 
 /**
@@ -144,22 +196,6 @@ export function mapPosixProbe(ids, { code, stdout, stderr }) {
     if (!table.has(id)) table.set(id, { alive: false, fingerprint: null });
   }
   return table;
-}
-
-/**
- * Start-time probe for many pids in ONE process query. Returns Map(pid -> {alive, fingerprint}).
- * alive:true with the start time; alive:false only on positive evidence (the process list was read and the
- * pid is absent); alive:null when the probe failed or that pid's start time could not be read (for example
- * the System process, pid 4). A pid missing from the map is unknown to the caller.
- * Windows: one powershell.exe call over the process list. Elsewhere: one `ps` call.
- * @param {number[]} pids
- * @returns {Promise<Map<number, {alive: boolean|null, fingerprint: string|null}>>}
- */
-export async function defaultProbeAll(pids) {
-  const ids = [...new Set(pids)].filter((p) => Number.isInteger(p) && p > 0);
-  if (ids.length === 0) return new Map();
-  if (process.platform === 'win32') return mapWindowsProbe(ids, await runWindowsQuery(ids));
-  return mapPosixProbe(ids, await runPosixQuery(ids));
 }
 
 /**
@@ -199,14 +235,17 @@ function endsWithoutNewline(file) {
   }
 }
 
-/** Appends one JSON line in a single write. A torn tail (no final newline) is terminated first. */
+/**
+ * Appends one JSON line in a single write. A torn tail (no final newline) is terminated first. A racing writer
+ * can add one blank line this way; readers skip blank lines and do not count them as damage.
+ */
 function appendLine(file, record) {
   mkdirSync(dirname(file), { recursive: true });
   const lead = endsWithoutNewline(file) ? '\n' : '';
   appendFileSync(file, `${lead}${JSON.stringify(record)}\n`);
 }
 
-/** Parses the registry. Lines that are not job or stop records are damaged: counted and numbered, never silent. */
+/** Parses the registry. Lines that are not job, stop or capture records are damaged: counted and numbered. */
 function readRegistry(file) {
   const damaged = { count: 0, lines: [] };
   if (!existsSync(file)) return { records: [], damaged };
@@ -217,7 +256,7 @@ function readRegistry(file) {
     try {
       rec = JSON.parse(line);
     } catch { /* not JSON */ }
-    if (rec && typeof rec === 'object' && (rec.type === 'job' || rec.type === 'stop')) {
+    if (rec && typeof rec === 'object' && (rec.type === 'job' || rec.type === 'stop' || rec.type === 'capture')) {
       records.push(rec);
     } else {
       damaged.count += 1;
@@ -228,7 +267,8 @@ function readRegistry(file) {
 }
 
 /**
- * Lists registered jobs with stop results merged in (stoppedAt, stopOk), and the damaged-line report.
+ * Lists registered jobs. Stop results are merged in (stoppedAt, stopOk). The first capture record per job is applied:
+ * 'captured' sets startFingerprint and clears fingerprintPending; 'exited' and 'foreign' set identityVerdict.
  * @param {{file?: string}} [o]
  * @returns {{jobs: object[], damaged: {count: number, lines: number[]}}}
  */
@@ -236,7 +276,19 @@ export function list({ file = jobsPath() } = {}) {
   const { records, damaged } = readRegistry(file);
   const jobs = new Map();
   for (const r of records) {
-    if (r.type === 'job') jobs.set(r.id, { ...r });
+    if (r.type === 'job') jobs.set(r.id, { ...r, fingerprintPending: r.fingerprintPending === true });
+  }
+  const decided = new Set();
+  for (const r of records) {
+    if (r.type !== 'capture' || !jobs.has(r.id) || decided.has(r.id)) continue;
+    decided.add(r.id);
+    const job = jobs.get(r.id);
+    if (r.verdict === 'captured') {
+      job.startFingerprint = r.fingerprint;
+      job.fingerprintPending = false;
+    } else {
+      job.identityVerdict = r.verdict;
+    }
   }
   for (const r of records) {
     if (r.type === 'stop' && jobs.has(r.id)) {
@@ -257,35 +309,40 @@ export function get(id, o = {}) {
   return list(o).jobs.find((j) => j.id === id);
 }
 
+/** One probe call with a time limit. A throw or a missing pid is undefined (unknown). */
+async function probeOnce(probeAll, pid, timeoutMs) {
+  try {
+    return (await probeAll([pid], { timeoutMs })).get(pid);
+  } catch {
+    return undefined;
+  }
+}
+
 /**
- * Registers a launched job and records its start-time fingerprint for the pid-reuse guard.
- * Choice on a failed probe: register THROWS and stores nothing. A job that cannot be fingerprinted is never
- * stored, so it cannot be stranded as UNKNOWN. A pid the probe reports as not running is stored (EXITED).
+ * Registers a launched job. Never throws for a probe failure and never loses the job.
+ * The start time is read with one attempt (PROBE_TIMEOUT_MS) and, when that answer is unknown, one retry with what is
+ * left of REGISTER_PROBE_TOTAL_MS. A dead pid is decisive and is not retried. If no start time is captured the job is
+ * stored with startFingerprint:null and fingerprintPending:true; status treats it as UNKNOWN until a later status call
+ * captures it (see the header).
  * @param {{pid: number, kind: string, logFile: string, startedAt: number, title: string, threadId?: string}} entry
- * @param {{file?: string, probeAll?: Function}} [o]
+ * @param {{file?: string, probeAll?: Function, now?: Function}} [o]
  * @returns {Promise<object>} the stored job record
  */
-export async function register(entry, { file = jobsPath(), probeAll = defaultProbeAll } = {}) {
+export async function register(entry, { file = jobsPath(), probeAll = defaultProbeAll, now = Date.now } = {}) {
   const { pid, kind, logFile, startedAt, title, threadId } = entry;
   if (!Number.isInteger(pid) || pid <= 0 || RESERVED_PIDS.has(pid)) {
     throw new Error(`register: pid must be a positive integer other than 1, got ${String(pid)}`);
   }
   if (typeof kind !== 'string' || kind === '') throw new Error('register: kind must be a non-empty string');
   if (typeof logFile !== 'string' || logFile === '') throw new Error('register: logFile must be a non-empty string');
-  let answer;
-  try {
-    answer = (await probeAll([pid])).get(pid);
-  } catch {
-    answer = undefined;
+  if (!Number.isFinite(startedAt)) throw new Error('register: startedAt must be a finite epoch-millisecond number');
+  const deadline = now() + REGISTER_PROBE_TOTAL_MS;
+  let answer = await probeOnce(probeAll, pid, PROBE_TIMEOUT_MS);
+  if (!answer || (answer.alive !== true && answer.alive !== false)) {
+    const left = deadline - now();
+    if (left > 0) answer = await probeOnce(probeAll, pid, left);
   }
-  let startFingerprint;
-  if (answer && answer.alive === false) {
-    startFingerprint = null;
-  } else if (answer && answer.alive === true && typeof answer.fingerprint === 'string' && answer.fingerprint !== '') {
-    startFingerprint = answer.fingerprint;
-  } else {
-    throw new Error(`register: could not read the start time of pid ${pid}; job not stored (retry when the probe answers)`);
-  }
+  const confirmed = answer?.alive === true && typeof answer.fingerprint === 'string' && answer.fingerprint !== '';
   const job = {
     type: 'job',
     id: `job-${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`,
@@ -294,40 +351,131 @@ export async function register(entry, { file = jobsPath(), probeAll = defaultPro
     logFile,
     startedAt,
     title,
-    startFingerprint,
+    startFingerprint: confirmed ? answer.fingerprint : null,
+    fingerprintPending: !confirmed,
     ...(threadId === undefined ? {} : { threadId }),
   };
   appendLine(file, job);
   return job;
 }
 
+/** Claims a job's decision: exclusive create of a claim file. A claim older than STALE_CLAIM_MS is broken once. */
+function takeClaim(claim, now) {
+  try {
+    closeSync(openSync(claim, 'wx'));
+    return true;
+  } catch (err) {
+    if (err.code !== 'EEXIST') return false;
+  }
+  try {
+    if (now() - statSync(claim).mtimeMs > STALE_CLAIM_MS) {
+      unlinkSync(claim);
+      closeSync(openSync(claim, 'wx'));
+      return true;
+    }
+  } catch { /* another breaker won */ }
+  return false;
+}
+
 /**
- * Status for many jobs from ONE batched probe call. A probe that throws, or a pid missing from its answer,
- * is UNKNOWN for that job (never EXITED).
- * @param {object[]} jobs
- * @param {{probeAll?: Function}} [o]
- * @returns {Promise<string[]>} one status per job, in order
+ * Records a job's decision once. Under the claim it re-reads the registry: if a decision is already recorded, that
+ * first one is returned and nothing is appended. Returns the effective decision, or null when another holder is
+ * deciding right now (the caller reports UNKNOWN and the next status call reads the recorded decision).
  */
-export async function statusAll(jobs, { probeAll = defaultProbeAll } = {}) {
+function commitDecision(file, view, decision, now) {
+  mkdirSync(dirname(file), { recursive: true });
+  const claim = `${file}.claim-${view.id}`;
+  if (!takeClaim(claim, now)) return null;
+  try {
+    const existing = readRegistry(file).records.find((r) => r.type === 'capture' && r.id === view.id);
+    if (existing) return existing;
+    const rec = { type: 'capture', id: view.id, ...decision, at: now() };
+    appendLine(file, rec);
+    return rec;
+  } catch {
+    return null;
+  } finally {
+    try { unlinkSync(claim); } catch { /* already removed */ }
+  }
+}
+
+/**
+ * PURE. The decision a probe answer supports for a pending job, or null when the answer cannot decide yet.
+ * Dead: 'exited'. Alive with a start time not after startedAt + toleranceMs: 'captured'. Alive with a later start
+ * time: 'foreign' (a process we never observed; never RUNNING).
+ */
+function decideCapture(view, p, toleranceMs) {
+  if (!p || p.alive === null || p.alive === undefined) return null;
+  if (p.alive === false) return { verdict: 'exited' };
+  const started = Date.parse(p.fingerprint);
+  if (Number.isNaN(started)) return null;
+  if (started <= view.startedAt + toleranceMs) return { verdict: 'captured', fingerprint: p.fingerprint };
+  return { verdict: 'foreign' };
+}
+
+/** Status and confirmed flag for one job view, given that pid's probe answer. May record a capture decision. */
+function resolveOne(view, p, { file, now, toleranceMs }) {
+  if (view.identityVerdict === 'exited') return { status: STATUS.EXITED, confirmed: false };
+  if (view.identityVerdict === 'foreign') return { status: STATUS.EXITED_UNKNOWN, confirmed: false };
+  let fingerprint = view.startFingerprint;
+  if (view.fingerprintPending === true && !fingerprint) {
+    const decision = decideCapture(view, p, toleranceMs);
+    if (!decision) return { status: STATUS.UNKNOWN, confirmed: false };
+    const final = commitDecision(file, view, decision, now);
+    if (!final) return { status: STATUS.UNKNOWN, confirmed: false };
+    if (final.verdict === 'exited') return { status: STATUS.EXITED, confirmed: false };
+    if (final.verdict === 'foreign') return { status: STATUS.EXITED_UNKNOWN, confirmed: false };
+    fingerprint = final.fingerprint;
+  }
+  const hasFingerprint = typeof fingerprint === 'string' && fingerprint !== '';
+  if (!p || p.alive === null || p.alive === undefined) return { status: STATUS.UNKNOWN, confirmed: hasFingerprint };
+  if (p.alive === false) return { status: STATUS.EXITED, confirmed: hasFingerprint };
+  if (!hasFingerprint) return { status: STATUS.UNKNOWN, confirmed: false };
+  return { status: p.fingerprint === fingerprint ? STATUS.RUNNING : STATUS.UNKNOWN, confirmed: true };
+}
+
+/**
+ * Statuses and confirmed flags for many jobs from ONE batched probe call. Pending jobs read their current state from
+ * the registry (so a decision recorded by another process is seen) and may record a capture decision.
+ * @returns {Promise<{statuses: string[], confirmed: boolean[]}>}
+ */
+async function resolveStatuses(jobs, { probeAll = defaultProbeAll, file = jobsPath(), now = Date.now, toleranceMs = CAPTURE_TOLERANCE_MS } = {}) {
+  const fresh = jobs.some((j) => j.fingerprintPending === true)
+    ? new Map(list({ file }).jobs.map((j) => [j.id, j]))
+    : new Map();
+  const views = jobs.map((j) => (j.fingerprintPending === true && fresh.has(j.id) ? fresh.get(j.id) : j));
   let table;
   try {
-    table = await probeAll([...new Set(jobs.map((j) => j.pid))]);
+    table = await probeAll([...new Set(views.map((v) => v.pid))]);
   } catch {
     table = new Map();
   }
-  return jobs.map((job) => {
-    const p = table.get(job.pid);
-    if (!p || p.alive === null || p.alive === undefined) return STATUS.UNKNOWN;
-    if (p.alive === false) return STATUS.EXITED;
-    if (typeof job.startFingerprint !== 'string' || job.startFingerprint === '') return STATUS.UNKNOWN;
-    return p.fingerprint === job.startFingerprint ? STATUS.RUNNING : STATUS.UNKNOWN;
-  });
+  const statuses = [];
+  const confirmed = [];
+  for (const view of views) {
+    const r = resolveOne(view, table.get(view.pid), { file, now, toleranceMs });
+    statuses.push(r.status);
+    confirmed.push(r.confirmed);
+  }
+  return { statuses, confirmed };
+}
+
+/**
+ * Statuses for many jobs from ONE batched probe call. A probe that throws, or a pid missing from its answer, is
+ * UNKNOWN for that job (never EXITED).
+ * @param {object[]} jobs
+ * @param {{probeAll?: Function, file?: string, now?: Function, toleranceMs?: number}} [o]
+ * @returns {Promise<string[]>} one status per job, in order
+ */
+export async function statusAll(jobs, o = {}) {
+  const { statuses } = await resolveStatuses(jobs, o);
+  return statuses;
 }
 
 /**
  * Status of one job. Thin wrapper over {@link statusAll} (one batched probe).
  * @param {object} job
- * @param {{probeAll?: Function}} [o]
+ * @param {{probeAll?: Function, file?: string, now?: Function, toleranceMs?: number}} [o]
  * @returns {Promise<string>}
  */
 export async function status(job, o = {}) {
@@ -337,8 +485,9 @@ export async function status(job, o = {}) {
 
 /**
  * The single guard for every action that touches a registered process (followUp and stop both call it).
- * Refuses unless: the job is registered; the job's pid is the registered pid; the pid is not reserved (0, 1);
- * the pid is not this process's own pid; and the status is RUNNING for that same process.
+ * Refuses unless: the job is registered; the job's pid is the registered pid; the pid is not reserved (0, 1); the
+ * pid is not this process's own pid; and the status is RUNNING for that same process, which needs a confirmed
+ * fingerprint (a pending job is refused until its identity is confirmed).
  * @param {{id: string, pid: number}} job
  * @param {{file: string, probeAll: Function, selfPid: number}} o
  * @returns {Promise<{ok: true, reg: object} | {ok: false, reason: string}>}
@@ -349,9 +498,13 @@ export async function guardJob(job, { file, probeAll, selfPid }) {
   if (job.pid !== reg.pid) return { ok: false, reason: 'job pid does not match the registered pid' };
   if (RESERVED_PIDS.has(reg.pid)) return { ok: false, reason: `pid ${reg.pid} is reserved` };
   if (reg.pid === selfPid) return { ok: false, reason: "pid is the TUI's own pid" };
-  const [st] = await statusAll([reg], { probeAll });
-  if (st !== STATUS.RUNNING) return { ok: false, reason: `status is ${st}, not RUNNING` };
-  return { ok: true, reg };
+  const { statuses, confirmed } = await resolveStatuses([reg], { file, probeAll });
+  const st = statuses[0];
+  if (st === STATUS.RUNNING) return { ok: true, reg };
+  if (st === STATUS.UNKNOWN && !confirmed[0]) {
+    return { ok: false, reason: 'job identity is not yet confirmed (start time not captured)' };
+  }
+  return { ok: false, reason: `status is ${st}, not RUNNING` };
 }
 
 /** Identity of a file for replacement detection: device, inode (file index on Windows) and birth time. */
