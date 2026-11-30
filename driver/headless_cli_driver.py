@@ -209,6 +209,7 @@ class HeadlessCliDriver(AgentDriver):
         provider: Optional[str] = None,
         env_passthrough: Iterable[str] = (),
         timeout_s: float = DEFAULT_TIMEOUT_S,
+        output_dir: Optional[str] = None,
     ):
         env_names = tuple(env_passthrough)
         validate_headless_options(
@@ -223,6 +224,7 @@ class HeadlessCliDriver(AgentDriver):
         self._model = model
         self._provider = provider
         self._timeout_s = float(timeout_s)
+        self._output_dir = output_dir
         self._env_allowlist = DEFAULT_ENV_ALLOWLIST + env_names
         self._statuses: Dict[str, WorkerStatus] = {}
 
@@ -248,7 +250,7 @@ class HeadlessCliDriver(AgentDriver):
         )
 
     # -- Operation 2: dispatch ---------------------------------------------
-    def dispatch_worker(self, request: WorkerRequest) -> WorkerResult:
+    def dispatch_worker(self, request: WorkerRequest, *, persist_output_path: Optional[str] = None) -> WorkerResult:
         """Run one headless CLI process in request.workdir and report its outcome."""
         worker_id = f"{self._profile}-{uuid.uuid4().hex[:12]}"
         model = request.model if request.model is not None else self._model
@@ -275,6 +277,7 @@ class HeadlessCliDriver(AgentDriver):
                 "errors": "replace",
                 "timeout": self._timeout_s,
                 "check": False,
+                "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
             }
             if self._profile == "codex-exec":
                 kwargs["input"] = request.prompt
@@ -318,6 +321,10 @@ class HeadlessCliDriver(AgentDriver):
                 text = _read_text_if_exists(last_message)
             else:
                 text = _parse_agy_text(completed.stdout)
+            out_p = persist_output_path or (os.path.join(self._output_dir, f"{worker_id}.txt") if self._output_dir else None)
+            if out_p:
+                Path(out_p).parent.mkdir(parents=True, exist_ok=True)
+                Path(out_p).write_text(text, encoding="utf-8")
             return self._result(worker_id, ok=True, text=text, files_written=files)
 
     # -- Operation 3: status -----------------------------------------------
