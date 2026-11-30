@@ -154,7 +154,8 @@ export function driverSource(registry, getSelection, env = process.env, options 
         }
         const turn = turns.get(msg.id);
         if (!turn) continue;
-        if (msg.type === 'event') push(turn, { kind: 'event', event: msg.event, text: msg.text, usage: msg.usage });
+        if (msg.type === 'receipt') push(turn, { kind: 'receipt', msg });
+        else if (msg.type === 'event') push(turn, { kind: 'event', event: msg.event, text: msg.text, usage: msg.usage });
         else if (msg.type === 'done') push(turn, { kind: 'done', msg });
       }
     });
@@ -187,6 +188,7 @@ export function driverSource(registry, getSelection, env = process.env, options 
     } else {
       request.line = String(line);
     }
+    if (opts.pointerMode || env.AESOP_CHAT_POINTERS === '1') request.pointer_mode = true;
     // Tests pin the clock through globalThis.__AESOP_CHAT_NOW (the same hook the harness reads).
     if (typeof globalThis.__AESOP_CHAT_NOW === 'function') request.now = globalThis.__AESOP_CHAT_NOW();
     const onAbort = () => send({ op: 'cancel', id: turn.id });
@@ -201,12 +203,15 @@ export function driverSource(registry, getSelection, env = process.env, options 
         const item = turn.queue.shift();
         if (item.kind === 'delta') {
           yield item.text;
+        } else if (item.kind === 'receipt') {
+          options.onReceipt?.(item.msg);
         } else if (item.kind === 'event') {
           if (item.event === 'notify') notify(item.text);
           else if (item.event === 'flash') flash(item.text);
           else if (item.event === 'usage') reportUsage(item.usage);
         } else if (item.kind === 'done') {
           finished = true;
+          options.onDone?.(item.msg);
           if (typeof item.msg.thrown === 'string') throw new Error(item.msg.thrown);
           return;
         } else {
@@ -224,6 +229,29 @@ export function driverSource(registry, getSelection, env = process.env, options 
       if (turns.size === 0) setRef(false);
     }
   }
+
+  driverTurn.digestReturn = (outputPtr, { direct = false, model } = {}) => new Promise((resolve, reject) => {
+    const turn = { id: nextId, queue: [], wake: null };
+    nextId += 1;
+    start();
+    turns.set(turn.id, turn);
+    setRef(true);
+    sent.push(turn.id);
+    send({ op: 'digest_return', id: turn.id, output_ptr: String(outputPtr), direct: Boolean(direct), ...(model ? { model } : {}) });
+    (async () => {
+      try {
+        for (;;) {
+          if (turn.queue.length === 0) await new Promise((r) => { turn.wake = r; });
+          const item = turn.queue.shift();
+          if (item.kind === 'done') { resolve(item.msg); return; }
+          if (item.kind === 'lost') { reject(new Error(item.reason)); return; }
+        }
+      } finally {
+        turns.delete(turn.id);
+        if (turns.size === 0) setRef(false);
+      }
+    })();
+  });
 
   driverTurn.close = () => {
     const proc = child;

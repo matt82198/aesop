@@ -1,5 +1,5 @@
 // Pure `Claude Code × Antigravity` TUI chrome (`state.chrome === 'claude-agy'`). Zero I/O, clockless.
-import { displayWidth, wrapText } from './render.mjs';
+import { displayWidth, feedLines, peerLines, wrapText } from './render.mjs';
 import { SLASH_COMMANDS } from './input.mjs';
 
 const PAL = {
@@ -86,8 +86,13 @@ function streamLines(state, width, color, g, filter) {
       out.push(`${paint(color, PAL.dim, g.rail)} ${paint(color, PAL[familyKey(from)], from)} ${paint(color, PAL.dim, g.edge)} ${paint(color, PAL[familyKey(to)], to)}${m.topic || m.job ? ` ${g.dot} ${m.topic || m.job}` : ''}`);
       if (m.text || m.body) out.push(...wrapPrefixed(`${g.rail}   `, `${g.rail}   `, m.text ?? m.body, width, (s) => paint(color, PAL.dim, s)));
     } else if (m.role === 'user') out.push(...wrapPrefixed(`you ${g.prompt}`, '      ', m.text, width, (s) => paint(color, PAL.bold, s)));
-    else if (m.role === 'assistant') out.push(...wrapPrefixed(`${g[m.streaming ? 'act' : 'idle']} aesop: `, '    ', m.text, width, (s) => paint(color, PAL.ok, s)));
-    else if (m.role === 'worker' || m.role === 'feed') out.push(...wrapPrefixed(`${g[normState(m.state ?? m.status)]} @${m.workerId || m.from || m.peer || 'worker'}: `, '    ', m.text ?? m.prompt ?? m.body, width, (s) => paint(color, PAL[familyKey(m)], s)));
+    else if (m.role === 'assistant' && m.streaming) {
+      const spin = ['|', '/', '-', '\\'][((Math.trunc(state.status?.spinnerTick ?? 0) % 4) + 4) % 4];
+      out.push(...wrapPrefixed('aesop > ', '        ', m.text ? `${m.text} ${spin}` : spin, width, (s) => paint(color, PAL.ok, s)));
+    } else if (m.role === 'assistant') out.push(...wrapPrefixed(`${g.idle} aesop > `, '          ', m.ptr ? (m.summary ?? String(m.text ?? '').split('\n')[0]) : m.text, width, (s) => paint(color, PAL.ok, s)));
+    else if (m.role === 'feed' && m.kind === 'peer') out.push(...peerLines(m, width, color));
+    else if (m.role === 'feed') out.push(...feedLines(m, width, color, g.act === '●'));
+    else if (m.role === 'worker') out.push(...wrapPrefixed(`${g[normState(m.state ?? m.status)]} @${m.workerId || m.from || m.peer || 'worker'}: `, '    ', m.text ?? m.prompt ?? m.body, width, (s) => paint(color, PAL[familyKey(m)], s)));
     else if (m.role === 'tool') out.push(...wrapPrefixed(`  ${g.rail} `, `  ${g.rail} `, m.text, width, (s) => paint(color, PAL.dim, s)));
     else {
       const isErr = /^(stream error:|error:)/i.test(m.text ?? '');
@@ -142,7 +147,8 @@ export function renderClaudeAgyFrame(state, { columns = 80, rows = 24, color = f
   const hit = [...SEG.segment(buf)].find((c) => c.index === cur), curCh = hit && hit.segment !== '\n' ? hit.segment : ' ';
   const marked = color ? `${buf.slice(0, cur)}\x1b[7m${curCh}\x1b[27m${buf.slice(hit && hit.segment !== '\n' ? cur + hit.segment.length : cur)}` : `${buf.slice(0, cur)}_${buf.slice(cur)}`;
   const inputRows = marked.split('\n').map((seg, i) => sliceCols(`${i === 0 ? paint(color, PAL.bold, g.prompt) : '  '}${seg}`, columns, 0, color));
-  const stripText = `${status.model || 'local'} via ${status.provider || 'pipe'} | ${filter} | ${status.tokensEstimated ? '~' : ''}${status.tokens ?? 0} tok | $${typeof status.cost === 'number' ? status.cost.toFixed(2) : '0.00'} | ${((Math.max(0, status.elapsedMs ?? 0)) / 1000).toFixed(1)}s | ^O:ptr Shift+Tab:pool`;
+  const costPart = `cost $${typeof status.cost === 'number' ? Number(status.cost.toFixed(4)) : 0}`;
+  const stripText = `${status.model || 'local'} via ${status.provider || 'pipe'} | ${filter} | ${status.tokensEstimated ? '~' : ''}${status.tokens ?? 0} tok | ${costPart} | ${((Math.max(0, status.elapsedMs ?? 0)) / 1000).toFixed(1)}s | ^O:ptr Shift+Tab:pool`;
   const hintRows = state.hint ? [sliceCols(paint(color, PAL.dim, `  ${state.hint}`), columns, 0, color)] : [];
   const popup = popupBox(state, columns, color, g);
   const composer = [ruleLine, ...inputRows, ruleLine, sliceCols(paint(color, PAL.dim, stripText), columns, 0, color)];

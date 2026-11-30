@@ -159,7 +159,7 @@ def dispatch(target: str, body: str, *, worktree: Optional[str] = None, branch: 
                 status, out_text = ("ok" if proc.returncode == 0 else "failed"), (proc.stdout or proc.stderr)
             finally: gov.release(job_id)
     else:
-        cond = Path(env.get("AESOP_CONDUCTOR_HOME") or (_home(env) / "conductor3")) / "state"
+        cond = Path(env.get("CONDUCTOR_ROOT") or env.get("AESOP_CONDUCTOR_HOME") or (_home(env) / "conductor3")) / "state"  # default sibling root
         dt, sha8 = datetime.fromtimestamp(now / 1000.0, tz=timezone.utc), in_ptr.sha256[:8]
         leaf = f"{dt.strftime('%Y%m%dT%H%M%SZ')}-tui-{sha8}.md"
         msg_path = cond / "inbox-msgs" / leaf; _atomic_write(msg_path, body.encode("utf-8"))

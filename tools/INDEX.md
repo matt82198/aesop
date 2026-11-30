@@ -20,6 +20,7 @@ listed by adding an `INDEX: <one-liner>` line to its module docstring/header.
 - `build_static_dash.py` -- Build a static, self-contained snapshot of the dashboard with demo data for GitHub Pages; starts demo server, captures API state, produces _site/ with fetch/EventSource shim; CLI: `--output DIR`
 - `buildlog.py` -- Uniform BUILDLOG.md appender (writes via state_store WriteAPI: entry also lands as buildlog_entry event)
 - `chaos_harness.py` -- Chaos-wave resilience harness: offline deterministic fault injection (worker kill, checkpoint corruption, planted secret, heartbeat stall, forced red test) with detection/recovery measurement; CLI: `--offline [--state-root DIR] [--output REPORT.md] [--json REPORT.json]`
+- `chat_bridge.py` -- Chat-to-orchestrator event bridge and fail-closed gated intent executor (F1/F2): append/tail/drain/serve/approve/deny/exec over StateAPI + ui-inbox.md
 - `chat_harness_drift.mjs` -- chat harness spec-drift meter (H-R test pass rate, plan drift vs frozen original, anti-weakening)
 - `chat_spec_drift.mjs` -- chat TUI spec-drift meter (R-test pass rate, SPEC.md plan drift, anti-weakening)
 - `check_machinery_map_symbols.py` -- Machinery-map gate; fails when docs/MACHINERY-MAP.md has a bare `:<digits>` line citation or a `file `symbol`` cite whose symbol no longer exists in the cited file; `(was :N, now stale: ...)` drift annotations are allowed and counted; `--skip-if-scaffold` exits 0 only when the map is absent and bin/cli.js is absent; stdlib-only; exit 0 pass, 1 drift, 2 usage/environment error.

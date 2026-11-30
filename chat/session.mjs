@@ -13,15 +13,26 @@
  * @module chat/session
  */
 
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
-import { renderFrame } from './render.mjs';
-import { parseSlash } from './input.mjs';
 import { runPipe } from '../stdio/pipe.mjs';
+import { runChatBridge } from './backends/orchestrator_source.mjs';
+import { CasIntegrityError, inspectPtr, pinEnvelope, rawBytes, resolveShortPtr } from './cas_store.mjs';
+import { parseSlash } from './input.mjs';
+import { dispatchPoolTarget, parseTargetMention } from './peer_bus.mjs';
+import { renderFrame } from './render.mjs';
 
 const HELP_LINES = [
   'Slash commands:',
   '  /help                  list these commands',
+  '  /workers, /roster      open Swarm Roster & Inspector (Shift+Tab / Alt+W)',
+  '  /dispatch <id> <msg>   uniform mem-pointer dispatch to any pool worker (@<id> <msg>)',
+  '  /bus [all]             filter stream to Cross-LLM interactions (Alt+1..5)',
+  '  /ptrs                  list pinned lossless CAS mem pointers',
+  '  /open <ptr>, /raw <p>  verify SHA-256 and expand/print lossless pointer bytes (Ctrl+O)',
+  '  /approve <id>, /deny   approve or deny a gated orchestrator intent',
   '  /codex <task>          Codex CLI task in a visible window; start and end shown in the feed',
   '  /codex-app <msg>       send one message to the Codex app thread from peers config',
   '  /agy <msg>             send one printable ASCII line to the agy CLI pid from peers config',
@@ -36,6 +47,7 @@ const HELP_LINES = [
   '  enter submits; end a line with a backslash then enter to continue it',
   '  up/down walk history; ctrl-u clears the line; ctrl-d on an empty line exits',
   '  ctrl-c once shows a hint, twice quits; paste keeps its newlines',
+  '  ctrl-o expands pointers; shift+tab toggles pool roster; alt+1..5 filters stream',
 ];
 
 const DEFAULT_STATUS = {
@@ -50,14 +62,33 @@ const DEFAULT_STATUS = {
 /** Interval between spinner and elapsed-time refreshes while a reply streams. */
 const SPINNER_INTERVAL_MS = 100;
 
+const POOL_TARGET_ALIASES = {
+  codex: 'codex-cli',
+  'codex-exec': 'codex-cli',
+  'agy-headless': 'agy-cli',
+  'agy-interactive': 'agy',
+  claude: 'claude:orch',
+  'claude-orch': 'claude:orch',
+  orchestrator: 'claude:orch',
+};
+
+function normalizePoolTarget(raw) {
+  const t = String(raw || '').trim();
+  if (POOL_TARGET_ALIASES[t]) return POOL_TARGET_ALIASES[t];
+  if (t.startsWith('codex-exec')) return `codex-cli:${t.slice('codex-exec'.length).replace(/^[-:]/, '')}`;
+  if (t.startsWith('agy-slot-') || t.startsWith('agy-headless:')) return `agy-cli:${t.replace(/^agy-(?:slot-|headless:)/, '')}`;
+  return t;
+}
+
+function cleanHex(id) {
+  const s = String(id || '').trim();
+  return s.startsWith('sha256:') ? s.slice(7) : s;
+}
+
 /**
- * Default backend: runs the stdio pipe runtime in raw passthrough mode for one turn. The turn text
- * is the pipe's stdin (or `opts.stdin` when injected) and the reply is the pipe's stdout bytes.
- * Each stdout write is decoded (UTF-8 kept whole across writes) and yielded as it arrives, so the
- * renderer sees the first chunk before the backend closes stdin. No network call.
- * A non-zero pipe exit throws after the chunks yielded so far, which the caller renders as a stream error.
+ * Default backend: runs the stdio pipe runtime in raw passthrough mode for one turn.
  * @param {string} line
- * @param {{stdin?: NodeJS.ReadableStream}} [opts] `stdin` injects the pipe's input stream
+ * @param {{stdin?: NodeJS.ReadableStream}} [opts]
  * @returns {AsyncGenerator<string>}
  */
 export async function* pipeSource(line, { stdin: injected } = {}) {
@@ -121,17 +152,14 @@ export async function* pipeSource(line, { stdin: injected } = {}) {
  * Stateful chat session. Rendering is delegated to renderFrame; this class never writes to a stream.
  */
 export class Session {
-  /**
-   * @param {{columns?: number, rows?: number, color?: boolean, unicode?: boolean,
-   *          status?: object, onFrame?: (frame: string) => void,
-   *          source?: (line: string) => AsyncIterable<string>|Iterable<string>}} [opts]
-   *   `source` is the default backend for plain turns (default: pipeSource).
-   */
   constructor({
     columns = 80,
     rows = 24,
     color = false,
     unicode = false,
+    chrome = 'classic',
+    pointerMode = false,
+    env = process.env,
     status = {},
     onFrame = () => {},
     source = pipeSource,
@@ -140,14 +168,25 @@ export class Session {
     this.opts = { columns, rows, color, unicode };
     this.onFrame = onFrame;
     this.source = source;
-    // Optional registry hooks (harness mode): setModel(arg) -> error text or null; listModels() -> lines.
     this.hooks = hooks;
-    // Committed totals from finished turns (see refreshTokens).
+    this.pointerMode = Boolean(pointerMode);
+    this.env = env;
     this.committedTokens = 0;
     this.committedEstimated = false;
     this.committedCost = undefined;
     this.state = {
+      chrome,
       transcript: [],
+      ptrs: [],
+      expandedPtrs: [],
+      focusedPtrId: null,
+      workers: [],
+      busThreads: [],
+      filter: 'all',
+      drawerMode: 'closed',
+      selectedWorkerId: null,
+      scrollOffset: 0,
+      popup: null,
       inputBuffer: '',
       cursor: 0,
       mode: 'idle',
@@ -162,46 +201,194 @@ export class Session {
     this.onFrame(renderFrame(this.state, this.opts));
   }
 
-  /**
-   * Records a new terminal size. The next emitted frame uses it; resize itself emits nothing,
-   * so the caller re-renders (cli.mjs does this on the stdout resize event).
-   * @param {number} columns
-   * @param {number} rows
-   */
   resize(columns, rows) {
     this.opts.columns = Math.max(1, Math.trunc(columns) || 1);
     this.opts.rows = Math.max(1, Math.trunc(rows) || 1);
   }
 
-  /**
-   * Copies the line-editor buffer and cursor into the session state, then emits a frame.
-   * @param {{inputBuffer: string, cursor: number}} input
-   */
   setInput(input) {
     this.state.inputBuffer = input.inputBuffer;
     this.state.cursor = input.cursor;
+    if ('popup' in input) this.state.popup = input.popup;
     this.emit();
   }
 
-  /**
-   * Sets or clears the one-line hint shown above the status bar, then emits a frame.
-   * @param {string|null} text
-   */
   setHint(text) {
     this.state.hint = text ?? null;
     this.emit();
   }
 
-  /**
-   * Submits one line. Slash commands run locally; anything else is a turn whose reply streams
-   * from `chunks` (default: this.source, which is the pipe runtime).
-   * @param {string} line
-   * @param {AsyncIterable<string>|Iterable<string>} [chunks]
-   * @returns {Promise<void>}
-   */
+  /** Updates live 6-surface worker roster and correlated Cross-LLM bus events. */
+  setFleetSnapshot({ workers, bus } = {}) {
+    if (Array.isArray(workers)) this.state.workers = workers;
+    if (Array.isArray(bus) && bus.length > 0) {
+      const seen = new Set(this.state.busThreads.map((b) => b.id).filter(Boolean));
+      for (const item of bus) {
+        const entry = { ...item };
+        const rawPid = cleanHex(item.ptr_id || item.output_ptr || item.input_ptr || '');
+        if (!entry.ptr && /^[0-9a-f]{64}$/.test(rawPid)) {
+          try {
+            const envObj = inspectPtr(rawPid, { env: this.env });
+            const raw = rawBytes(rawPid, { env: this.env }).toString('utf8');
+            entry.ptr = { id: rawPid, bytes: envObj.byte_len, lines: envObj.line_count, raw, verified: true };
+          } catch { /* external or non-envelope sha */ }
+        }
+        if (entry.id && seen.has(entry.id)) continue;
+        if (entry.id) seen.add(entry.id);
+        this.state.busThreads.push(entry);
+      }
+      if (this.state.busThreads.length > 200) this.state.busThreads.splice(0, this.state.busThreads.length - 200);
+    }
+    this.emit();
+  }
+
+  /** Applies pure UI key actions (`Shift+Tab`, `Ctrl+O`, `Alt+[/]`, `Alt+Y`, `Alt+1..5`, `PgUp/PgDn`). */
+  handleUiAction(effect = {}) {
+    const allPtrIds = [
+      ...this.state.ptrs.map((p) => p.id),
+      ...this.state.transcript.map((m) => m.ptr?.id),
+      ...this.state.busThreads.map((b) => b.ptr?.id),
+    ].filter(Boolean);
+    const uniquePtrs = [...new Set(allPtrIds)];
+
+    if (effect.action === 'cycle-drawer') {
+      this.state.drawerMode = this.state.drawerMode === 'open' ? 'closed' : 'open';
+    } else if (effect.action === 'toggle-pointer') {
+      const targetId = this.state.focusedPtrId && uniquePtrs.includes(this.state.focusedPtrId)
+        ? this.state.focusedPtrId
+        : uniquePtrs.at(-1);
+      if (targetId) {
+        this.state.focusedPtrId = targetId;
+        const idx = this.state.expandedPtrs.indexOf(targetId);
+        if (idx >= 0) this.state.expandedPtrs.splice(idx, 1);
+        else this.state.expandedPtrs.push(targetId);
+      }
+    } else if (effect.action === 'focus-pointer' && uniquePtrs.length > 0) {
+      const cur = Math.max(0, uniquePtrs.indexOf(this.state.focusedPtrId));
+      const next = (cur + (effect.delta || 1) + uniquePtrs.length) % uniquePtrs.length;
+      this.state.focusedPtrId = uniquePtrs[next];
+      this.state.hint = `ptr:${uniquePtrs[next].slice(0, 8)} focused (^O expand, Alt+Y cite)`;
+    } else if (effect.action === 'cite-pointer') {
+      const targetId = this.state.focusedPtrId || uniquePtrs.at(-1);
+      if (targetId) return { insert: `⟦ptr:${targetId.slice(0, 8)}⟧` };
+    } else if (effect.action === 'filter' && effect.value) {
+      this.state.filter = effect.value;
+      this.state.scrollOffset = 0;
+    } else if (effect.action === 'scroll') {
+      this.state.scrollOffset = Math.max(0, (this.state.scrollOffset || 0) + (effect.delta || 0));
+    }
+    this.emit();
+    return null;
+  }
+
+  pinTurnArtifact(body, meta = {}) {
+    if (!this.pointerMode) return null;
+    try {
+      const envObj = pinEnvelope({ body: String(body ?? ''), ...meta }, { env: this.env });
+      const chip = {
+        id: envObj.ptr_id,
+        bytes: envObj.byte_len,
+        lines: envObj.line_count,
+        raw: String(body ?? ''),
+        verified: true,
+      };
+      this.state.ptrs.push(chip);
+      this.state.focusedPtrId = chip.id;
+      return chip;
+    } catch {
+      return null;
+    }
+  }
+
+  markPtrTampered(ptrId) {
+    for (const p of this.state.ptrs) if (p.id === ptrId || p.id.startsWith(ptrId)) p.verified = false;
+    for (const m of this.state.transcript) if (m.ptr && (m.ptr.id === ptrId || m.ptr.id.startsWith(ptrId))) m.ptr.verified = false;
+    for (const b of this.state.busThreads) if (b.ptr && (b.ptr.id === ptrId || b.ptr.id.startsWith(ptrId))) b.ptr.verified = false;
+  }
+
+  resolvePoolOutputChip(rawOut, target) {
+    if (!rawOut) return null;
+    if (typeof rawOut === 'string') {
+      const id = cleanHex(rawOut);
+      const envObj = inspectPtr(id, { env: this.env });
+      const raw = rawBytes(id, { env: this.env }).toString('utf8');
+      return { id: envObj.ptr_id, bytes: envObj.byte_len, lines: envObj.line_count, raw, verified: true };
+    }
+    if (typeof rawOut === 'object' && rawOut.path) {
+      const buf = readFileSync(rawOut.path);
+      const envObj = pinEnvelope({
+        body: buf,
+        kind: 'worker_return',
+        from: { actor: 'worker', id: target },
+        to: { actor: 'user', id: 'tui' },
+      }, { env: this.env });
+      return { id: envObj.ptr_id, bytes: envObj.byte_len, lines: envObj.line_count, raw: buf.toString('utf8'), verified: true };
+    }
+    return null;
+  }
+
+  async runPoolDispatch(parsed) {
+    const displayTarget = parsed.target;
+    const routedTarget = normalizePoolTarget(displayTarget);
+    if (!parsed.body || parsed.body.trim() === '') {
+      this.state.transcript.push({ role: 'system', text: `error: usage: @${displayTarget} <message>` });
+      this.emit();
+      return;
+    }
+    const entry = {
+      role: 'worker',
+      workerId: displayTarget,
+      state: 'active',
+      text: `dispatching -> @${displayTarget}: ${parsed.body}`,
+    };
+    this.state.transcript.push(entry);
+    this.emit();
+
+    const res = await dispatchPoolTarget({
+      ...parsed,
+      target: routedTarget,
+      env: this.env,
+    });
+
+    let chip = null;
+    try {
+      chip = this.resolvePoolOutputChip(res.output_ptr, displayTarget);
+    } catch {
+      chip = null;
+    }
+    if (chip) {
+      this.state.ptrs.push(chip);
+      this.state.focusedPtrId = chip.id;
+      entry.ptr = chip;
+    }
+
+    let summaryText = res.summary || res.card || '';
+    if (chip && typeof this.source?.digestReturn === 'function' && this.env.AESOP_QWEN_DIRECT !== '1') {
+      try {
+        const d = await this.source.digestReturn(chip.id, { direct: false });
+        if (d && typeof d.text === 'string' && d.text.trim() !== '') summaryText = d.text.trim();
+      } catch { /* fallback to grounded head lines below */ }
+    }
+    if (!summaryText && chip) {
+      const head = chip.raw.split(/\r?\n/).filter(Boolean).slice(0, 2).join(' · ');
+      summaryText = `RETURN_PTR: sha256:${chip.id.slice(0, 12)} (${chip.bytes} B, ${chip.lines} ln)${head ? ` — ${head}` : ''}`;
+    }
+    if (!summaryText) summaryText = res.error ? `error: ${res.error}` : `status: ${res.status || 'done'}`;
+
+    entry.state = res.ok === false ? 'error' : (res.status === 'staggered' ? 'staggering' : 'idle');
+    entry.text = summaryText;
+    this.emit();
+  }
+
   async submit(line, chunks) {
     const text = String(line ?? '');
-    // A turn with an injected chunk (a harness route turn such as `/code ...`) is never a slash command.
+    if (chunks === undefined) {
+      const mention = parseTargetMention(text.trim());
+      if (mention) {
+        await this.runPoolDispatch(mention);
+        return;
+      }
+    }
     const cmd = chunks === undefined ? parseSlash(text) : null;
     if (cmd !== null) {
       await this.runCommand(cmd);
@@ -217,6 +404,91 @@ export class Session {
       this.state.transcript.push({ role: 'system', text: cmd.error });
     } else if (cmd.command === 'help') {
       for (const text of HELP_LINES) this.state.transcript.push({ role: 'system', text });
+    } else if (cmd.command === 'workers' || cmd.command === 'roster' || cmd.command === 'pool') {
+      this.state.drawerMode = 'open';
+      this.state.transcript.push({
+        role: 'system',
+        text: `Swarm Roster open: ${this.state.workers.length} tracked surfaces (Qwen · Codex App · Headless Codex · Agy · Claude)`,
+      });
+    } else if (cmd.command === 'bus') {
+      this.state.filter = cmd.arg === 'all' ? 'all' : 'bus';
+      this.state.scrollOffset = 0;
+    } else if (cmd.command === 'filter') {
+      const allowed = new Set(['all', 'chat', 'bus', 'workers', 'ptrs']);
+      const mode = String(cmd.arg || 'all').trim().toLowerCase();
+      if (!allowed.has(mode)) this.state.transcript.push({ role: 'system', text: 'usage: /filter all|chat|bus|workers|ptrs' });
+      else { this.state.filter = mode; this.state.scrollOffset = 0; }
+    } else if (cmd.command === 'ptrs') {
+      if (this.state.ptrs.length === 0) {
+        this.state.transcript.push({ role: 'system', text: 'ptrs: no CAS pointers pinned in this session yet' });
+      } else {
+        for (const p of this.state.ptrs) {
+          this.state.transcript.push({
+            role: 'system',
+            text: `ptr:${p.id.slice(0, 8)} · ${p.bytes}B · ${p.lines} ln · ${p.verified === false ? 'sha256:bad' : 'sha256:ok'}`,
+          });
+        }
+      }
+    } else if (cmd.command === 'open' || cmd.command === 'ptr' || cmd.command === 'raw') {
+      const prefix = cleanHex(cmd.arg || this.state.focusedPtrId || '');
+      if (!prefix) {
+        this.state.transcript.push({ role: 'system', text: `usage: /${cmd.command} <ptr_prefix>` });
+        return;
+      }
+      let fullId = prefix;
+      try {
+        const known = this.state.ptrs.map((p) => p.id);
+        fullId = known.length > 0 ? resolveShortPtr(prefix, known, { env: this.env }) : resolveShortPtr(prefix, null, { env: this.env });
+        const envObj = inspectPtr(fullId, { env: this.env });
+        const raw = rawBytes(fullId, { env: this.env }).toString('utf8');
+        this.state.focusedPtrId = fullId;
+        if (!this.state.expandedPtrs.includes(fullId)) this.state.expandedPtrs.push(fullId);
+        if (cmd.command === 'raw') {
+          this.state.transcript.push({
+            role: 'tool',
+            text: raw,
+            ptr: { id: fullId, bytes: envObj.byte_len, lines: envObj.line_count, raw, verified: true },
+          });
+        } else {
+          this.state.transcript.push({
+            role: 'system',
+            text: `opened ptr:${fullId.slice(0, 8)} (${envObj.byte_len}B, ${envObj.line_count} ln, sha256 verified)`,
+          });
+        }
+      } catch (err) {
+        if (err instanceof CasIntegrityError || /sha256 mismatch|missing CAS|symlink/i.test(err?.message || '')) {
+          this.markPtrTampered(fullId);
+          this.state.transcript.push({ role: 'system', text: `error: cas: ${err.message}` });
+        } else {
+          this.state.transcript.push({ role: 'system', text: `error: ${err?.message || err}` });
+        }
+      }
+    } else if (cmd.command === 'dispatch') {
+      const mention = parseTargetMention(`@${cmd.arg || ''}`);
+      if (!mention) this.state.transcript.push({ role: 'system', text: 'error: usage: /dispatch <worker_id> <message>' });
+      else await this.runPoolDispatch(mention);
+    } else if (cmd.command === 'approve' || cmd.command === 'deny') {
+      const id = String(cmd.arg || '').trim();
+      if (!/^int-[a-z0-9]{6,24}$/.test(id)) {
+        this.state.transcript.push({ role: 'system', text: `error: usage: /${cmd.command} <int-id>` });
+        return;
+      }
+      const stateRoot = this.env.AESOP_STATE_ROOT || join(process.cwd(), 'state');
+      try {
+        const dec = await runChatBridge([cmd.command, '--id', id, '--state-root', stateRoot], { env: this.env });
+        if (!dec.ok) {
+          this.state.transcript.push({ role: 'system', text: `error: ${dec.error || 'decision refused'}` });
+          return;
+        }
+        if (cmd.command === 'approve') {
+          const ex = await runChatBridge(['exec', '--id', id, '--state-root', stateRoot], { env: this.env });
+          this.state.transcript.push({ role: 'system', text: ex.reply || (ex.ok ? `approved ${id}` : `error: ${ex.reason}`) });
+        } else {
+          this.state.transcript.push({ role: 'system', text: `denied ${id}` });
+        }
+      } catch (err) {
+        this.state.transcript.push({ role: 'system', text: `error: ${err?.message || err}` });
+      }
     } else if (cmd.command === 'model') {
       if (this.hooks.setModel) {
         const error = await this.hooks.setModel(cmd.arg);
@@ -228,13 +500,12 @@ export class Session {
       const lines = this.hooks.listModels ? await this.hooks.listModels() : ['models: harness backend not enabled (AESOP_CHAT_BACKEND=harness)'];
       for (const text of lines) this.state.transcript.push({ role: 'system', text });
     } else if (cmd.command === 'detect') {
-      // Harness mode probes loopback candidates on request only (H-R23); otherwise there is nothing to probe.
       const lines = this.hooks.detect ? await this.hooks.detect() : ['detect: harness backend not enabled (AESOP_CHAT_BACKEND=harness)'];
       for (const text of lines) this.state.transcript.push({ role: 'system', text });
     } else if (cmd.command === 'clear') {
       this.state.transcript = [];
+      this.state.scrollOffset = 0;
     } else if (cmd.command === 'auth') {
-      // Harness mode: one status line per provider, computed offline (H-R24). Otherwise the fixed line.
       const lines = this.hooks.auth
         ? this.hooks.auth()
         : ['auth: no credentials are configured in this build; no network call is made'];
@@ -244,11 +515,6 @@ export class Session {
     }
   }
 
-  /**
-   * Sets status.provider and status.model from "provider/model" (or a bare model name, which
-   * keeps the current provider). The transcript is never touched.
-   * @param {string} arg
-   */
   setModel(arg) {
     const slash = arg.indexOf('/');
     if (slash > 0) {
@@ -259,20 +525,10 @@ export class Session {
     }
   }
 
-  /**
-   * Records the provider's usage report for the turn in flight (H-R22). `usage.total` is the token
-   * count; `usage.cost` (number or null) adds to the running cost. Without a report the turn is
-   * estimated from its reply length (chars/4, shown with a leading ~).
-   * @param {{total: number, cost?: number|null}} usage
-   */
   setUsage(usage) {
     this.state.turnUsage = usage;
   }
 
-  /**
-   * Refreshes the token and cost fields of the status bar from the committed totals plus this turn.
-   * @param {number} chars reply characters so far in this turn
-   */
   refreshTokens(chars) {
     const u = this.state.turnUsage;
     const turn = u
@@ -288,15 +544,19 @@ export class Session {
   }
 
   async runTurn(text, chunks) {
+    const inChip = this.pinTurnArtifact(text, {
+      kind: 'chat_turn',
+      from: { actor: 'user', id: 'you' },
+      to: { actor: 'model', id: this.state.status.model || 'qwen' },
+    });
+    const userMsg = { role: 'user', text, ...(inChip && inChip.bytes > 512 ? { ptr: inChip } : {}) };
     const reply = { role: 'assistant', text: '', streaming: true };
-    this.state.transcript.push({ role: 'user', text }, reply);
+    this.state.transcript.push(userMsg, reply);
     this.state.mode = 'streaming';
     this.state.hint = null;
     this.state.turnUsage = null;
     const started = Date.now();
     let chars = 0;
-    // The spinner and elapsed counter tick on a timer, so they keep moving while the backend stalls.
-    // The timer is unref'd and cleared when the reply finishes, whichever way it ends.
     const ticker = setInterval(() => {
       this.state.status.spinnerTick += 1;
       this.state.status.elapsedMs = Date.now() - started;
@@ -321,11 +581,18 @@ export class Session {
       if (chars === 0 && reply.text === '') {
         const idx = this.state.transcript.indexOf(reply);
         if (idx !== -1) this.state.transcript.splice(idx, 1);
+      } else if (reply.text !== '') {
+        const outChip = this.pinTurnArtifact(reply.text, {
+          kind: 'model_reply',
+          in_reply_to_ptr: inChip?.id ?? null,
+          from: { actor: 'model', id: this.state.status.model || 'qwen' },
+          to: { actor: 'user', id: 'you' },
+        });
+        if (outChip) reply.ptr = outChip;
       }
       this.state.mode = 'idle';
       this.state.status.elapsedMs = Date.now() - started;
       this.refreshTokens(chars);
-      // Commit this turn's tokens and cost so the next turn builds on them.
       this.committedTokens = this.state.status.tokens;
       this.committedEstimated = this.state.status.tokensEstimated;
       this.committedCost = this.state.status.cost;

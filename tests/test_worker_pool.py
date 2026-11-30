@@ -16,7 +16,7 @@ class TestWorkerPool(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory(); self.addCleanup(self._tmp.cleanup)
         self.root, self.wt = Path(self._tmp.name), Path(self._tmp.name) / "sibling-wt"
         self.wt.mkdir(); (self.wt / ".git").write_text("gitdir: /fake/main/.git/worktrees/sibling-wt\n", encoding="utf-8")
-        self.env = {"HOME": str(self.root), "USERPROFILE": str(self.root), "AESOP_CAS_ROOT": str(self.root / "cas"), "AESOP_CONDUCTOR_HOME": str(self.root / "conductor3"), "CLAUDE_HOME": str(self.root / ".claude"), "AESOP_PEERS": str(self.root / "peers.json")}
+        self.env = {"HOME": str(self.root), "USERPROFILE": str(self.root), "AESOP_CAS_ROOT": str(self.root / "cas"), "AESOP_CONDUCTOR_HOME": str(self.root / "cond-state"), "CLAUDE_HOME": str(self.root / ".claude"), "AESOP_PEERS": str(self.root / "peers.json")}
         Path(self.env["AESOP_PEERS"]).write_text(json.dumps({"codex_app_thread": "t-1", "agy_pid": 4242, "codex_handoff_dir": str(self.root)}), encoding="utf-8")
 
     def test_preflight_refuses_boundary_primary_checkout_ilure_and_holdings(self):
