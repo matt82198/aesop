@@ -29,7 +29,7 @@ import socket
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urlsplit
@@ -45,7 +45,7 @@ from turn_backend import (  # noqa: E402
     EXIT_TIMEOUT,
     EXIT_UNREACHABLE,
 )
-from turn_context import DEFAULT_SIZER, is_ollama  # noqa: E402
+from turn_context import DEFAULT_SIZER, is_ollama, reported_window_refusal  # noqa: E402
 from turn_gate import refusal_for  # noqa: E402
 
 # Exit code for a cancelled one-shot turn (128 + SIGINT), outside the aesop ask table.
@@ -121,6 +121,9 @@ class Outcome:
     usage: Optional[dict] = None
     text: str = ""
     cancelled: bool = False
+    refused: bool = False
+    # Every `prompt_eval_count` a done frame of this turn carried, raw (any JSON type), in arrival order.
+    prompt_counts: list = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -136,6 +139,7 @@ class StreamResult:
     exit_code: int
     cancelled: bool = False
     usage: Optional[dict] = None
+    refused: bool = False
 
 
 def _first_present(*values):
@@ -165,12 +169,13 @@ def _is_number(value) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
-def parse_stream_line(line: str, on_usage=None):
+def parse_stream_line(line: str, on_usage=None, on_count=None):
     """Parse one stream line into a text delta ('' for none) or DONE.
 
     SSE (`data: {json}`, `data: [DONE]`) and NDJSON (`{json}` per line) are
     both accepted; comments, keepalives and other lines yield ''. A frame that
-    is not JSON raises TurnFailure('bad-response').
+    is not JSON raises TurnFailure('bad-response'). A done frame's
+    `prompt_eval_count` is handed to `on_count` raw, whatever its type.
     """
     text = line.strip()
     if text == "" or text.startswith(":"):
@@ -191,6 +196,8 @@ def parse_stream_line(line: str, on_usage=None):
         usage = obj.get("usage")
         if isinstance(usage, (dict, list)) and on_usage:
             on_usage(usage)
+        if obj.get("done") is True and "prompt_eval_count" in obj and on_count:
+            on_count(obj["prompt_eval_count"])
         if obj.get("done") is True and _is_number(obj.get("prompt_eval_count")) and on_usage:
             completion = obj.get("eval_count")
             on_usage({
@@ -356,6 +363,9 @@ def stream_request(endpoint, headers, body, *, provider_id, base, timeout_ms=DEF
     def report_usage(usage):
         outcome.usage = usage
 
+    def report_count(value):
+        outcome.prompt_counts.append(value)
+
     def emit(delta: str) -> None:
         if outcome.yielded == 0 and on_first:
             on_first()
@@ -435,7 +445,7 @@ def stream_request(endpoint, headers, body, *, provider_id, base, timeout_ms=DEF
                         if line.endswith("\r"):
                             line = line[:-1]
                         pending = pending[nl + 1:]
-                        delta = parse_stream_line(line, report_usage)
+                        delta = parse_stream_line(line, report_usage, report_count)
                         if delta is DONE:
                             done = True
                             break
@@ -446,7 +456,7 @@ def stream_request(endpoint, headers, body, *, provider_id, base, timeout_ms=DEF
                     pending += decoder.decode(b"", final=True)
                     if pending.strip() != "":
                         tail = pending[:-1] if pending.endswith("\r") else pending
-                        delta = parse_stream_line(tail, report_usage)
+                        delta = parse_stream_line(tail, report_usage, report_count)
                         if delta is not DONE and delta != "":
                             emit(delta)
             # A cancel closes the socket. On Windows the blocked read then raises; on Linux it just
@@ -487,8 +497,9 @@ def build_request(entry: dict, model: str, messages: list, env, *, sizer=None, n
 
     A provider with id or type `ollama` goes to the native `/api/chat` route
     with `options.num_ctx` from `sizer` (turn_context.ContextSizer); its
-    growth notice and over-window warning go to `notify` before anything is
-    sent. Every other provider gets the OpenAI `/chat/completions` request.
+    growth notice goes to `notify` before anything is sent. An input that does
+    not fit the largest window raises TurnFailure('window') and sends nothing
+    (finding f-c850a8af). Every other provider gets the OpenAI `/chat/completions` request.
 
     Raises TurnFailure('no-key') when the provider names a key variable that is
     unset and the provider is not local.
@@ -503,6 +514,9 @@ def build_request(entry: dict, model: str, messages: list, env, *, sizer=None, n
     payload = {"model": model, "stream": True, "messages": messages}
     if native:
         plan = (sizer or DEFAULT_SIZER).plan(entry["id"], base, model, messages, raw)
+        if plan.refusal:
+            # Fail closed (finding f-c850a8af): an input that does not fit is never sent, so no answer is shown.
+            raise TurnFailure("window", plan.refusal)
         payload["options"] = {"num_ctx": plan.num_ctx}
         for note in plan.notes:
             if notify:
@@ -521,7 +535,30 @@ def build_request(entry: dict, model: str, messages: list, env, *, sizer=None, n
         "body": body,
         "base": base,
         "timeout_ms": _positive_number(raw.get("timeout_ms")) or DEFAULT_TIMEOUT_MS,
+        "num_ctx": payload["options"]["num_ctx"] if native else None,
     }
+
+
+def _refuse_full_window(outcome: Outcome, num_ctx) -> Outcome:
+    """Refuse a finished reply if ANY reported prompt count of the turn filled the window it was sent with.
+
+    Finding f-c850a8af backstop. Every done frame's `prompt_eval_count` is checked (not only the last one), and
+    so is a whole-JSON reply's `usage.prompt_tokens`. Only a native Ollama request has a sent window (`num_ctx`).
+    A reply with no usable count is left as it is.
+    """
+    if not outcome.ok or num_ctx is None:
+        return outcome
+    counts = list(outcome.prompt_counts)
+    if isinstance(outcome.usage, dict):
+        counts.append(outcome.usage.get("prompt_tokens"))
+    for count in counts:
+        reason = reported_window_refusal(count, num_ctx)
+        if reason:
+            outcome.ok = False
+            outcome.refused = True
+            outcome.failure = TurnFailure("window", reason)
+            break
+    return outcome
 
 
 def stream_once(entry: dict, model: str, messages: list, *, env=None, cancel=None,
@@ -539,12 +576,14 @@ def stream_once(entry: dict, model: str, messages: list, *, env=None, cancel=Non
     try:
         request = build_request(entry, model, messages, env, sizer=sizer, notify=notify)
     except TurnFailure as failure:
-        return Outcome(failure=failure)
-    return stream_request(
+        # A window refusal before any request is final: flagged refused so the engine never falls back past it.
+        return Outcome(failure=failure, refused=failure.cls == "window")
+    outcome = stream_request(
         request["endpoint"], request["headers"], request["body"],
         provider_id=entry["id"], base=request["base"], timeout_ms=request["timeout_ms"],
         cancel=cancel, on_delta=on_delta, on_first=on_first, connect=connect,
     )
+    return _refuse_full_window(outcome, request["num_ctx"])
 
 
 def exit_code_for(cls: str) -> int:
@@ -575,11 +614,11 @@ def run_stream_turn(entry: dict, model: str, messages: list, *, env=None, cancel
         sizer=sizer, notify=notify,
     )
 
-    def result(ok, exit_code, error=None, cancelled=False):
+    def result(ok, exit_code, error=None, cancelled=False, refused=False):
         return StreamResult(
             ok=ok, text=outcome.text, provider=provider_id, model=model,
             elapsed_ms=int((time.monotonic() - started) * 1000),
-            error=error, exit_code=exit_code, cancelled=cancelled, usage=outcome.usage,
+            error=error, exit_code=exit_code, cancelled=cancelled, usage=outcome.usage, refused=refused,
         )
 
     if outcome.ok:
@@ -589,6 +628,11 @@ def run_stream_turn(entry: dict, model: str, messages: list, *, env=None, cancel
         notify(line)
         return result(False, EXIT_CANCELLED, line, cancelled=True)
     failure = outcome.failure or TurnFailure("connect", "error")
+    if failure.cls == "window":
+        # Refused even after text was printed: a window-full reply is never a result, and it is never retried.
+        line = f"error: {provider_id}: window: {failure.reason}"
+        notify(line)
+        return result(False, EXIT_PROVIDER, line, refused=True)
     if outcome.yielded > 0:
         line = f"stream interrupted from {provider_id}"
         notify(line)

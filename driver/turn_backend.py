@@ -32,7 +32,11 @@ if str(DRIVER_DIR) not in sys.path:
 
 from activity_feed import ActivityFeed, prompt_and_context, status_for  # noqa: E402
 from backend_config import validate_base_url  # noqa: E402
-from openai_compatible_driver import make_openai_compatible_transport  # noqa: E402
+from openai_compatible_driver import (  # noqa: E402
+    guard_ollama_v1,
+    make_openai_compatible_transport,
+)
+from turn_context import ContextSizer, WindowRefusal, declared_ollama  # noqa: E402
 
 EXIT_OK = 0
 EXIT_USAGE = 2
@@ -154,7 +158,7 @@ def _fail(provider: TurnProvider, exit_code: int, message: str, started: float) 
     )
 
 
-def run_turn(provider: TurnProvider, messages, *, transport=None, timeout_s=300) -> TurnResult:
+def run_turn(provider: TurnProvider, messages, *, transport=None, timeout_s=300, sizer: Optional[ContextSizer] = None) -> TurnResult:
     """Send one chat turn and return a TurnResult. Never raises for transport failures.
 
     Every call is mirrored to the shared activity feed (driver/activity_feed.py): start
@@ -165,7 +169,7 @@ def run_turn(provider: TurnProvider, messages, *, transport=None, timeout_s=300)
     feed = ActivityFeed()
     prompt, context = prompt_and_context(messages)
     feed.start(model=f"{provider.name}/{provider.model}", prompt=prompt, stdin=context)
-    result = _run_turn_core(provider, messages, transport=transport, timeout_s=timeout_s)
+    result = _run_turn_core(provider, messages, transport=transport, timeout_s=timeout_s, sizer=sizer)
     if result.ok:
         feed.chunk(result.text)
     feed.end(
@@ -175,8 +179,17 @@ def run_turn(provider: TurnProvider, messages, *, transport=None, timeout_s=300)
     return result
 
 
-def _run_turn_core(provider: TurnProvider, messages, *, transport=None, timeout_s=300) -> TurnResult:
-    """The turn itself: refusal, base-URL guard, one transport call, reply mapping."""
+def _run_turn_core(provider: TurnProvider, messages, *, transport=None, timeout_s=300,
+                   sizer: Optional[ContextSizer] = None) -> TurnResult:
+    """The turn itself: refusal, base-URL guard, fixed-window guard, one transport call, reply mapping.
+
+    This is the OpenAI-compatible /v1 route, which ignores num_ctx and has a fixed window of
+    OLLAMA_V1_FIXED_WINDOW (4096) tokens for Ollama. So run_turn sends no options.num_ctx (it would be ignored),
+    never claims the 32768 streamed window, and takes its threshold from the same guard the driver uses
+    (openai_compatible_driver.guard_ollama_v1). An over-window input is refused before any request, and a
+    reply whose usage.prompt_tokens reaches the window is refused after one, both as `ollama: window: <reason>`
+    with exit 4 (finding f-c850a8af). `sizer` is accepted for compatibility and no longer used.
+    """
     started = time.monotonic()
     reason = refusal_reason(provider.name, provider.model, provider.base_url)
     if reason:
@@ -185,6 +198,9 @@ def _run_turn_core(provider: TurnProvider, messages, *, transport=None, timeout_
         validate_base_url(provider.base_url)
     except ValueError as exc:
         return _fail(provider, EXIT_USAGE, f"invalid base url: {exc}", started)
+    # Ruling 3: the provider name is this route's declaration, so it decides ("ollama" in any case is guarded on any URL;
+    # a blank name is no declaration and the host and port rules decide: declared_ollama, PR 1512 round 3).
+    ollama = declared_ollama(provider.name)
     if transport is None:
         transport = make_openai_compatible_transport(
             base_url=provider.base_url,
@@ -193,9 +209,12 @@ def _run_turn_core(provider: TurnProvider, messages, *, transport=None, timeout_
             is_local=provider.is_local,
             ignore_env_proxy=True,
         )
+    transport = guard_ollama_v1(transport, provider.base_url, ollama=ollama)
     payload = {"model": provider.model, "messages": list(messages), "stream": False}
     try:
         reply = transport(payload)
+    except WindowRefusal as exc:
+        return _fail(provider, EXIT_PROVIDER, str(exc), started)
     except Exception as exc:  # classified below; never escapes as an exception
         return _fail(provider, classify_exception(exc), f"{type(exc).__name__}: {exc}", started)
     text, problem = _extract_text(reply)
