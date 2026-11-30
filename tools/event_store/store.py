@@ -48,6 +48,17 @@ def _replace_with_retry(src, dst):
             time.sleep(REPLACE_RETRY_SECONDS)
 
 
+def _read_meta_with_retry(meta_path):
+    """Read store.json UTF-8 text, retrying transient Windows PermissionError during os.replace."""
+    for attempt in range(1, REPLACE_RETRIES + 1):
+        try:
+            return meta_path.read_text(encoding="utf-8")
+        except PermissionError:
+            if attempt == REPLACE_RETRIES:
+                raise
+            time.sleep(REPLACE_RETRY_SECONDS)
+
+
 class StoreError(Exception):
     """Raised for an unusable store or a refused append."""
 
@@ -143,7 +154,7 @@ class Store:
             self.read_only = True
             return
         try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            meta = json.loads(_read_meta_with_retry(meta_path))
         except (OSError, ValueError) as exc:
             raise StoreError("cannot read %s: %s" % (meta_path, exc))
         self._meta = meta
@@ -238,7 +249,7 @@ class Store:
         to check. Only the one key changes; other keys are kept.
         """
         meta_path = self.path / "store.json"
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta = json.loads(_read_meta_with_retry(meta_path))
         meta["head"] = head
         tmp = self.path / "store.json.tmp"
         try:
