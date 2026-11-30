@@ -44,15 +44,24 @@ test('num_ctx fixture: sequences match the num_ctx on the wire and the notices',
     try {
       const registry = loadRegistry(undefined);
       registry.providers.set('ollama', { id: 'ollama', refused: null, raw: { type: 'openai', base_url: `http://127.0.0.1:${fake.port}/v1`, models: 'any', is_local: true, ...seq.raw } });
+      let sent = 0;
       for (const [i, step] of seq.steps.entries()) {
         const notes = [];
         // A fresh source per turn: no conversation context, so each request carries exactly this prompt.
         const source = harnessSource(registry, () => ({ provider: 'ollama', model: 'm' }), {}, { notify: (t) => notes.push(t) });
         let text = '';
         for await (const chunk of source('x'.repeat(step.chars))) text += chunk;
+        if (step.refused) {
+          // Fail closed: no answer text and no request reaches the server (finding f-c850a8af).
+          assert.equal(text, '', `${seq.name} step ${i}`);
+          assert.equal(fake.requests.length, sent, `${seq.name} step ${i}`);
+          assert.match(notes.at(-1), /^error: ollama: window: input ~\d+ tokens /, `${seq.name} step ${i}`);
+          continue;
+        }
         assert.equal(text, 'ok', `${seq.name} step ${i}`);
-        assert.equal(fake.requests[i].url, '/api/chat', `${seq.name} step ${i}`);
-        assert.equal(fake.requests[i].body.options.num_ctx, step.num_ctx, `${seq.name} step ${i}`);
+        assert.equal(fake.requests[sent].url, '/api/chat', `${seq.name} step ${i}`);
+        assert.equal(fake.requests[sent].body.options.num_ctx, step.num_ctx, `${seq.name} step ${i}`);
+        sent += 1;
         assert.deepEqual(notes, step.notes, `${seq.name} step ${i}`);
       }
     } finally { await fake.close(); }

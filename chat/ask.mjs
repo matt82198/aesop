@@ -104,6 +104,8 @@ export async function runAsk({ argv, stdin, stdout, stderr, env = process.env, c
       const ok = code === EXIT.OK;
       const obj = { ok, provider: fields.provider ?? null, model: fields.model ?? null, text: !ok && args.proofReceipt ? '' : fields.text ?? '', elapsed_ms: Date.now() - started };
       if (fields.error) obj.error = fields.error;
+      // A window-full refusal keeps the streamed text but is marked, so it never reads as an answer.
+      if (fields.refused) obj.refused = true;
       stdout.write(`${JSON.stringify(obj)}\n`);
     }
     if (fields.error) stderr.write(`${fields.error}\n`);
@@ -257,7 +259,7 @@ export async function runAsk({ argv, stdin, stdout, stderr, env = process.env, c
   const failed = failures.find((f) => /^error: /.test(f)) ?? failures.find((f) => /^stream interrupted/.test(f));
   if (failed) {
     const m = /^error: [^:]+: ([a-z-]+): /.exec(failed);
-    return finish(m ? codeForClass(m[1]) : EXIT.PROVIDER, { provider, model, text, error: failed });
+    return finish(m ? codeForClass(m[1]) : EXIT.PROVIDER, { provider, model, text, error: failed, refused: /^error: [^:]+: window: /.test(failed) });
   }
   if (schema) {
     if (!acceptsProofReceipt(schema, text)) {

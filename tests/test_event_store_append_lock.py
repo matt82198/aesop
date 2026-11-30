@@ -251,5 +251,61 @@ class HeadReplaceRetryTest(unittest.TestCase):
         self.assertEqual(len(attempts), 1)
 
 
+class MetaReadRetryTest(unittest.TestCase):
+    # On Windows NTFS, opening store.json in Store.__init__ or Store._write_head can
+    # transiently raise PermissionError ([Errno 13]) while another process atomically
+    # replaces store.json.tmp -> store.json under _append_lock (seen in CI run 45652771221).
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = make_store(Path(self.tmp.name) / "store")
+        self.real_read_text = Path.read_text
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_store_init_retries_transient_permission_error_on_store_json(self):
+        calls = []
+        real_read = self.real_read_text
+
+        def flaky_read(path_obj, *args, **kwargs):
+            if path_obj.name == "store.json":
+                calls.append(path_obj)
+                if len(calls) <= 2:
+                    raise PermissionError(13, "Permission denied", str(path_obj))
+            return real_read(path_obj, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", new=flaky_read):
+            st = Store(self.root)
+        self.assertEqual(st.project, "race")
+        self.assertEqual(len(calls), 3)
+
+    def test_write_head_retries_transient_permission_error_reading_store_json(self):
+        st = Store(self.root)
+        calls = []
+        real_read = self.real_read_text
+
+        def flaky_read(path_obj, *args, **kwargs):
+            if path_obj.name == "store.json":
+                calls.append(path_obj)
+                if len(calls) <= 2:
+                    raise PermissionError(13, "Permission denied", str(path_obj))
+            return real_read(path_obj, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", new=flaky_read):
+            st.append("k", "a", "first")
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(Store(self.root).verify(), [])
+
+    def test_persistent_permission_error_on_store_json_still_raises_store_error(self):
+        def locked_read(path_obj, *args, **kwargs):
+            if path_obj.name == "store.json":
+                raise PermissionError(13, "Permission denied", str(path_obj))
+            return self.real_read_text(path_obj, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", new=locked_read):
+            with self.assertRaises(StoreError):
+                Store(self.root)
+
+
 if __name__ == "__main__":
     unittest.main()
