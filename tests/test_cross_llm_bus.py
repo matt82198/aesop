@@ -1,0 +1,34 @@
+import json, tempfile, unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from driver.cross_llm_bus import CrossLlmBus
+
+class TestCrossLlmBus(unittest.TestCase):
+    def setUp(self): self._tmp = tempfile.TemporaryDirectory(); self.root = Path(self._tmp.name)
+    def tearDown(self): self._tmp.cleanup()
+
+    def test_dedupe_correlate_redact_and_incremental_cursors(self):
+        aesop, claude, cond = self.root / "a", self.root / "cl", self.root / "co"
+        for p in (aesop / "state/chat", claude / "state/handbacks/sess-9", cond / "state"): p.mkdir(parents=True, exist_ok=True)
+        tok_ghp, tok_gho, tok_sk = "gh" + "p_" + "A1b2C3d4E5f6", "gh" + "o_" + "X9y8Z7w6V5u4", "s" + "k-" + "Q1w2E3r4T5y6"
+        t_ms = int(datetime(2026, 11, 30, 2, 0, 5, tzinfo=timezone.utc).timestamp() * 1000)
+        (cond / "state/ui-inbox.md").write_text(
+            f"- [2026-11-30T02:00:02Z] agy: to=tui | body=Ready aesop#42@deadbeef {tok_ghp} | 40 B | 1 lines | 11223344\n"
+            f"- [2026-11-30T02:00:20Z] codex: to=orch job_id=job-77 | body=Started {tok_sk} | 20 B | 1 lines | 55667788\n", encoding="utf-8")
+        (aesop / "state/chat/activity.jsonl").write_text(json.dumps({
+            "job": "agy-1", "type": "start", "kind": "peer", "dir": "in", "from": "agy", "to": "tui", "ts": t_ms, "prompt": f"Ready aesop#42@deadbeef {tok_ghp}", "status": "ok"}) + "\n", encoding="utf-8")
+        (claude / "state/handbacks/sess-9/index.jsonl").write_text(
+            json.dumps({"id": "hb-1", "agent_id": "haiku-1", "in_reply_to_ptr": "job-77", "body": f"Reply {tok_gho}"}) + "\n" + json.dumps({"id": "hb-2", "agent_id": "haiku-2", "session_id": "sess-9", "body": "Note 1"}) + "\n", encoding="utf-8")
+        (claude / "state/review-pipeline-outcomes.jsonl").write_text(
+            json.dumps({"ts": "2026-11-30T02:01:00Z", "repo": "aesop", "pr": 42, "sha": "deadbeefcafe", "verdict": "APPROVED", "body": "ACR green"}) + "\n" + json.dumps({"ts": "2026-11-30T02:01:05Z", "session_id": "sess-9", "verdict": "INFO", "body": "Note 2"}) + "\n", encoding="utf-8")
+        env = {"AESOP_HOME": str(aesop), "AESOP_CLAUDE_HOME": str(claude), "AESOP_CONDUCTOR_HOME": str(cond)}
+        bus = CrossLlmBus(env=env); events = bus.poll()
+        self.assertEqual((len([e for e in events if "Ready aesop#42@deadbeef" in e["body"]]), len(events)), (1, 6))
+        find = lambda sub: next(e for e in events if sub in e["body"])
+        self.assertTrue(find("Ready aesop#42@deadbeef")["correlation_id"] == find("ACR green")["correlation_id"] and find("Started")["correlation_id"] == find("Reply")["correlation_id"] and find("Note 1")["correlation_id"] == find("Note 2")["correlation_id"])
+        blob = json.dumps(events)
+        self.assertTrue(all(s not in blob for s in (tok_ghp, tok_gho, tok_sk)) and "[REDACTED]" in blob)
+        self.assertTrue((aesop / "state/bus/tui-cursors.json").is_file() and not (cond / "state/.ui-inbox-seen").exists())
+        self.assertEqual(bus.poll(), [])
+        with open(cond / "state/ui-inbox.md", "a", encoding="utf-8") as fh: fh.write("- [2026-11-30T02:05:00Z] agy: legacy ping\n")
+        self.assertEqual([e["body"] for e in CrossLlmBus(env=env).poll()], ["legacy ping"])
