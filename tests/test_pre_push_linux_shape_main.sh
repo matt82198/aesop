@@ -301,6 +301,45 @@ except g.RangeError as exc:
 )
 record $? "unevaluable range: message must say an orphan branch cannot be diffed and what to do"
 
+# ---- CRLF pre-push stdin: git on Windows may terminate each tuple line with CR LF ----
+printf '\n=== CRLF stdin, existing branch: get_commit_range emits a clean remote..local range ===\n'
+(
+  shape_fixture crlf_existing
+  cd "$FX_CLONE" || exit 1
+  out=$(printf 'refs/heads/feature/test %s refs/heads/feature/test %s\r\n' "$FX_LOCAL" "$FX_REMOTE" | get_commit_range) || exit 1
+  [ "$out" = "$FX_REMOTE..$FX_LOCAL" ] || { printf 'got: %s\n' "$(printf '%s' "$out" | od -c | head -n 3)"; exit 1; }
+)
+record $? "CRLF existing branch: trailing CR must not leak into the remote sha"
+
+printf '\n=== CRLF stdin, new branch (all-zero remote sha): the new-branch merge-base path still runs ===\n'
+(
+  shape_fixture crlf_new
+  cd "$FX_CLONE" || exit 1
+  out=$(printf 'refs/heads/feature/test %s refs/heads/feature/test %s\r\n' "$FX_LOCAL" "$ZERO_SHA" | get_commit_range) || exit 1
+  [ "$out" = "$FX_REMOTE..$FX_LOCAL" ] || { printf 'got: %s\n' "$(printf '%s' "$out" | od -c | head -n 3)"; exit 1; }
+)
+record $? "CRLF new branch: all-zero remote sha must be recognised despite the CR"
+
+printf '\n=== CRLF stdin, malformed (3 fields): still fail-closed, rc 1 ===\n'
+(
+  shape_fixture crlf_malformed
+  cd "$FX_CLONE" || exit 1
+  printf 'refs/heads/feature/test %s\r\n' "$FX_LOCAL" | get_commit_range >/dev/null 2>&1
+  [ "$?" -eq 1 ] || { printf 'malformed CRLF line did not return 1\n'; exit 1; }
+)
+record $? "CRLF malformed: a short tuple must still block (rc 1), never be read as valid"
+
+printf '\n=== CRLF stdin via check_linux_shape: the checker receives a clean --range for a new branch ===\n'
+(
+  shape_fixture crlf_shape
+  cd "$FX_CLONE" || exit 1
+  printf 'refs/heads/feature/test %s refs/heads/feature/test %s\r\n' "$FX_LOCAL" "$ZERO_SHA" | check_linux_shape >/dev/null 2>&1
+  [ -s "$FX_MARKER" ] || { printf 'checker never ran for CRLF new-branch stdin\n'; exit 1; }
+  ! grep -q "$(printf '\r')" "$FX_MARKER" || { printf 'CR leaked into checker argv: %s\n' "$(cat "$FX_MARKER")"; exit 1; }
+  grep -q -- "--range $FX_REMOTE..$FX_LOCAL" "$FX_MARKER" || { printf 'range wrong: %s\n' "$(cat "$FX_MARKER")"; exit 1; }
+)
+record $? "CRLF via check_linux_shape: range must be clean and derived from the merge-base"
+
 printf '\n=== Portability: the hook uses no bash-4-only array reads (macOS ships bash 3.2) ===\n'
 (
   ! grep -Eq '(^|[^[:alnum:]_])(mapfile|readarray)([^[:alnum:]_]|$)' "$HOOK_SCRIPT"

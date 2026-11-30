@@ -836,6 +836,15 @@ get_commit_range() {
 
   local saw_delete=0
   while IFS=' ' read -r local_ref local_sha remote_ref remote_sha || [ -n "$local_ref" ]; do
+    # Windows git may end each stdin line with CR LF: the CR would otherwise stay
+    # glued to the last field (remote_sha), so the all-zero new-branch test misses
+    # and the range becomes "<sha>\r..<sha>". Strip one trailing CR per field
+    # BEFORE validation, so a CRLF blank line is skipped and a CRLF short tuple
+    # still fails closed (rc 1).
+    local_ref=${local_ref%$'\r'}
+    local_sha=${local_sha%$'\r'}
+    remote_ref=${remote_ref%$'\r'}
+    remote_sha=${remote_sha%$'\r'}
     # Skip truly empty lines (no fields at all)
     # A line with any content (even if malformed) will have at least one non-empty field
     if [ -z "$local_ref" ] && [ -z "$local_sha" ] && [ -z "$remote_ref" ] && [ -z "$remote_sha" ]; then
