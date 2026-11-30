@@ -1,9 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
-import { dirname, join, resolve as resolvePath, win32 } from 'node:path';
+import { dirname, join, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
 import { PassThrough } from 'node:stream';
@@ -36,7 +36,9 @@ const SNAPSHOT = JSON.parse(readFileSync(join(here, 'fixtures', 'roster-kinds.js
 const BRIEF_BODY = 'SECRET-BRIEF-BODY-DO-NOT-INLINE';
 const DASH_VALUES = ['-x', '--help', '-'];
 
-const root = mkdtempSync(join(tmpdir(), 'aesop-launch-kinds-'));
+// realpath.native canonicalises the temp dir: on Windows CI tmpdir() can return the 8.3 short form
+// (RUNNER~1) while child processes report the long form, so every derived path must start canonical.
+const root = mkdtempSync(join(realpathSync.native(tmpdir()), 'aesop-launch-kinds-'));
 process.on('exit', () => { try { rmSync(root, { recursive: true, force: true }); } catch { /* best effort */ } });
 
 /** Roster fixture with one table row per label, shaped like ~/.claude/docs/worker-roster.md. */
@@ -456,7 +458,7 @@ test('the generated visible script passes hostile brief, worktree and title thro
   const seen = JSON.parse(readFileSync(record, 'utf8'));
   const prompt = `Worker "${title}": read your brief at ${hostileBrief} and carry it out.`;
   assert.deepEqual(seen.argv, ['--yolo', prompt]);
-  assert.equal(resolvePath(seen.cwd), resolvePath(hostileWt));
+  assert.equal(realpathSync.native(seen.cwd), realpathSync.native(hostileWt));
   assert.equal(existsSync(spec.scriptDir), false, 'the script trap removes its directory when the worker ends');
 });
 
