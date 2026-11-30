@@ -1,0 +1,97 @@
+import { createHash, randomBytes } from 'node:crypto';
+import fs from 'node:fs';
+import { homedir } from 'node:os';
+import path from 'node:path';
+import { TextDecoder } from 'node:util';
+const SCHEMA = 'aesop-pointer-envelope-v1', CHUNK_THRESHOLD = 262144, CHUNK_BYTES = 65536, MAX_SLICE_BYTES = 4096;
+const HEX_RE = /^[0-9a-f]+$/, HEX64_RE = /^[0-9a-f]{64}$/, HD_RE = /^[ \t]{0,3}#{1,6}[ \t]+[^ \t]/;
+const EC_RE = /(?<![A-Za-z0-9_])[Ee][Xx][Ii][Tt](?:ed)?(?:[ \t]+with)?(?:[ \t]+code)?[_=:\t ]+(-?[0-9]{1,3})(?![A-Za-z0-9_])/, SW_RE = /(?<![A-Za-z0-9_])(PASS|PASSED|FAIL|FAILED|OK|ERROR|GREEN|RED|MERGED|BLOCKED)(?![A-Za-z0-9_])/;
+const NUM_RE = /(?<![A-Za-z0-9_#./-])(-?[0-9]+(?:\.[0-9]+)?)(?![A-Za-z0-9_./])/g, PATH_RE = /(?<![A-Za-z0-9_.-])((?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,8})(?![A-Za-z0-9_/])/g;
+const PR_RE = /(?:(?<![A-Za-z0-9_])PR[ \t]*#?|(?<![A-Za-z0-9_])#)([1-9][0-9]{0,6})(?![A-Za-z0-9_])/g, SHA_RE = /(?<![A-Za-z0-9_])([0-9a-f]{7,64})(?![A-Za-z0-9_])/g;
+const sha256 = (buf) => createHash('sha256').update(buf).digest('hex'), utf8Strict = new TextDecoder('utf-8', { fatal: true });
+const canon = (v) => (Array.isArray(v) ? v.map(canon) : (v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, canon(v[k])])) : v));
+export class CasIntegrityError extends Error { constructor(msg) { super(msg); this.name = 'CasIntegrityError'; } }
+export function resolveCasRoot(env = process.env) {
+  if (env.AESOP_CAS_ROOT) { if (!path.isAbsolute(env.AESOP_CAS_ROOT)) throw new Error(`AESOP_CAS_ROOT must be absolute: ${env.AESOP_CAS_ROOT}`); return env.AESOP_CAS_ROOT; }
+  return path.join(env.HOME || env.USERPROFILE || homedir(), '.aesop', 'state', 'cas');
+}
+const rootOf = (o = {}) => { const r = o.casRoot ?? resolveCasRoot(o.env); if (!path.isAbsolute(r)) throw new Error(`casRoot must be absolute: ${r}`); return r; };
+const noSymlink = (...ps) => { for (const p of ps) { try { if (fs.lstatSync(p).isSymbolicLink()) throw new CasIntegrityError(`symlink refused: ${p}`); } catch (e) { if (e instanceof CasIntegrityError || e.code !== 'ENOENT') throw e; } } };
+function verifyFile(p, expected) {
+  noSymlink(p); let raw;
+  try { raw = fs.readFileSync(p); } catch (e) { if (e.code === 'ENOENT') throw new CasIntegrityError(`missing CAS object: ${p}`); throw e; }
+  if (sha256(raw) !== expected) throw new CasIntegrityError(`sha256 mismatch for ${p}`);
+  return raw;
+}
+function putCas(root, sub, ext, buf) {
+  const digest = sha256(buf), subD = path.join(root, sub), tmpD = path.join(root, 'tmp'), shard = path.join(subD, digest.slice(0, 2)), target = path.join(shard, `${digest}.${ext}`), tmp = path.join(tmpD, `${process.pid}-${randomBytes(8).toString('hex')}.tmp`);
+  noSymlink(root, tmpD, subD, shard, target); fs.mkdirSync(tmpD, { recursive: true }); fs.mkdirSync(shard, { recursive: true }); noSymlink(root, tmpD, subD, shard, target);
+  try {
+    const fd = fs.openSync(tmp, 'wx', 0o644); try { fs.writeFileSync(fd, buf); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+    verifyFile(tmp, digest);
+    try { fs.linkSync(tmp, target); } catch (e) { if (e.code !== 'EEXIST') { try { fs.copyFileSync(tmp, target, fs.constants.COPYFILE_EXCL); } catch (e2) { if (e2.code !== 'EEXIST') throw e2; } } verifyFile(target, digest); }
+  } finally { fs.rmSync(tmp, { force: true }); }
+  return digest;
+}
+const splitLines = (buf) => { const out = []; for (let p = 0; p < buf.length;) { const nl = buf.indexOf(0x0a, p), e = nl === -1 ? buf.length : nl + 1; out.push([p, e, buf.subarray(p, e)]); p = e; } return out; };
+function extract(raw, exitCode = null, statusWord = null) {
+  const rlines = splitLines(raw); let text;
+  try { text = utf8Strict.decode(raw); } catch { return [[], { exit_code: exitCode, head_lines: [], numbers: [], paths: [], pr_refs: [], shas: [], status_word: statusWord }, rlines.length]; }
+  const clines = rlines.map(([, , b]) => b.toString('utf8').replace(/[\r\n]+$/, '')), starts = []; let inFence = false;
+  clines.forEach((s, i) => { if (s.replace(/^[ \t]+/, '').startsWith('```')) inFence = !inFence; else if (!inFence && (HD_RE.test(s) || s.startsWith('diff --git '))) starts.push([i, HD_RE.test(s) ? 'markdown' : 'diff', s.replace(/^[ \t]+|[ \t]+$/g, '')]); });
+  const sections = starts.map(([li, sk, hd], idx) => { const eli = idx + 1 < starts.length ? starts[idx + 1][0] - 1 : rlines.length - 1, bo = rlines[li][0], be = rlines[eli][1]; return { byte_len: be - bo, byte_offset: bo, heading: hd, index: idx, kind: sk, line_end: eli + 1, line_start: li + 1, sha256: sha256(raw.subarray(bo, be)) }; });
+  const uniq = (a) => [...new Set(a)].slice(0, 16), all = (re, fn = (m) => m[1]) => Array.from(text.matchAll(re), fn), ecM = EC_RE.exec(text), swM = SW_RE.exec(text);
+  return [sections, { exit_code: exitCode ?? (ecM ? Number.parseInt(ecM[1], 10) : null), head_lines: clines.filter((l) => l.replace(/^[ \t]+|[ \t]+$/g, '') !== '').slice(0, 5).map((l) => Array.from(l).slice(0, 160).join('')), numbers: uniq(all(NUM_RE)), paths: uniq(all(PATH_RE)), pr_refs: uniq(all(PR_RE, (m) => `#${m[1]}`)), shas: uniq(all(SHA_RE)), status_word: statusWord ?? (swM ? swM[1] : null) }, rlines.length];
+}
+export function pinEnvelope(input = {}, opts = {}) {
+  const root = rootOf(opts), spec = Buffer.isBuffer(input) || typeof input === 'string' ? { body: input } : input, toBuf = (v) => (Buffer.isBuffer(v) ? Buffer.from(v) : Buffer.from(String(v ?? ''), 'utf8')), rawFields = { body: toBuf(spec.body ?? '') }, fieldsMeta = {};
+  for (const [k, v] of Object.entries(spec.fields ?? {})) rawFields[k] = toBuf(v);
+  for (const fname of Object.keys(rawFields).sort()) {
+    const fdata = rawFields[fname], chunks = [];
+    if (fdata.length > CHUNK_THRESHOLD) for (let i = 0; i < fdata.length; i += CHUNK_BYTES) chunks.push(putCas(root, 'chunks', 'blk', fdata.subarray(i, i + CHUNK_BYTES)));
+    fieldsMeta[fname] = { blob_sha256: putCas(root, 'blobs', 'blob', fdata), byte_len: fdata.length, chunks, line_count: splitLines(fdata).length };
+  }
+  const [sections, facts, bodyLines] = extract(rawFields.body, spec.exit_code ?? null, spec.status_word ?? null);
+  const envObj = { byte_len: rawFields.body.length, content_type: spec.content_type || 'text/plain; charset=utf-8', created_utc: spec.created_utc || new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'), facts_extract: facts, fields: fieldsMeta, from: spec.from || { actor: 'system', id: 'local' }, in_reply_to_ptr: spec.in_reply_to_ptr ?? null, kind: spec.kind || 'artifact', line_count: bodyLines, payload_sha256: fieldsMeta.body.blob_sha256, schema: SCHEMA, sections, thread_id: spec.thread_id || '', to: spec.to || { actor: 'system', id: 'local' } };
+  return { ptr_id: putCas(root, 'envelopes', 'json', Buffer.from(JSON.stringify(canon(envObj)), 'utf8')), ...envObj };
+}
+export function resolveShortPtr(prefix, ids, opts = {}) {
+  if (typeof prefix !== 'string' || !prefix || prefix.length > 64 || !HEX_RE.test(prefix)) throw new Error(`invalid ptr prefix: ${prefix}`);
+  let pool = ids;
+  if (!pool) {
+    const root = rootOf(opts), envD = path.join(root, 'envelopes'); noSymlink(root, envD);
+    if (HEX64_RE.test(prefix)) { const sh = path.join(envD, prefix.slice(0, 2)), f = path.join(sh, `${prefix}.json`); noSymlink(sh, f); if (!fs.existsSync(f)) throw new Error(`ptr not found: ${prefix}`); return prefix; }
+    const shards = prefix.length >= 2 ? [path.join(envD, prefix.slice(0, 2))] : (fs.existsSync(envD) ? fs.readdirSync(envD).map((n) => path.join(envD, n)) : []);
+    pool = []; for (const sh of shards) { noSymlink(sh); if (fs.existsSync(sh)) for (const n of fs.readdirSync(sh)) if (n.endsWith('.json') && HEX64_RE.test(n.slice(0, -5))) pool.push(n.slice(0, -5)); }
+  }
+  const hits = [...new Set([...pool].filter((c) => c.startsWith(prefix)))].sort();
+  if (hits.length !== 1) throw new Error(hits.length === 0 ? `ptr not found: ${prefix}` : `ambiguous ptr prefix: ${prefix}`);
+  return hits[0];
+}
+export function inspectPtr(ptrId, opts = {}) {
+  const root = rootOf(opts), full = resolveShortPtr(ptrId, null, { casRoot: root }), sh = path.join(root, 'envelopes', full.slice(0, 2)); noSymlink(root, path.join(root, 'envelopes'), sh);
+  const obj = JSON.parse(verifyFile(path.join(sh, `${full}.json`), full).toString('utf8'));
+  if (!obj || obj.schema !== SCHEMA) throw new CasIntegrityError(`invalid envelope schema for ${full}`);
+  return { ptr_id: full, ...obj };
+}
+export function rawBytes(ptrId, { field = 'body', casRoot, env } = {}) {
+  const root = rootOf({ casRoot, env }), fmeta = inspectPtr(ptrId, { casRoot: root }).fields?.[field]; if (!fmeta) throw new Error(`unknown field: ${field}`);
+  const bsha = String(fmeta.blob_sha256); if (!HEX64_RE.test(bsha)) throw new CasIntegrityError('invalid blob sha');
+  const sh = path.join(root, 'blobs', bsha.slice(0, 2)); noSymlink(path.join(root, 'blobs'), sh);
+  const blob = verifyFile(path.join(sh, `${bsha}.blob`), bsha); if (blob.length !== fmeta.byte_len) throw new CasIntegrityError('blob byte_len mismatch');
+  return blob;
+}
+export function slicePtr(ptrId, { field = 'body', offset = 0, limit = MAX_SLICE_BYTES, casRoot, env } = {}) {
+  if (!Number.isInteger(limit) || limit < 1 || limit > MAX_SLICE_BYTES || !Number.isInteger(offset) || offset < 0) throw new RangeError('invalid offset or limit');
+  const root = rootOf({ casRoot, env }), envObj = inspectPtr(ptrId, { casRoot: root }), fmeta = envObj.fields?.[field]; if (!fmeta) throw new Error(`unknown field: ${field}`);
+  const total = fmeta.byte_len, chunks = fmeta.chunks ?? [], end = Math.min(total, offset + limit); if (offset > total) throw new RangeError(`offset ${offset} > byte_len ${total}`);
+  let part;
+  if (chunks.length > 0) {
+    if (chunks.length !== Math.ceil(total / CHUNK_BYTES)) throw new CasIntegrityError('chunk table length mismatch');
+    const c0 = offset === end ? Math.floor((total - 1) / CHUNK_BYTES) : Math.floor(offset / CHUNK_BYTES), c1 = offset === end ? c0 : Math.floor((end - 1) / CHUNK_BYTES), blks = [];
+    for (let i = c0; i <= c1; i += 1) { const csha = String(chunks[i]); if (!HEX64_RE.test(csha)) throw new CasIntegrityError('invalid chunk sha'); const sh = path.join(root, 'chunks', csha.slice(0, 2)); noSymlink(path.join(root, 'chunks'), sh); blks.push(verifyFile(path.join(sh, `${csha}.blk`), csha)); }
+    part = offset === end ? Buffer.alloc(0) : Buffer.concat(blks).subarray(offset - c0 * CHUNK_BYTES, end - c0 * CHUNK_BYTES);
+  } else { part = rawBytes(envObj.ptr_id, { field, casRoot: root }).subarray(offset, end); }
+  let encoding = 'utf-8', data; try { data = utf8Strict.decode(part); } catch { encoding = 'base64'; data = part.toString('base64'); }
+  return { ptr_id: envObj.ptr_id, field, offset, next_offset: end < total ? end : null, bytes: part.length, sha256: sha256(part), encoding, data };
+}

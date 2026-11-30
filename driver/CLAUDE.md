@@ -32,11 +32,8 @@
 - **backend_config.py** — Seat config builder: reads `aesop.config.json` seats block, constructs driver instances. Also the chat provider seam (H-R26, H-R27): `validate_provider_entry(entry)` returns `(ok, reason)` for a chat `providers.<id>` entry using the same URL, loopback and key-env guards, and `load_provider_seat(entry)` accepts a valid entry unchanged as a seat; checked against `tests/fixtures/provider-config-cases.json` by `tests/test_provider_config_conformance.py`.
 - **context_pack.py** — Context-pack assembly for orchestrator decisions (allowlist-only reads).
   `add_evidence_to_pack()` is the ONLY supported way to attach already-in-memory evidence
-  text to a pack built outside `build_context_pack()` — pure in-memory, never touches
-  repo_root/conductor_root/the filesystem. Do not fake a `brief:<name>` source to reuse the
-  evidence-capping logic (2026-10-06 incident: `tools/shadow_adjudication.py` did, resolving
-  the placeholder name as a literal relative path against the process cwd — harmless only by
-  coincidence when cwd == repo_root, `ContextPackViolation` otherwise).
+  text to a pack built outside `build_context_pack()` — pure in-memory, never touches repo_root/conductor_root/the filesystem. Do not fake a `brief:<name>` source to reuse the evidence-capping logic (2026-10-06 incident: `tools/shadow_adjudication.py` did, resolving the placeholder name as a literal relative path against the process cwd — `ContextPackViolation` when cwd != repo_root).
+- **cas_store.py / ptr.py** — Immutable SHA-256 CAS (`~/.aesop/state/cas` or `AESOP_CAS_ROOT`) and `AesopPointerEnvelope` v1 (`pin_envelope`, `inspect_ptr`, `slice_ptr`, `raw_bytes`, `search_ptr`; CLI `python -m driver.ptr`). Node parity: `chat/cas_store.mjs`. Tests: `tests/test_cas_store.py`, `tests/chat-cas-store.test.mjs`.
 - **wave_scheduler.py** — Wave-manifest scheduler: builds worker driver from config, dispatches wave items. Tracker status marks are journaled via `WriteAPI.tracker_update_item` (F-01); never write tracker.json directly, and `tools/stateapi_lint.py` (scans driver/) fails closed on any raw tracker.json write here. wave_loop.py (2026-11-18) selects its worker via `resolve_worker_driver`; resolver error exits 1 (no Claude fallback); gap: no `--execute`, so the unset-key gate is skipped from this CLI. Tests: `tests/test_google_worker_seat.py::WaveLoopCliSeatTests`.
 - **decisions/** — Decision type schema registry (sibling lane owns schemas; absent = optional).
   Test corpora (corpus-*.jsonl) use profile-agnostic paths in evidence/examples (~/aesop, testuser, not hardcoded machine-specific paths) to support multi-profile shared checkouts.
