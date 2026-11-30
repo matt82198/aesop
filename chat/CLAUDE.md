@@ -9,7 +9,8 @@
 - A backslash that is not the last character is literal text.
 - ctrl-c once shows a hint; ctrl-c twice exits.
 - ctrl-d on an empty line exits; on a non-empty line it deletes the character under the cursor.
-- TAB expands to the next 8-column tab stop, counted from the screen column after the `> ` prefix (the buffer column restarts after each newline).
+- TAB expands to the next 8-column tab stop, counted from the screen column after the `> ` prefix (the buffer column restarts after each newline); on a lone `/prefix` or `@prefix` (with `key.workerIds`) TAB completes.
+- UI chords (`chat/input.mjs` pure `{type: 'ui', ...}` effects): `Shift+Tab` / `Alt+W` cycles the swarm drawer, `Ctrl+O` toggles inline pointer raw expansion, `Alt+[` / `Alt+]` focuses pointers, `Alt+Y` cites a pointer, `Alt+1`..`Alt+5` switches stream filters (`all|chat|bus|workers|ptrs`), and `PageUp` / `PageDown` scrolls (`+5` / `-5`).
 - Esc leaves paste mode (it binds nothing else yet). ctrl-c also leaves paste mode, and still only hints on the first press.
 - A paste with no paste-end marker is not stuck: after PASTE_IDLE_MS (400 ms) with no key, paste mode ends and a plain Enter submits.
 
@@ -30,8 +31,10 @@ Node stdlib only, ESM `.mjs`. No `package.json` inside `chat/`. The TTY decision
 ## Contract
 
 **Files**
+- `chat/chrome.mjs` — pure `Claude Code × Antigravity` layout (`renderClaudeAgyFrame`), delegated from `renderFrame` when `state.chrome === 'claude-agy'` (2-row 5-family presence ribbon, `54`-col wide split / compact accordion roster + inspector, Cross-LLM `──►` cards, `Ctrl+O` lossless pointer chips, floating `@`/`/` popup, `❯ ` composer).
 - `chat/render.mjs` — pure. `renderFrame(state, {columns, rows, color, unicode})` returns lines joined by `\n`; `displayWidth`, `sliceByDisplayWidth(str, maxCols)`, `padEndDisplayWidth(str, targetCols)`, and `block` measure/clip by terminal display columns; `resolveColor({env, argv, isTTY})` (NO_COLOR and `--no-color` off, FORCE_COLOR on); `resolveUnicode({env, unicode})` (first of LC_ALL, LC_CTYPE, LANG decides; UTF-8 on).
 - `chat/viewport.mjs` — pure DEC mode 2026 synchronized dirty-row patcher (`SYNC_ON`, `SYNC_OFF`, `ERASE_LINE_TAIL`, `CLEAR_TO_END`, `physicalRows`, `resolveSyncOutput`, `renderPatch`).
+- `chat/cas_store.mjs` & `chat/fleet_client.mjs` — Node SHA-256 CAS envelope helper (`pinEnvelope`, `inspectPtr`, `slicePtr`, `rawBytes`, `resolveShortPtr`) and `AESOP-PIPE/1` client over `driver/fleet_probe.py --serve`.
 - `chat/input.mjs` — pure reducer. `createInputState()`; `applyKey(state, key)` returns `{state, effect}` for readline-shaped keys; `parseSlash(line)` returns `{command, arg?}`, `{error}`, or `null`.
 - `chat/session.mjs` — `class Session({columns, rows, color, status, onFrame, source?})`. `submit(line, chunks?)` returns a promise; `resize(columns, rows)` sets the size the next frame uses. `state` holds `transcript` and `status`. `pipeSource(line, {stdin?})` is the default backend (the pipe runtime; `stdin` injects the pipe input and each stdout write streams out as it arrives). The session exports no echo backend; the test-only `echoSource` lives in `tests/helpers/chat-echo-source.mjs`.
 - `chat/cli.mjs` — `runChat({argv, stdin, stdout, stderr, env, source?})` returns an exit code. Input history persists in the JSON-array file named by env `AESOP_CHAT_HISTORY` (loaded on start, appended on submit, capped at 500 lines). The save is atomic: it writes `<file>.<pid>.tmp` beside the target, then renames over it. A failed save never ends the session and never corrupts the existing file; it shows one status line in the chat, `history not saved: <error code>`; unset (or empty) defaults to `~/.aesop/chat-history.json` (os.homedir(); tests redirect HOME/USERPROFILE via tests/helpers/isolated-env.mjs, so the default never touches the real home). `shouldEnterChat({interactive, args, env})` is the bare-invocation seam: true only on a TTY with `--chat-default` or `AESOP_DEFAULT=chat`. `bin/cli.js` dynamic-imports this file for both the `chat` verb and the bare case.
@@ -76,8 +79,8 @@ Node stdlib only, ESM `.mjs`. No `package.json` inside `chat/`. The TTY decision
 ## How to test
 
 ```
-node --test tests/chat-render.test.mjs tests/chat-input.test.mjs tests/chat-cli-wiring.test.mjs tests/chat-zero-dependency.test.mjs
-node --test tests/chat-visual.test.mjs tests/chat-viewport.test.mjs tests/chat-render-width-prefix.test.mjs
+node --test tests/chat-render.test.mjs tests/chat-input.test.mjs tests/chat-chrome.test.mjs tests/chat-input-popup.test.mjs tests/chat-cli-wiring.test.mjs tests/chat-zero-dependency.test.mjs
+node --test tests/chat-visual.test.mjs tests/chat-viewport.test.mjs tests/chat-render-width-prefix.test.mjs tests/chat-cas-store.test.mjs tests/chat-fleet-client.test.mjs tests/chat-worker-pool.test.mjs
 node --test tests/stdio-cli-wiring.test.mjs tests/stdio-pipe.test.mjs tests/stdio-zero-dependency.test.mjs
 ```
 
