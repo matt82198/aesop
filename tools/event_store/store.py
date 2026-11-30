@@ -6,12 +6,39 @@ and seq counts store-wide. The first event has prev "".
 
 Schema 1 (frozen stores written by conductor3): every day file restarts the chain at
 prev "". Verified under those rules only.
+
+Append lock (full rules; tools/CLAUDE.md carries the summary):
+- Store.append runs read-tail, line append and head update under <store>/.append.lock, an OS
+  advisory lock on a never-deleted sidecar (msvcrt.locking on Windows, fcntl.flock elsewhere).
+  It retries up to 60s, then raises StoreError having written nothing. There is no pid or age
+  rule: a crashed holder frees the lock at exit. Local disks only; network filesystems are not
+  supported.
+- Store.__init__ reads store.json under the same append lock. One deadline is taken at entry
+  for the lock wait and the read together: total at most LOCK_TIMEOUT_SECONDS, then StoreError
+  with the total elapsed time. A lock-timeout message says whether the holder is another thread
+  of the same process.
+- Same-thread re-entry of _append_lock raises at once. The constructor reads under a section its
+  own thread already holds.
+- The sidecar is read unlocked (short UNLOCKED_READ_SECONDS retry, Store.locked False) only on
+  positive evidence that no writer can exist: EROFS, a read-only sidecar (os.access W_OK False:
+  mode bits, or the Windows read-only attribute), or on POSIX an unwritable store directory
+  (_proves_unwritable).
+- Any other PermissionError, including a Windows sharing violation (winerror 32/33), is a busy
+  lock file. It is retried until the shared deadline, then StoreError ("a busy lock file is
+  retried, not skipped"), never an unlocked store. Other open errors raise.
+- A store.json that is not a JSON object raises StoreError.
+- _replace_with_retry keeps REPLACE_RETRIES=5 for the head replace. A replace races only locked
+  writers and unlocked claims.py/watch.py readers.
+- Tests: tests/test_event_store_append_lock.py (StoreInitLockTest, ConstructorDeadlineTest,
+  ReentryTest, ReadOnlyFallbackTest, MetaShapeTest).
 """
 import contextlib
+import errno
 import hashlib
 import json
 import os
 import re
+import threading
 import time
 from pathlib import Path
 
@@ -34,6 +61,13 @@ LOCK_POLL_SECONDS = 0.01
 # write is retried a few times under the held lock before the error reaches the caller.
 REPLACE_RETRIES = 5
 REPLACE_RETRY_SECONDS = 0.1
+# Budget for the unlocked store.json read used when the store cannot be locked (read-only
+# location or sidecar). No writer can exist there, so only the old short retry is kept.
+UNLOCKED_READ_SECONDS = REPLACE_RETRIES * REPLACE_RETRY_SECONDS
+
+# (resolved lock path, thread ident) for every append-lock section this process holds now.
+# Used to refuse same-thread re-entry at once instead of waiting on ourselves.
+_HELD_LOCKS = set()
 
 
 def _replace_with_retry(src, dst):
@@ -48,15 +82,26 @@ def _replace_with_retry(src, dst):
             time.sleep(REPLACE_RETRY_SECONDS)
 
 
-def _read_meta_with_retry(meta_path):
-    """Read store.json UTF-8 text, retrying transient Windows PermissionError during os.replace."""
-    for attempt in range(1, REPLACE_RETRIES + 1):
+def _read_meta_with_retry(meta_path, started=None, limit=None):
+    """Read store.json UTF-8 text, retrying transient Windows PermissionError during os.replace.
+
+    The retry stops at started + limit (a monotonic deadline the caller shares with any lock
+    wait it already did, so the total is bounded once). Then StoreError names the path and
+    the total elapsed time since started. It never returns empty or stale text.
+    """
+    if started is None:
+        started = time.monotonic()
+    if limit is None:
+        limit = LOCK_TIMEOUT_SECONDS
+    while True:
         try:
             return meta_path.read_text(encoding="utf-8")
-        except PermissionError:
-            if attempt == REPLACE_RETRIES:
-                raise
-            time.sleep(REPLACE_RETRY_SECONDS)
+        except PermissionError as exc:
+            elapsed = time.monotonic() - started
+            if elapsed >= limit:
+                raise StoreError("cannot read %s after %.1fs (PermissionError): %s"
+                                 % (meta_path, elapsed, exc)) from exc
+            time.sleep(min(REPLACE_RETRY_SECONDS, limit - elapsed))
 
 
 class StoreError(Exception):
@@ -113,26 +158,106 @@ def _unlock(fd):
         fcntl.flock(fd, fcntl.LOCK_UN)
 
 
+def _open_lock_fd(lock):
+    """Open the sidecar read-write, creating it. A seam: tests simulate read-only locations."""
+    return os.open(str(lock), os.O_CREAT | os.O_RDWR)
+
+
+def _proves_unwritable(lock, exc):
+    """True only on positive evidence that no writer can open this sidecar through this path.
+
+    Evidence, checked only after the open failed: EROFS (read-only filesystem); or the sidecar
+    exists and is marked read-only (os.access W_OK is False: mode bits on POSIX, the read-only
+    file attribute on Windows); or, on POSIX only, the store directory is not writable. Windows
+    directory permissions are not reflected in os.access, so the directory test is not used
+    there. Any other PermissionError, including a sharing violation (winerror 32 or 33), is
+    NOT evidence: it is a busy lock file and the caller retries it.
+    """
+    if getattr(exc, "errno", None) == errno.EROFS:
+        return True
+    if not isinstance(exc, PermissionError):
+        return False
+    try:
+        if lock.exists() and not os.access(str(lock), os.W_OK):
+            return True
+        if os.name != "nt" and not os.access(str(lock.parent), os.W_OK | os.X_OK):
+            return True
+    except OSError:
+        return False
+    return False
+
+
+def _holder_note(key):
+    """Who holds the lock, as far as this process can tell (for timeout messages)."""
+    path, me = key
+    others = sorted(t for p, t in list(_HELD_LOCKS) if p == path and t != me)
+    if others:
+        return ("held by another thread of this process (thread id %s)"
+                % ", ".join(str(t) for t in others))
+    return "no thread of this process holds it; another process does"
+
+
+def _lock_key(store_root):
+    return (str((Path(store_root) / LOCK_NAME).resolve()), threading.get_ident())
+
+
 @contextlib.contextmanager
-def _append_lock(store_root):
+def _append_lock(store_root, started=None, limit=None, allow_unlocked=False):
     """Exclusive lock over the store's read-tail / append / head-update section.
 
-    Retries until LOCK_TIMEOUT_SECONDS, then raises StoreError having written nothing: an
-    append never proceeds unlocked. Released on any exit, including an exception or
-    KeyboardInterrupt; a crashed holder releases at process exit.
+    Waits until started + limit (default: LOCK_TIMEOUT_SECONDS from now), then raises
+    StoreError having written nothing: an append never proceeds unlocked. Released on any
+    exit, including an exception or KeyboardInterrupt; a crashed holder releases at exit.
+
+    Same-thread re-entry: if this thread already holds this store's section, a plain caller
+    is refused at once (it would only wait on itself). With allow_unlocked=True (the
+    constructor's read), the read happens under the section already held and yields True.
+
+    With allow_unlocked=True, the sidecar may be opened unlocked (yields False) only when
+    _proves_unwritable finds positive evidence that no writer can use it (EROFS, a read-only
+    sidecar, or on POSIX an unwritable directory). Any other PermissionError, including a
+    sharing violation on Windows, is a busy lock file: it is retried until the shared deadline,
+    then StoreError is raised. A busy lock never yields False. Other open errors are raised.
     """
     lock = Path(store_root) / LOCK_NAME
-    deadline = time.monotonic() + LOCK_TIMEOUT_SECONDS
-    fd = os.open(str(lock), os.O_CREAT | os.O_RDWR)
+    key = _lock_key(store_root)
+    if key in _HELD_LOCKS:
+        if allow_unlocked:
+            yield True
+            return
+        raise StoreError("append lock %s is already held by this thread; refusing to wait on "
+                         "itself" % lock)
+    if started is None:
+        started = time.monotonic()
+    if limit is None:
+        limit = LOCK_TIMEOUT_SECONDS
+    deadline = started + limit
+    fd = None
+    while fd is None:
+        try:
+            fd = _open_lock_fd(lock)
+        except OSError as exc:
+            if allow_unlocked and _proves_unwritable(lock, exc):
+                yield False
+                return
+            if not isinstance(exc, PermissionError):
+                raise
+            if time.monotonic() >= deadline:
+                raise StoreError("cannot open append lock %s after %.1fs: %s (a busy lock file "
+                                 "is retried, not skipped)"
+                                 % (lock, time.monotonic() - started, exc))
+            time.sleep(LOCK_POLL_SECONDS)  # sleep-ok: busy lock file, bounded by the deadline
     try:
         while not _try_lock(fd):
             if time.monotonic() >= deadline:
-                raise StoreError("timed out after %.1fs waiting for append lock %s"
-                                 % (LOCK_TIMEOUT_SECONDS, lock))
+                raise StoreError("timed out after %.1fs waiting for append lock %s: %s"
+                                 % (time.monotonic() - started, lock, _holder_note(key)))
             time.sleep(LOCK_POLL_SECONDS)  # sleep-ok: lock poll, bounded by the deadline
+        _HELD_LOCKS.add(key)
         try:
-            yield
+            yield True
         finally:
+            _HELD_LOCKS.discard(key)
             with contextlib.suppress(OSError):
                 _unlock(fd)
     finally:
@@ -144,6 +269,9 @@ class Store:
         self.path = Path(path)
         self.events_dir = self.path / "events"
         self.read_only = False
+        # True when store.json was read under the append lock; False when the store could not
+        # be locked (read-only location or sidecar) or is a v1 layout with no store.json.
+        self.locked = False
         self._meta = {}
         meta_path = self.path / "store.json"
         if not meta_path.exists() and self._is_v1_layout():
@@ -153,10 +281,26 @@ class Store:
             self.schema = 1
             self.read_only = True
             return
+        # store.json is replaced under the append lock, so the read takes the same lock and
+        # cannot observe a replace in flight (the old lock-free read failed in the 8-process
+        # race, CI run 45652771221). One deadline, taken here at entry, bounds the lock wait
+        # AND the read together: the constructor returns or raises within LOCK_TIMEOUT_SECONDS
+        # in total. A store whose sidecar sits on a read-only location or is read-only has no
+        # possible writer; it is read unlocked with the short retry and self.locked is False.
+        started = time.monotonic()
         try:
-            meta = json.loads(_read_meta_with_retry(meta_path))
+            with _append_lock(self.path, started=started, allow_unlocked=True) as held:
+                self.locked = held
+                if held:
+                    text = _read_meta_with_retry(meta_path, started, LOCK_TIMEOUT_SECONDS)
+                else:
+                    text = _read_meta_with_retry(meta_path, started, UNLOCKED_READ_SECONDS)
+            meta = json.loads(text)
         except (OSError, ValueError) as exc:
             raise StoreError("cannot read %s: %s" % (meta_path, exc))
+        if not isinstance(meta, dict):
+            raise StoreError("%s must hold a JSON object, found a JSON %s"
+                             % (meta_path, type(meta).__name__))
         self._meta = meta
         self.project = meta.get("project")
         self.schema = meta.get("schema")
@@ -233,8 +377,9 @@ class Store:
                 fh.write(encoded + b"\n")
             try:
                 self._write_head(line_sha(encoded))
-            except OSError as exc:
+            except (OSError, StoreError) as exc:
                 # The line above is already durable; a retry would append a duplicate.
+                # StoreError covers the bounded store.json read in _write_head giving up.
                 cls = HeadPermissionError if isinstance(exc, PermissionError) else HeadWriteError
                 raise cls("store.json head update failed after the line was appended "
                           "(event durable at seq %d; do not retry): %s"
