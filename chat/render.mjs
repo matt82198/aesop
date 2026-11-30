@@ -14,6 +14,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { formatDuration, peerOutcome } from './peer_format.mjs';
+import { renderClaudeAgyFrame } from './chrome.mjs';
 
 const PACKAGE_JSON = join(dirname(fileURLToPath(import.meta.url)), '..', 'package.json');
 const VERSION = JSON.parse(readFileSync(PACKAGE_JSON, 'utf8')).version;
@@ -357,6 +358,7 @@ export function renderFrame(state, opts = {}) {
   const rows = Math.max(1, Math.trunc(opts.rows ?? 24));
   const color = opts.color === true;
   const unicode = opts.unicode === true;
+  if (state.chrome === 'claude-agy') return renderClaudeAgyFrame(state, { columns, rows, color, unicode, version: VERSION });
   const status = state.status ?? {};
   const divider = (unicode ? '─' : '-').repeat(columns);
 
