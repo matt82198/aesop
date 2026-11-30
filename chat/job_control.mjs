@@ -25,6 +25,7 @@
 //
 // Unwired: chat/peer_bus.mjs and chat/cli.mjs do not import this module yet. Slash commands (/jobs, /watch,
 // /send, /stop) are a later lane, after PR 1496 lands.
+// unwired-ok: staged ahead of its caller (chat/peer_bus.mjs and chat/cli.mjs wire it in a later lane, after PR 1496).
 
 import { execFile, execFileSync } from 'node:child_process';
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync } from 'node:fs';

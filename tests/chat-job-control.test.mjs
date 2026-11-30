@@ -840,7 +840,7 @@ test('POSIX group stop kills the worker and its grandchild (real processes)', { 
 // ---- The one real-probe test ----
 
 const REAL_PROBE_BOUND_MS = 90000;
-test('real probe: a live own child is confirmed and RUNNING; unconfirmed only as probe-timeout; EXITED once gone', async () => {
+test('real probe: a live own child is confirmed and RUNNING; EXITED once gone', async () => {
   const jc = await load();
   const file = join(tmp(), 'jobs.jsonl');
   const child = spawnSleeper();
@@ -850,11 +850,8 @@ test('real probe: a live own child is confirmed and RUNNING; unconfirmed only as
     const outcome = await jc.confirm(job.id, { file, stillOwned: ownedBy(child) });
     const took = Date.now() - began;
     assert.ok(took <= jc.REGISTER_PROBE_TOTAL_MS + 2000, `confirm took ${took} ms, over the register bound`);
-    if (outcome.identity === 'unconfirmed') {
-      assert.equal(outcome.reason, 'probe-timeout', `a live own child must confirm unless the probe itself timed out; got ${outcome.reason}`);
-      return;
-    }
-    assert.equal(outcome.identity, 'confirmed');
+    // Unknown is a failure, never a pass: an unknown answer means the real probe did not answer for a live own child.
+    assert.equal(outcome.identity, 'confirmed', `a live own child must confirm through the real probe; got ${outcome.identity} (${outcome.reason})`);
     const until = Date.now() + REAL_PROBE_BOUND_MS;
     let s = await jc.status(jc.get(job.id, { file }), { file });
     while (s !== 'RUNNING' && Date.now() < until) {
