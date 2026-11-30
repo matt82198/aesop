@@ -231,6 +231,10 @@ class WatchTest(unittest.TestCase):
     def test_r7_store_lock_held_elsewhere_fails_without_writing(self):
         self.cli("--init")
         add(self.store_root, "verdict")
+        # Construct the handle before the holder starts: Store() itself waits for the append
+        # lock (store.py Store.__init__), so the lock must be taken by the holder only after
+        # this point for the pass to be the thing that fails.
+        store = Store(self.store_root)
         self.holder = subprocess.Popen(
             [sys.executable, str(WORKER), "hold", str(self.store_root), "30"],
             cwd=str(REPO), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -240,7 +244,7 @@ class WatchTest(unittest.TestCase):
         before_store = snapshot(self.store_root)
         emitted = []
         with mock.patch.object(store_mod, "LOCK_TIMEOUT_SECONDS", 0.3):
-            code = watch.run(Store(self.store_root), self.cursor, emit=emitted.append)
+            code = watch.run(store, self.cursor, emit=emitted.append)
         self.assertEqual(code, 1)
         self.assertIn("FAILED", emitted[-1])
         self.assertEqual(triggers("\n".join(emitted)), [])
