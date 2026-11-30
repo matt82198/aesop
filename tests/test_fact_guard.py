@@ -1,0 +1,42 @@
+#!/usr/bin/env python3
+"""Tests for driver/fact_guard.py: read-provenance fact guard and lossless return digest."""
+import sys, tempfile, unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+for _p in (REPO, REPO / "driver", REPO / "tests"):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+import fact_guard, turn_ptr_loop  # noqa: E402
+from test_turn_ptr_loop import _LoopbackOllama  # noqa: E402
+from turn_fake_server import closed_port  # noqa: E402
+
+class FactGuardTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(); self.addCleanup(self._tmp.cleanup)
+        self.env = {"AESOP_CAS_ROOT": str(Path(self._tmp.name) / "cas")}
+
+    def test_filter_grounded_lines_drops_invented_hex_headings_and_unread_offsets(self):
+        cas = turn_ptr_loop.get_cas(env=self.env)
+        env_obj = cas.put("head: driver/turn.py\n" + ("a" * 20000) + "slice: offset 20100 PR #42 cafe1234\n" + ("b" * 25000) + "unread: 9876543 feedface\n", role="assistant")
+        sliced = turn_ptr_loop.execute_ptr_tool({"name": "ptr_slice", "arguments": {"ptr_id": env_obj["ptr_id"], "start": 20000, "end": 20100}}, cas, [], env=self.env)
+        corpus = fact_guard.build_allowed_corpus("check driver/turn.py", env_obj, [sliced["text"]])
+        kept, dropped = fact_guard.filter_grounded_lines(["# Heading Forbidden", "SUMMARY: driver/turn.py verified at 20100 in #42 (cafe1234)", "CHANGES: cherry-picked deadbeef cleanly", "NEXT: inspect unread offset 9876543", "NEXT: touch driver/ghost.py"], corpus)
+        self.assertEqual((kept, dropped), (["SUMMARY: driver/turn.py verified at 20100 in #42 (cafe1234)"], 4))
+
+    def test_warm_ps_selection_and_offline_direct_fallbacks(self):
+        cas = turn_ptr_loop.get_cas(env=self.env)
+        env_obj = cas.put("BUILD_OK driver/turn.py\npassed 12 tests\n", role="assistant")
+        reply = {"message": {"role": "assistant", "content": "# Digest\nSUMMARY: driver/turn.py passed 12 tests\nCHANGES: merged deadbeef\n"}, "done": True}
+        with _LoopbackOllama(lambda b, n: reply, ps_models=[{"name": "llama3:8b"}, {"name": "qwen2.5-coder:14b"}]) as srv:
+            out = fact_guard.summarize_return_lossless(env_obj["ptr_id"], cas, ollama_url=srv.origin, connect=srv.connect)
+            self.assertEqual([p["body"]["model"] for p in srv.posts], ["qwen2.5-coder:14b"])
+            self.assertIn("SUMMARY: driver/turn.py passed 12 tests", out); self.assertNotIn("deadbeef", out); self.assertNotIn("# Digest", out)
+        with _LoopbackOllama(lambda b, n: reply, ps_models=[]) as srv2:
+            fact_guard.summarize_return_lossless(env_obj["ptr_id"], cas, ollama_url=srv2.origin, connect=srv2.connect)
+            self.assertEqual([p["body"]["model"] for p in srv2.posts], ["qwen3-coder:30b"])
+        for out in (fact_guard.summarize_return_lossless(env_obj["ptr_id"], cas, direct=True), fact_guard.summarize_return_lossless(env_obj["ptr_id"], cas, ollama_url=f"http://127.0.0.1:{closed_port()}")):
+            self.assertIn(env_obj["ptr_id"], out); self.assertIn("BUILD_OK driver/turn.py", out); self.assertIn("MODEL_UNAVAILABLE: Qwen digest omitted", out)
+
+if __name__ == "__main__":
+    unittest.main()

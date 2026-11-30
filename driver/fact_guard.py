@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+"""Read-provenance fact guard and lossless CAS return digest."""
+import json, re, sys
+from pathlib import Path
+from urllib.parse import urlsplit
+DRIVER_DIR = Path(__file__).resolve().parent
+if str(DRIVER_DIR) not in sys.path: sys.path.insert(0, str(DRIVER_DIR))
+from turn_ptr_loop import POINTER_STICKY_CTX, execute_ptr_tool, get_cas  # noqa: E402
+from turn_stream import _default_connect  # noqa: E402
+
+DEFAULT_QWEN_MODEL, MODEL_UNAVAILABLE_LINE, ALLOWED_PREFIXES = "qwen3-coder:30b", "MODEL_UNAVAILABLE: Qwen digest omitted", ("SUMMARY:", "CHANGES:", "NEXT:")
+_HEX_RE, _NUM_RE = re.compile(r"(?<![0-9A-Za-z_])[0-9a-fA-F]{7,64}(?![0-9A-Za-z_])"), re.compile(r"(?<![0-9A-Za-z_])\d+(?=(?:[KMG]?B|ms|s)\b|(?![0-9A-Za-z_]))")
+_PR_RE, _PATH_RE = re.compile(r"(?:(?:\bPR\s*#?)|(?<!\w)#)(\d+)\b", re.IGNORECASE), re.compile(r"(?<![0-9A-Za-z_:])(?:(?:\.{0,2}/|[A-Za-z]:/|[A-Za-z0-9_.-]+/)[A-Za-z0-9_./-]+|[A-Za-z0-9_.-]+\.(?:py|mjs|js|ts|json|md|yml|yaml|toml|sh|txt|log))(?![0-9A-Za-z_])")
+
+class DigestText(str):
+    def __new__(cls, text: str, *, output_ptr: str, model=None, kept_lines=(), dropped_count=0, degraded=False):
+        obj = super().__new__(cls, text); obj.output_ptr, obj.model, obj.kept_lines, obj.dropped_count, obj.degraded = output_ptr, model, tuple(kept_lines), dropped_count, degraded; return obj
+
+def _scan_text(text: str, corpus: dict) -> None:
+    cleaned = re.sub(r"https?://\S+", " ", text)
+    corpus["hex"].update(h.lower() for h in _HEX_RE.findall(cleaned) if any(ch in "abcdefABCDEF" for ch in h))
+    corpus["paths"].update(p.rstrip(".,:;)]}") for p in _PATH_RE.findall(cleaned))
+    for pr in _PR_RE.findall(cleaned): corpus["prs"].add(f"#{pr}"); corpus["numbers"].add(pr)
+    corpus["numbers"].update(_NUM_RE.findall(cleaned))
+
+def _walk_facts(val, corpus: dict) -> None:
+    if isinstance(val, str): _scan_text(val, corpus)
+    elif isinstance(val, int) and not isinstance(val, bool): corpus["numbers"].add(str(val))
+    elif isinstance(val, (dict, list, tuple, set)):
+        for v in (val.values() if isinstance(val, dict) else val): _walk_facts(v, corpus)
+def build_allowed_corpus(input_text, output_envelope, read_slices) -> dict:
+    corpus = {"hex": set(), "paths": set(), "prs": set(), "numbers": set()}
+    if input_text: _scan_text(str(input_text), corpus)
+    if isinstance(output_envelope, dict) and "facts_extract" in output_envelope: _walk_facts(output_envelope["facts_extract"], corpus)
+    for sl in (read_slices or ()): _scan_text(sl.decode("utf-8", errors="replace") if isinstance(sl, bytes) else (sl.get("text", "") if isinstance(sl, dict) else str(sl)), corpus)
+    return corpus
+def filter_grounded_lines(lines, corpus: dict) -> tuple:
+    kept, dropped = [], 0
+    for raw in (lines.splitlines() if isinstance(lines, str) else list(lines or ())):
+        if not (line := str(raw).strip()): continue
+        if line.startswith("#") or not line.startswith(ALLOWED_PREFIXES): dropped += 1; continue
+        found = {"hex": set(), "paths": set(), "prs": set(), "numbers": set()}; _scan_text(line.split(":", 1)[1], found)
+        if not (found["hex"] <= corpus["hex"]): dropped += 1; continue
+        if not (found["paths"] <= corpus["paths"] and found["prs"] <= corpus["prs"] and found["numbers"] <= corpus["numbers"]): dropped += 1; continue
+        kept.append(line)
+    return kept, dropped
+
+def _http_json(base: str, method: str, path: str, payload=None, timeout_s: float = 3.0, connect=None):
+    parts = urlsplit(base); conn = (connect or _default_connect)(parts.scheme or "http", parts.hostname or "127.0.0.1", parts.port, timeout_s)
+    try:
+        conn.connect(); body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
+        conn.request(method, path, body=body, headers={"content-type": "application/json", "content-length": str(len(body))} if body is not None else {})
+        resp = conn.getresponse(); return json.loads(resp.read().decode("utf-8", errors="replace")) if 200 <= resp.status < 300 else None
+    except Exception: return None
+    finally: conn.close()
+
+def summarize_return_lossless(output_ptr, cas, *, ollama_url="http://127.0.0.1:11434", model=None, direct=False, connect=None) -> DigestText:
+    store = get_cas(cas); env_obj = store.get_envelope(output_ptr); pid, head_block = env_obj["ptr_id"], "\n".join(env_obj.get("head_lines") or ())
+    header = f"RETURN_PTR: {pid} ({env_obj['byte_len']} B, {env_obj.get('line_count', 0)} lines)"
+    fallback = lambda chosen=None: DigestText("\n".join(p for p in (header, head_block, MODEL_UNAVAILABLE_LINE) if p), output_ptr=pid, model=chosen, degraded=True)
+    if direct: return fallback(model)
+    base, chosen = re.sub(r"/v1$", "", str(ollama_url or "http://127.0.0.1:11434").rstrip("/")), model
+    if not chosen:
+        if (ps := _http_json(base, "GET", "/api/ps", connect=connect)) is None: return fallback(None)
+        chosen = next((str(m.get("name") or m.get("model") or "") for m in (ps.get("models") or ()) if isinstance(m, dict) and "qwen" in str(m.get("name") or m.get("model") or "").lower()), DEFAULT_QWEN_MODEL)
+    sliced = execute_ptr_tool({"name": "ptr_slice", "arguments": {"ptr_id": pid, "start": 0, "end": 4096}}, store, [])
+    reply = _http_json(base, "POST", "/api/chat", {"model": chosen, "stream": False, "options": {"num_ctx": POINTER_STICKY_CTX}, "messages": [{"role": "system", "content": "Summarize strictly using SUMMARY:, CHANGES:, NEXT: lines only. No # headings or unattested facts."}, {"role": "user", "content": sliced["text"]}]}, timeout_s=15.0, connect=connect)
+    if not isinstance(reply, dict): return fallback(chosen)
+    kept, dropped = filter_grounded_lines(((reply.get("message") or {}).get("content")) or "", build_allowed_corpus("", env_obj, [sliced["text"]]))
+    return DigestText("\n".join(p for p in (header, head_block, "\n".join(kept)) if p), output_ptr=pid, model=chosen, kept_lines=kept, dropped_count=dropped, degraded=False)
