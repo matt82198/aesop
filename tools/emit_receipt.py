@@ -268,7 +268,10 @@ def scrubbed_part_env(environ):
 PART_TIMEOUT_ENV = "AESOP_RECEIPT_PART_TIMEOUT"
 # Below the pre-push hook's outer AESOP_RECEIPT_TIMEOUT (900s): a hung part goes RED on its own,
 # instead of the outer ceiling killing the hook and stranding the push with children orphaned.
-PART_TIMEOUT_DEFAULT_S = 600.0
+# 760s, not 600s: on a contended box a shard whose tests PASS runs to ~601s wall (py-shard-2,
+# 2026-11-30: "Ran 2490 tests in 592.480s, OK", killed at 600s). 601 * 1.25 = 751.25 -> 760.
+# Leaves 140s under the 900s outer ceiling for the fast gates that queue behind the shards.
+PART_TIMEOUT_DEFAULT_S = 760.0
 PART_TIMEOUT_EXIT = 124  # the coreutils `timeout` convention; any non-zero exit is red
 
 
