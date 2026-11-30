@@ -268,7 +268,14 @@ def scrubbed_part_env(environ):
 PART_TIMEOUT_ENV = "AESOP_RECEIPT_PART_TIMEOUT"
 # Below the pre-push hook's outer AESOP_RECEIPT_TIMEOUT (900s): a hung part goes RED on its own,
 # instead of the outer ceiling killing the hook and stranding the push with children orphaned.
-PART_TIMEOUT_DEFAULT_S = 600.0
+# 760s, not 600s. Derivation: .github/shard-timing.json sums to ~1821s over 410 files, so a
+# balanced 4-shard split is ~455s serial per shard. An ASSUMED contention factor of 1.32 (not
+# verified on disk; lane-observed, the contended py-shard-2 log is not on disk) gives ~601s
+# expected contended wall. 601 * 1.25 = 751.25 -> 760 (159s, 26.5%, over 601s).
+# Bounded below the pre-push hook's outer AESOP_RECEIPT_TIMEOUT (900s, hooks/pre-push-policy.sh,
+# `timeout --kill-after=5`): if the part budget reached 900s, the outer kill would fire first and
+# strand child processes. Below it, run_part's own tree kill fires inside the hook.
+PART_TIMEOUT_DEFAULT_S = 760.0
 PART_TIMEOUT_EXIT = 124  # the coreutils `timeout` convention; any non-zero exit is red
 
 
