@@ -33,14 +33,21 @@ def _atomic_write(dest: Path, raw: bytes, link_only: bool = False) -> None:
 
 def _locked_append(dest: Path, raw: bytes) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    with open(dest.with_suffix(dest.suffix + ".lock"), "ab") as lk:
-        if os.name == "nt":
-            import msvcrt
-            lk.write(b"1"); lk.seek(0); msvcrt.locking(lk.fileno(), msvcrt.LK_LOCK, 1)
-        try:
-            with open(dest, "ab") as fh: fh.write(raw)
-        finally:
-            if os.name == "nt": lk.seek(0); msvcrt.locking(lk.fileno(), msvcrt.LK_UNLCK, 1)
+    lock, deadline = dest.with_name(dest.name + ".lock"), time.monotonic() + 5.0
+    while True:
+        try: lock.touch(exist_ok=False); break
+        except (FileExistsError, PermissionError):
+            if time.monotonic() >= deadline: raise TimeoutError(f"timed out waiting for {lock}") from None
+            time.sleep(0.02)
+    try:
+        with dest.open("a+b", buffering=0) as fh:
+            end = fh.seek(0, 2)
+            if end:
+                fh.seek(-1, 2)
+                if fh.read(1) != b"\n": raw = b"\n" + raw
+            fh.write(raw)
+    finally:
+        lock.unlink(missing_ok=True)
 
 def _seal_blob(raw: bytes, env: Mapping[str, str]) -> MemPointer:
     try:
@@ -75,14 +82,15 @@ def seal_input_ptr(body: str, *, target: str, worktree: Optional[str] = None, br
         if git_entry.is_dir() or (not git_entry.is_file() and not wt_path.is_relative_to(Path(tempfile.gettempdir()).resolve())):
             raise PoolRefused(f"refused: primary checkout or non-worktree {worktree!r}")
     holdings_dir = Path(env.get("CLAUDE_HOME") or (_home(env) / ".claude")) / "state/lane-holdings"
-    if holdings_dir.is_dir():
-        req_wt, req_files = (wt_path.as_posix().lower() if wt_path else None), {f.replace("\\", "/").lstrip("./") for f in owned_files if f}
+    req_wt, req_files = (wt_path.as_posix().lower() if wt_path else None), {f.replace("\\", "/").lstrip("./") for f in owned_files if f}
+    if holdings_dir.is_dir() and (req_wt or branch or req_files):
         for hf in sorted(holdings_dir.glob("*.json")):
             try:
                 if now_s - hf.stat().st_mtime >= 14400: continue
                 held = json.loads(hf.read_text(encoding="utf-8"))
             except (OSError, ValueError) as exc: raise PoolRefused(f"refused: unreadable lane-holding {hf.name}: {exc}") from exc
-            h_wt = Path(held["worktree"]).resolve().as_posix().lower() if held.get("worktree") else None
+            raw_hwt = str(held.get("worktree") or "").split(" (repo ", 1)[0].strip()
+            h_wt = Path(raw_hwt).resolve().as_posix().lower() if raw_hwt else None
             h_files = {str(x).replace("\\", "/").lstrip("./") for x in (held.get("owned_files") or held.get("files") or ())}
             if (req_wt and req_wt == h_wt) or (branch and branch == held.get("branch")) or (req_files & h_files):
                 raise PoolRefused(f"refused: lane-holdings collision with {hf.name}")
@@ -160,16 +168,20 @@ def dispatch(target: str, body: str, *, worktree: Optional[str] = None, branch: 
             finally: gov.release(job_id)
     else:
         cond = Path(env.get("CONDUCTOR_ROOT") or env.get("AESOP_CONDUCTOR_HOME") or (_home(env) / "conductor3")) / "state"  # default sibling root
+        ip_script = _home(env) / "scripts/inbox_post.py"
+        sender = "agy" if (ip_script.is_file() and '"tui"' not in ip_script.read_text(encoding="utf-8", errors="ignore")) else "tui"
+        rcp = "orchestrator" if target == "claude:orch" else target
         dt, sha8 = datetime.fromtimestamp(now / 1000.0, tz=timezone.utc), in_ptr.sha256[:8]
-        leaf = f"{dt.strftime('%Y%m%dT%H%M%SZ')}-tui-{sha8}.md"
-        msg_path = cond / "inbox-msgs" / leaf; _atomic_write(msg_path, body.encode("utf-8"))
-        subj = next((ln.strip() for ln in body.splitlines() if ln.strip()), "msg").replace("|", "/").encode("utf-8")[:80].decode("utf-8", errors="ignore")
-        row = f"- [{dt.strftime('%Y-%m-%dT%H:%M:%SZ')}] tui: to={target} [job={job_id}] {subj} | body={leaf} | {in_ptr.bytes} B | {in_ptr.lines} lines | {sha8}\n"
+        iso = dt.isoformat(timespec="microseconds").replace("+00:00", "Z")
+        leaf = (cond / "inbox-msgs" / f"{dt:%Y%m%dT%H%M%S.%fZ}-{sender}-{sha8}.md").resolve()
+        _atomic_write(leaf, body.encode("utf-8"))
+        subj = next((ln.strip() for ln in body.splitlines() if ln.strip()), "msg").replace("|", "/").encode("utf-8")[:72].decode("utf-8", errors="ignore")
+        row = f"- [{iso}] {sender}: to={rcp} [tui job={job_id}] {subj} | body={leaf} | {in_ptr.bytes} B | {in_ptr.lines} lines | {sha8}\n"
         _locked_append(cond / "ui-inbox.md", row.encode("utf-8"))
         if ping_console and surface == "agy":
             with tempfile.TemporaryDirectory(prefix="aesop-ping-") as td:
                 pf = Path(td) / "ptr.txt"
-                pf.write_text(f"AESOP-PTR v1 kind=inbox_msg ptr={in_ptr.sha256} path={msg_path.as_posix()} bytes={in_ptr.bytes} lines={in_ptr.lines}", encoding="utf-8")
+                pf.write_text(f"AESOP-PTR v1 kind=inbox_msg ptr={in_ptr.sha256} path={leaf.as_posix()} bytes={in_ptr.bytes} lines={in_ptr.lines}", encoding="utf-8")
                 _run_hidden([py, env.get("AESOP_PEER_CONSOLE_SEND") or str(_home(env) / "scripts/console_send.py"), "send", str(env.get("AESOP_AGY_PID") or peers.get("agy_pid") or 77648), str(pf)], env=env)
         out_text = row.strip()
     out_ptr = seal_output_ptr(out_text, env=env)
