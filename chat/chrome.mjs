@@ -38,13 +38,15 @@ function sliceCols(str, maxCols, padTo = 0, color = false) {
 function normState(s) {
   const v = String(s || 'idle').toLowerCase();
   if (/err|fail|offline|dead/.test(v)) return 'err';
-  if (/act|stream|run|busy/.test(v)) return 'act';
-  if (/rev|approv|wait/.test(v)) return 'rev';
+  if (/act|stream|run|busy|tool/.test(v)) return 'act';
+  if (/rev|approv|wait|block/.test(v)) return 'rev';
   return /stag|queue|pend|start/.test(v) ? 'stag' : 'idle';
 }
 
+const wid = (w) => String(w?.id || w?.worker_id || w?.name || 'worker');
+
 function familyKey(w) {
-  const s = typeof w === 'string' ? w.toLowerCase() : `${w?.family || ''} ${w?.kind || ''} ${w?.id || ''} ${w?.name || ''} ${w?.model || ''}`.toLowerCase();
+  const s = typeof w === 'string' ? w.toLowerCase() : `${w?.family || ''} ${w?.surface || ''} ${w?.kind || ''} ${w?.id || ''} ${w?.worker_id || ''} ${w?.name || ''} ${w?.model || ''}`.toLowerCase();
   if (s.includes('qwen') || s.includes('ollama')) return 'qwen';
   if (s.includes('codex-app')) return 'codex-app';
   if (s.includes('codex')) return 'codex-cli';
@@ -72,8 +74,9 @@ function ptrLines(ptr, state, width, color, g) {
 }
 
 function streamLines(state, width, color, g, filter) {
-  const entries = [...(state.transcript ?? []), ...(state.busThreads ?? []).map((b) => ({ role: 'bus', ...b }))].filter((m) => {
-    const isBus = m.role === 'bus' || Boolean(m.from_agent || m.to_agent) || (m.role === 'feed' && m.kind === 'peer');
+  const busSrc = filter === 'bus' ? (state.busThreads ?? []) : (state.busThreads ?? []).slice(-6);
+  const entries = [...busSrc.map((b) => ({ role: 'bus', ...b })), ...(state.transcript ?? [])].filter((m) => {
+    const isBus = m.role === 'bus' || Boolean(m.from_agent || m.to_agent || (m.sender && m.recipient)) || (m.role === 'feed' && m.kind === 'peer');
     if (filter === 'chat') return ['user', 'assistant', 'system', 'tool'].includes(m.role) && !isBus;
     if (filter === 'bus') return isBus;
     if (filter === 'workers') return m.role === 'worker' || m.role === 'feed' || Boolean(m.workerId || m.family);
@@ -81,8 +84,8 @@ function streamLines(state, width, color, g, filter) {
   });
   const out = [];
   for (const m of entries) {
-    if (m.role === 'bus' || m.from_agent || m.to_agent) {
-      const from = m.from_agent || m.from || 'agent', to = m.to_agent || m.to || m.peer || 'worker';
+    if (m.role === 'bus' || m.from_agent || m.to_agent || (m.sender && m.recipient)) {
+      const from = m.from_agent || m.sender || m.from || 'agent', to = m.to_agent || m.recipient || m.to || m.peer || 'worker';
       out.push(`${paint(color, PAL.dim, g.rail)} ${paint(color, PAL[familyKey(from)], from)} ${paint(color, PAL.dim, g.edge)} ${paint(color, PAL[familyKey(to)], to)}${m.topic || m.job ? ` ${g.dot} ${m.topic || m.job}` : ''}`);
       if (m.text || m.body) out.push(...wrapPrefixed(`${g.rail}   `, `${g.rail}   `, m.text ?? m.body, width, (s) => paint(color, PAL.dim, s)));
     } else if (m.role === 'user') out.push(...wrapPrefixed(`you ${g.prompt}`, '      ', m.text, width, (s) => paint(color, PAL.bold, s)));
@@ -118,10 +121,10 @@ function popupBox(state, columns, color, g) {
   if (!raw && typeof p === 'object') {
     const q = String(p.prefix ?? p.query ?? '');
     raw = (p.trigger === '@' || q.startsWith('@'))
-      ? (state.workers ?? []).map((w) => `@${w.id}`).filter((id) => id.startsWith(q.startsWith('@') ? q : `@${q}`))
+      ? (state.workers ?? []).map((w) => `@${wid(w)}`).filter((id) => id.startsWith(q.startsWith('@') ? q : `@${q}`))
       : SLASH_COMMANDS.map((c) => `/${c}`).filter((c) => c.startsWith(q.startsWith('/') ? q : `/${q}`));
   }
-  const items = (raw ?? []).map((it) => (typeof it === 'string' ? it : (it?.label ?? it?.id ?? ''))).filter(Boolean).slice(0, 6);
+  const items = (raw ?? []).map((it) => (typeof it === 'string' ? it : (it?.label ?? it?.id ?? it?.worker_id ?? ''))).filter(Boolean).slice(0, 6);
   if (!items.length) return [];
   const sel = Math.max(0, Math.trunc(p.selected ?? p.index ?? 0)) % items.length, inner = Math.max(1, Math.min(columns, 42) - 2);
   return [
@@ -154,14 +157,14 @@ export function renderClaudeAgyFrame(state, { columns = 80, rows = 24, color = f
   const composer = [ruleLine, ...inputRows, ruleLine, sliceCols(paint(color, PAL.dim, stripText), columns, 0, color)];
 
   const drawerOpen = state.drawerMode === 'open' || state.drawerMode === 'roster';
-  const sel = workers.find((w) => w.id === (state.selectedWorkerId ?? state.selectedWorker)) ?? workers[0] ?? { id: 'qwen', family: 'qwen', state: 'idle', model: status.model || 'local', task: 'ready' };
-  const insp1 = `Inspector ${g.dot} ${paint(color, PAL[familyKey(sel)], `${g[normState(sel.state ?? sel.status)]} @${sel.id}`)} (${sel.model || familyKey(sel)}) ${g.dot} ${sel.state || 'idle'}`;
+  const sel = workers.find((w) => wid(w) === (state.selectedWorkerId ?? state.selectedWorker)) ?? workers[0] ?? { id: 'qwen', family: 'qwen', state: 'idle', model: status.model || 'local', task: 'ready' };
+  const insp1 = `Inspector ${g.dot} ${paint(color, PAL[familyKey(sel)], `${g[normState(sel.state ?? sel.status)]} @${wid(sel)}`)} (${sel.model || familyKey(sel)}) ${g.dot} ${sel.state ?? sel.status ?? 'idle'}`;
   const insp2 = `  task: ${sel.task || 'ready'}`, topExtra = [];
   if (drawerOpen && columns < 110) {
     topExtra.push(`${paint(color, PAL.bold, `${g.exp} Swarm Roster`)} ${paint(color, PAL.dim, `(Qwen ${g.dot} Codex ${g.dot} Agy ${g.dot} Claude)`)}`);
     for (const [title, fams] of GROUPS) {
       const l = workers.filter((w) => fams.includes(familyKey(w)));
-      topExtra.push(`  ${title.padEnd(6)} ${l.length ? l.map((w) => paint(color, PAL[familyKey(w)], `${g[normState(w.state ?? w.status)]} @${w.id}`)).join(' ') : paint(color, PAL.dim, `${g.idle} idle`)}`);
+      topExtra.push(`  ${title.padEnd(6)} ${l.length ? l.map((w) => paint(color, PAL[familyKey(w)], `${g[normState(w.state ?? w.status)]} @${wid(w)}`)).join(' ') : paint(color, PAL.dim, `${g.idle} idle`)}`);
     }
     topExtra.push(paint(color, PAL.dim, `  pool: ${workers.length} workers ${g.dot} ${liveCount} live`), ruleLine, insp1, insp2);
   }
@@ -173,7 +176,7 @@ export function renderClaudeAgyFrame(state, { columns = 80, rows = 24, color = f
       left.push(paint(color, PAL.dim, `[${title}]`));
       const l = workers.filter((w) => fams.includes(familyKey(w)));
       if (!l.length) left.push(`  ${paint(color, PAL[fams[0]], `${g.idle} ${fams[0]} ${g.dot} idle`)}`);
-      for (const w of l) left.push(`${w.id === sel.id ? g.col : ' '} ${paint(color, PAL[familyKey(w)], `${g[normState(w.state ?? w.status)]} @${w.id}`)} ${paint(color, PAL.dim, `${g.dot} ${w.task || w.state || 'idle'}`)}`);
+      for (const w of l) left.push(`${wid(w) === wid(sel) ? g.col : ' '} ${paint(color, PAL[familyKey(w)], `${g[normState(w.state ?? w.status)]} @${wid(w)}`)} ${paint(color, PAL.dim, `${g.dot} ${w.task || w.state || w.status || 'idle'}`)}`);
     }
     const rightW = Math.max(1, columns - 56);
     const right = [insp1, insp2, paint(color, PAL.dim, g.rule.repeat(rightW)), ...windowLines(streamLines(state, rightW, color, g, filter), Math.max(0, bodyRoom - 3), state.scrollOffset, rightW, color)];

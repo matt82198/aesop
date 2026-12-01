@@ -93,3 +93,17 @@ test('color_false_zero_esc_unicode_false_ascii_clockless_and_bounds', () => {
     Date.now = realNow;
   }
 });
+
+test('chrome_renders_raw_fleet_probe_worker_id_surface_and_sender_recipient_bus_events', () => {
+  const probeWorkers = [
+    { worker_id: 'qwen:30b', surface: 'qwen', status: 'idle' },
+    { worker_id: 'agy:interactive-1', surface: 'agy-interactive', status: 'streaming' },
+    { worker_id: 'codex-app:abcd1234', surface: 'codex-app', status: 'tool_use' },
+    { worker_id: 'claude:haiku-aa11bb', surface: 'claude', status: 'tool_use' },
+  ];
+  const rawBus = [{ source: 'ui-inbox', sender: 'agy', recipient: 'orchestrator', body: 'MERGE-OK #512', correlation_id: 'evt:1234' }];
+  const out = strip(renderFrame(baseState({ workers: probeWorkers, transcript: [], busThreads: rawBus, drawerMode: 'open', popup: { trigger: '@', prefix: 'agy' } }), { columns: 100, rows: 28, unicode: true }));
+  assert.ok(out.includes('qwen:1') && out.includes('codex-app:1') && out.includes('agy:1'), out);
+  assert.ok(out.includes('@agy:interactive-1') && !out.includes('@undefined'), out);
+  assert.ok(out.includes('agy ──► orchestrator') && !out.includes('agent ──► worker'), out);
+});
