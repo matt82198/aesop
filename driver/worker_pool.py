@@ -183,6 +183,16 @@ def dispatch(target: str, body: str, *, worktree: Optional[str] = None, branch: 
                 pf = Path(td) / "ptr.txt"
                 pf.write_text(f"AESOP-PTR v1 kind=inbox_msg ptr={in_ptr.sha256} path={leaf.as_posix()} bytes={in_ptr.bytes} lines={in_ptr.lines}", encoding="utf-8")
                 _run_hidden([py, env.get("AESOP_PEER_CONSOLE_SEND") or str(_home(env) / "scripts/console_send.py"), "send", str(env.get("AESOP_AGY_PID") or peers.get("agy_pid") or 77648), str(pf)], env=env)
+        elif surface == "claude:orch" and (ping_console or (not env.get("AESOP_CONDUCTOR_HOME") and not env.get("AESOP_CAS_ROOT") and env.get("AESOP_NO_CONSOLE_PING") != "1")):
+            cs_script = Path(env.get("AESOP_PEER_CONSOLE_SEND") or (_home(env) / "scripts/console_send.py"))
+            sdir = Path(env.get("CLAUDE_HOME") or env.get("AESOP_CLAUDE_HOME") or (_home(env) / ".claude")) / "sessions"
+            cpid = next((s.get("pid") for sf in (sorted(sdir.glob("*.json")) if sdir.is_dir() else []) for s in [json.loads(sf.read_text(encoding="utf-8", errors="ignore") or "{}")] if isinstance(s.get("pid"), int) and s.get("pid") > 0), None)
+            if cpid and cs_script.is_file():
+                cli_js = (Path(__file__).resolve().parent.parent / "bin/cli.js").as_posix()
+                with tempfile.TemporaryDirectory(prefix="aesop-cping-") as td:
+                    pf = Path(td) / "ptr.txt"
+                    pf.write_text(f"[TUI -> Claude] User sent message at {leaf.as_posix()} -- read it and reply to TUI via: node {cli_js} post --from claude \"<reply>\"", encoding="ascii", errors="ignore")
+                    _run_hidden([py, str(cs_script), "send", str(cpid), str(pf)], env=env)
         out_text = row.strip()
     out_ptr = seal_output_ptr(out_text, env=env)
     return {"ok": status in ("ok", "staggered"), "job_id": job_id, "target": target, "status": status, "cooldown_ms": cooldown_ms, "launch_at_ms": launch_at_ms, "input_ptr": in_ptr.to_dict(), "output_ptr": out_ptr.to_dict(), "card": format_return_card(status, f"{target} job={job_id}", out_ptr)}
