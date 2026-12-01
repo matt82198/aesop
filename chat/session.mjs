@@ -257,6 +257,10 @@ export class Session {
         if (entry.id && seen.has(entry.id)) continue;
         if (entry.id) seen.add(entry.id);
         this.state.busThreads.push(entry);
+        if (['tui', 'you', 'user'].includes(String(entry.to_agent || '').toLowerCase()) && entry.from_agent !== 'tui' && String(entry.body || '').trim()) {
+          const senderLabel = entry.from_agent === 'orchestrator' ? 'claude' : (entry.from_agent || 'peer');
+          this.state.transcript.push({ role: 'worker', workerId: senderLabel, state: 'active', text: String(entry.body).trim() });
+        }
       }
       if (this.state.busThreads.length > 200) this.state.busThreads.splice(0, this.state.busThreads.length - 200);
     }
