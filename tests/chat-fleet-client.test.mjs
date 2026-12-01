@@ -1,3 +1,5 @@
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -24,4 +26,13 @@ test('fleet_client polls workers and bus over AESOP-PIPE/1 and closes cleanly', 
       assert.deepEqual((await client.poll({ nowMs: 1500 })).bus, []);
     } finally { await client.close(); }
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
+test('fleet_client rejects poll cleanly without uncaught FramingError on oversized sidecar frame', async () => {
+  const stdout = new PassThrough(), stdin = new PassThrough();
+  const fakeProc = Object.assign(new EventEmitter(), { stdout, stdin, stderr: new PassThrough(), kill() { this.emit('exit', 1); this.emit('close', 1); } });
+  const client = createFleetClient({ spawn: () => fakeProc }), pending = client.poll({ nowMs: 100 });
+  assert.doesNotThrow(() => stdout.write('AESOP-PIPE/1\ncontrol 99999999\n'));
+  await assert.rejects(pending, /frame|exited/i);
+  await client.close();
 });

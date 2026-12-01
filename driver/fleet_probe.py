@@ -19,22 +19,52 @@ def _pid_alive(pid: int) -> bool:
     try: os.kill(int(pid), 0); return True
     except OSError as exc: return isinstance(exc, PermissionError)
 
-def _ro_rows(db: Path, sql: str) -> list:
-    if not db.is_file(): return []
+def _ro_conn(db: Path):
+    if not db.is_file(): return None
+    c = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True); c.row_factory = sqlite3.Row; return c
+
+def _cols(c, tbl: str) -> set: return {r[1] for r in c.execute(f"PRAGMA table_info({tbl})").fetchall()} if c else set()
+
+def _codex_workers(codex_root: Path) -> list:
+    out, sdb, hdb, qdb = [], codex_root / "state_5.sqlite", codex_root / "thread_history_1.sqlite", codex_root / "queue_1.sqlite"
+    if not sdb.is_file(): return out
     try:
-        with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
-            conn.row_factory = sqlite3.Row; return [dict(r) for r in conn.execute(sql).fetchall()]
-    except sqlite3.Error: return []
+        with closing(_ro_conn(sdb)) as sc:
+            tc = _cols(sc, "threads")
+            if not tc: return out
+            ord_by = "recency_at_ms DESC" if "recency_at_ms" in tc else ("updated_at_ms DESC" if "updated_at_ms" in tc else "rowid DESC")
+            threads = [dict(r) for r in sc.execute(f"SELECT * FROM threads WHERE archived=0 ORDER BY {ord_by} LIMIT 24").fetchall()]
+        qtids = set()
+        if qdb.is_file():
+            with closing(_ro_conn(qdb)) as qc:
+                if "thread_id" in _cols(qc, "queued_items"):
+                    qtids = {str(r["thread_id"]) for r in map(dict, qc.execute("SELECT * FROM queued_items LIMIT 200")) if r.get("status") not in ("done", "completed", "cancelled")}
+        hc = _ro_conn(hdb)
+        try:
+            tcols, icols = _cols(hc, "thread_turns"), (_cols(hc, "thread_items") - {"item_json"})
+            isel = ", ".join(sorted(icols)) if icols else "*"
+            for th in threads:
+                tid = str(th.get("id") or th.get("thread_id") or "")
+                if not tid or any("guardian_review" in str(v) for v in th.values() if v): continue
+                lt_r = dict(hc.execute("SELECT * FROM thread_turns WHERE thread_id=? ORDER BY rowid DESC LIMIT 1", (tid,)).fetchone() or {}) if "thread_id" in tcols else {}
+                li = dict(hc.execute(f"SELECT {isel} FROM thread_items WHERE thread_id=? ORDER BY rowid DESC LIMIT 1", (tid,)).fetchone() or {}) if "thread_id" in icols else {}
+                lt, itp = str(lt_r.get("status") or lt_r.get("state") or "").lower(), str(li.get("type") or li.get("kind") or li.get("item_type") or "").lower()
+                ist = str(li.get("status") or li.get("state") or ("completed" if "completed_at_ms" in li and li.get("completed_at_ms") is not None else ("running" if "completed_at_ms" in li and li else ""))).lower()
+                st = "blocked" if "block" in lt or "approval" in lt or "block" in ist or "approval" in itp else ("tool_use" if any(k in itp for k in ("tool", "command", "exec", "function")) and ist not in ("completed", "done", "failed", "cancelled") else ("streaming" if lt in ("in_progress", "running", "streaming", "active", "pending") or tid in qtids else "idle"))
+                out.append({"worker_id": f"codex-app:{tid[:8]}", "surface": "codex-app", "status": st})
+                if len(out) >= 6: break
+        finally:
+            if hc: hc.close()
+    except sqlite3.Error: pass
+    return out
 
 def collect_workers(env=None, now_ms=None, ollama_get=None) -> list:
     roots, now_ms = resolve_roots(env), (int(time.time() * 1000) if now_ms is None else int(now_ms))
     workers, open_ask, open_agy = [], {}, set()
     for ev in tail_jsonl(roots["activity"], 65536):
         jid, tp = ev.get("job"), ev.get("type")
-        if jid and ev.get("kind") == "peer" and ev.get("to") == "agy":
-            open_agy.add(jid) if tp == "start" else (open_agy.discard(jid) if tp == "end" else None)
-        elif jid and ev.get("kind") != "peer" and tp in ("start", "tool_use", "end"):
-            open_ask.pop(jid, None) if tp == "end" else open_ask.__setitem__(jid, "tool_use" if tp == "tool_use" else "streaming")
+        if jid and ev.get("kind") == "peer" and ev.get("to") == "agy": open_agy.add(jid) if tp == "start" else (open_agy.discard(jid) if tp == "end" else None)
+        elif jid and ev.get("kind") != "peer" and tp in ("start", "tool_use", "end"): open_ask.pop(jid, None) if tp == "end" else open_ask.__setitem__(jid, "tool_use" if tp == "tool_use" else "streaming")
     qwen_st = "tool_use" if "tool_use" in open_ask.values() else ("streaming" if open_ask else "idle")
     base = roots["ollama"][:-3] if roots["ollama"].endswith("/v1") else roots["ollama"]
     host = (urlparse(base).hostname or "").lower()
@@ -48,18 +78,9 @@ def collect_workers(env=None, now_ms=None, ollama_get=None) -> list:
             workers.append({"worker_id": f"qwen:{tag}", "surface": "qwen", "status": qwen_st, "metrics": {"vram_bytes": int(m.get("size_vram") or m.get("size") or 0), "ctx_window": int(m.get("context_length") or m.get("ctx_window") or 0)}})
     except Exception:
         workers.append({"worker_id": "qwen:offline", "surface": "qwen", "status": "offline", "metrics": {"vram_bytes": 0, "ctx_window": 0}})
-    turns, items, queued = _ro_rows(roots["codex"] / "thread_history_1.sqlite", "SELECT * FROM thread_turns"), _ro_rows(roots["codex"] / "thread_history_1.sqlite", "SELECT * FROM thread_items"), _ro_rows(roots["codex"] / "queue_1.sqlite", "SELECT * FROM queued_items")
-    for th in _ro_rows(roots["codex"] / "state_5.sqlite", "SELECT * FROM threads WHERE archived=0"):
-        tid = str(th.get("id") or th.get("thread_id") or "")
-        if tid and not any("guardian_review" in str(v) for v in th.values() if v):
-            t_t, t_i = [r for r in turns if r.get("thread_id") == tid], [r for r in items if r.get("thread_id") == tid]
-            t_q = [r for r in queued if r.get("thread_id") == tid and r.get("status") not in ("done", "completed", "cancelled")]
-            lt, li = str((t_t[-1].get("status") or t_t[-1].get("state") or "") if t_t else "").lower(), (t_i[-1] if t_i else {})
-            itp, ist = str(li.get("type") or li.get("kind") or "").lower(), str(li.get("status") or li.get("state") or "").lower()
-            st = "blocked" if "block" in lt or "approval" in lt or "block" in ist or "approval" in itp else ("tool_use" if any(k in itp for k in ("tool", "command", "exec", "function")) and ist not in ("completed", "done", "failed", "cancelled") else ("streaming" if lt in ("in_progress", "running", "streaming", "active", "pending") or t_q else "idle"))
-            workers.append({"worker_id": f"codex-app:{tid[:8]}", "surface": "codex-app", "status": st})
+    workers.extend(_codex_workers(roots["codex"]))
     ldir = roots["claude"] / "state/codex-lanes"
-    for d in [p for p in (sorted(ldir.iterdir()) if ldir.is_dir() else []) if p.is_dir()]:
+    for d in [p for p in (sorted(ldir.iterdir()) if ldir.is_dir() else []) if p.is_dir()][-12:]:
         ex, pt = ((d / "exit-code").read_text(encoding="utf-8").strip() if (d / "exit-code").is_file() else ""), ((d / "pid").read_text(encoding="utf-8").strip() if (d / "pid").is_file() else "")
         ev = {} if (ex or (pt.isdigit() and not _pid_alive(int(pt)))) else (tail_jsonl(d / "events.jsonl", 8192) or [{"type": "turn.started"}])[-1]
         etp, itp = str(ev.get("type") or "turn.completed").lower(), str((ev.get("item") or {}).get("type") or "").lower() if isinstance(ev.get("item"), dict) else ""
@@ -67,7 +88,7 @@ def collect_workers(env=None, now_ms=None, ollama_get=None) -> list:
         workers.append({"worker_id": f"codex-cli:{d.name[-6:]}", "surface": "codex-cli", "status": st})
     peers = read_json(roots["aesop"] / "peers.json") or {}
     pids = ([peers["agy_pid"]] if isinstance(peers.get("agy_pid"), int) else []) + [
-        int(t) for gd, pat in ((roots["aesop"] / "state", "agy-*.pid"), (roots["conductor"] / "state/peer-assignments", "*.pid"))
+        int(t) for gd, pat in ((roots["aesop"] / "state", "agy-*.pid"), (roots["conductor"] / "state/peer-assignments", "agy*.pid"))
         for pf in (sorted(gd.glob(pat)) if gd.is_dir() else []) for t in [pf.read_text(encoding="utf-8", errors="replace").strip()] if t.isdigit()]
     seen = []
     for p in pids:
@@ -78,25 +99,33 @@ def collect_workers(env=None, now_ms=None, ollama_get=None) -> list:
         rem, rst = max(0, int(sl.get("launch_at_ms") or 0) - now_ms), str(sl.get("status") or "idle")
         st = "staggered" if (rem > 0 or rst == "staggered") else ("tool_use" if rst == "tool_use" else ("streaming" if rst in ("running", "streaming", "busy") else "idle"))
         workers.append({"worker_id": f"agy-cli:slot-{int(sl.get('slot') or i)}", "surface": "agy-cli", "status": st, "cooldown_remaining_ms": rem})
+    ucache, _sid_of = {}, lambda s, f: str(s.get("sessionId") or s.get("session_id") or s.get("id") or f.stem)
     def _unacked(sid: str) -> int:
-        rows = tail_jsonl(roots["claude"] / "state/handbacks" / str(sid) / "index.jsonl", 65536) if sid else []
-        ack = {r.get("id") for r in rows if r.get("acked") or r.get("acked_at") or r.get("status") == "acked"}
-        return sum(1 for r in rows if r.get("type") != "ack" and not r.get("acked") and not r.get("acked_at") and r.get("id") not in ack)
+        if not sid: return 0
+        if sid not in ucache:
+            rows = tail_jsonl(roots["claude"] / "state/handbacks" / str(sid) / "index.jsonl", 65536)
+            ack = {r.get("id") for r in rows if r.get("acked") or r.get("acked_at") or r.get("status") == "acked"}
+            ucache[sid] = sum(1 for r in rows if r.get("type") != "ack" and not r.get("acked") and not r.get("acked_at") and r.get("id") not in ack)
+        return ucache[sid]
     sfiles = sorted((roots["claude"] / "sessions").glob("*.json")) if (roots["claude"] / "sessions").is_dir() else []
+    active_sids = None
     if sfiles:
-        sobjs = [(f, read_json(f) or {}) for f in sfiles]; sf, sess = next(((f, s) for f, s in sobjs if isinstance(s.get("pid"), int) and _pid_alive(s["pid"])), sobjs[-1])
-        cu, sid = read_json(roots["claude"] / "state/context-usage.json") or {}, str(sess.get("session_id") or sess.get("id") or sf.stem)
+        sobjs = [(f, read_json(f) or {}) for f in sfiles]; live_s = [(f, s) for f, s in sobjs if isinstance(s.get("pid"), int) and _pid_alive(s["pid"])]
+        sf, sess = live_s[0] if live_s else sobjs[-1]; cu, sid = read_json(roots["claude"] / "state/context-usage.json") or {}, _sid_of(sess, sf)
+        active_sids = {_sid_of(s, f) for f, s in live_s} if live_s else {sid}
         workers.append({"worker_id": "claude:orch", "surface": "claude", "status": "streaming" if (sess.get("busy") or sess.get("status") in ("busy", "streaming", "running")) else "idle", "ctx_pct": cu.get("ctx_pct", cu.get("pct", 0)), "unacked_handbacks": _unacked(sid)})
     lh_dir, proj = roots["claude"] / "state/lane-holdings", roots["claude"] / "projects"
     for hf in sorted(lh_dir.glob("*.json")) if lh_dir.is_dir() else []:
-        hd = read_json(hf) or {}
+        hd = read_json(hf) or {}; hsid = str(hd.get("session") or hd.get("session_id") or hf.stem)
+        if active_sids is not None and hsid not in active_sids: continue
         for it in (hd.get("live") or []):
-            aid, sid = (str(it.get("agent_id") or it.get("id") or it) if isinstance(it, dict) else str(it)), str((it.get("session_id") if isinstance(it, dict) else None) or hd.get("session_id") or "")
-            logs = sorted(proj.rglob(f"agent-{aid}*.jsonl")) if proj.is_dir() else []
+            aid, sid = (str(it.get("agent_id") or it.get("id") or it) if isinstance(it, dict) else str(it)), str((it.get("session_id") if isinstance(it, dict) else None) or hsid)
+            logs = sorted((list(proj.glob(f"*/{sid}/subagents/agent-{aid}*.jsonl")) if sid else []) or list(proj.glob(f"*/*/subagents/agent-{aid}*.jsonl")) or list(proj.glob(f"*/agent-{aid}*.jsonl"))) if proj.is_dir() else []
             blk = (tail_jsonl(logs[-1], 8192) or [{}])[-1] if logs else {}
             cnt = (blk.get("message") or {}).get("content") if isinstance(blk.get("message"), dict) else None
             st = "tool_use" if blk.get("type") == "tool_use" or (isinstance(cnt, list) and any(isinstance(c, dict) and c.get("type") == "tool_use" for c in cnt)) else ("idle" if not blk or blk.get("type") in ("result", "done", "idle") or (isinstance(blk.get("message"), dict) and blk["message"].get("stop_reason") == "end_turn") else "streaming")
             workers.append({"worker_id": f"claude:haiku-{aid[:6]}", "surface": "claude", "status": st, "unacked_handbacks": _unacked(sid)})
+    for w in workers: w.setdefault("id", w["worker_id"]); w.setdefault("state", w["status"])
     return workers
 
 def main(argv=None) -> int:

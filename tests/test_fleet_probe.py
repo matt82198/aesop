@@ -24,7 +24,7 @@ class TestFleetProbe(unittest.TestCase):
             c.execute("CREATE TABLE queued_items (id TEXT, thread_id TEXT, status TEXT)"); c.commit()
         (lane / "lane.json").write_text('{"run_id":"run-xyz789"}', encoding="utf-8"); (lane / "pid").write_text(str(os.getpid()), encoding="utf-8"); (lane / "events.jsonl").write_text('{"type":"turn.started"}\n', encoding="utf-8")
         (aesop / "peers.json").write_text(json.dumps({"codex_app_thread": "abcd1234-5678", "agy_pid": os.getpid(), "codex_handoff_dir": str(self.root)}), encoding="utf-8")
-        (cond / "state/peer-assignments/dead.pid").write_text("99999999", encoding="utf-8")
+        (cond / "state/peer-assignments/agy-dead.pid").write_text("99999999", encoding="utf-8")
         (aesop / "state/agy-lanes/pool-state.json").write_text('{"slots":[{"slot":1,"status":"staggered","launch_at_ms":55000},{"slot":2,"status":"idle","launch_at_ms":0}]}', encoding="utf-8")
         (claude / "sessions/57680.json").write_text('{"pid":57680,"session_id":"s1","busy":true}', encoding="utf-8"); (claude / "state/context-usage.json").write_text('{"ctx_pct":64}', encoding="utf-8")
         (claude / "state/lane-holdings/h1.json").write_text('{"session_id":"s1","live":[{"agent_id":"f00baa99"}]}', encoding="utf-8")
@@ -43,8 +43,23 @@ class TestFleetProbe(unittest.TestCase):
         self.assertEqual((by_id["claude:orch"]["status"], by_id["claude:orch"]["ctx_pct"]), ("streaming", 64))
         self.assertEqual((by_id["claude:haiku-f00baa"]["status"], by_id["claude:haiku-f00baa"]["unacked_handbacks"]), ("tool_use", 1))
 
-    def test_offline_ollama_and_once_cli(self):
-        env = {"AESOP_HOME": str(self.root / "a"), "AESOP_CLAUDE_HOME": str(self.root / "cl"), "AESOP_CODEX_HOME": str(self.root / "cx"), "AESOP_CONDUCTOR_HOME": str(self.root / "co"), "AESOP_OLLAMA_URL": "http://127.0.0.1:1"}
+    def test_offline_codex_bounds_stale_holdings_and_normalized_fields(self):
+        aesop, claude, codex, cond = self.root / "a2", self.root / "cl2", self.root / "cx2", self.root / "co2"
+        for p in (aesop, claude / "sessions", claude / "state/lane-holdings", claude / "projects/C--u/live-s/subagents", codex, cond / "state/peer-assignments"): p.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(codex / "state_5.sqlite")) as c:
+            c.execute("CREATE TABLE threads (id TEXT, archived INTEGER, updated_at_ms INTEGER, source TEXT)"); c.executemany("INSERT INTO threads VALUES (?, 0, ?, 'cli')", [(f"tid-{i:04d}", 1000 + i) for i in range(20)]); c.commit()
+        with closing(sqlite3.connect(codex / "thread_history_1.sqlite")) as c:
+            c.execute("CREATE TABLE thread_turns (thread_id TEXT, status TEXT)"); c.execute("CREATE TABLE thread_items (thread_id TEXT, item_type TEXT, item_json TEXT, completed_at_ms INTEGER)")
+            c.execute("INSERT INTO thread_turns VALUES ('tid-0019', 'in_progress')"); c.execute("INSERT INTO thread_items VALUES ('tid-0019', 'command_execution', ?, NULL)", ("z" * 9000,)); c.commit()
+        (claude / "sessions/1.json").write_text(json.dumps({"pid": os.getpid(), "sessionId": "live-s", "status": "busy"}), encoding="utf-8")
+        (claude / "state/lane-holdings/live-s.json").write_text('{"session":"live-s","live":[{"agent_id":"aa11bb22"}]}', encoding="utf-8")
+        (claude / "state/lane-holdings/stale-old.json").write_text('{"session":"dead-s","live":[{"agent_id":"dead9999"}]}', encoding="utf-8")
+        (claude / "projects/C--u/live-s/subagents/agent-aa11bb22.jsonl").write_text('{"type":"tool_use"}\n', encoding="utf-8")
+        (cond / "state/peer-assignments/aesop-chat-tui.pid").write_text(str(os.getpid()), encoding="utf-8"); (cond / "state/peer-assignments/agy-mgr.pid").write_text(str(os.getpid()), encoding="utf-8")
+        env = {"AESOP_HOME": str(aesop), "AESOP_CLAUDE_HOME": str(claude), "AESOP_CODEX_HOME": str(codex), "AESOP_CONDUCTOR_HOME": str(cond), "AESOP_OLLAMA_URL": "http://127.0.0.1:1"}
         buf = io.StringIO()
         with patch.dict(os.environ, env, clear=False), redirect_stdout(buf): self.assertEqual(main(["--once"]), 0)
-        self.assertEqual({w["worker_id"]: w for w in json.loads(buf.getvalue())["workers"]}["qwen:offline"]["status"], "offline")
+        by_id = {w["worker_id"]: w for w in json.loads(buf.getvalue())["workers"]}
+        self.assertTrue(all(w.get("id") == w["worker_id"] and w.get("state") for w in by_id.values()) and by_id["qwen:offline"]["status"] == "offline")
+        self.assertTrue(sum(1 for w in by_id.values() if w["surface"] == "codex-app") <= 6 and by_id["codex-app:tid-0019"]["status"] == "tool_use")
+        self.assertTrue("claude:haiku-aa11bb" in by_id and "claude:haiku-dead99" not in by_id and [w["worker_id"] for w in by_id.values() if w["surface"] == "agy-interactive"] == ["agy:interactive-1"])
