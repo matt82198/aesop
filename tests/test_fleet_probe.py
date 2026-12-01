@@ -63,3 +63,23 @@ class TestFleetProbe(unittest.TestCase):
         self.assertTrue(all(w.get("id") == w["worker_id"] and w.get("state") for w in by_id.values()) and by_id["qwen:offline"]["status"] == "offline")
         self.assertTrue(sum(1 for w in by_id.values() if w["surface"] == "codex-app") <= 6 and by_id["codex-app:tid-0019"]["status"] == "tool_use")
         self.assertTrue("claude:haiku-aa11bb" in by_id and "claude:haiku-dead99" not in by_id and [w["worker_id"] for w in by_id.values() if w["surface"] == "agy-interactive"] == ["agy:interactive-1"])
+
+    def test_discovers_unheld_claude_subagents_and_active_agy_brains(self):
+        aesop, claude, codex, cond, gem = self.root / "a3", self.root / "cl3", self.root / "cx3", self.root / "co3", self.root / "gm3"
+        sub_dir = claude / "projects/C--u/rotated-sess/subagents"
+        b1, b2 = gem / "antigravity-cli/brain/11223344-aaaa/.system_generated/logs", gem / "antigravity-cli/brain/99887766-bbbb/.system_generated/logs"
+        for p in (aesop, claude / "sessions", sub_dir, codex, cond, b1, b2): p.mkdir(parents=True, exist_ok=True)
+        (claude / "sessions/1.json").write_text(json.dumps({"pid": os.getpid(), "sessionId": "old-sess", "status": "busy"}), encoding="utf-8")
+        (sub_dir / "agent-ccddeeff1122.jsonl").write_text('{"type":"tool_use"}\n', encoding="utf-8")
+        (sub_dir / "agent-77889900aabb.jsonl").write_text('{"type":"progress"}\n', encoding="utf-8")
+        (b1 / "transcript.jsonl").write_text('{"step":1}\n', encoding="utf-8")
+        (b2 / "transcript.jsonl").write_text('{"step":2}\n', encoding="utf-8")
+        now_ms = int(os.path.getmtime(b1 / "transcript.jsonl") * 1000)
+        os.utime(b2 / "transcript.jsonl", (now_ms / 1000.0 - 120,) * 2)
+        env = {"AESOP_HOME": str(aesop), "AESOP_CLAUDE_HOME": str(claude), "AESOP_CODEX_HOME": str(codex), "AESOP_CONDUCTOR_HOME": str(cond), "AESOP_GEMINI_HOME": str(gem)}
+        workers = collect_workers(env=env, now_ms=now_ms, ollama_get=lambda _u: {"models": []})
+        by_id = {w["worker_id"]: w for w in workers}
+        self.assertEqual(by_id["claude:haiku-ccddee"]["status"], "tool_use")
+        self.assertEqual(by_id["claude:haiku-778899"]["status"], "streaming")
+        self.assertEqual(by_id["agy:brain-112233"]["status"], "streaming")
+        self.assertEqual(by_id["agy:brain-998877"]["status"], "idle")

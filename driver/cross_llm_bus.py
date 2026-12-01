@@ -13,7 +13,9 @@ _SUBJ_CLEAN_RE = re.compile(r"^(?:to=\S+\s*)?(?:\[tui job=[^\]]+\]\s*)?")
 
 def resolve_roots(env=None) -> dict:
     e = os.environ if env is None else env; h = Path(e.get("HOME") or e.get("USERPROFILE") or os.path.expanduser("~")); a = Path(e.get("AESOP_HOME") or (h / ".aesop"))
+    gem_default = (a.parent / ".gemini") if e.get("AESOP_HOME") else (h / ".gemini")
     return {"aesop": a, "claude": Path(e.get("AESOP_CLAUDE_HOME") or (h / ".claude")), "codex": Path(e.get("AESOP_CODEX_HOME") or (h / ".codex")),
+            "gemini": Path(e.get("AESOP_GEMINI_HOME") or gem_default),
             "conductor": Path(e.get("AESOP_CONDUCTOR_HOME") or (h / "conductor3")),  # default ~/conductor3
             "ollama": (e.get("AESOP_OLLAMA_URL") or "http://127.0.0.1:11434").rstrip("/"),
             "activity": Path(e["AESOP_ACTIVITY_FEED"]) if e.get("AESOP_ACTIVITY_FEED") else (a / "state/chat/activity.jsonl")}

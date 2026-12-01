@@ -106,4 +106,14 @@ test('chrome_renders_raw_fleet_probe_worker_id_surface_and_sender_recipient_bus_
   assert.ok(out.includes('qwen:1') && out.includes('codex-app:1') && out.includes('agy:1'), out);
   assert.ok(out.includes('@agy:interactive-1') && !out.includes('@undefined'), out);
   assert.ok(out.includes('agy ──► orchestrator') && !out.includes('agent ──► worker'), out);
+
+  // Many Agy + Claude workers still keep all 4 family groups visible in Split Studio without clipping [Claude]
+  const bigPool = [
+    { worker_id: 'qwen:30b', surface: 'qwen', status: 'idle' },
+    ...Array.from({ length: 14 }, (_, i) => ({ worker_id: `agy:brain-${i}`, surface: 'agy-subagent', status: i < 3 ? 'streaming' : 'idle' })),
+    ...Array.from({ length: 12 }, (_, i) => ({ worker_id: `claude:haiku-${i}`, surface: 'claude', status: i < 4 ? 'tool_use' : 'idle' })),
+  ];
+  const splitBig = strip(renderClaudeAgyFrame(baseState({ workers: bigPool, drawerMode: 'open', transcript: [] }), { columns: 120, rows: 28, unicode: true }));
+  for (const hdr of ['[Qwen]', '[Codex]', '[Agy]', '[Claude]']) assert.ok(splitBig.includes(hdr), `missing ${hdr} in:\n${splitBig}`);
+  assert.ok(splitBig.includes('agy:14') && splitBig.includes('haiku:12'), splitBig);
 });

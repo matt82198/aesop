@@ -223,8 +223,9 @@ function runInteractive({ argv, stdin, stdout, env, source }) {
   let restored = false;
   const color = resolveColor({ env, argv, isTTY: true });
   const unicode = resolveUnicode({ env });
-  const syncOutput = resolveSyncOutput({ env, color });
   const chrome = env.AESOP_TUI_CHROME === 'classic' ? 'classic' : 'claude-agy';
+  const hideHwCursor = stdout === process.stdout && stdin === process.stdin && color && chrome === 'claude-agy';
+  const syncOutput = resolveSyncOutput({ env, color }) || (hideHwCursor && env.AESOP_SYNC_OUTPUT !== '0');
   const pointerMode = env.AESOP_CHAT_POINTERS !== '0';
 
   const session = new Session({
@@ -374,7 +375,7 @@ function runInteractive({ argv, stdin, stdout, env, source }) {
       process.removeListener('SIGHUP', onSighup);
       process.removeListener('SIGINT', onSigint);
       try {
-        stdout.write(PASTE_OFF);
+        stdout.write(hideHwCursor ? `${PASTE_OFF}\x1b[?25h` : PASTE_OFF);
       } catch {
         // Best-effort: a failed PASTE_OFF write never changes the exit code.
       } finally {
@@ -552,7 +553,7 @@ function runInteractive({ argv, stdin, stdout, env, source }) {
     process.on('SIGHUP', onSighup);
     process.on('SIGINT', onSigint);
     try {
-      stdout.write(PASTE_ON);
+      stdout.write(hideHwCursor ? `${PASTE_ON}\x1b[?25l` : PASTE_ON);
     } catch (err) {
       restoreTerminal();
       throw err;

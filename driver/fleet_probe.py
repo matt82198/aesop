@@ -19,6 +19,25 @@ def _pid_alive(pid: int) -> bool:
     try: os.kill(int(pid), 0); return True
     except OSError as exc: return isinstance(exc, PermissionError)
 
+def _live_exe_pids(target_exes: set) -> dict:
+    out = {k: [] for k in target_exes}
+    if sys.platform == "win32":
+        class PE32(ctypes.Structure):
+            _fields_ = [("dwSize", ctypes.c_ulong), ("cntUsage", ctypes.c_ulong), ("th32ProcessID", ctypes.c_ulong), ("th32DefaultHeapID", ctypes.c_size_t),
+                        ("th32ModuleID", ctypes.c_ulong), ("cntThreads", ctypes.c_ulong), ("th32ParentProcessID", ctypes.c_ulong), ("pcPriClassBase", ctypes.c_long),
+                        ("dwFlags", ctypes.c_ulong), ("szExeFile", ctypes.c_wchar * 260)]
+        k32 = ctypes.windll.kernel32; snap = k32.CreateToolhelp32Snapshot(2, 0)
+        if snap == ctypes.c_void_p(-1).value or snap < 0: return out
+        try:
+            pe = PE32(); pe.dwSize = ctypes.sizeof(PE32)
+            ok = k32.Process32FirstW(snap, ctypes.byref(pe))
+            while ok:
+                nm = pe.szExeFile.lower()
+                if nm in out: out[nm].append(int(pe.th32ProcessID))
+                ok = k32.Process32NextW(snap, ctypes.byref(pe))
+        finally: k32.CloseHandle(snap)
+    return out
+
 def _ro_conn(db: Path):
     if not db.is_file(): return None
     c = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True); c.row_factory = sqlite3.Row; return c
@@ -58,8 +77,19 @@ def _codex_workers(codex_root: Path) -> list:
     except sqlite3.Error: pass
     return out
 
+def _agent_log_status(log_path: Path, age_s: float, held_live: bool) -> str:
+    blk = (tail_jsonl(log_path, 8192) or [{}])[-1] if log_path and log_path.is_file() else {}
+    cnt = (blk.get("message") or {}).get("content") if isinstance(blk.get("message"), dict) else None
+    done = blk.get("type") in ("result", "done", "idle") or (isinstance(blk.get("message"), dict) and blk["message"].get("stop_reason") == "end_turn")
+    if not held_live and (done or age_s > 75): return "idle"
+    if blk.get("type") == "tool_use" or (isinstance(cnt, list) and any(isinstance(c, dict) and c.get("type") == "tool_use" for c in cnt)): return "tool_use"
+    return "idle" if (not blk and not held_live) or done else "streaming"
+
 def collect_workers(env=None, now_ms=None, ollama_get=None) -> list:
-    roots, now_ms = resolve_roots(env), (int(time.time() * 1000) if now_ms is None else int(now_ms))
+    e = os.environ if env is None else env
+    roots, now_ms = resolve_roots(e), (int(time.time() * 1000) if now_ms is None else int(now_ms))
+    now_s, sandboxed = now_ms / 1000.0, ("AESOP_HOME" in e or "AESOP_CLAUDE_HOME" in e)
+    proc_map = {} if sandboxed else _live_exe_pids({"agy.exe"})
     workers, open_ask, open_agy = [], {}, set()
     for ev in tail_jsonl(roots["activity"], 65536):
         jid, tp = ev.get("job"), ev.get("type")
@@ -89,10 +119,20 @@ def collect_workers(env=None, now_ms=None, ollama_get=None) -> list:
     peers = read_json(roots["aesop"] / "peers.json") or {}
     pids = ([peers["agy_pid"]] if isinstance(peers.get("agy_pid"), int) else []) + [
         int(t) for gd, pat in ((roots["aesop"] / "state", "agy-*.pid"), (roots["conductor"] / "state/peer-assignments", "agy*.pid"))
-        for pf in (sorted(gd.glob(pat)) if gd.is_dir() else []) for t in [pf.read_text(encoding="utf-8", errors="replace").strip()] if t.isdigit()]
+        for pf in (sorted(gd.glob(pat)) if gd.is_dir() else []) for t in [pf.read_text(encoding="utf-8", errors="replace").strip()] if t.isdigit()] + proc_map.get("agy.exe", [])
     seen = []
     for p in pids:
         if p not in seen and _pid_alive(p): seen.append(p); workers.append({"worker_id": f"agy:interactive-{len(seen)}", "surface": "agy-interactive", "status": "streaming" if open_agy else "idle", "pid": p})
+    bdir = roots["gemini"] / "antigravity-cli/brain"
+    if bdir.is_dir():
+        brains = []
+        for d in bdir.iterdir():
+            tf = d / ".system_generated/logs/transcript.jsonl"
+            try:
+                if tf.is_file() and -5 <= (age := now_s - tf.stat().st_mtime) <= 900: brains.append((max(0.0, age), d.name[:6]))
+            except OSError: pass
+        for age, bid in sorted(brains)[:14]:
+            workers.append({"worker_id": f"agy:brain-{bid}", "surface": "agy-subagent", "status": "streaming" if age <= 60 else "idle"})
     rslots = (read_json(roots["aesop"] / "state/agy-lanes/pool-state.json") or {}).get("slots", [])
     slist = [dict(v, slot=int(str(k).split("-")[-1])) for k, v in rslots.items() if isinstance(v, dict)] if isinstance(rslots, dict) else list(rslots)
     for i, sl in enumerate([s for s in slist if isinstance(s, dict)][:3], 1):
@@ -111,20 +151,34 @@ def collect_workers(env=None, now_ms=None, ollama_get=None) -> list:
     active_sids = None
     if sfiles:
         sobjs = [(f, read_json(f) or {}) for f in sfiles]; live_s = [(f, s) for f, s in sobjs if isinstance(s.get("pid"), int) and _pid_alive(s["pid"])]
-        sf, sess = live_s[0] if live_s else sobjs[-1]; cu, sid = read_json(roots["claude"] / "state/context-usage.json") or {}, _sid_of(sess, sf)
-        active_sids = {_sid_of(s, f) for f, s in live_s} if live_s else {sid}
-        workers.append({"worker_id": "claude:orch", "surface": "claude", "status": "streaming" if (sess.get("busy") or sess.get("status") in ("busy", "streaming", "running")) else "idle", "ctx_pct": cu.get("ctx_pct", cu.get("pct", 0)), "unacked_handbacks": _unacked(sid)})
-    lh_dir, proj = roots["claude"] / "state/lane-holdings", roots["claude"] / "projects"
+        chosen = live_s if live_s else [sobjs[-1]]
+        active_sids = {_sid_of(s, f) for f, s in chosen}
+        cu = read_json(roots["claude"] / "state/context-usage.json") or {}
+        for idx, (sf, sess) in enumerate(chosen, 1):
+            sid = _sid_of(sess, sf); wid = "claude:orch" if idx == 1 else f"claude:orch-{idx}"
+            workers.append({"worker_id": wid, "surface": "claude", "status": "streaming" if (sess.get("busy") or sess.get("status") in ("busy", "streaming", "running")) else "idle", "ctx_pct": cu.get("ctx_pct", cu.get("pct", 0)), "unacked_handbacks": _unacked(sid)})
+    lh_dir, proj, seen_aids = roots["claude"] / "state/lane-holdings", roots["claude"] / "projects", set()
     for hf in sorted(lh_dir.glob("*.json")) if lh_dir.is_dir() else []:
         hd = read_json(hf) or {}; hsid = str(hd.get("session") or hd.get("session_id") or hf.stem)
         if active_sids is not None and hsid not in active_sids: continue
         for it in (hd.get("live") or []):
             aid, sid = (str(it.get("agent_id") or it.get("id") or it) if isinstance(it, dict) else str(it)), str((it.get("session_id") if isinstance(it, dict) else None) or hsid)
+            if aid[:6] in seen_aids: continue
+            seen_aids.add(aid[:6])
             logs = sorted((list(proj.glob(f"*/{sid}/subagents/agent-{aid}*.jsonl")) if sid else []) or list(proj.glob(f"*/*/subagents/agent-{aid}*.jsonl")) or list(proj.glob(f"*/agent-{aid}*.jsonl"))) if proj.is_dir() else []
-            blk = (tail_jsonl(logs[-1], 8192) or [{}])[-1] if logs else {}
-            cnt = (blk.get("message") or {}).get("content") if isinstance(blk.get("message"), dict) else None
-            st = "tool_use" if blk.get("type") == "tool_use" or (isinstance(cnt, list) and any(isinstance(c, dict) and c.get("type") == "tool_use" for c in cnt)) else ("idle" if not blk or blk.get("type") in ("result", "done", "idle") or (isinstance(blk.get("message"), dict) and blk["message"].get("stop_reason") == "end_turn") else "streaming")
-            workers.append({"worker_id": f"claude:haiku-{aid[:6]}", "surface": "claude", "status": st, "unacked_handbacks": _unacked(sid)})
+            age = max(0.0, now_s - logs[-1].stat().st_mtime) if logs else 0.0
+            workers.append({"worker_id": f"claude:haiku-{aid[:6]}", "surface": "claude", "status": _agent_log_status(logs[-1] if logs else None, age, True), "unacked_handbacks": _unacked(sid)})
+    if proj.is_dir():
+        recent_logs = []
+        for lf in list(proj.glob("*/*/subagents/agent-*.jsonl")):
+            try:
+                if -5 <= (age := now_s - lf.stat().st_mtime) <= 900: recent_logs.append((max(0.0, age), lf))
+            except OSError: pass
+        for age, lf in sorted(recent_logs, key=lambda x: x[0])[:18]:
+            aid = lf.stem[6:] if lf.stem.startswith("agent-") else lf.stem
+            if aid[:6] in seen_aids: continue
+            seen_aids.add(aid[:6]); sid = lf.parent.parent.name
+            workers.append({"worker_id": f"claude:haiku-{aid[:6]}", "surface": "claude", "status": _agent_log_status(lf, age, False), "unacked_handbacks": _unacked(sid)})
     for w in workers: w.setdefault("id", w["worker_id"]); w.setdefault("state", w["status"])
     return workers
 

@@ -43,6 +43,7 @@ export function renderPatch(prevLines, nextFrame, { columns = 80, syncOutput = f
       cur = i;
     }
     if (cur < lines.length - 1) out += `\x1b[${lines.length - 1 - cur}B`;
+    out += '\r';
     return { patch: `${SYNC_ON}${out}${SYNC_OFF}`, lines, plainLines };
   }
   const up = prevLines.length > 1 ? `\x1b[${prevLines.length - 1}A` : '';
