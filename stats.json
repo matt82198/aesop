@@ -1,14 +1,14 @@
 {
   "git": {
-    "merged_prs": 1368,
-    "merged_prs_source": "gh-api",
-    "total_commits": 2904,
-    "project_age_days": 140,
+    "merged_prs": 1240,
+    "merged_prs_source": "git-log",
+    "total_commits": 2928,
+    "project_age_days": 142,
     "wave_count": 31,
-    "insertions_deletions": 567489,
-    "files_tracked": 1659,
+    "insertions_deletions": 577648,
+    "files_tracked": 1682,
     "distinct_coauthors": 23,
-    "authors_human": 1,
+    "authors_human": 0,
     "model_tiers": 10,
     "model_tier_names": [
       "Fable 5",
@@ -32,14 +32,14 @@
     "cumulative_tokens": null,
     "total_coding_hours": null
   },
-  "generated_at": "2026-11-28T23:51:49.346629+00:00",
-  "loc": 479362,
-  "head_sha": "85659be66efcf56f62f5c241b3002f9c48d613c9",
+  "generated_at": "2026-12-01T18:59:05.587983+00:00",
+  "loc": 486717,
+  "head_sha": "d65f17ad0a551dfa5d4b7c3484df97ddfbdcb249",
   "economics": {
     "token_ledger_available": false,
-    "merged_prs": 1368,
-    "merged_prs_source": "gh-api",
-    "lines_of_code": 479362,
+    "merged_prs": 1240,
+    "merged_prs_source": "git-log",
+    "lines_of_code": 486717,
     "wave_count": 31
   },
   "economics_caveats": {
