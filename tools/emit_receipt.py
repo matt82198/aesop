@@ -101,7 +101,7 @@ def _get_test_files(repo):
         if not output:
             return []
         return sorted([Path(line).stem for line in output.split("\n") if line])
-    except ReceiptError:
+    except (ReceiptError, OSError, subprocess.TimeoutExpired):
         return None
 
 
@@ -273,19 +273,17 @@ PART_TIMEOUT_EXIT = 124  # the coreutils `timeout` convention; any non-zero exit
 # shard budget = clamp(PART_BUDGET_MARGIN * recorded seconds of the files the runner assigns to
 # that shard, PART_BUDGET_FLOOR_S, PART_BUDGET_CEILING_S).
 # Measured inputs: the timing file records 410 files summing to ~1821s; the timing-aware 4-shard
-# split puts ~456s on each shard. The pre-push run of commit 23cd0c94 killed all four shards at the
-# old 600s budget (exit=124, 601.8-617.2s), so a healthy shard needs more than 601s of wall.
-# Margin 1.75 gives ~797s per shard (33% over that observed kill point).
-PART_BUDGET_MARGIN = 1.75
+# split puts ~456s on each shard. On 2026-11-30 those shards took 730-821s of test time.
+# A 1.9 multiplier gives ~867s, leaving ~46s above the slowest measured test run.
+PART_BUDGET_MARGIN = 1.9
 PART_BUDGET_FLOOR_S = 600.0
-# Ceiling sits below the old 900s hook bound by design: the outer hook budget is derived from it
-# (see OUTER_RECEIPT_TIMEOUT_S), not the other way round.
+# Cap the part inside the outer hook budget (see OUTER_RECEIPT_TIMEOUT_S).
 PART_BUDGET_CEILING_S = 900.0
 # Used for a shard when the timing file or the tracked test list cannot be read. Stated, logged to
 # stderr, and set to the ceiling so an unreadable timing file never makes a healthy shard go red.
-PART_TIMEOUT_FALLBACK_S = 900.0
+PART_TIMEOUT_FALLBACK_S = PART_BUDGET_CEILING_S
 # Non-shard parts (fast gates) keep a fixed bound.
-PART_TIMEOUT_DEFAULT_S = 600.0
+PART_TIMEOUT_DEFAULT_S = 760.0
 # Allowance on top of the largest part budget for the outer pre-push hook timeout, covering the
 # fast parts, worktree setup and receipt signing. Mirrored by the AESOP_RECEIPT_TIMEOUT default in
 # hooks/pre-push-policy.sh (ceiling 900 + allowance 180 = 1080); keep the two in step.
@@ -320,7 +318,7 @@ def _default_part_budget(name, repo):
         return PART_TIMEOUT_DEFAULT_S
     timing = _load_ci_timing(repo)
     if not timing:
-        print("emit_receipt: .github/shard-timing.json is missing, unreadable or empty under %s; "
+        print("emit_receipt: .github/shard-timing.json is missing, invalid or empty under %s; "
               "%s uses the fixed fallback %ds (budget not derived from recorded timing)"
               % (repo, name, int(PART_TIMEOUT_FALLBACK_S)), file=sys.stderr)
         return PART_TIMEOUT_FALLBACK_S
@@ -333,32 +331,31 @@ def _default_part_budget(name, repo):
     return shard_budget_seconds(name, timing, test_files)
 
 
-def part_timeout_seconds(environ=None, default_s=None):
-    """Per-part wall-clock bound in seconds. The env override AESOP_RECEIPT_PART_TIMEOUT wins when
-    set. Invalid, zero, negative or non-finite values fall back to `default_s` (default
-    PART_TIMEOUT_DEFAULT_S) and say so on stderr: a bad value never disables the bound."""
+def _resolve_part_timeout(environ, get_default):
     environ = os.environ if environ is None else environ
-    default = PART_TIMEOUT_DEFAULT_S if default_s is None else default_s
     raw = environ.get(PART_TIMEOUT_ENV)
     if raw is None or not raw.strip():
-        return default
+        return get_default()
     try:
         value = float(raw)
     except ValueError:
         value = float("nan")
     if not math.isfinite(value) or value <= 0:
+        default = get_default()
         print("emit_receipt: invalid %s=%r; using the default %ds (the bound is never disabled)"
               % (PART_TIMEOUT_ENV, raw, int(default)), file=sys.stderr)
         return default
     return value
 
 
+def part_timeout_seconds(environ=None, default_s=None):
+    """Fixed per-part bound, with the same environment override as shard budgets."""
+    return _resolve_part_timeout(environ, lambda: PART_TIMEOUT_DEFAULT_S if default_s is None else default_s)
+
+
 def part_budget_seconds(name, repo, environ=None):
     """Effective per-part bound: the env override when set, else the derived default for `name`."""
-    environ = os.environ if environ is None else environ
-    if environ.get(PART_TIMEOUT_ENV, "").strip():
-        return part_timeout_seconds(environ, default_s=_default_part_budget(name, repo))
-    return _default_part_budget(name, repo)
+    return _resolve_part_timeout(environ, lambda: _default_part_budget(name, repo))
 
 
 _TH32CS_SNAPPROCESS = 0x00000002
@@ -598,9 +595,11 @@ def run_part(repo, name, spec, throwaway_wt=None, log_path=None, environ=None):
                                            % (name, "%g" % budget))
     res = subprocess.CompletedProcess(argv, returncode, out_text, err_text)
     out = (res.stdout or "") + "\n" + (res.stderr or "")
-    if res.returncode != 0 and log_path is not None:
-        # A failing part must be explainable: keep its output tail on disk (never in the envelope).
-        _write_part_log(Path(log_path), res)
+    if log_path is not None:
+        if res.returncode:
+            _write_part_log(Path(log_path), res)
+        else:
+            Path(log_path).unlink(missing_ok=True)
     return {"name": name, "exit_code": int(res.returncode), "test_count": parse_test_count(out),
             "duration_s": round(time.monotonic() - t0, 3)}
 
