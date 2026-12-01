@@ -68,13 +68,15 @@ function ptrLines(ptr, state, width, color, g) {
   const exp = Array.isArray(state.expandedPtrs) && state.expandedPtrs.includes(ptr.id);
   const sha = ptr.verified === false ? paint(color, PAL.err, g.shaBad) : paint(color, PAL.ok, g.shaOk);
   const out = [`${paint(color, PAL.ptr, `${exp ? g.exp : g.col} ${g.lb}ptr:${String(ptr.id ?? '').slice(0, 8)} ${g.dot} ${kb} ${g.dot} ${ptr.lines ?? raw.length} ln ${g.dot} `)}${sha}${paint(color, PAL.ptr, g.rb)}`];
-  if (!exp) for (const l of raw.slice(0, 3)) out.push(...wrapPrefixed(`  ${g.rail} `, `  ${g.rail} `, l, width, (s) => paint(color, PAL.dim, s)));
-  else raw.forEach((l, i) => out.push(...wrapPrefixed(`${String(i + 1).padStart(3, '0')} ${g.rail} `, `    ${g.rail} `, l, width, (s) => s)));
+  if (!exp && !ptr.quiet) for (const l of raw.slice(0, 3)) out.push(...wrapPrefixed(`  ${g.rail} `, `  ${g.rail} `, l, width, (s) => paint(color, PAL.dim, s)));
+  else if (exp) raw.forEach((l, i) => out.push(...wrapPrefixed(`${String(i + 1).padStart(3, '0')} ${g.rail} `, `    ${g.rail} `, l, width, (s) => s)));
   return out;
 }
 
 function streamLines(state, width, color, g, filter) {
-  const busSrc = filter === 'bus' ? (state.busThreads ?? []) : (state.busThreads ?? []).slice(-6);
+  const busSrc = filter === 'bus'
+    ? (state.busThreads ?? [])
+    : (state.busThreads ?? []).filter((b) => (b.from_agent || b.sender) !== 'tui' && Boolean(String(b.text ?? b.body ?? '').trim())).slice(-3);
   const entries = [...busSrc.map((b) => ({ role: 'bus', ...b })), ...(state.transcript ?? [])].filter((m) => {
     const isBus = m.role === 'bus' || Boolean(m.from_agent || m.to_agent || (m.sender && m.recipient)) || (m.role === 'feed' && m.kind === 'peer');
     if (filter === 'chat') return ['user', 'assistant', 'system', 'tool'].includes(m.role) && !isBus;
