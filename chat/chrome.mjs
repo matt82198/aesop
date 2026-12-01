@@ -95,7 +95,10 @@ function streamLines(state, width, color, g, filter) {
       const spin = ['|', '/', '-', '\\'][((Math.trunc(state.status?.spinnerTick ?? 0) % 4) + 4) % 4];
       out.push(...wrapPrefixed('aesop > ', '        ', m.text ? `${m.text} ${spin}` : spin, width, (s) => paint(color, PAL.ok, s)));
     } else if (m.role === 'assistant') out.push(...wrapPrefixed(`${g.idle} aesop > `, '          ', m.ptr ? (m.summary ?? String(m.text ?? '').split('\n')[0]) : m.text, width, (s) => paint(color, PAL.ok, s)));
-    else if (m.role === 'feed' && m.kind === 'peer') out.push(...peerLines(m, width, color));
+    else if (m.role === 'feed' && m.kind === 'peer' && m.dir === 'in') {
+      const sender = m.from || m.peer || 'peer';
+      out.push(...wrapPrefixed(`${g.act} @${sender}: `, '    ', m.prompt ?? m.text ?? '', width, (s) => paint(color, PAL[familyKey(sender)], s)));
+    } else if (m.role === 'feed' && m.kind === 'peer') out.push(...peerLines(m, width, color));
     else if (m.role === 'feed') out.push(...feedLines(m, width, color, g.act === '●'));
     else if (m.role === 'worker') out.push(...wrapPrefixed(`${g[normState(m.state ?? m.status)]} @${m.workerId || m.from || m.peer || 'worker'}: `, '    ', m.text ?? m.prompt ?? m.body, width, (s) => paint(color, PAL[familyKey(m)], s)));
     else if (m.role === 'tool') out.push(...wrapPrefixed(`  ${g.rail} `, `  ${g.rail} `, m.text, width, (s) => paint(color, PAL.dim, s)));
