@@ -12,7 +12,10 @@
 
 import { INPUT_PREFIX } from './render.mjs';
 
-export const SLASH_COMMANDS = ['help', 'model', 'models', 'auth', 'detect', 'clear', 'exit', 'quit', 'codex', 'codex-app', 'agy', 'peers'];
+export const SLASH_COMMANDS = [
+  'help', 'model', 'models', 'auth', 'detect', 'clear', 'exit', 'quit', 'codex', 'codex-app', 'agy', 'peers',
+  'feed', 'workers', 'roster', 'pool', 'bus', 'filter', 'ptr', 'open', 'raw', 'ptrs', 'dispatch', 'approve', 'deny',
+];
 
 const HISTORY_LIMIT = 500;
 const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
@@ -133,7 +136,7 @@ export function applyKey(state, key = {}) {
       effect: { type: 'hint', text: 'press ctrl-c again to quit' },
     };
   }
-  if (name === 'escape') return { state: { ...state, ctrlCPending: false, pasting: false }, effect: null };
+  if (name === 'escape') return { state: { ...state, ctrlCPending: false, pasting: false, popup: null }, effect: null };
 
   const now = keyTime(key);
   let s = { ...state, ctrlCPending: false, lastWasCR: false };
@@ -181,8 +184,31 @@ export function applyKey(state, key = {}) {
   }
   if (name === 'up') return { state: historyUp(s), effect: null };
   if (name === 'down') return { state: historyDown(s), effect: null };
+  if ((name === 'tab' && key.shift) || key.sequence === '\x1b[Z' || (key.meta && name === 'w')) return { state: s, effect: { type: 'ui', action: 'cycle-drawer' } };
+  if (key.ctrl && name === 'o') return { state: s, effect: { type: 'ui', action: 'toggle-pointer' } };
+  if (key.meta && (name === '[' || key.sequence === '\x1b[')) return { state: s, effect: { type: 'ui', action: 'focus-pointer', delta: -1 } };
+  if (key.meta && (name === ']' || key.sequence === '\x1b]')) return { state: s, effect: { type: 'ui', action: 'focus-pointer', delta: 1 } };
+  if (key.meta && name === 'y') return { state: s, effect: { type: 'ui', action: 'cite-pointer' } };
+  const altDigit = key.meta ? (name || (typeof key.sequence === 'string' && key.sequence.startsWith('\x1b') ? key.sequence.slice(1) : '')) : '';
+  if (/^[1-5]$/.test(altDigit)) return { state: s, effect: { type: 'ui', action: 'filter', value: ['all', 'chat', 'bus', 'workers', 'ptrs'][Number(altDigit) - 1] } };
+  if (name === 'pageup') return { state: s, effect: { type: 'ui', action: 'scroll', delta: 5 } };
+  if (name === 'pagedown') return { state: s, effect: { type: 'ui', action: 'scroll', delta: -5 } };
 
-  // TAB on a lone slash prefix that matches exactly one command completes it.
+  // TAB on an @mention prefix completes from key.workerIds; TAB on a lone slash prefix completes SLASH_COMMANDS.
+  if (name === 'tab' && Array.isArray(key.workerIds)) {
+    const m = /(?:^|\s)@([^\s@]*)$/.exec(buf.slice(0, cursor));
+    if (m) {
+      const atIdx = cursor - m[1].length - 1;
+      const ids = key.workerIds.map((w) => String(w).replace(/^@/, '')).filter((w) => w.startsWith(m[1]));
+      if (ids.length === 1) return { state: { ...withBuffer(s, `${buf.slice(0, atIdx)}@${ids[0]}${buf.slice(cursor)}`, atIdx + 1 + ids[0].length), popup: null }, effect: null };
+      if (ids.length > 1) {
+        let lcp = ids[0];
+        for (const id of ids.slice(1)) while (!id.startsWith(lcp)) lcp = lcp.slice(0, -1);
+        return { state: { ...withBuffer(s, `${buf.slice(0, atIdx)}@${lcp}${buf.slice(cursor)}`, atIdx + 1 + lcp.length), popup: { trigger: '@', prefix: lcp, items: ids.map((id) => `@${id}`), index: 0 } }, effect: null };
+      }
+      return { state: s, effect: null };
+    }
+  }
   if (name === 'tab' && buf.startsWith('/') && !/\s/.test(buf) && cursor === buf.length) {
     const matches = SLASH_COMMANDS.filter((c) => c.startsWith(buf.slice(1)));
     if (matches.length === 1) return { state: withBuffer(s, `/${matches[0]}`, matches[0].length + 1), effect: null };

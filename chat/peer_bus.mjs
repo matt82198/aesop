@@ -8,6 +8,7 @@ import { spawn } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
 import { feedPath, parseLines } from './activity_feed.mjs';
 import { peerOutcome } from './peer_format.mjs';
@@ -321,4 +322,42 @@ export async function postCli({ argv, env = process.env, stdout, stderr }) {
   }
   stdout.write(`posted ${job}\n`);
   return 0;
+}
+
+/** Parses `@<worker_id> [--wt <dir>] [--files a,b] [--ping-console] <body...>`, or null. */
+export function parseTargetMention(line) {
+  const m = typeof line === 'string' && line.startsWith('@') ? /^@([A-Za-z0-9_.:-]+)(?:\s+([\s\S]*))?$/.exec(line) : null;
+  if (!m) return null;
+  let rest = m[2] ?? ''; let worktree; let files; let pingConsole = false;
+  while (rest.startsWith('--')) {
+    const wt = /^--(?:wt|worktree)\s+(\S+)(?:\s+([\s\S]*))?$/.exec(rest);
+    if (wt) { [, worktree, rest = ''] = wt; continue; }
+    const fl = /^--files\s+(\S+)(?:\s+([\s\S]*))?$/.exec(rest);
+    if (fl) { files = fl[1].split(',').filter(Boolean); rest = fl[2] ?? ''; continue; }
+    const pc = /^--ping-console(?:\s+([\s\S]*))?$/.exec(rest);
+    if (pc) { pingConsole = true; rest = pc[1] ?? ''; continue; }
+    break;
+  }
+  return { target: m[1], worktree, files, pingConsole, body: rest };
+}
+
+/** Dispatches `@<target>` via `driver/worker_pool.py` (`windowsHide: true`) and logs CAS pointers. */
+export function dispatchPoolTarget({ target, body, worktree, files, pingConsole = false, env = process.env, now = Date.now }) {
+  const started = now();
+  const script = env.AESOP_POOL_SCRIPT || join(dirname(fileURLToPath(import.meta.url)), '..', 'driver', 'worker_pool.py');
+  const args = [script, 'dispatch', '--target', target, '--body-stdin', ...(worktree ? ['--worktree', worktree] : []), ...(files?.length ? ['--files', [].concat(files).join(',')] : []), ...(pingConsole ? ['--ping-console'] : [])];
+  return new Promise((resolve) => {
+    let stdout = '';
+    const child = spawn(env.AESOP_PYTHON || 'python', args, { env: { ...env, PYTHONIOENCODING: 'utf-8' }, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
+    child.stdout.on('data', (d) => { stdout += d; });
+    const done = (code) => {
+      let res; try { res = JSON.parse(stdout.trim()); } catch { res = { ok: false, status: 'failed', error: 'pool parse error' }; }
+      const job = res.job_id || newJobId(target);
+      const ptrs = { ...(res.input_ptr ? { input_ptr: res.input_ptr } : {}), ...(res.output_ptr ? { output_ptr: res.output_ptr } : {}) };
+      writeFeed(env, { job, type: 'start', kind: 'peer', via: 'worker_pool', dir: 'out', from: 'tui', to: target, ts: started, model: '', prompt: body, prompt_bytes: Buffer.byteLength(body), stdin_preview: '', stdin_bytes: 0, ...(res.input_ptr ? { input_ptr: res.input_ptr } : {}) });
+      writeFeed(env, { job, type: 'end', kind: 'peer', via: 'worker_pool', to: target, status: res.status || (code === 0 ? 'ok' : 'failed'), exit: code, elapsed_ms: Math.max(0, now() - started), ...ptrs, ...(res.error ? { reason: res.error } : {}) });
+      resolve({ ...res, job, exit: code });
+    };
+    child.on('error', () => done(null)); child.on('close', done); child.stdin.end(body, 'utf8');
+  });
 }
