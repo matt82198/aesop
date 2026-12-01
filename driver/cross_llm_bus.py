@@ -7,7 +7,9 @@ from pathlib import Path
 _SECRET_RE = re.compile(r"(?:gh[po]_[A-Za-z0-9_]{4,}|sk-[A-Za-z0-9_-]{4,})")
 _PR_RE = re.compile(r"(?<![A-Za-z0-9_./-])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?#\d+@[0-9a-fA-F]{7,40})")
 _INBOX_RE = re.compile(r"^-\s*\[([^\]]+)\]\s*([^:]+):\s*(.*)$")
-_KV_RE = re.compile(r"\b(to|job_id|job|in_reply_to_ptr|in_reply_to|reply_to|session_id|thread_id|pr)=([^\s|]+)")
+_KV_RE = re.compile(r"\b(to|job_id|job|in_reply_to_ptr|in_reply_to|reply_to|session_id|thread_id|pr)=([^\s|\]]+)")
+_TUI_JOB_RE = re.compile(r"\[tui job=([^\]]+)\]")
+_SUBJ_CLEAN_RE = re.compile(r"^(?:to=\S+\s*)?(?:\[tui job=[^\]]+\]\s*)?")
 
 def resolve_roots(env=None) -> dict:
     e = os.environ if env is None else env; h = Path(e.get("HOME") or e.get("USERPROFILE") or os.path.expanduser("~")); a = Path(e.get("AESOP_HOME") or (h / ".aesop"))
@@ -19,6 +21,28 @@ def resolve_roots(env=None) -> dict:
 def read_json(p: Path):
     try: return json.loads(p.read_text(encoding="utf-8")) if p.is_file() else None
     except (OSError, ValueError): return None
+
+def _snippet(p: Path) -> str:
+    try:
+        with open(p, "rb") as fh: txt = fh.read(4096).decode("utf-8", errors="replace")
+    except OSError: return ""
+    if txt.lstrip().startswith("{"):
+        try:
+            d = json.loads(txt)
+            for k in ("summary", "verdict", "message", "result", "title", "reason", "task", "status"):
+                if isinstance(d.get(k), str) and d[k].strip(): return d[k].strip()[:140]
+        except ValueError: pass
+    in_fm = False
+    for i, ln in enumerate(txt.splitlines()):
+        raw = ln.strip()
+        if i == 0 and raw == "---": in_fm = True; continue
+        if in_fm:
+            if raw == "---": in_fm = False
+            continue
+        s = raw.lstrip("-*> ").strip()
+        if not s or s.startswith(("#", "```", "{", "}", "[", "]", '"status":')) or s.upper() in ("PARTIAL", "DONE", "OK", "BLOCKED", "FAILED"): continue
+        return (s[:137] + "...") if len(s) > 140 else s
+    return ""
 
 def parse_jsonl(lines) -> list:
     out = []
@@ -72,23 +96,36 @@ class CrossLlmBus:
         return [ln for ln in (txt.splitlines()[1:] if off > (prev or 0) and "\n" in txt else txt.splitlines()) if ln.strip()]
 
     def poll(self) -> list:
-        st = {"offsets": {}, "ptrs": {}, "recent": [], **(read_json(self.cursor_file) or {})}
-        offsets, ptrs, recent, raw = st["offsets"], st["ptrs"], list(st["recent"])[-64:], []
-        def mk(src, ts, snd, rcp, body, r, sid=None):
+        st = {"offsets": {}, "ptrs": {}, "recent": [], "seen_ib": [], **(read_json(self.cursor_file) or {})}
+        offsets, ptrs, recent, seen_ib, raw = st["offsets"], st["ptrs"], list(st["recent"])[-64:], list(st.get("seen_ib") or [])[-64:], []
+        def mk(src, ts, snd, rcp, body, r, sid=None, bpath=None):
             c = _SECRET_RE.sub("[REDACTED]", str(body or "")); c = c[:1021] + "..." if len(c) > 1024 else c
             return {"source": src, "ts_ms": _ts_ms(ts), "sender": str(snd), "recipient": str(rcp), "from_agent": str(snd), "to_agent": str(rcp), "id": r.get("id"), "body": c,
-                    "job_id": (r.get("job_id") or r.get("job")) if src == "ui-inbox" else r.get("job_id"), "_act_job": r.get("job") if src == "activity" else None,
+                    "body_path": bpath, "job_id": (r.get("job_id") or r.get("job")) if src == "ui-inbox" else r.get("job_id"), "_act_job": r.get("job") if src == "activity" else None,
                     "in_reply_to_ptr": r.get("in_reply_to_ptr") or r.get("in_reply_to") or r.get("reply_to"), "session_id": r.get("session_id") or sid, "thread_id": r.get("thread_id"), "pr_ref": _norm_pr(c, r)}
         for ln in self._tail(self.roots["conductor"] / "state/ui-inbox.md", offsets):
             if m := _INBOX_RE.match(ln.strip()):
-                iso, snd, rest = m.groups(); parts = [p.strip() for p in rest.split("|")]; kvs = dict(_KV_RE.findall(parts[0]))
-                bv = next((p[5:] for p in parts if p.startswith("body=")), rest if len(parts) == 1 else parts[0])
-                raw.append(mk("ui-inbox", iso, snd.strip(), kvs.get("to", "orch"), f"{parts[0]} [{Path(bv).name}]" if bv.endswith(".md") and "inbox-msgs" in bv and parts[0] else bv, kvs))
+                iso, snd, rest = m.groups(); snd = snd.strip(); parts = [p.strip() for p in rest.split("|")]; kvs = dict(_KV_RE.findall(parts[0]))
+                if tj := _TUI_JOB_RE.search(parts[0]): snd, kvs["job_id"] = "tui", tj.group(1)
+                ib_sha = parts[-1] if len(parts) >= 4 and len(parts[-1]) == 8 else None
+                if ib_sha and snd != "tui" and f"{snd}:{ib_sha}" in seen_ib: continue
+                if ib_sha and snd != "tui": seen_ib = (seen_ib + [f"{snd}:{ib_sha}"])[-64:]
+                subj, bpart = _SUBJ_CLEAN_RE.sub("", parts[0]).strip(), next((p[5:].strip() for p in parts if p.startswith("body=")), None)
+                if bpart and bpart.endswith(".md") and Path(bpart).is_file():
+                    snip = _snippet(Path(bpart)); btxt, bp = (f"{subj} — {snip}" if (subj and snip and snip.lower() not in subj.lower()) else (subj or snip)), bpart
+                else: btxt, bp = (bpart if bpart is not None else (subj or rest)), None
+                raw.append(mk("ui-inbox", iso, snd, kvs.get("to", "orch"), btxt, kvs, bpath=bp))
         raw.extend(mk("activity", r.get("ts"), r.get("from") or "agent", r.get("to") or r.get("model") or "qwen", r.get("prompt"), r) for r in parse_jsonl(self._tail(self.roots["activity"], offsets)) if r.get("type") == "start")
         hb = self.roots["claude"] / "state/handbacks"
         for idx, f in enumerate(sorted(hb.glob("*/index.jsonl"), key=lambda p: p.stat().st_mtime if p.is_file() else 0, reverse=True) if hb.is_dir() else []):
             if idx >= 12 and (k := f.resolve().as_posix()) not in offsets: offsets[k] = f.stat().st_size if f.is_file() else 0; continue
-            raw.extend(mk("handback", r.get("ts") or r.get("timestamp"), (f"haiku:{a[:6]}" if len(a := str(r.get("agent_id") or "")) >= 12 and all(c in "0123456789abcdef" for c in a[1:]) else (a or r.get("from") or "haiku")), r.get("to") or "claude:orch", r.get("body") or r.get("summary") or r.get("message"), r, f.parent.name) for r in parse_jsonl(self._tail(f, offsets)) if r.get("type") != "ack")
+            for r in parse_jsonl(self._tail(f, offsets)):
+                if r.get("type") == "ack" or r.get("kind") in ("ack", "shape-confirmed"): continue
+                hp = str(r.get("path") or ""); snip = _snippet(Path(hp)) if hp.endswith(".md") else ""
+                st_l = str(r.get("status") or "").strip(); htxt = r.get("body") or r.get("summary") or r.get("message") or (f"{st_l}: {snip}" if (st_l and snip and not snip.startswith(st_l)) else snip)
+                if not htxt: continue
+                who = f"haiku:{a[:6]}" if len(a := str(r.get("agent_id") or "")) >= 12 and all(c in "0123456789abcdef" for c in a[1:]) else (a or r.get("from") or "haiku")
+                raw.append(mk("handback", r.get("ts") or r.get("timestamp"), who, r.get("to") or "claude:orch", htxt, r, f.parent.name, bpath=hp if hp.endswith(".md") else None))
         raw.extend(mk("review", r.get("ts") or r.get("timestamp"), r.get("reviewer") or r.get("from") or "review-pipeline", r.get("to") or "claude:orch", r.get("body") or r.get("summary") or f"{r.get('verdict') or ''} {r.get('repo') or ''}#{r.get('pr') or r.get('pr_number') or ''}".strip("# "), r) for r in parse_jsonl(self._tail(self.roots["claude"] / "state/review-pipeline-outcomes.jsonl", offsets)))
         raw.sort(key=lambda e: e.get("ts_ms") or 0); out = []
         for ev in raw[-120:]:
@@ -102,5 +139,5 @@ class CrossLlmBus:
             ev.pop("_act_job", None); out.append({**{k: v for k, v in ev.items() if v is not None}, "correlation_id": cid})
         if len(ptrs) > 512: ptrs = dict(list(ptrs.items())[-512:])
         self.cursor_file.parent.mkdir(parents=True, exist_ok=True); tmp = self.cursor_file.with_name(f"tui-cursors.{os.getpid()}.tmp")
-        tmp.write_text(json.dumps({"offsets": offsets, "ptrs": ptrs, "recent": recent[-64:]}), encoding="utf-8"); os.replace(tmp, self.cursor_file)
+        tmp.write_text(json.dumps({"offsets": offsets, "ptrs": ptrs, "recent": recent[-64:], "seen_ib": seen_ib}), encoding="utf-8"); os.replace(tmp, self.cursor_file)
         return out[-80:]

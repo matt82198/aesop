@@ -251,3 +251,28 @@ test('AC-3, AC-4, AC-5: All 6 worker surfaces visible, Cross-LLM interactions co
     assert.ok(busOnly.includes('[bus]'));
   });
 });
+
+test('Human legibility: @claude dispatch renders clean user prompt + single human receipt with zero .blob or wire soup', async () => {
+  await withSandbox(async ({ dir, casRoot, stateRoot }) => {
+    const condHome = join(dir, 'cond');
+    const chat = await startStudio({
+      dir,
+      casRoot,
+      stateRoot,
+      columns: 100,
+      rows: 28,
+      color: false,
+      extraEnv: { AESOP_CONDUCTOR_HOME: condHome },
+      source: async function* (l) { yield `ack:${l}`; },
+    });
+    await chat.submit('@claude say hi');
+    await new Promise((r) => setTimeout(r, 900));
+    const screen = stripAnsi(chat.writes.at(-1));
+    assert.match(screen, /you .* @claude say hi/);
+    assert.match(screen, /sent to Claude/i);
+    for (const ugly of ['.blob', 'body=', 'job=claude:orch-', '<- claude:orch', '-> claude:orch']) {
+      assert.equal(screen.includes(ugly), false, `screen leaked machine wire token ${ugly}:\n${screen}`);
+    }
+    assert.equal(await chat.quit(), 0);
+  });
+});

@@ -326,6 +326,7 @@ function runInteractive({ argv, stdin, stdout, env, source }) {
       peerTick.unref?.();
     };
     const feedEvent = (ev) => {
+      if (chrome === 'claude-agy' && ev.via === 'worker_pool') return;
       if (!feedOn && ev.kind !== 'peer') return;
       if (applyFeedEvent(feedJobs, session.state.transcript, ev)) session.emit();
       if (ev.kind === 'peer') ensurePeerTick();

@@ -42,4 +42,24 @@ class TestCrossLlmBus(unittest.TestCase):
         self.assertTrue(0 < len(events) <= 80 and len(json.dumps(events).encode("utf-8")) < 262_144 and events[-1]["from_agent"] == events[-1]["sender"])
         self.assertEqual(CrossLlmBus(env=env).poll(), [])
         with open(cond / "state/ui-inbox.md", "a", encoding="utf-8") as fh: fh.write("- [2026-11-30T02:09:00Z] codex: to=agy fresh\n")
-        self.assertEqual([(e["from_agent"], e["to_agent"], e["body"]) for e in CrossLlmBus(env=env).poll()], [("codex", "agy", "to=agy fresh")])
+        self.assertEqual([(e["from_agent"], e["to_agent"], e["body"]) for e in CrossLlmBus(env=env).poll()], [("codex", "agy", "fresh")])
+
+    def test_human_legible_inbox_and_handback_summaries_without_wire_soup(self):
+        aesop, claude, cond = self.root / "a3", self.root / "cl3", self.root / "co3"
+        for p in (aesop / "state/chat", claude / "state/handbacks/s1", cond / "state/inbox-msgs"): p.mkdir(parents=True, exist_ok=True)
+        hb_md = claude / "state/handbacks/s1/a112233445566-deadbeef.md"
+        hb_md.write_text("# Handback\nFixed framing cap in PR #1531 and verified tests.\n", encoding="utf-8")
+        (claude / "state/handbacks/s1/index.jsonl").write_text(
+            json.dumps({"kind": "shape-confirmed", "agent_id": "a112233445566", "row_line": 1}) + "\n" +
+            json.dumps({"ts": "2026-11-30T03:00:00Z", "agent_id": "a112233445566", "path": str(hb_md), "status": "DONE", "kind": "final"}) + "\n", encoding="utf-8")
+        ib_md = cond / "state/inbox-msgs/20261130T030100.000000Z-codex-ef9ba35f.md"
+        ib_md.write_text("Reviewed 3 PRs; all green.\n", encoding="utf-8")
+        (cond / "state/ui-inbox.md").write_text(
+            f"- [2026-11-30T03:01:00Z] codex: to=orchestrator Worker roster | body={ib_md} | 27 B | 1 lines | ef9ba35f\n"
+            f"- [2026-11-30T03:16:00Z] codex: to=orchestrator Worker roster | body={ib_md} | 27 B | 1 lines | ef9ba35f\n"
+            f"- [2026-11-30T03:17:00Z] agy: to=orchestrator [tui job=claude:orch-1234] say hi | body={ib_md} | 6 B | 1 lines | 53eae705\n", encoding="utf-8")
+        events = CrossLlmBus(env={"AESOP_HOME": str(aesop), "AESOP_CLAUDE_HOME": str(claude), "AESOP_CONDUCTOR_HOME": str(cond)}).poll()
+        self.assertEqual(len(events), 3)
+        self.assertIn("Fixed framing cap", events[0]["body"])
+        self.assertTrue("Worker roster" in events[1]["body"] and "Reviewed 3 PRs" in events[1]["body"] and ".md]" not in events[1]["body"] and "to=orchestrator" not in events[1]["body"])
+        self.assertEqual((events[2]["from_agent"], events[2]["job_id"]), ("tui", "claude:orch-1234"))

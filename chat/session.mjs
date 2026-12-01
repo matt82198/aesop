@@ -80,6 +80,16 @@ function normalizePoolTarget(raw) {
   return t;
 }
 
+function friendlyWorkerLabel(routed, display) {
+  if (routed === 'claude:orch') return 'Claude (orchestrator)';
+  if (routed === 'agy' || routed.startsWith('agy:interactive')) return 'Agy';
+  if (routed.startsWith('codex-app')) return 'Codex App';
+  if (routed.startsWith('codex-cli')) return 'Codex';
+  if (routed.startsWith('agy-cli')) return 'Agy Headless';
+  if (routed.startsWith('qwen')) return 'Qwen';
+  return display;
+}
+
 function cleanHex(id) {
   const s = String(id || '').trim();
   return s.startsWith('sha256:') ? s.slice(7) : s;
@@ -241,7 +251,7 @@ export class Session {
           try {
             const envObj = inspectPtr(rawPid, { env: this.env });
             const raw = rawBytes(rawPid, { env: this.env }).toString('utf8');
-            entry.ptr = { id: rawPid, bytes: envObj.byte_len, lines: envObj.line_count, raw, verified: true };
+            entry.ptr = { id: rawPid, bytes: envObj.byte_len, lines: envObj.line_count, raw, verified: true, quiet: true };
           } catch { /* external or non-envelope sha */ }
         }
         if (entry.id && seen.has(entry.id)) continue;
@@ -346,11 +356,17 @@ export class Session {
       this.emit();
       return;
     }
+    const friendly = friendlyWorkerLabel(routedTarget, displayTarget);
+    const isAsyncInbox = routedTarget === 'claude:orch'
+      || routedTarget === 'agy'
+      || routedTarget.startsWith('agy:interactive')
+      || routedTarget.startsWith('codex-app');
+    this.state.transcript.push({ role: 'user', text: `@${displayTarget} ${parsed.body}` });
     const entry = {
       role: 'worker',
       workerId: displayTarget,
       state: 'active',
-      text: `dispatching -> @${displayTarget}: ${parsed.body}`,
+      text: isAsyncInbox ? `sending to ${friendly}…` : `running on ${friendly}…`,
     };
     this.state.transcript.push(entry);
     this.emit();
@@ -361,9 +377,36 @@ export class Session {
       env: this.env,
     });
 
+    if (res.ok === false) {
+      entry.state = 'error';
+      entry.text = `error: ${res.error || res.status || 'dispatch failed'}`;
+      this.emit();
+      return;
+    }
+
+    if (isAsyncInbox && !res.summary) {
+      let inChip = null;
+      try {
+        inChip = this.resolvePoolOutputChip(res.input_ptr, displayTarget);
+        if (inChip) inChip.quiet = true;
+      } catch {
+        inChip = null;
+      }
+      if (inChip) {
+        this.state.ptrs.push(inChip);
+        this.state.focusedPtrId = inChip.id;
+        entry.ptr = inChip;
+      }
+      entry.state = 'idle';
+      entry.text = `sent to ${friendly} — reply will appear here when posted`;
+      this.emit();
+      return;
+    }
+
     let chip = null;
     try {
       chip = this.resolvePoolOutputChip(res.output_ptr, displayTarget);
+      if (chip) chip.quiet = true;
     } catch {
       chip = null;
     }
@@ -373,20 +416,23 @@ export class Session {
       entry.ptr = chip;
     }
 
-    let summaryText = res.summary || res.card || '';
-    if (chip && typeof this.source?.digestReturn === 'function' && this.env.AESOP_QWEN_DIRECT !== '1') {
+    let summaryText = res.summary || '';
+    if (!summaryText && chip && typeof this.source?.digestReturn === 'function' && this.env.AESOP_QWEN_DIRECT !== '1') {
       try {
         const d = await this.source.digestReturn(chip.id, { direct: false });
         if (d && typeof d.text === 'string' && d.text.trim() !== '') summaryText = d.text.trim();
-      } catch { /* fallback to grounded head lines below */ }
+      } catch { /* fallback to clean raw excerpt below */ }
+    }
+    if (!summaryText && res.status === 'staggered') {
+      summaryText = `queued in stagger slot (${Math.ceil((res.cooldown_ms || 0) / 1000)}s cooldown)`;
     }
     if (!summaryText && chip) {
-      const head = chip.raw.split(/\r?\n/).filter(Boolean).slice(0, 2).join(' · ');
-      summaryText = `RETURN_PTR: sha256:${chip.id.slice(0, 12)} (${chip.bytes} B, ${chip.lines} ln)${head ? ` — ${head}` : ''}`;
+      const cleanLines = chip.raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      summaryText = cleanLines.slice(0, 2).join(' · ') || `completed (${chip.bytes}B, ${chip.lines} ln)`;
     }
-    if (!summaryText) summaryText = res.error ? `error: ${res.error}` : `status: ${res.status || 'done'}`;
+    if (!summaryText) summaryText = `completed (${res.status || 'ok'})`;
 
-    entry.state = res.ok === false ? 'error' : (res.status === 'staggered' ? 'staggering' : 'idle');
+    entry.state = res.status === 'staggered' ? 'staggering' : 'idle';
     entry.text = summaryText;
     this.emit();
   }
