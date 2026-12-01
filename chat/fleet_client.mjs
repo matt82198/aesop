@@ -11,7 +11,7 @@ export function createFleetClient({ env = process.env, spawn: spawnFn = spawn } 
   const failAll = (msg) => { for (const p of pending.values()) p.reject(new Error(msg)); pending.clear(); };
   const start = () => {
     if (child) return child;
-    const dec = new FrameDecoder();
+    const dec = new FrameDecoder({ maxFrame: 8 * 1024 * 1024 });
     const proc = spawnFn(pyCmd(env), ['-I', PROBE_SCRIPT, '--serve'], { env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     child = proc;
     const gone = (why) => { if (child === proc) { child = null; failAll(why); } };
@@ -19,9 +19,11 @@ export function createFleetClient({ env = process.env, spawn: spawnFn = spawn } 
     proc.on('exit', (c) => gone(`fleet_probe exited (${c ?? '?'})`));
     proc.stdin.on('error', () => {}); proc.stderr.on('data', () => {});
     proc.stdout.on('data', (chunk) => {
-      for (const it of dec.push(chunk)) {
+      let items;
+      try { items = dec.push(chunk); } catch (err) { gone(`fleet_probe frame error (${err?.message || 'malformed'})`); try { proc.kill(); } catch {} return; }
+      for (const it of items) {
         if (it.kind !== 'frame' || it.channel !== 'control') continue;
-        const m = JSON.parse(it.payload.toString('utf8'));
+        let m; try { m = JSON.parse(it.payload.toString('utf8')); } catch { continue; }
         if (m.type === 'done' && pending.has(m.id)) { pending.get(m.id).resolve({ workers: m.workers ?? [], bus: m.bus ?? [] }); pending.delete(m.id); }
       }
     });

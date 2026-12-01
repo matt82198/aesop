@@ -27,8 +27,19 @@ class TestCrossLlmBus(unittest.TestCase):
         find = lambda sub: next(e for e in events if sub in e["body"])
         self.assertTrue(find("Ready aesop#42@deadbeef")["correlation_id"] == find("ACR green")["correlation_id"] and find("Started")["correlation_id"] == find("Reply")["correlation_id"] and find("Note 1")["correlation_id"] == find("Note 2")["correlation_id"])
         blob = json.dumps(events)
-        self.assertTrue(all(s not in blob for s in (tok_ghp, tok_gho, tok_sk)) and "[REDACTED]" in blob)
-        self.assertTrue((aesop / "state/bus/tui-cursors.json").is_file() and not (cond / "state/.ui-inbox-seen").exists())
+        self.assertTrue(all(s not in blob for s in (tok_ghp, tok_gho, tok_sk)) and "[REDACTED]" in blob and (aesop / "state/bus/tui-cursors.json").is_file() and not (cond / "state/.ui-inbox-seen").exists())
         self.assertEqual(bus.poll(), [])
         with open(cond / "state/ui-inbox.md", "a", encoding="utf-8") as fh: fh.write("- [2026-11-30T02:05:00Z] agy: legacy ping\n")
         self.assertEqual([e["body"] for e in CrossLlmBus(env=env).poll()], ["legacy ping"])
+
+    def test_cold_start_bounds_multi_mb_logs_under_frame_cap(self):
+        aesop, claude, cond = self.root / "a2", self.root / "cl2", self.root / "co2"
+        for p in (aesop / "state/chat", claude / "state", cond / "state"): p.mkdir(parents=True, exist_ok=True)
+        (claude / "state/review-pipeline-outcomes.jsonl").write_text((json.dumps({"ts": "2026-11-30T02:00:00Z", "reviewer": "acr", "body": "x" * 1800}) + "\n") * 3000, encoding="utf-8")
+        (cond / "state/ui-inbox.md").write_text(("- [2026-11-30T02:00:01Z] agy: to=orchestrator | body=" + ("y" * 300) + "\n") * 500, encoding="utf-8")
+        env = {"AESOP_HOME": str(aesop), "AESOP_CLAUDE_HOME": str(claude), "AESOP_CONDUCTOR_HOME": str(cond)}
+        events = CrossLlmBus(env=env).poll()
+        self.assertTrue(0 < len(events) <= 80 and len(json.dumps(events).encode("utf-8")) < 262_144 and events[-1]["from_agent"] == events[-1]["sender"])
+        self.assertEqual(CrossLlmBus(env=env).poll(), [])
+        with open(cond / "state/ui-inbox.md", "a", encoding="utf-8") as fh: fh.write("- [2026-11-30T02:09:00Z] codex: to=agy fresh\n")
+        self.assertEqual([(e["from_agent"], e["to_agent"], e["body"]) for e in CrossLlmBus(env=env).poll()], [("codex", "agy", "to=agy fresh")])

@@ -220,11 +220,22 @@ export class Session {
 
   /** Updates live 6-surface worker roster and correlated Cross-LLM bus events. */
   setFleetSnapshot({ workers, bus } = {}) {
-    if (Array.isArray(workers)) this.state.workers = workers;
+    if (Array.isArray(workers)) {
+      this.state.workers = workers.map((w) => ({
+        ...w,
+        id: w.id || w.worker_id,
+        state: w.state || w.status,
+      }));
+    }
     if (Array.isArray(bus) && bus.length > 0) {
       const seen = new Set(this.state.busThreads.map((b) => b.id).filter(Boolean));
       for (const item of bus) {
-        const entry = { ...item };
+        const entry = {
+          ...item,
+          id: item.id || `${item.correlation_id || 'bus'}:${item.ts_ms || ''}:${item.sender || item.from_agent || ''}`,
+          from_agent: item.from_agent || item.sender || item.from,
+          to_agent: item.to_agent || item.recipient || item.to,
+        };
         const rawPid = cleanHex(item.ptr_id || item.output_ptr || item.input_ptr || '');
         if (!entry.ptr && /^[0-9a-f]{64}$/.test(rawPid)) {
           try {
@@ -578,6 +589,7 @@ export class Session {
     } finally {
       clearInterval(ticker);
       reply.streaming = false;
+      this.state.mode = 'idle';
       if (chars === 0 && reply.text === '') {
         const idx = this.state.transcript.indexOf(reply);
         if (idx !== -1) this.state.transcript.splice(idx, 1);
@@ -590,7 +602,6 @@ export class Session {
         });
         if (outChip) reply.ptr = outChip;
       }
-      this.state.mode = 'idle';
       this.state.status.elapsedMs = Date.now() - started;
       this.refreshTokens(chars);
       this.committedTokens = this.state.status.tokens;
