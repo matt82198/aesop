@@ -2,7 +2,6 @@
 // `aesop chat` tails it, so offloaded work shows up in one terminal. Stdlib only. Feed failures never
 // propagate: a writer warns once on stderr and goes quiet, a reader just stops seeing events.
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readSync, renameSync, statSync, watch } from 'node:fs';
-import { execFileSync } from 'node:child_process';
 import { basename, dirname, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { homedir } from 'node:os';
@@ -26,28 +25,17 @@ export function feedPath(env = process.env) {
 
 const GENERIC = /^(node|nodejs|bash|sh|zsh|dash|fish|cmd|powershell|pwsh|conhost|python3?|env|npm|npx|git-bash|windowsterminal)(\.exe)?$/i;
 
-/** Best-effort name of the parent process; null when unknown or generic. */
-function parentName() {
-  try {
-    let name = '';
-    if (process.platform === 'win32') {
-      const out = execFileSync('tasklist', ['/FI', `PID eq ${process.ppid}`, '/FO', 'CSV', '/NH'], { timeout: 1500, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
-      name = /^"([^"]+)"/.exec(out.trim())?.[1] ?? '';
-    } else {
-      name = execFileSync('ps', ['-o', 'comm=', '-p', String(process.ppid)], { timeout: 1500, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
-    }
-    name = basename(name);
-    return name && !GENERIC.test(name) ? name.replace(/\.exe$/i, '') : null;
-  } catch {
-    return null;
-  }
+/** Best-effort name of the parent process from env vars only (no blocking tasklist/ps spawn). */
+function parentName(env = process.env) {
+  const name = basename(String(env.AESOP_PARENT || env.TERM_PROGRAM || '')).replace(/\.exe$/i, '');
+  return name && !GENERIC.test(name) ? name : null;
 }
 
 /** Caller label: --from, else AESOP_CALLER, else the parent process name, else "agent". */
 export function callerLabel(from, env = process.env) {
   if (from) return from;
   if (env.AESOP_CALLER) return env.AESOP_CALLER;
-  return parentName() ?? 'agent';
+  return parentName(env) ?? 'agent';
 }
 
 function cap(text, bytes) {
@@ -221,6 +209,7 @@ function applyPeerEvent(jobs, transcript, ev) {
       entry.exit = ev.exit ?? null;
       entry.elapsedMs = ev.elapsed_ms ?? 0;
     }
+    if (ev.input_ptr) entry.input_ptr = ev.input_ptr;
     jobs.set(ev.job, entry);
     transcript.push(entry);
     return true;
@@ -232,6 +221,7 @@ function applyPeerEvent(jobs, transcript, ev) {
     entry.elapsedMs = ev.elapsed_ms ?? 0;
     entry.sent = ev.sent;
     entry.reason = ev.reason;
+    if (ev.output_ptr) entry.output_ptr = ev.output_ptr;
     return true;
   }
   return false;
