@@ -13,6 +13,7 @@ const canon = (v) => (Array.isArray(v) ? v.map(canon) : (v && typeof v === 'obje
 export class CasIntegrityError extends Error { constructor(msg) { super(msg); this.name = 'CasIntegrityError'; } }
 export function resolveCasRoot(env = process.env) {
   if (env.AESOP_CAS_ROOT) { if (!path.isAbsolute(env.AESOP_CAS_ROOT)) throw new Error(`AESOP_CAS_ROOT must be absolute: ${env.AESOP_CAS_ROOT}`); return env.AESOP_CAS_ROOT; }
+  if (env.AESOP_STATE_ROOT && path.isAbsolute(env.AESOP_STATE_ROOT)) return path.join(env.AESOP_STATE_ROOT, 'cas');
   return path.join(env.HOME || env.USERPROFILE || homedir(), '.aesop', 'state', 'cas');
 }
 const rootOf = (o = {}) => { const r = o.casRoot ?? resolveCasRoot(o.env); if (!path.isAbsolute(r)) throw new Error(`casRoot must be absolute: ${r}`); return r; };
