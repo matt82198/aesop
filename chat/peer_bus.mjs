@@ -354,8 +354,8 @@ export function dispatchPoolTarget({ target, body, worktree, files, pingConsole 
       let res; try { res = JSON.parse(stdout.trim()); } catch { res = { ok: false, status: 'failed', error: 'pool parse error' }; }
       const job = res.job_id || newJobId(target);
       const ptrs = { ...(res.input_ptr ? { input_ptr: res.input_ptr } : {}), ...(res.output_ptr ? { output_ptr: res.output_ptr } : {}) };
-      writeFeed(env, { job, type: 'start', kind: 'peer', dir: 'out', from: 'tui', to: target, ts: started, model: '', prompt: body, prompt_bytes: Buffer.byteLength(body), stdin_preview: '', stdin_bytes: 0, ...(res.input_ptr ? { input_ptr: res.input_ptr } : {}) });
-      writeFeed(env, { job, type: 'end', kind: 'peer', to: target, status: res.status || (code === 0 ? 'ok' : 'failed'), exit: code, elapsed_ms: Math.max(0, now() - started), ...ptrs, ...(res.error ? { reason: res.error } : {}) });
+      writeFeed(env, { job, type: 'start', kind: 'peer', via: 'worker_pool', dir: 'out', from: 'tui', to: target, ts: started, model: '', prompt: body, prompt_bytes: Buffer.byteLength(body), stdin_preview: '', stdin_bytes: 0, ...(res.input_ptr ? { input_ptr: res.input_ptr } : {}) });
+      writeFeed(env, { job, type: 'end', kind: 'peer', via: 'worker_pool', to: target, status: res.status || (code === 0 ? 'ok' : 'failed'), exit: code, elapsed_ms: Math.max(0, now() - started), ...ptrs, ...(res.error ? { reason: res.error } : {}) });
       resolve({ ...res, job, exit: code });
     };
     child.on('error', () => done(null)); child.on('close', done); child.stdin.end(body, 'utf8');
