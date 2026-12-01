@@ -1,6 +1,7 @@
 """Regression test for f-45a0bd90: docs/CI-CATALOG.md documents the #1280 verify-receipt failure."""
 
 import re
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -19,7 +20,7 @@ EXPECTED_COLUMNS = (
 
 def parse_catalog_rows(catalog_path: Path) -> list[dict[str, str]]:
     """Parse the main markdown table in docs/CI-CATALOG.md into a list of row dicts."""
-    lines = catalog_path.read_text(encoding="utf-8").splitlines()
+    lines = catalog_path.read_text(encoding="utf-8", errors="replace").splitlines()
     header_idx = None
     for idx, line in enumerate(lines):
         if line.startswith("| id | category |"):
@@ -69,6 +70,26 @@ class TestCiCatalogReceiptIncident(unittest.TestCase):
         self.assertTrue(row["recipe (apply once)"])
         self.assertTrue((REPO_ROOT / "docs" / "archive" / "RECEIPT-GATE.md").exists())
         self.assertTrue((REPO_ROOT / "tools" / "emit_receipt.py").exists())
+
+    def test_catalog_with_one_invalid_utf8_byte_still_finds_incident_row(self):
+        """A single 0xFF byte outside the incident row must not abort the catalog parse (rule R-UTF8-TEXT-IO)."""
+        lines = CI_CATALOG.read_bytes().split(b"\n")
+        target = next(i for i, line in enumerate(lines) if b"#1280" not in line)
+        lines[target] = lines[target] + b"\xff"
+        with tempfile.TemporaryDirectory() as tmp:
+            copy = Path(tmp) / "CI-CATALOG.md"
+            copy.write_bytes(b"\n".join(lines))
+            self.assertIn(b"\xff", copy.read_bytes())
+            rows = parse_catalog_rows(copy)
+        matching = [
+            row
+            for row in rows
+            if "#1280" in row["root cause"] or "#1280" in row["category"]
+        ]
+        self.assertTrue(
+            matching,
+            "invalid UTF-8 byte outside the incident row made the catalog parse lose the PR #1280 incident row",
+        )
 
 
 if __name__ == "__main__":
