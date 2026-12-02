@@ -96,15 +96,19 @@ def load_timing_data(path):
     try:
         with open(path, encoding="utf-8") as f:
             raw = json.load(f)
-    except FileNotFoundError:
-        return None
-    except (json.JSONDecodeError, OSError):
+    except (ValueError, OSError):
         return None
 
     if not isinstance(raw, dict):
         return None
 
-    return {Path(k).stem: v for k, v in raw.items() if isinstance(v, (int, float))}
+    timing = {}
+    for path, seconds in raw.items():
+        if (not isinstance(seconds, (int, float)) or isinstance(seconds, bool)
+                or not 0 <= seconds <= sys.float_info.max):
+            continue  # Leave this test untimed; keep valid observations for the other tests.
+        timing[Path(path).stem] = seconds
+    return timing
 
 
 def build_pytest_args(shard_files, timeout=None):

@@ -13,6 +13,8 @@
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { formatDuration, peerOutcome } from './peer_format.mjs';
+import { renderClaudeAgyFrame } from './chrome.mjs';
 
 const PACKAGE_JSON = join(dirname(fileURLToPath(import.meta.url)), '..', 'package.json');
 const VERSION = JSON.parse(readFileSync(PACKAGE_JSON, 'utf8')).version;
@@ -34,9 +36,121 @@ const ASSISTANT_PREFIX = 'aesop > ';
 const SYSTEM_PREFIX = '  * ';
 export const INPUT_PREFIX = '> ';
 
+const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+
+function segmentGraphemes(s) {
+  const out = [];
+  for (const part of GRAPHEME_SEGMENTER.segment(String(s))) out.push(part.segment);
+  return out;
+}
+
+function isZeroWidthCodePoint(cp) {
+  return (
+    cp < 0x20 ||
+    (cp >= 0x7f && cp <= 0x9f) ||
+    (cp >= 0x0300 && cp <= 0x036f) ||
+    (cp >= 0x1ab0 && cp <= 0x1aff) ||
+    (cp >= 0x1dc0 && cp <= 0x1dff) ||
+    (cp >= 0x200b && cp <= 0x200d) ||
+    cp === 0x2060 ||
+    (cp >= 0x20d0 && cp <= 0x20ff) ||
+    (cp >= 0xfe00 && cp <= 0xfe0f) ||
+    (cp >= 0xfe20 && cp <= 0xfe2f) ||
+    cp === 0xfeff ||
+    (cp >= 0xe0100 && cp <= 0xe01ef)
+  );
+}
+
+function isWideCodePoint(cp) {
+  return (
+    (cp >= 0x1100 && cp <= 0x115f) ||
+    (cp >= 0x231a && cp <= 0x231b) ||
+    (cp >= 0x2329 && cp <= 0x232a) ||
+    (cp >= 0x23e9 && cp <= 0x23f3) ||
+    (cp >= 0x23f8 && cp <= 0x23fa) ||
+    (cp >= 0x25fd && cp <= 0x25fe) ||
+    (cp >= 0x2614 && cp <= 0x2615) ||
+    (cp >= 0x2648 && cp <= 0x2653) ||
+    cp === 0x267f ||
+    cp === 0x2693 ||
+    cp === 0x26a1 ||
+    (cp >= 0x26aa && cp <= 0x26ab) ||
+    (cp >= 0x26bd && cp <= 0x26be) ||
+    (cp >= 0x26c4 && cp <= 0x26c5) ||
+    cp === 0x26ce ||
+    cp === 0x26d4 ||
+    cp === 0x26ea ||
+    (cp >= 0x26f2 && cp <= 0x26f3) ||
+    cp === 0x26f5 ||
+    cp === 0x26fa ||
+    cp === 0x26fd ||
+    cp === 0x2705 ||
+    (cp >= 0x270a && cp <= 0x270b) ||
+    cp === 0x2728 ||
+    cp === 0x274c ||
+    cp === 0x274e ||
+    (cp >= 0x2753 && cp <= 0x2755) ||
+    cp === 0x2757 ||
+    (cp >= 0x2795 && cp <= 0x2797) ||
+    cp === 0x27b0 ||
+    cp === 0x27bf ||
+    (cp >= 0x2b1b && cp <= 0x2b1c) ||
+    cp === 0x2b50 ||
+    cp === 0x2b55 ||
+    (cp >= 0x2e80 && cp <= 0xa4cf && cp !== 0x303f) ||
+    (cp >= 0xac00 && cp <= 0xd7a3) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xfe10 && cp <= 0xfe19) ||
+    (cp >= 0xfe30 && cp <= 0xfe6f) ||
+    (cp >= 0xff00 && cp <= 0xff60) ||
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    cp === 0x1f004 ||
+    cp === 0x1f0cf ||
+    cp === 0x1f18e ||
+    (cp >= 0x1f1e6 && cp <= 0x1f1ff) ||
+    (cp >= 0x1f201 && cp <= 0x1f251) ||
+    (cp >= 0x1f300 && cp <= 0x1f64f) ||
+    (cp >= 0x1f680 && cp <= 0x1f6ff) ||
+    (cp >= 0x1f900 && cp <= 0x1f9ff) ||
+    (cp >= 0x1fa70 && cp <= 0x1faff) ||
+    (cp >= 0x20000 && cp <= 0x3fffd)
+  );
+}
+
+// Terminal columns one extended grapheme cluster occupies: CJK, fullwidth, VS16/ZWJ emoji take two.
+function graphemeWidth(cluster) {
+  const cps = [...cluster].map((ch) => ch.codePointAt(0));
+  if (cps.length === 0 || cps.every(isZeroWidthCodePoint)) return 0;
+  if (cps.includes(0xfe0f) || cps.includes(0x20e3)) return 2;
+  if (cps.includes(0xfe0e)) return cps.some((cp) => cp >= 0x2e80 && isWideCodePoint(cp)) ? 2 : 1;
+  return cps.some(isWideCodePoint) ? 2 : 1;
+}
+
 /**
- * Wraps `text` to `width` visible characters. Existing newlines are kept; words longer than
- * the width are hard-broken. Always returns at least one line.
+ * Visible width of a string in terminal columns (wide characters and emoji clusters count two).
+ * @param {string} s
+ * @returns {number}
+ */
+export function displayWidth(s) {
+  let w = 0;
+  for (const cluster of segmentGraphemes(s)) w += graphemeWidth(cluster);
+  return w;
+}
+
+// Fast path for the common line: pure single-unit characters, no leading space, and it already fits.
+// Its wrap is the line itself, so the grapheme segmentation below is skipped.
+function isNarrowSingleLine(para, width) {
+  if (para.length > width) return false;
+  if (para.length > 0 && para.charCodeAt(0) === 0x20) return false;
+  for (let i = 0; i < para.length; i += 1) {
+    if (para.charCodeAt(i) >= 0x300) return false;
+  }
+  return true;
+}
+
+/**
+ * Wraps `text` to `width` display columns. Existing newlines are kept; words longer than
+ * the width are hard-broken on grapheme cluster boundaries. Always returns at least one line.
  * @param {string} text
  * @param {number} width visible columns available (>= 1)
  * @returns {string[]}
@@ -44,23 +158,57 @@ export const INPUT_PREFIX = '> ';
 export function wrapText(text, width) {
   const out = [];
   for (const para of String(text).split('\n')) {
+    if (isNarrowSingleLine(para, width)) {
+      out.push(para);
+      continue;
+    }
     let cur = '';
+    let curW = 0;
     for (let word of para.split(' ')) {
-      while (word.length > width) {
+      let wordW = displayWidth(word);
+      if (wordW > width) {
         if (cur !== '') {
           out.push(cur);
           cur = '';
+          curW = 0;
         }
-        out.push(word.slice(0, width));
-        word = word.slice(width);
+        // Segment once and walk the clusters forward, so a long unspaced word costs O(L), not O(L^2).
+        const clusters = segmentGraphemes(word);
+        let idx = 0;
+        let remW = wordW;
+        while (remW > width) {
+          let piece = '';
+          let pieceW = 0;
+          let i = idx;
+          for (; i < clusters.length; i++) {
+            const cw = graphemeWidth(clusters[i]);
+            if (pieceW + cw > width) break;
+            piece += clusters[i];
+            pieceW += cw;
+          }
+          if (i === idx) {
+            // A single grapheme wider than the column: emit it whole rather than loop forever.
+            piece = clusters[idx];
+            pieceW = graphemeWidth(piece);
+            i = idx + 1;
+          }
+          out.push(piece);
+          remW -= pieceW;
+          idx = i;
+        }
+        word = clusters.slice(idx).join('');
+        wordW = remW;
       }
       if (cur === '') {
         cur = word;
-      } else if (cur.length + 1 + word.length <= width) {
+        curW = wordW;
+      } else if (curW + 1 + wordW <= width) {
         cur += ` ${word}`;
+        curW += 1 + wordW;
       } else {
         out.push(cur);
         cur = word;
+        curW = wordW;
       }
     }
     out.push(cur);
@@ -132,21 +280,117 @@ export function resolveUnicode({ env = {}, unicode } = {}) {
   return true;
 }
 
-function transcriptLines(transcript, columns, color, unicode) {
-  const lines = [];
-  for (const msg of transcript) {
-    if (msg.role === 'user') {
-      lines.push(...block(USER_PREFIX, ' '.repeat(USER_PREFIX.length), msg.text, columns, painter('bold', color)));
-    } else if (msg.role === 'assistant') {
-      let text = msg.text ?? '';
-      if (msg.streaming) text = `${text}${text ? ' ' : ''}${msg.spinnerGlyph ?? ''}`;
-      lines.push(...block(ASSISTANT_PREFIX, ' '.repeat(ASSISTANT_PREFIX.length), text, columns, painter('green', color)));
-    } else if (msg.role === 'tool') {
-      const border = `    ${unicode ? '│' : '|'} `;
-      lines.push(...block(border, border, msg.text, columns, painter('yellow', color)));
+// Background `aesop ask` job from the activity feed: dim header, prompt, collapsed stdin preview,
+// the streamed answer, then a status line. Display-only; never part of any model context.
+const FEED_PREVIEW_LINES = 3;
+export function feedLines(msg, columns, color, unicode) {
+  const dim = painter('dim', color);
+  const pad = '  ';
+  const out = [];
+  out.push(...block('', '', `${unicode ? '⇢' : '->'} ${msg.from} ${unicode ? '→' : '=>'} ${msg.model || '?'}`, columns, dim));
+  out.push(...block(`${pad}? `, `${pad}  `, msg.prompt, columns, dim));
+  const preview = String(msg.preview ?? '').split('\n').filter((l, i, a) => !(i === a.length - 1 && l === ''));
+  if (preview.length > 0 && preview[0] !== '') {
+    const bar = unicode ? '│' : '|';
+    for (const l of preview.slice(0, FEED_PREVIEW_LINES)) out.push(...block(`${pad}${bar} `, `${pad}${bar} `, l, columns, dim));
+    const more = preview.length - FEED_PREVIEW_LINES;
+    const tail = `${msg.previewBytes ?? 0} bytes piped${more > 0 ? `, ${more} more line${more === 1 ? '' : 's'} hidden` : ''}`;
+    out.push(...block(`${pad}${bar} `, `${pad}${bar} `, `(${tail})`, columns, dim));
+  }
+  if (msg.text) out.push(...block(pad, pad, msg.text.replace(/\n+$/, ''), columns, painter('green', color)));
+  let status;
+  if (msg.status === null || msg.status === undefined) status = '...';
+  else {
+    const secs = typeof msg.elapsedMs === 'number' ? ` ${(msg.elapsedMs / 1000).toFixed(1)}s` : '';
+    status = msg.status === 'ok' ? `done${secs}` : `${msg.status}${msg.error ? `: ${msg.error}` : ''}${secs}`;
+  }
+  const bad = msg.status && msg.status !== 'ok';
+  out.push(...block(pad, pad, status, columns, painter(bad ? 'red' : 'dim', color)));
+  return out;
+}
+
+// Peer-bus row (chat/peer_bus.mjs): an outbound dispatch shows "-> peer job running <elapsed>", then the
+// full body (first PEER_BODY_LINES lines, then "(+N lines)"), then "<- peer job <outcome>" when it ends.
+// An inbound post shows "<- peer job <outcome>" and its body. Peer output is never part of a row.
+const PEER_BODY_LINES = 40;
+export function peerLines(msg, columns, color) {
+  const paint = painter('dim', color);
+  const pad = '  ';
+  const out = [];
+  const ended = msg.status !== null && msg.status !== undefined;
+  const outcome = peerOutcome({ status: msg.status, exit: msg.exit, reason: msg.reason, elapsed_ms: msg.elapsedMs });
+  if (msg.dir === 'in') {
+    out.push(...block('', '', `<- ${msg.peer}  ${msg.job}  ${outcome}`, columns, painter(msg.status === 'ok' ? 'dim' : 'red', color)));
+  } else if (!ended) {
+    // runningMs is stamped by the TUI ticker (chat/cli.mjs): renderFrame reads no clock.
+    const elapsed = formatDuration(msg.runningMs ?? 0);
+    out.push(...block('', '', `-> ${msg.peer}  ${msg.job}  running ${elapsed}`, columns, paint));
+  } else {
+    out.push(...block('', '', `-> ${msg.peer}  ${msg.job}`, columns, paint));
+  }
+  const lines = String(msg.body ?? '').replace(/\n+$/, '').split('\n');
+  for (const l of lines.slice(0, PEER_BODY_LINES)) out.push(...block(pad, pad, l, columns, paint));
+  if (lines.length > PEER_BODY_LINES) {
+    const more = lines.length - PEER_BODY_LINES;
+    out.push(...block(pad, pad, `(+${more} lines)`, columns, paint));
+  }
+  if (msg.dir !== 'in' && ended) {
+    const sent = msg.sent ? `  SENT ${msg.sent}` : '';
+    out.push(...block('', '', `<- ${msg.peer}  ${msg.job}  ${outcome}${sent}`, columns, painter(msg.status === 'ok' ? 'green' : 'red', color)));
+  }
+  return out;
+}
+
+// Per-message line cache. A completed plain message renders the same bytes for a given
+// (columns, color, unicode), so its wrapped lines are memoized on the message object. Keyed on
+// the object (WeakMap) so a dropped message frees its lines; role and text are re-checked so an
+// edited message never serves stale lines. Streaming and feed/peer rows are never cached: they
+// change in place (spinner, status, body, elapsed) without changing role or text.
+const MSG_CACHE = new WeakMap();
+const MAX_STYLE_VARIANTS = 4;
+
+function renderMessageLines(msg, spinner, columns, color, unicode) {
+  const isCacheable = msg !== null && typeof msg === 'object' && !msg.streaming && msg.role !== 'feed';
+  const styleKey = `${columns}:${color ? 1 : 0}:${unicode ? 1 : 0}`;
+  let entry;
+  if (isCacheable) {
+    entry = MSG_CACHE.get(msg);
+    if (entry !== undefined && entry.role === msg.role && entry.text === msg.text) {
+      const cachedLines = entry.variants.get(styleKey);
+      if (cachedLines !== undefined) return cachedLines;
     } else {
-      lines.push(...block(SYSTEM_PREFIX, ' '.repeat(SYSTEM_PREFIX.length), msg.text, columns, painter('dim', color)));
+      entry = undefined;
     }
+  }
+
+  let lines;
+  if (msg.role === 'user') {
+    lines = block(USER_PREFIX, ' '.repeat(USER_PREFIX.length), msg.text, columns, painter('bold', color));
+  } else if (msg.role === 'assistant') {
+    let text = msg.text ?? '';
+    if (msg.streaming) text = `${text}${text ? ' ' : ''}${spinner ?? ''}`;
+    lines = block(ASSISTANT_PREFIX, ' '.repeat(ASSISTANT_PREFIX.length), text, columns, painter('green', color));
+  } else if (msg.role === 'feed' && msg.kind === 'peer') {
+    lines = peerLines(msg, columns, color);
+  } else if (msg.role === 'feed') {
+    lines = feedLines(msg, columns, color, unicode);
+  } else if (msg.role === 'tool') {
+    const border = `    ${unicode ? '│' : '|'} `;
+    lines = block(border, border, msg.text, columns, painter('yellow', color));
+  } else {
+    // Errors stand out in red so a failed turn is never mistaken for normal output.
+    const style = /^(stream error:|error:)/.test(msg.text) ? 'red' : 'dim';
+    lines = block(SYSTEM_PREFIX, ' '.repeat(SYSTEM_PREFIX.length), msg.text, columns, painter(style, color));
+  }
+
+  if (isCacheable) {
+    if (entry === undefined) {
+      entry = { role: msg.role, text: msg.text, variants: new Map() };
+      MSG_CACHE.set(msg, entry);
+    } else if (entry.variants.size >= MAX_STYLE_VARIANTS) {
+      entry.variants.delete(entry.variants.keys().next().value);
+    }
+    entry.variants.set(styleKey, lines);
   }
   return lines;
 }
@@ -166,16 +410,13 @@ export function renderFrame(state, opts = {}) {
   const rows = Math.max(1, Math.trunc(opts.rows ?? 24));
   const color = opts.color === true;
   const unicode = opts.unicode === true;
+  if (state.chrome === 'claude-agy') return renderClaudeAgyFrame(state, { columns, rows, color, unicode, version: VERSION });
   const status = state.status ?? {};
   const divider = (unicode ? '─' : '-').repeat(columns);
 
-  const banner = block('', '', `aesop ${VERSION} - chat`, columns, painter('bold', color));
+  const banner = block('', '', `aesop ${VERSION} - chat (type /help for commands)`, columns, painter('bold', color));
 
   const spinner = spinnerGlyph(status.spinnerTick ?? 0);
-  const transcript = (state.transcript ?? []).map((msg) =>
-    msg.role === 'assistant' && msg.streaming ? { ...msg, spinnerGlyph: spinner } : msg,
-  );
-  const body = transcriptLines(transcript, columns, color, unicode);
 
   const footer = [];
   if (state.hint) footer.push(...block('  ', '  ', state.hint, columns, painter('dim', color)));
@@ -183,7 +424,8 @@ export function renderFrame(state, opts = {}) {
   const statusText = [
     `${status.model ?? ''} via ${status.provider ?? ''}`,
     `cwd ${status.cwd ?? ''}`,
-    `tokens ${status.tokens ?? 0}`,
+    `tokens ${status.tokensEstimated ? '~' : ''}${status.tokens ?? 0}`,
+    ...(typeof status.cost === 'number' ? [`cost $${Number(status.cost.toFixed(4))}`] : []),
     formatElapsed(status.elapsedMs ?? 0),
   ].join(' | ');
   footer.push(...block('', '', statusText, columns, painter('reverse', color)));
@@ -199,6 +441,35 @@ export function renderFrame(state, opts = {}) {
   const room = rows - header.length - footer.length;
   // Oldest transcript lines go first. With no room left for the transcript, the banner goes too,
   // so the frame never exceeds rows and the input line (the last footer line) always stays.
-  if (room > 0) return [...header, ...body.slice(Math.max(0, body.length - room)), ...footer].join('\n');
-  return [...header, ...footer].slice(-rows).join('\n');
+  if (room <= 0) return [...header, ...footer].slice(-rows).join('\n');
+
+  // Walk newest-to-oldest so only the visible bottom window is assembled while cached line counts
+  // still yield the exact `(N earlier lines hidden)` header count.
+  const rawTranscript = state.transcript ?? [];
+  const tailChunks = [];
+  let collected = 0;
+  let totalLines = 0;
+  for (let i = rawTranscript.length - 1; i >= 0; i -= 1) {
+    const msgLines = renderMessageLines(rawTranscript[i], spinner, columns, color, unicode);
+    totalLines += msgLines.length;
+    if (collected < room && msgLines.length > 0) {
+      const need = room - collected;
+      const slice = msgLines.length <= need ? msgLines : msgLines.slice(msgLines.length - need);
+      tailChunks.push(slice);
+      collected += slice.length;
+    }
+  }
+
+  const tailLines = [];
+  for (let i = tailChunks.length - 1; i >= 0; i -= 1) {
+    tailLines.push(...tailChunks[i]);
+  }
+
+  if (totalLines <= room) return [...header, ...tailLines, ...footer].join('\n');
+  // One row of the room goes to the marker that says how much transcript is hidden above.
+  const kept = room - 1;
+  const hidden = totalLines - kept;
+  const marker = painter('dim', color)(`(${hidden} earlier lines hidden)`.slice(0, columns));
+  const keptLines = kept > 0 ? tailLines.slice(tailLines.length - kept) : [];
+  return [...header, marker, ...keptLines, ...footer].join('\n');
 }

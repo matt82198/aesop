@@ -19,6 +19,21 @@ mkdir -p "$TEST_ROOT"
 # that need a repo create their own (see the per-test cd / make_*_clone helpers).
 cd "$TEST_ROOT" || exit 1
 
+# Hermetic gh: check_emit_receipt blocks unless `gh --version` works. Put a stub gh
+# on this harness's own PATH so the suite never depends on a real gh. The WSL
+# distro has no gh (only gh.exe via interop), so before this stub the emit-receipt
+# cases failed with "BLOCKED: gh CLI not found" (measured 2026-11-23). Cases that
+# need gh absent prepend their own stub, which still shadows this one.
+# Fail closed: any gh subcommand other than --version exits 97 with a message, so a
+# case that reaches a gh success path cannot pass silently. Verified 2026-11-24: a full
+# WSL run logged 10 gh calls from this stub, all `--version`; no case calls another
+# subcommand through it.
+TEST_GH_STUB_DIR="$TEST_ROOT/stub-gh-default"
+mkdir -p "$TEST_GH_STUB_DIR"
+printf '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "gh version 0.0.0 (test stub)"; exit 0; fi\necho "test stub gh: unexpected gh $* (no case here expects gh to succeed)" >&2\nexit 97\n' > "$TEST_GH_STUB_DIR/gh"
+chmod +x "$TEST_GH_STUB_DIR/gh"
+export PATH="$TEST_GH_STUB_DIR:$PATH"
+
 # Import hook functions by sourcing the hook script directly.
 # The hook guards its own "main "$@"" call with a BASH_SOURCE check so
 # sourcing it here only defines functions and never executes main()
@@ -2742,7 +2757,7 @@ fi
 ZERO40="0000000000000000000000000000000000000000"
 
 # setup_metrics_repo <dir>: origin/main carries tools/metrics_gate.py plus two commits
-# (base, release). The local branch feature/test adds STATE.md with an unverified 80%.
+# (base, release). The local branch feature/test adds CHANGELOG.md (STATE.md is a checkpoint journal exempt from the gate) with an unverified 80%.
 # Sets MG_BASE_SHA, MG_RELEASE_SHA, MG_FEATURE_SHA. Working tree ends on feature/test.
 setup_metrics_repo() {
   local mg="$1"
@@ -2765,7 +2780,7 @@ setup_metrics_repo() {
   git -C "$mg" remote add origin "$mg.origin"
   git -C "$mg" push -q origin main
   git -C "$mg" checkout -q -b feature/test
-  printf '# State\n\nCost fell 80%% this wave.\n' > "$mg/STATE.md"
+  printf '# Changelog\n\nCost fell 80%% this wave.\n' > "$mg/CHANGELOG.md"
   git -C "$mg" add -A
   git -C "$mg" commit -q -m unverified-metric
   MG_FEATURE_SHA=$(git -C "$mg" rev-parse HEAD)
