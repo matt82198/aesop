@@ -243,6 +243,11 @@ def _run_main(argv, faulthandler_mock, runner_mock, timing_file=None):
     Stubs: the isolation tripwire (env marked armed), the network-isolation env
     hook, git ls-files, the faulthandler module, the unittest text runner, and
     the tests.<stem> modules. Non-SystemExit exceptions propagate to the caller.
+
+    PYTEST_TIMEOUT is removed for the call: the runner delegates to pytest when it
+    is set, and CI's Windows shards export it (ci.yml), so an inherited value
+    would route these in-process checks down the pytest path. patch.dict restores
+    the whole environment on exit, so the removal does not leak.
     """
     args = list(argv)
     if timing_file is not None:
@@ -260,6 +265,7 @@ def _run_main(argv, faulthandler_mock, runner_mock, timing_file=None):
                 f"tests.{s}": _placeholder_module(s) for s in _FAKE_STEMS
             }), \
             contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        os.environ.pop("PYTEST_TIMEOUT", None)
         try:
             main()
         except SystemExit as exc:
