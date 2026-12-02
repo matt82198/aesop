@@ -15,12 +15,18 @@ Coverage mirrors the tool's contract (see tools/pr_sweep.py docstring):
   * draft PRs are skipped entirely
   * --dry-run performs no gh mutation and no queue write
   * gh auth missing -> exit 2
+  * review-verdict gate (TestReviewVerdictGate): arm only a head with an
+    APPROVED verdict in the ACR ledger, pin --match-head-commit, disarm an
+    armed unreviewed head, never arm a `hold`-labelled PR, a failed per-PR
+    state read holds that PR only
 """
 import importlib.util
+import io
 import json
 import os
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -47,10 +53,11 @@ def iso(minutes_ago, now=None):
 
 def make_pr(number, *, draft=False, auto_merge=True, merge_state="CLEAN",
             updated_min_ago=60, created_min_ago=120, head="a" * 40, now=None,
-            base="main", head_ref=None):
+            base="main", head_ref=None, labels=None):
     return {
         "number": number,
         "title": "pr #%d" % number,
+        "state": "OPEN",
         "isDraft": draft,
         "autoMergeRequest": {"enabledAt": iso(5, now)} if auto_merge else None,
         "mergeStateStatus": merge_state,
@@ -60,7 +67,21 @@ def make_pr(number, *, draft=False, auto_merge=True, merge_state="CLEAN",
         "headRefName": head_ref or "feature-%d" % number,
         "baseRefName": base,
         "url": "https://github.com/acme/repo/pull/%d" % number,
+        "labels": [{"name": name} for name in (labels or [])],
     }
+
+
+def ledger_row(number, head, verdict, *, repo="acme/repo", seq=1):
+    """One ACR `review_run` row, shaped like the aesop-review outcome ledger
+    (<repo>/.aesop-review/ledger.jsonl): verdict and head live under `payload`."""
+    return {"seq": seq, "kind": "review_run", "actor": "aesop-review",
+            "payload": {"verdict": verdict, "stage": "pr_review", "pr_number": number,
+                        "repo_slug": repo, "head_sha": head},
+            "prev_sha256": "0" * 64, "sha256": "0" * 64}
+
+
+def write_ledger(path, rows):
+    Path(path).write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
 
 
 class FakeGh:
@@ -100,10 +121,25 @@ class FakeGh:
             return self.prs
         if args[:2] == ("pr", "view"):
             pr_num = int(args[2])
-            return self.view_by_pr.get(pr_num, {
+            override = self.view_by_pr.get(pr_num)
+            if override is not None and "error" in override:
+                return override
+            # Default `gh pr view` answer: the listed PR's own state (head, auto-merge,
+            # labels) plus a green rollup; a per-test override replaces only the keys it sets.
+            listed = next((p for p in self.prs if p.get("number") == pr_num), {})
+            view = {
+                "state": listed.get("state", "OPEN"),
+                "isDraft": listed.get("isDraft", False),
+                "baseRefName": listed.get("baseRefName", "main"),
+                "headRefOid": listed.get("headRefOid", ""),
+                "autoMergeRequest": listed.get("autoMergeRequest"),
+                "labels": listed.get("labels", []),
                 "statusCheckRollup": [{"name": "ci (0)", "conclusion": "SUCCESS"}],
                 "commits": [], "comments": [],
-            })
+            }
+            if override is not None:
+                view.update(override)
+            return view
         if args[:2] == ("pr", "checks"):
             pr_num = int(args[2])
             return self.checks_by_pr.get(pr_num, [])
@@ -123,19 +159,35 @@ class PrSweepTestCase(unittest.TestCase):
         self.module = load_module()
         self._tmp = tempfile.TemporaryDirectory()
         self.queue_path = Path(self._tmp.name) / "signal-hub-queue.jsonl"
+        # Every test pins its own review ledger (never the checkout's real one).
+        self.ledger_path = Path(self._tmp.name) / "review-ledger.jsonl"
         self.now = datetime.now(timezone.utc)
 
     def tearDown(self):
         self._tmp.cleanup()
 
-    def run_sweep(self, fake, *, dry_run=False, extra_argv=None, behind_cap=2):
+    def run_sweep(self, fake, *, dry_run=False, extra_argv=None, behind_cap=2, verdicts=None):
+        """Run one sweep. `verdicts` is the ACR ledger rows to write; None approves
+        every listed PR's current head, so pre-existing tests keep exercising their own
+        rules. The review gate has its own explicit tests in TestReviewVerdictGate."""
+        if verdicts is None:
+            verdicts = [ledger_row(p["number"], p["headRefOid"], "APPROVED", repo=fake.repo)
+                        for p in fake.prs]
+        write_ledger(self.ledger_path, verdicts)
+        return self.run_with_ledger(fake, self.ledger_path, dry_run=dry_run,
+                                    extra_argv=extra_argv, behind_cap=behind_cap)
+
+    def run_with_ledger(self, fake, ledger_path, *, dry_run=False, extra_argv=None, behind_cap=2):
+        """The ledger path travels in AESOP_REVIEW_LEDGER (not argv), so the pre-gate tool
+        runs unchanged and each gate rule fails on its own assertion."""
         argv = ["--repo", fake.repo, "--queue-path", str(self.queue_path),
                 "--behind-cap", str(behind_cap)]
         if dry_run:
             argv.append("--dry-run")
         if extra_argv:
             argv += extra_argv
-        with patch.object(self.module, "gh", fake):
+        with patch.dict(os.environ, {"AESOP_REVIEW_LEDGER": str(ledger_path)}), \
+                patch.object(self.module, "gh", fake):
             rc = self.module.main(argv)
         return rc
 
@@ -231,7 +283,8 @@ class TestRedSignal(PrSweepTestCase):
         # disk) must not duplicate the event for the same (pr, head).
         module2 = load_module()
         fake2 = FakeGh([pr], checks_by_pr={301: self._failing_checks(50)})
-        with patch.object(module2, "gh", fake2):
+        with patch.object(module2, "gh", fake2), \
+                patch.dict(os.environ, {"AESOP_REVIEW_LEDGER": str(self.ledger_path)}):
             module2.main(["--repo", "acme/repo", "--queue-path", str(self.queue_path)])
         lines_after = self.queue_path.read_text(encoding="utf-8").strip().splitlines()
         self.assertEqual(len(lines_after), 1, "second run must not duplicate the pr.red event")
@@ -615,6 +668,359 @@ class TestRequiredChecksReadFailsClosed(PrSweepTestCase):
             ("pr", "checks"): "no required checks reported on the 'feature-302' branch"})
         rc = self.run_sweep(fake)
         self.assertEqual(rc, 0)
+
+
+HEAD_A = "a" * 40
+HEAD_B = "b" * 40
+
+
+class TestReviewVerdictGate(PrSweepTestCase):
+    """Arm only on a head with a recorded APPROVED ACR verdict (rule 1), pin every
+    arm to that head (rule 2), disarm an armed PR whose current head has none
+    (rule 3), never arm a `hold`-labelled PR (rule 4), and hold a PR whose state
+    read fails (rule 5). A draft is still skipped with no gate line at all."""
+
+    def sweep_and_capture(self, fake, ledger_path):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = self.run_with_ledger(fake, ledger_path)
+        return rc, out.getvalue(), err.getvalue()
+
+    def gate_run(self, fake, verdicts):
+        write_ledger(self.ledger_path, verdicts)
+        return self.sweep_and_capture(fake, self.ledger_path)
+
+    # Rule 1: no record, a record for another head, a rejected record, or an
+    # unreadable record never arms; the HOLD line names the current head.
+    def test_unreviewed_head_is_not_armed_and_logs_hold(self):
+        pr = make_pr(901, auto_merge=False, head=HEAD_A, now=self.now)
+        fake = FakeGh([pr])
+        rc, out, _ = self.gate_run(fake, [])
+        self.assertEqual(rc, 0)
+        self.assertEqual(fake.calls_matching("pr", "merge"), [], fake.calls)
+        self.assertIn("HOLD #901 (no review verdict for head %s)" % HEAD_A[:12], out)
+
+    def test_verdict_for_a_different_head_does_not_arm(self):
+        pr = make_pr(902, auto_merge=False, head=HEAD_A, now=self.now)
+        fake = FakeGh([pr])
+        rc, out, _ = self.gate_run(fake, [ledger_row(902, HEAD_B, "APPROVED")])
+        self.assertEqual(fake.calls_matching("pr", "merge"), [], fake.calls)
+        self.assertIn("HOLD #902 (no review verdict for head %s)" % HEAD_A[:12], out)
+
+    def test_latest_verdict_for_the_head_decides(self):
+        pr = make_pr(903, auto_merge=False, head=HEAD_A, now=self.now)
+        fake = FakeGh([pr])
+        rows = [ledger_row(903, HEAD_A, "APPROVED", seq=1),
+                ledger_row(903, HEAD_A, "CHANGES_REQUESTED", seq=2)]
+        rc, out, _ = self.gate_run(fake, rows)
+        self.assertEqual(fake.calls_matching("pr", "merge"), [], fake.calls)
+        self.assertIn("HOLD #903", out)
+
+    def test_verdict_from_another_repo_does_not_arm(self):
+        pr = make_pr(904, auto_merge=False, head=HEAD_A, now=self.now)
+        fake = FakeGh([pr])
+        rc, out, _ = self.gate_run(fake, [ledger_row(904, HEAD_A, "APPROVED", repo="other/repo")])
+        self.assertEqual(fake.calls_matching("pr", "merge"), [], fake.calls)
+
+    def test_corrupt_ledger_fails_closed_and_arms_nothing(self):
+        pr = make_pr(905, auto_merge=False, head=HEAD_A, now=self.now)
+        fake = FakeGh([pr])
+        self.ledger_path.write_text("{not json\n", encoding="utf-8")
+        rc, out, err = self.sweep_and_capture(fake, self.ledger_path)
+        self.assertEqual(fake.calls_matching("pr", "merge"), [], fake.calls)
+        self.assertIn("HOLD #905 (no review verdict for head %s)" % HEAD_A[:12], out)
+        self.assertIn("review ledger", err)
+
+    def test_missing_ledger_file_fails_closed_and_arms_nothing(self):
+        pr = make_pr(906, auto_merge=False, head=HEAD_A, now=self.now)
+        fake = FakeGh([pr])
+        rc, out, _ = self.sweep_and_capture(fake, Path(self._tmp.name) / "absent.jsonl")
+        self.assertEqual(fake.calls_matching("pr", "merge"), [], fake.calls)
+        self.assertIn("HOLD #906 (no review verdict for head %s)" % HEAD_A[:12], out)
+
+    # Rule 2: every arm carries --match-head-commit with the current head; the
+    # reviewed-head happy path is still armed.
+    def test_reviewed_head_is_still_armed_and_pinned_to_its_head(self):
+        pr = make_pr(910, auto_merge=False, head=HEAD_A, now=self.now)
+        fake = FakeGh([pr])
+        rc, out, _ = self.gate_run(fake, [ledger_row(910, HEAD_A, "APPROVED")])
+        self.assertEqual(rc, 0)
+        merges = fake.calls_matching("pr", "merge")
+        self.assertEqual(len(merges), 1, fake.calls)
+        self.assertIn("--auto", merges[0])
+        self.assertIn("--squash", merges[0])
+        self.assertIn("--match-head-commit", merges[0])
+        self.assertEqual(merges[0][merges[0].index("--match-head-commit") + 1], HEAD_A)
+        self.assertNotIn("HOLD #910", out)
+
+    # Rule 3: an armed PR whose current head has no approving verdict is disarmed.
+    def test_armed_unreviewed_head_is_disarmed_and_logged(self):
+        pr = make_pr(920, auto_merge=True, head=HEAD_A, now=self.now)
+        fake = FakeGh([pr])
+        rc, out, _ = self.gate_run(fake, [])
+        self.assertEqual(rc, 0)
+        disarms = fake.calls_matching("pr", "merge", "920", "--disable-auto")
+        self.assertEqual(len(disarms), 1, fake.calls)
+        self.assertEqual(fake.calls_matching("pr", "merge", "920", "--auto"), [])
+        self.assertIn("DISARM #920 (armed on a head with no review verdict)", out)
+
+    def test_armed_reviewed_head_is_not_disarmed(self):
+        pr = make_pr(921, auto_merge=True, head=HEAD_A, now=self.now)
+        fake = FakeGh([pr])
+        rc, out, _ = self.gate_run(fake, [ledger_row(921, HEAD_A, "APPROVED")])
+        self.assertEqual(fake.calls_matching("pr", "merge"), [], fake.calls)
+        self.assertNotIn("DISARM #921", out)
+
+    def test_disarm_write_failure_fails_the_sweep(self):
+        pr = make_pr(922, auto_merge=True, head=HEAD_A, now=self.now)
+        fake = FakeGh([pr], fail_on={("pr", "merge"): "HTTP 500: merge endpoint"})
+        rc, out, err = self.gate_run(fake, [])
+        self.assertEqual(rc, 1)
+        self.assertIn("disarm", err)
+
+    # Rule 4: a `hold`-labelled PR is never armed, even on an approved head.
+    def test_hold_labelled_pr_is_never_armed(self):
+        pr = make_pr(930, auto_merge=False, head=HEAD_A, labels=["hold"], now=self.now)
+        fake = FakeGh([pr])
+        rc, out, _ = self.gate_run(fake, [ledger_row(930, HEAD_A, "APPROVED")])
+        self.assertEqual(fake.calls_matching("pr", "merge"), [], fake.calls)
+        self.assertIn("HOLD #930 (label hold: never armed)", out)
+
+    # Rule 5: a failed per-PR state read means no arm for that PR, logged; the
+    # other PRs in the same sweep are still processed.
+    def test_failed_state_read_holds_only_that_pr_and_is_logged(self):
+        unreadable = make_pr(940, auto_merge=False, head=HEAD_A, now=self.now)
+        healthy = make_pr(941, auto_merge=False, head=HEAD_A, now=self.now)
+        fake = FakeGh([unreadable, healthy], view_by_pr={940: {"error": "HTTP 502: bad gateway", "rc": 1}})
+        verdicts = [ledger_row(940, HEAD_A, "APPROVED"), ledger_row(941, HEAD_A, "APPROVED")]
+        rc, out, _ = self.gate_run(fake, verdicts)
+        armed = {int(c[2]) for c in fake.calls_matching("pr", "merge")}
+        self.assertEqual(armed, {941}, fake.calls)
+        self.assertIn("HOLD #940 (gh read failed", out)
+
+    # Drafts are still skipped entirely: no arm, no gate line.
+    def test_draft_without_verdict_gets_no_gate_line(self):
+        pr = make_pr(950, draft=True, auto_merge=False, head=HEAD_A, now=self.now)
+        fake = FakeGh([pr])
+        rc, out, _ = self.gate_run(fake, [])
+        self.assertEqual(rc, 0)
+        self.assertEqual(fake.calls_matching("pr", "merge"), [], fake.calls)
+        self.assertNotIn("HOLD #950", out)
+        self.assertIn("SKIP 1 draft PR(s)", out)
+
+
+class RacingFakeGh(FakeGh):
+    """Runs `mutate(self)` just before the SECOND `gh pr view` for `pr_number`.
+    The first view is the planning read; the second is the re-read that must
+    happen immediately before the arm, so each test changes the world between
+    plan and arm and asserts the arm is refused."""
+
+    def __init__(self, prs, pr_number, mutate, **kwargs):
+        super().__init__(prs, **kwargs)
+        self.pr_number = pr_number
+        self.mutate = mutate
+        self.views = 0
+
+    def __call__(self, *args):
+        if args[:2] == ("pr", "view") and int(args[2]) == self.pr_number:
+            self.views += 1
+            if self.views == 2:
+                self.mutate(self)
+        return super().__call__(*args)
+
+
+class TestStackedGuardOnEveryArmPath(PrSweepTestCase):
+    """Fix (a): a stacked PR is never armed by the sweep, including a PR the
+    list showed as armed whose auto-merge was disabled before the fresh read."""
+
+    def test_list_armed_stacked_pr_disarmed_before_fresh_read_is_not_rearmed(self):
+        pr = make_pr(970, auto_merge=True, head=HEAD_A, base="feat/parent", now=self.now)
+        fake = FakeGh([pr], view_by_pr={970: {"autoMergeRequest": None}})
+        out, err = io.StringIO(), io.StringIO()
+        write_ledger(self.ledger_path, [ledger_row(970, HEAD_A, "APPROVED")])
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = self.run_with_ledger(fake, self.ledger_path)
+        self.assertEqual(rc, 0)
+        self.assertEqual(fake.calls_matching("pr", "merge"), [], fake.calls)
+        self.assertIn("STACKED #970", out.getvalue())
+
+
+class TestArmRecheckBeforeEachArm(PrSweepTestCase):
+    """Fix (b): immediately before each arm the PR state (head, draft, labels,
+    base) and the ledger verdict for that head are re-read; any change or read
+    failure is a logged HOLD, and the arm is pinned to the re-read head."""
+
+    def racing_run(self, number, mutate, verdicts=None):
+        pr = make_pr(number, auto_merge=False, head=HEAD_A, now=self.now)
+        fake = RacingFakeGh([pr], number, mutate)
+        if verdicts is None:
+            verdicts = [ledger_row(number, HEAD_A, "APPROVED")]
+        write_ledger(self.ledger_path, verdicts)
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = self.run_with_ledger(fake, self.ledger_path)
+        return fake, rc, out.getvalue(), err.getvalue()
+
+    def test_hold_label_added_between_plan_and_arm_holds(self):
+        def add_hold(f):
+            f.view_by_pr[960] = {"labels": [{"name": "hold"}]}
+        fake, rc, out, _ = self.racing_run(960, add_hold)
+        self.assertEqual(fake.calls_matching("pr", "merge"), [], fake.calls)
+        self.assertIn("HOLD #960 (re-check before arm: ", out)
+
+    def test_head_moved_between_plan_and_arm_holds(self):
+        def move_head(f):
+            f.view_by_pr[961] = {"headRefOid": HEAD_B}
+        fake, rc, out, _ = self.racing_run(961, move_head,
+                                           verdicts=[ledger_row(961, HEAD_A, "APPROVED"),
+                                                     ledger_row(961, HEAD_B, "APPROVED")])
+        self.assertEqual(fake.calls_matching("pr", "merge"), [], fake.calls)
+        self.assertIn("HOLD #961 (re-check before arm: ", out)
+
+    def test_pr_turned_draft_between_plan_and_arm_holds(self):
+        def make_draft(f):
+            f.view_by_pr[962] = {"isDraft": True}
+        fake, rc, out, _ = self.racing_run(962, make_draft)
+        self.assertEqual(fake.calls_matching("pr", "merge"), [], fake.calls)
+        self.assertIn("HOLD #962 (re-check before arm: ", out)
+
+    def test_base_retargeted_to_a_stack_between_plan_and_arm_holds(self):
+        def retarget(f):
+            f.view_by_pr[963] = {"baseRefName": "feat/parent"}
+        fake, rc, out, _ = self.racing_run(963, retarget)
+        self.assertEqual(fake.calls_matching("pr", "merge"), [], fake.calls)
+        self.assertIn("HOLD #963 (re-check before arm: ", out)
+
+    def test_verdict_revoked_between_plan_and_arm_holds(self):
+        def reject(f):
+            write_ledger(self.ledger_path, [ledger_row(964, HEAD_A, "APPROVED", seq=1),
+                                            ledger_row(964, HEAD_A, "CHANGES_REQUESTED", seq=2)])
+        fake, rc, out, _ = self.racing_run(964, reject)
+        self.assertEqual(fake.calls_matching("pr", "merge"), [], fake.calls)
+        self.assertIn("HOLD #964 (re-check before arm: ", out)
+
+    def test_recheck_read_failure_holds_that_pr(self):
+        def fail_read(f):
+            f.view_by_pr[965] = {"error": "HTTP 502: bad gateway", "rc": 1}
+        fake, rc, out, _ = self.racing_run(965, fail_read)
+        self.assertEqual(fake.calls_matching("pr", "merge"), [], fake.calls)
+        self.assertIn("HOLD #965 (re-check before arm: ", out)
+        self.assertIn("gh read failed", out)
+
+    def test_unchanged_state_arms_pinned_to_the_reread_head(self):
+        fake, rc, out, _ = self.racing_run(966, lambda f: None)
+        self.assertEqual(rc, 0)
+        merges = fake.calls_matching("pr", "merge")
+        self.assertEqual(len(merges), 1, fake.calls)
+        self.assertEqual(merges[0][merges[0].index("--match-head-commit") + 1], HEAD_A)
+
+
+class TestMissingLedgerDisarmsAndNamesPath(PrSweepTestCase):
+    """Fix (c): a missing or unreadable ledger arms nothing, still disarms armed
+    PRs whose heads have no verdict, and logs exactly one line that names the
+    ledger path it looked for and the AESOP_REVIEW_LEDGER variable."""
+
+    def test_missing_ledger_disarms_armed_pr_arms_nothing_and_names_path(self):
+        armed = make_pr(971, auto_merge=True, head=HEAD_A, now=self.now)
+        unarmed = make_pr(972, auto_merge=False, head=HEAD_B, now=self.now)
+        fake = FakeGh([armed, unarmed])
+        absent = Path(self._tmp.name) / "no-such-ledger.jsonl"
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = self.run_with_ledger(fake, absent)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(fake.calls_matching("pr", "merge", "971", "--disable-auto")), 1,
+                         fake.calls)
+        self.assertEqual([c for c in fake.calls_matching("pr", "merge") if "--auto" in c], [],
+                         fake.calls)
+        ledger_lines = [ln for ln in err.getvalue().splitlines() if "AESOP_REVIEW_LEDGER" in ln]
+        self.assertEqual(len(ledger_lines), 1, err.getvalue())
+        self.assertIn(str(absent), ledger_lines[0])
+        self.assertIn("review ledger", ledger_lines[0])
+
+
+class TestUnreadableLedgerIsFailClosed(PrSweepTestCase):
+    """Fix (1): a ledger that cannot be decoded as UTF-8, or whose lines are not
+    JSON objects, takes the same path as a missing ledger. Nothing is armed, armed
+    PRs whose heads have no verdict are still disarmed, and exactly one line names
+    the ledger path and AESOP_REVIEW_LEDGER. Choice: a damaged ledger is unreadable
+    as a whole, so good lines in a damaged ledger do NOT count (fail closed)."""
+
+    def sweep_with_ledger_bytes(self, data):
+        armed = make_pr(981, auto_merge=True, head=HEAD_A, now=self.now)
+        unarmed = make_pr(982, auto_merge=False, head=HEAD_B, now=self.now)
+        fake = FakeGh([armed, unarmed])
+        self.ledger_path.write_bytes(data)
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = self.run_with_ledger(fake, self.ledger_path)
+        return fake, rc, out.getvalue(), err.getvalue()
+
+    def assert_fails_closed(self, fake, rc, out, err):
+        self.assertEqual(rc, 0)
+        self.assertEqual([c for c in fake.calls_matching("pr", "merge") if "--auto" in c], [],
+                         fake.calls)
+        self.assertEqual(len(fake.calls_matching("pr", "merge", "981", "--disable-auto")), 1,
+                         fake.calls)
+        self.assertIn("HOLD #982 (no review verdict for head %s)" % HEAD_B[:12], out)
+        ledger_lines = [ln for ln in err.splitlines() if "AESOP_REVIEW_LEDGER" in ln]
+        self.assertEqual(len(ledger_lines), 1, err)
+        self.assertIn(str(self.ledger_path), ledger_lines[0])
+
+    def test_invalid_utf8_ledger_takes_the_missing_ledger_path(self):
+        # Before the fix: read_text raised UnicodeDecodeError, which the OSError
+        # handler missed, so planning aborted before any disarm.
+        fake, rc, out, err = self.sweep_with_ledger_bytes(b"\xff\xfe\x00garbage\n")
+        self.assert_fails_closed(fake, rc, out, err)
+
+    def test_damaged_ledger_with_a_good_line_is_unreadable_as_a_whole(self):
+        good = json.dumps(ledger_row(982, HEAD_B, "APPROVED", repo="acme/repo")).encode()
+        bad_lines = {
+            "not JSON": b"{not json",
+            "invalid UTF-8": b"\xff\xfe",
+            "JSON array, not an object": b"[1, 2]",
+            "JSON number, not an object": b"42",
+            "JSON string, not an object": b'"text"',
+            "nesting deeper than the parser allows": b"[" * 100000,
+        }
+        for label, bad in bad_lines.items():
+            with self.subTest(bad_line=label):
+                fake, rc, out, err = self.sweep_with_ledger_bytes(good + b"\n" + bad + b"\n")
+                self.assert_fails_closed(fake, rc, out, err)
+
+
+class TestStackedPrFreshReadBeforeEveryDecision(PrSweepTestCase):
+    """Fix (2): every non-draft open PR gets the fresh state read before the sweep
+    decides anything about it, stacked or not, armed in the list or not. A stacked
+    PR is never armed; one found armed at the fresh read with no approving verdict
+    for its head is disarmed."""
+
+    def run_quiet(self, fake):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = self.run_with_ledger(fake, self.ledger_path)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_unarmed_in_list_stacked_pr_armed_before_its_turn_is_disarmed(self):
+        # The exact case in the finding: the list shows the PR unarmed, it is stacked,
+        # its head is unreviewed, and auto-merge is armed by the time the loop reaches it.
+        pr = make_pr(980, auto_merge=False, head=HEAD_A, base="feat/parent", now=self.now)
+        fake = FakeGh([pr], view_by_pr={980: {"autoMergeRequest": {"enabledAt": iso(1)}}})
+        write_ledger(self.ledger_path, [])
+        rc, out, _ = self.run_quiet(fake)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(fake.calls_matching("pr", "merge", "980", "--disable-auto")), 1,
+                         fake.calls)
+        self.assertEqual(fake.calls_matching("pr", "merge", "980", "--auto"), [], fake.calls)
+        self.assertIn("DISARM #980", out)
+
+    def test_unarmed_in_list_stacked_approved_pr_is_never_armed(self):
+        pr = make_pr(983, auto_merge=False, head=HEAD_A, base="feat/parent", now=self.now)
+        fake = FakeGh([pr])
+        write_ledger(self.ledger_path, [ledger_row(983, HEAD_A, "APPROVED")])
+        rc, out, _ = self.run_quiet(fake)
+        self.assertEqual(fake.calls_matching("pr", "merge"), [], fake.calls)
+        self.assertIn("STACKED #983", out)
 
 
 if __name__ == "__main__":

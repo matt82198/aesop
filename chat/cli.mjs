@@ -109,6 +109,7 @@ function saveHistory(file, line) {
 }
 import { displayWidth, resolveColor, resolveUnicode } from './render.mjs';
 import { Session, pipeSource } from './session.mjs';
+import { selectBackend } from './backends/orchestrator_source.mjs';
 
 const HELP_TEXT = [
   'aesop chat - interactive chat TUI (needs a terminal on stdin and stdout)',
@@ -233,7 +234,8 @@ function runInteractive({ argv, stdin, stdout, env, source }) {
   const selection = registry ? (loadSelection(stateFile, registry) ?? registry.defaultSelection) : null;
   const status = { cwd: process.cwd() };
   if (harness) Object.assign(status, { provider: selection ? selection.provider : null, model: selection ? selection.model : null });
-  const backend = { source: source ?? pipeSource };
+  // AESOP_CHAT_BACKEND=orchestrator (F1) selects the orchestrator inbox backend; an injected source wins.
+  const backend = { source: source ?? selectBackend(env) ?? pipeSource };
   if (badBackend) {
     // Never a silent default: the value is named, and turns get the error instead of a backend (H-R28).
     backend.source = async function* () { /* no backend for an unknown value */ };

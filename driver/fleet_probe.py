@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Read-only 6-surface fleet presence probe and AESOP-PIPE/1 server (Wave 1 Slice P3)."""
-import argparse, ctypes, json, os, sqlite3, sys, time, urllib.request
+import argparse, ctypes, http.client, ipaddress, json, os, socket, sqlite3, sys, time
 from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlparse
@@ -66,6 +66,36 @@ def _codex_workers(codex_root: Path) -> list:
     except sqlite3.Error: pass
     return out
 
+def _resolve_addrs(host: str) -> list:
+    """Every address the name resolves to; an unresolvable name yields none (fail closed)."""
+    try: return sorted({ai[4][0].split("%")[0] for ai in socket.getaddrinfo(host, None)})
+    except (OSError, UnicodeError, ValueError): return []
+
+def _loopback_pin(host: str) -> str:
+    """Resolve `host` ONCE and return one literal loopback address to connect to. Every resolved
+    address must be loopback, so a name that also resolves to a non-loopback address is refused;
+    an empty or unresolvable name is refused too (fail closed). Loopback is decided on the
+    resolved addresses, never on how the hostname is spelled."""
+    addrs = _resolve_addrs(host) if host else []
+    if not addrs or not all(ipaddress.ip_address(a).is_loopback for a in addrs): raise OSError("non-loopback")
+    return addrs[0]
+
+def _get_ps_pinned(base: str, addr: str, timeout: float = 0.5):
+    """GET <base>/api/ps by connecting to the validated literal address `addr` and sending the
+    original Host header, so a DNS answer that changes after the check cannot reach another host.
+    http.client reads no proxy environment variables. Any non-200 answer, including a redirect,
+    is an error (redirects are never followed). Only plain http is supported; anything else is
+    refused (fail closed)."""
+    u = urlparse(base)
+    if u.scheme != "http" or not u.hostname: raise OSError("unsupported ollama url")
+    conn = http.client.HTTPConnection(addr, u.port or 80, timeout=timeout)
+    try:
+        conn.request("GET", (u.path or "").rstrip("/") + "/api/ps", headers={"Host": u.netloc.rsplit("@", 1)[-1]})
+        resp = conn.getresponse()
+        if resp.status != 200: raise OSError("ollama answered %d" % resp.status)
+        return json.loads(resp.read().decode("utf-8", errors="replace"))
+    finally: conn.close()
+
 def collect_workers(env=None, now_ms=None, ollama_get=None) -> list:
     roots, now_ms = resolve_roots(env), (int(time.time() * 1000) if now_ms is None else int(now_ms))
     workers, open_ask, open_agy = [], {}, set()
@@ -77,10 +107,8 @@ def collect_workers(env=None, now_ms=None, ollama_get=None) -> list:
     base = roots["ollama"][:-3] if roots["ollama"].endswith("/v1") else roots["ollama"]
     host = (urlparse(base).hostname or "").lower()
     try:
-        if host not in ("127.0.0.1", "localhost", "::1") and not host.startswith("127."): raise OSError("non-loopback")
-        if ollama_get is not None: ps = ollama_get(f"{base}/api/ps")
-        else:
-            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(f"{base}/api/ps", timeout=0.5) as r: ps = json.loads(r.read().decode("utf-8", errors="replace"))
+        addr = _loopback_pin(host)  # the one and only resolution; the connection goes to `addr`
+        ps = ollama_get(f"{base}/api/ps") if ollama_get is not None else _get_ps_pinned(base, addr, timeout=0.5)
         for m in ((ps or {}).get("models") or [{"name": "local:idle"}]):
             nm = str(m.get("name") or m.get("model") or "local"); tag = nm.split(":", 1)[1].split("-")[0] if ":" in nm else nm.split("/")[-1][:12]
             workers.append({"worker_id": f"qwen:{tag}", "surface": "qwen", "status": qwen_st, "metrics": {"vram_bytes": int(m.get("size_vram") or m.get("size") or 0), "ctx_window": int(m.get("context_length") or m.get("ctx_window") or 0)}})
