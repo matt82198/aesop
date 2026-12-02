@@ -26,6 +26,7 @@ import tempfile
 import unittest
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 # Add driver/ to path for imports.
 REPO = Path(__file__).resolve().parent.parent
@@ -106,6 +107,7 @@ class TestOpenAICompatibleDriverConstruction(unittest.TestCase):
         driver = OpenAICompatibleDriver(
             base_url="https://openrouter.ai/api/v1",
             model="openrouter/auto",
+            allow_unverified_models=True,
             transport=FakeTransport(),
         )
         self.assertEqual(driver._base_url, "https://openrouter.ai/api/v1")
@@ -145,6 +147,7 @@ class TestProbeCapabilities(unittest.TestCase):
             base_url="https://openrouter.ai/api/v1",
             model="openrouter/auto",
             is_local=False,
+            allow_unverified_models=True,
             transport=FakeTransport(),
         )
         caps = driver.probe_capabilities()
@@ -176,6 +179,7 @@ class TestProbeCapabilities(unittest.TestCase):
         driver = OpenAICompatibleDriver(
             base_url="https://openrouter.ai/api/v1",
             model="my-model",
+            allow_unverified_models=True,
             transport=FakeTransport(),
         )
         caps = driver.probe_capabilities()
@@ -206,6 +210,7 @@ class TestDispatchWorker(unittest.TestCase):
             driver = OpenAICompatibleDriver(
                 base_url="https://openrouter.ai/api/v1",
                 model="auto",
+                allow_unverified_models=True,
                 transport=FakeTransport(response=make_response(patch_dict)),
             )
 
@@ -241,6 +246,7 @@ class TestDispatchWorker(unittest.TestCase):
             driver = OpenAICompatibleDriver(
                 base_url="https://openrouter.ai/api/v1",
                 model="auto",
+                allow_unverified_models=True,
                 transport=FakeTransport(
                     responses=[
                         {
@@ -288,6 +294,7 @@ class TestDispatchWorker(unittest.TestCase):
             driver = OpenAICompatibleDriver(
                 base_url="https://openrouter.ai/api/v1",
                 model="auto",
+                allow_unverified_models=True,
                 transport=FakeTransport(response=make_response(patch_dict)),
             )
 
@@ -476,6 +483,7 @@ class TestInheritedBehaviors(unittest.TestCase):
             driver = OpenAICompatibleDriver(
                 base_url="https://openrouter.ai/api/v1",
                 model="auto",
+                allow_unverified_models=True,
                 transport=FakeTransport(
                     responses=[
                         {
@@ -514,6 +522,7 @@ class TestInheritedBehaviors(unittest.TestCase):
             driver = OpenAICompatibleDriver(
                 base_url="https://openrouter.ai/api/v1",
                 model="auto",
+                allow_unverified_models=True,
                 max_owned_bytes=100_000,  # Less than file size.
                 transport=FakeTransport(),
             )
@@ -542,6 +551,7 @@ class TestAbsolutePathRejection(unittest.TestCase):
             driver = OpenAICompatibleDriver(
                 base_url="https://openrouter.ai/api/v1",
                 model="auto",
+                allow_unverified_models=True,
                 transport=FakeTransport(),
             )
 
@@ -569,6 +579,7 @@ class TestAbsolutePathRejection(unittest.TestCase):
             driver = OpenAICompatibleDriver(
                 base_url="https://openrouter.ai/api/v1",
                 model="auto",
+                allow_unverified_models=True,
                 transport=FakeTransport(),
             )
 
@@ -847,9 +858,143 @@ class TestConstructTimeBaseUrlValidation(unittest.TestCase):
         driver = OpenAICompatibleDriver(
             base_url="http://127.0.0.1:11434/v1",
             model="m",
+            allow_unverified_models=True,
             transport=FakeTransport(),
         )
         self.assertEqual(driver._base_url, "http://127.0.0.1:11434/v1")
+
+
+class TestJsonSchemaModelGuard(unittest.TestCase):
+    """The configured model (not the role-default map) must support json_schema.
+
+    Contract (driver/CLAUDE.md, P1 gate): init-time guard rejects models lacking
+    json_schema support unless allow_unverified_models=True. Offline only: the
+    FakeTransport means no network call is ever made.
+    """
+
+    def test_unverified_configured_model_refused_at_construction(self):
+        """A hosted model not on the verified list is refused at init."""
+        with self.assertRaises(ValueError) as ctx:
+            OpenAICompatibleDriver(
+                base_url="https://openrouter.ai/api/v1",
+                model="gpt-3.5-turbo",
+                transport=FakeTransport(),
+            )
+        self.assertIn("gpt-3.5-turbo", str(ctx.exception))
+        self.assertIn("json_schema", str(ctx.exception))
+
+    def test_allow_unverified_models_permits_configured_model(self):
+        """allow_unverified_models=True is forwarded and lets the model construct."""
+        driver = OpenAICompatibleDriver(
+            base_url="https://openrouter.ai/api/v1",
+            model="gpt-3.5-turbo",
+            allow_unverified_models=True,
+            transport=FakeTransport(),
+        )
+        self.assertEqual(driver.resolve_model(ROLE_WORKER), "gpt-3.5-turbo")
+
+    def test_role_overrides_cannot_hide_configured_model(self):
+        with self.assertRaisesRegex(ValueError, "gpt-3.5-turbo.*json_schema"):
+            OpenAICompatibleDriver(
+                base_url=NON_OLLAMA, model="gpt-3.5-turbo",
+                model_map=dict.fromkeys(("worker", "setup", "verify"), "gpt-4o-mini"),
+                transport=FakeTransport(),
+            )
+
+    def test_positional_ollama_declaration_cannot_opt_in(self):
+        with self.assertRaisesRegex(ValueError, "gpt-3.5-turbo.*json_schema"):
+            OpenAICompatibleDriver(
+                NON_OLLAMA, "gpt-3.5-turbo", "TEST_KEY", False, None,
+                FakeTransport(), None, 200_000, 2, 120.0, True,
+            )
+
+    def test_request_model_checked_before_transport(self):
+        for model, opt_in, allowed in (
+            ("gpt-3.5-turbo", False, False),
+            ("gpt-4-turbo", False, True),
+            ("gpt-3.5-turbo", True, True),
+        ):
+            with self.subTest(model=model, opt_in=opt_in):
+                transport = CountingTransport(_reply())
+                driver = OpenAICompatibleDriver(
+                    base_url=NON_OLLAMA, model="gpt-4o-mini", transport=transport,
+                    allow_unverified_models=opt_in,
+                )
+                result = driver.dispatch_worker(WorkerRequest(
+                    prompt="test", owned_files=(), workdir=".", label="guard", model=model,
+                ))
+                self.assertEqual(result.ok, allowed)
+                if allowed:
+                    self.assertEqual([p["model"] for p in transport.payloads], [model])
+                else:
+                    self.assertIn("json_schema", result.error)
+                    self.assertFalse(transport.payloads)
+                    self.assertEqual(driver.worker_status(result.worker_id).state, WORKER_DONE)
+
+    def test_verified_configured_model_still_constructs(self):
+        """A model on the verified json_schema list constructs with no flag."""
+        driver = OpenAICompatibleDriver(
+            base_url="https://openrouter.ai/api/v1",
+            model="gpt-4o-mini",
+            transport=FakeTransport(),
+        )
+        self.assertEqual(driver.resolve_model(ROLE_WORKER), "gpt-4o-mini")
+
+    def test_is_local_unverified_model_still_constructs(self):
+        """Waiver: a loopback is_local driver is not subject to the hosted guard."""
+        driver = OpenAICompatibleDriver(
+            base_url="http://localhost:11434/v1",
+            model="neural-chat",
+            is_local=True,
+            transport=FakeTransport(),
+        )
+        self.assertEqual(driver.resolve_model(ROLE_WORKER), "neural-chat")
+
+
+class TestConfigAllowUnverifiedModels(unittest.TestCase):
+    """allow_unverified_models is forwarded from the seat config (default False)."""
+
+    _CONFIG = {
+        "backend": "openai-compatible",
+        "base_url": "https://openrouter.ai/api/v1",
+        "model": "openrouter/auto",
+        "api_key_env": "ALLOW_UNVERIFIED_TEST_KEY",
+    }
+
+    def setUp(self):
+        patcher = mock.patch.dict(
+            os.environ, {"ALLOW_UNVERIFIED_TEST_KEY": "test-key"}
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_config_flag_true_builds_hosted_unverified_driver(self):
+        from backend_config import build_driver
+
+        config = dict(self._CONFIG, allow_unverified_models=True)
+        driver = build_driver(config)
+        self.assertEqual(driver.resolve_model(ROLE_WORKER), "openrouter/auto")
+
+    def test_config_flag_absent_refused_with_guard_error(self):
+        from backend_config import build_driver
+
+        with self.assertRaises(ValueError) as ctx:
+            build_driver(dict(self._CONFIG))
+        self.assertIn("json_schema", str(ctx.exception))
+
+    def test_describe_backend_flag_absent_reports_invalid_model_config(self):
+        from backend_config import describe_backend
+
+        desc = describe_backend(dict(self._CONFIG))
+        self.assertIn("invalid model config", desc)
+
+    def test_describe_and_build_reject_unverified_role_override(self):
+        from backend_config import build_driver, describe_backend
+
+        config = dict(self._CONFIG, model="gpt-4o-mini", model_map={"setup": "trial-model"})
+        with self.assertRaisesRegex(ValueError, "trial-model.*json_schema"):
+            build_driver(config)
+        self.assertIn("trial-model", describe_backend(config))
 
 
 class TestLiveEndToEnd(unittest.TestCase):
@@ -879,6 +1024,7 @@ class TestLiveEndToEnd(unittest.TestCase):
                 base_url="https://openrouter.ai/api/v1",
                 model="openrouter/auto",
                 api_key_env="OPENAI_API_KEY",
+                allow_unverified_models=True,
             )
 
             request = WorkerRequest(
@@ -987,7 +1133,7 @@ class OllamaV1PreRequestWindowTests(unittest.TestCase):
             with self.subTest(base=base):
                 inner = CountingTransport(_reply())
                 self.assertIs(ocd.guard_ollama_v1(inner, base), inner)
-                driver = OpenAICompatibleDriver(base_url=base, model="m", transport=inner)
+                driver = OpenAICompatibleDriver(base_url=base, model="m", transport=inner, allow_unverified_models=True)
                 with tempfile.TemporaryDirectory() as tmpdir:
                     result = driver.dispatch_worker(
                         WorkerRequest(prompt="a" * 22220, owned_files=(), workdir=tmpdir, label="window")
@@ -1203,7 +1349,7 @@ class OllamaV1DetectionTests(unittest.TestCase):
 
     def test_declared_ollama_on_a_non_ollama_url_is_guarded(self):
         inner = CountingTransport(_reply())
-        driver = OpenAICompatibleDriver(base_url="https://93.184.216.34/v1", model="m", ollama=True, transport=inner)
+        driver = OpenAICompatibleDriver(base_url="https://93.184.216.34/v1", model="m", ollama=True, transport=inner, allow_unverified_models=True)
         with tempfile.TemporaryDirectory() as tmpdir:
             result = driver.dispatch_worker(
                 WorkerRequest(prompt="a" * 22220, owned_files=(), workdir=tmpdir, label="window")
@@ -1267,7 +1413,7 @@ class OllamaV1RetryTests(unittest.TestCase):
         for prompt, calls in (("x" * 22220, 0), ("short", 1)):
             with self.subTest(calls=calls), tempfile.TemporaryDirectory() as tmp:
                 transport = CountingTransport(_reply(prompt_tokens=4096))
-                driver = OpenAICompatibleDriver(base_url=OLLAMA_V1, model="m", transport=transport)
+                driver = OpenAICompatibleDriver(base_url=OLLAMA_V1, model="m", transport=transport, allow_unverified_models=True)
                 result = driver.dispatch_worker(WorkerRequest(prompt=prompt, owned_files=(), workdir=tmp, label="w"))
                 self.assertFalse(result.ok)
                 self.assertTrue(result.error.startswith("ollama: window:"))

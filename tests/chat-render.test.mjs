@@ -406,14 +406,21 @@ test('render_2000_line_transcript_repaint_cost_is_bounded_in_wt_and_conhost_mode
   );
 
   // Also bound wrapText linear O(L) cost on a 20,000-char unspaced log/JSON word.
+  // Min of 3 timed runs: a single run on a loaded Windows runner can spike past the bound
+  // on unchanged code (measured 42.8-64.0ms). A quadratic regression slows EVERY run, so the
+  // minimum still exceeds 40ms and the assertion still catches it.
   const longWord = '0123456789abcdef'.repeat(1250);
-  const tw0 = performance.now();
-  const wrapped = wrapText(longWord, 80);
-  const wrapElapsedMs = performance.now() - tw0;
-  assert.equal(wrapped.length, 250);
+  const wrapTimingsMs = [];
+  for (let run = 0; run < 3; run += 1) {
+    const tw0 = performance.now();
+    const wrapped = wrapText(longWord, 80);
+    wrapTimingsMs.push(performance.now() - tw0);
+    assert.equal(wrapped.length, 250);
+  }
+  const wrapMinMs = Math.min(...wrapTimingsMs);
   assert.ok(
-    wrapElapsedMs < 40,
-    `wrapText on a 20,000-char unspaced word took ${wrapElapsedMs.toFixed(1)}ms (quadratic regression); must stay < 40ms`,
+    wrapMinMs < 40,
+    `wrapText on a 20,000-char unspaced word took ${wrapMinMs.toFixed(1)}ms min-of-3 (quadratic regression); must stay < 40ms`,
   );
 });
 
