@@ -130,7 +130,7 @@ def _resolve_bash_cli():
 def _script_match_patterns(script_path):
     """Return candidate command-line substrings (native, forward-slash, MSYS POSIX)."""
     # Bash processes may show the path in either Windows or POSIX format:
-    # Try both: C:\Users\... and /c/Users/...
+    # Try both: <drive>:\<path> and /<drive-letter>/<path>
     # A drive-qualified path is a Windows path whatever host runs this. On a
     # POSIX host os.path.abspath would prefix the cwd and drop the drive letter,
     # so the /c/ form could never be produced (CI shard 3/4 on ubuntu failed).
