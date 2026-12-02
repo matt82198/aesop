@@ -43,3 +43,37 @@ class TestCrossLlmBus(unittest.TestCase):
         self.assertEqual(CrossLlmBus(env=env).poll(), [])
         with open(cond / "state/ui-inbox.md", "a", encoding="utf-8") as fh: fh.write("- [2026-11-30T02:09:00Z] codex: to=agy fresh\n")
         self.assertEqual([(e["from_agent"], e["to_agent"], e["body"]) for e in CrossLlmBus(env=env).poll()], [("codex", "agy", "to=agy fresh")])
+
+    def test_cursor_advances_only_past_complete_lines(self):
+        aesop, claude, cond = self.root / "a3", self.root / "cl3", self.root / "co3"
+        for p in (aesop / "state/chat", claude / "state", cond / "state"): p.mkdir(parents=True, exist_ok=True)
+        rec = lambda body: json.dumps({"ts": "2026-11-30T02:00:00Z", "reviewer": "acr", "body": body})
+        outcomes = claude / "state/review-pipeline-outcomes.jsonl"
+        outcomes.write_text(rec("first") + "\n" + rec("second")[:20], encoding="utf-8")
+        env = {"AESOP_HOME": str(aesop), "AESOP_CLAUDE_HOME": str(claude), "AESOP_CONDUCTOR_HOME": str(cond)}
+        bus = CrossLlmBus(env=env)
+        self.assertEqual([e["body"] for e in bus.poll()], ["first"])
+        with open(outcomes, "a", encoding="utf-8") as fh: fh.write(rec("second")[20:] + "\n")
+        self.assertEqual([e["body"] for e in bus.poll()], ["second"])
+        self.assertEqual(bus.poll(), [])
+
+    def test_middle_skipped_when_file_grows_past_the_read_window_is_counted(self):
+        """Between polls the reader reads at most a 64 KiB window at the end of the file. When
+        the file grew by more than that, the skipped middle is counted on the bus (skipped_bytes)
+        and logged, never dropped silently. A normal append skips nothing."""
+        env = {"AESOP_HOME": str(self.root / "a4"), "AESOP_CLAUDE_HOME": str(self.root / "cl4"), "AESOP_CONDUCTOR_HOME": str(self.root / "co4")}
+        bus = CrossLlmBus(env=env)
+        feed = self.root / "feed.log"
+        feed.write_text("".join("early %02d\n" % i for i in range(5)), encoding="utf-8")
+        offsets = {}
+        self.assertEqual(len(bus._tail(feed, offsets)), 5)
+        before = feed.stat().st_size
+        with open(feed, "a", encoding="utf-8") as fh:
+            fh.write("".join("mid %06d xxxxxxxxxxxxxxxxxxxx\n" % i for i in range(8000)))
+        size = feed.stat().st_size
+        events = bus._tail(feed, offsets)
+        self.assertEqual(bus.skipped_bytes, (size - 65536) - before)
+        self.assertEqual(events[-1], "mid 007999 xxxxxxxxxxxxxxxxxxxx")
+        with open(feed, "a", encoding="utf-8") as fh: fh.write("small tail\n")
+        self.assertEqual(bus._tail(feed, offsets), ["small tail"])
+        self.assertEqual(bus.skipped_bytes, (size - 65536) - before, "a normal append must not add skips")
