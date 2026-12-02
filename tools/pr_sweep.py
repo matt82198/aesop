@@ -285,13 +285,16 @@ def default_review_ledger_path():
 
 
 def load_review_rows(path):
-    """Parse the ACR ledger. Returns (rows, error). A missing, unreadable or
-    malformed file gives ([], reason): every head then has no verdict."""
+    """Parse the ACR ledger. Returns (rows, error). A missing, unreadable, non-UTF-8
+    or malformed file gives ([], reason): every head then has no verdict, exactly as
+    a missing ledger does. A damaged ledger is unreadable as a whole: if ANY line is
+    not a JSON object, the good lines before or after it do NOT count (fail closed).
+    Decode and parse errors are caught here so no ledger problem aborts planning."""
     if path is None:
         return [], "no review ledger path configured"
     try:
         text = Path(path).read_text(encoding="utf-8")
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         return [], "review ledger unreadable (%s): %s" % (path, exc)
     rows = []
     for lineno, line in enumerate(text.splitlines(), 1):
@@ -299,7 +302,7 @@ def load_review_rows(path):
             continue
         try:
             row = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             return [], "review ledger line %d is not JSON" % lineno
         if not isinstance(row, dict):
             return [], "review ledger line %d is not an object" % lineno
@@ -596,12 +599,13 @@ def build_plan(open_prs, repo, now, queue_path, behind_cap=DEFAULT_BEHIND_CAP,
     """
     actions = []
 
-    # (a) review-verdict gate and arm/disarm. A stacked PR (base = another PR's
-    # branch) is never armed: GitHub would merge it into that parent, which has no
-    # protection and no CI, and `gh pr view` would then report MERGED for content
-    # that never reached the trunk. Reported as a "stacked" action. The base is
-    # checked on the list AND again on the fresh read, so a PR the list showed as
-    # armed cannot be armed as a stack after its auto-merge is disabled.
+    # (a) review-verdict gate and arm/disarm. Every open non-draft PR gets the fresh
+    # state read (head, auto-merge, base, labels) BEFORE any decision, stacked or
+    # not, armed in the list or not: the list can be stale. A stacked PR (base =
+    # another PR's branch) is never armed: GitHub would merge it into that parent,
+    # which has no protection and no CI, and `gh pr view` would then report MERGED
+    # for content that never reached the trunk. A stacked PR found armed at the
+    # fresh read with no approving verdict for its head is disarmed like any other.
     trunk = default_branch(repo)
     open_by_head = {p.get("headRefName"): p["number"] for p in open_prs
                     if p.get("headRefName")}
@@ -615,10 +619,6 @@ def build_plan(open_prs, repo, now, queue_path, behind_cap=DEFAULT_BEHIND_CAP,
     disarm_nums = set()
     for p in open_prs:
         num = p["number"]
-        base = p.get("baseRefName")
-        if not p.get("autoMergeRequest") and base != trunk:
-            actions.append(stacked_action(p, base, trunk, open_by_head))
-            continue
         try:
             state = read_pr_state(num, repo)
         except GhError as exc:

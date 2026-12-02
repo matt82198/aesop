@@ -939,5 +939,89 @@ class TestMissingLedgerDisarmsAndNamesPath(PrSweepTestCase):
         self.assertIn("review ledger", ledger_lines[0])
 
 
+class TestUnreadableLedgerIsFailClosed(PrSweepTestCase):
+    """Fix (1): a ledger that cannot be decoded as UTF-8, or whose lines are not
+    JSON objects, takes the same path as a missing ledger. Nothing is armed, armed
+    PRs whose heads have no verdict are still disarmed, and exactly one line names
+    the ledger path and AESOP_REVIEW_LEDGER. Choice: a damaged ledger is unreadable
+    as a whole, so good lines in a damaged ledger do NOT count (fail closed)."""
+
+    def sweep_with_ledger_bytes(self, data):
+        armed = make_pr(981, auto_merge=True, head=HEAD_A, now=self.now)
+        unarmed = make_pr(982, auto_merge=False, head=HEAD_B, now=self.now)
+        fake = FakeGh([armed, unarmed])
+        self.ledger_path.write_bytes(data)
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = self.run_with_ledger(fake, self.ledger_path)
+        return fake, rc, out.getvalue(), err.getvalue()
+
+    def assert_fails_closed(self, fake, rc, out, err):
+        self.assertEqual(rc, 0)
+        self.assertEqual([c for c in fake.calls_matching("pr", "merge") if "--auto" in c], [],
+                         fake.calls)
+        self.assertEqual(len(fake.calls_matching("pr", "merge", "981", "--disable-auto")), 1,
+                         fake.calls)
+        self.assertIn("HOLD #982 (no review verdict for head %s)" % HEAD_B[:12], out)
+        ledger_lines = [ln for ln in err.splitlines() if "AESOP_REVIEW_LEDGER" in ln]
+        self.assertEqual(len(ledger_lines), 1, err)
+        self.assertIn(str(self.ledger_path), ledger_lines[0])
+
+    def test_invalid_utf8_ledger_takes_the_missing_ledger_path(self):
+        # Before the fix: read_text raised UnicodeDecodeError, which the OSError
+        # handler missed, so planning aborted before any disarm.
+        fake, rc, out, err = self.sweep_with_ledger_bytes(b"\xff\xfe\x00garbage\n")
+        self.assert_fails_closed(fake, rc, out, err)
+
+    def test_damaged_ledger_with_a_good_line_is_unreadable_as_a_whole(self):
+        good = json.dumps(ledger_row(982, HEAD_B, "APPROVED", repo="acme/repo")).encode()
+        bad_lines = {
+            "not JSON": b"{not json",
+            "invalid UTF-8": b"\xff\xfe",
+            "JSON array, not an object": b"[1, 2]",
+            "JSON number, not an object": b"42",
+            "JSON string, not an object": b'"text"',
+            "nesting deeper than the parser allows": b"[" * 100000,
+        }
+        for label, bad in bad_lines.items():
+            with self.subTest(bad_line=label):
+                fake, rc, out, err = self.sweep_with_ledger_bytes(good + b"\n" + bad + b"\n")
+                self.assert_fails_closed(fake, rc, out, err)
+
+
+class TestStackedPrFreshReadBeforeEveryDecision(PrSweepTestCase):
+    """Fix (2): every non-draft open PR gets the fresh state read before the sweep
+    decides anything about it, stacked or not, armed in the list or not. A stacked
+    PR is never armed; one found armed at the fresh read with no approving verdict
+    for its head is disarmed."""
+
+    def run_quiet(self, fake):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = self.run_with_ledger(fake, self.ledger_path)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_unarmed_in_list_stacked_pr_armed_before_its_turn_is_disarmed(self):
+        # The exact case in the finding: the list shows the PR unarmed, it is stacked,
+        # its head is unreviewed, and auto-merge is armed by the time the loop reaches it.
+        pr = make_pr(980, auto_merge=False, head=HEAD_A, base="feat/parent", now=self.now)
+        fake = FakeGh([pr], view_by_pr={980: {"autoMergeRequest": {"enabledAt": iso(1)}}})
+        write_ledger(self.ledger_path, [])
+        rc, out, _ = self.run_quiet(fake)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(fake.calls_matching("pr", "merge", "980", "--disable-auto")), 1,
+                         fake.calls)
+        self.assertEqual(fake.calls_matching("pr", "merge", "980", "--auto"), [], fake.calls)
+        self.assertIn("DISARM #980", out)
+
+    def test_unarmed_in_list_stacked_approved_pr_is_never_armed(self):
+        pr = make_pr(983, auto_merge=False, head=HEAD_A, base="feat/parent", now=self.now)
+        fake = FakeGh([pr])
+        write_ledger(self.ledger_path, [ledger_row(983, HEAD_A, "APPROVED")])
+        rc, out, _ = self.run_quiet(fake)
+        self.assertEqual(fake.calls_matching("pr", "merge"), [], fake.calls)
+        self.assertIn("STACKED #983", out)
+
+
 if __name__ == "__main__":
     unittest.main()
