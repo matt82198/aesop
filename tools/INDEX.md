@@ -20,6 +20,7 @@ listed by adding an `INDEX: <one-liner>` line to its module docstring/header.
 - `build_static_dash.py` -- Build a static, self-contained snapshot of the dashboard with demo data for GitHub Pages; starts demo server, captures API state, produces _site/ with fetch/EventSource shim; CLI: `--output DIR`
 - `buildlog.py` -- Uniform BUILDLOG.md appender (writes via state_store WriteAPI: entry also lands as buildlog_entry event)
 - `chaos_harness.py` -- Chaos-wave resilience harness: offline deterministic fault injection (worker kill, checkpoint corruption, planted secret, heartbeat stall, forced red test) with detection/recovery measurement; CLI: `--offline [--state-root DIR] [--output REPORT.md] [--json REPORT.json]`
+- `chat_bridge.py` -- Post chat replies and serve pending chat turns
 - `chat_harness_drift.mjs` -- chat harness spec-drift meter (H-R test pass rate, plan drift vs frozen original, anti-weakening)
 - `chat_spec_drift.mjs` -- chat TUI spec-drift meter (R-test pass rate, SPEC.md plan drift, anti-weakening)
 - `check-ps1-syntax.sh` -- Local non-gating convenience port of check-ps1-syntax.ps1 (CI ps1-syntax-check stays on pwsh + check-ps1-syntax.ps1 AST parser): validates tracked *.ps1 files via PowerShell AST Parser when pwsh/powershell is present and a deterministic Python structural lexer on POSIX hosts without PowerShell; CLI: `bash tools/check-ps1-syntax.sh [REPO_ROOT]`; exit 0=valid (PowerShell parser ran), 1=syntax/parse error, missing tracked file, or deadline, 2=UNVERIFIED (POSIX structural lexer only, syntax not checked)
