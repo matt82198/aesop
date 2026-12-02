@@ -12,7 +12,13 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const repoRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
-const contractPath = path.join(repoRoot, 'LANE-CONTRACT.md');
+// The rules live in the step sources; LANE-CONTRACT.md is generated from contract/*.md
+// (tools/build_lane_contract.py --check guards that it stays fresh).
+const contractSources = [
+  path.join(repoRoot, 'contract', 'floor.md'),
+  path.join(repoRoot, 'contract', 'judgement.md'),
+  path.join(repoRoot, 'contract', 'review.md'),
+];
 const SECTION_6_HEADING = '## 6. Boundaries';
 const S4_MARK = 'S4 SHIP:';
 const SECTION_6_CONTINUED_HEADING = '## 6. Boundaries (continued)';
@@ -20,7 +26,7 @@ const MODE2_LIST_RE = /Mode 2 - repos WITHOUT CI \(([^)]*)\)/;
 const ARMING_EQUALS_MERGING = 'arming equals merging';
 
 function contractText() {
-  return fs.readFileSync(contractPath, 'utf8');
+  return contractSources.map((file) => fs.readFileSync(file, 'utf8')).join('\n\n');
 }
 
 // Returns section 6 text: from its heading to the next heading of level 1-3, plus the

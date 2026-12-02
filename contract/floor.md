@@ -167,7 +167,7 @@ Four rules:
   and pass/fail status, never assume "green" means "verified". Partial verification is NOT a pass.
 - **Resolve env vars and paths at dispatch time, never hardcode.** Use `$AESOP_ROOT`, `$HOME`, and
   `sys.executable`; never `/c/Users/matt8` or `python3` or machine-specific paths.
-- **Dispatch-ledger retro.** The dispatch-ledger retro lives at `C:/Users/Mattt/scripts-wt/ledger-retro/dispatch_ledger.py` (claude-scripts #137).
+- **Dispatch-ledger retro.** The dispatch-ledger retro lives at `~/scripts-wt/ledger-retro/dispatch_ledger.py` (claude-scripts #137).
 - `git -C` takes a literal path, never a shell variable, and commit and push are always separate commands (discovery 2026-10-21).
 
 ## 4b. AESOP NATIVE FIRST — STANDING USER RULE (aesop core)
