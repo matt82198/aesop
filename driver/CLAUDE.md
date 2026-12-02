@@ -36,6 +36,7 @@
   the placeholder name as a literal relative path against the process cwd — harmless only by
   coincidence when cwd == repo_root, `ContextPackViolation` otherwise).
 - **wave_scheduler.py** — Wave-manifest scheduler: builds worker driver from config, dispatches wave items. Tracker status marks are journaled via `WriteAPI.tracker_update_item` (F-01); never write tracker.json directly, and `tools/stateapi_lint.py` (scans driver/) fails closed on any raw tracker.json write here. wave_loop.py (2026-11-18) selects its worker via `resolve_worker_driver`; resolver error exits 1 (no Claude fallback); gap: no `--execute`, so the unset-key gate is skipped from this CLI. Tests: `tests/test_google_worker_seat.py::WaveLoopCliSeatTests`.
+- **fleet_probe.py / cross_llm_bus.py** — Read-only 6-surface fleet presence probe (`--once` JSON, `--serve` `AESOP-PIPE/1`, Node client `chat/fleet_client.mjs`) and incremental `CrossLlmBus` sidecar (`tui-cursors.json` only, dual-post dedupe, 3-tier correlation, token redaction). Tests: `tests/test_fleet_probe.py`, `tests/test_cross_llm_bus.py`, `tests/chat-fleet-client.test.mjs`.
 - **decisions/** — Decision type schema registry (sibling lane owns schemas; absent = optional).
   Test corpora (corpus-*.jsonl) use profile-agnostic paths in evidence/examples (~/aesop, testuser, not hardcoded machine-specific paths) to support multi-profile shared checkouts.
 - **../tests/** — test_agent_driver (contract), test_codex_driver_e2e (offline + gated
@@ -87,13 +88,10 @@ takes a RED stub to green via real test exit 0.
 Phases 1-3 shipped. All file I/O uses explicit `encoding="utf-8"`. For orchestrator-backend selection and seat-swap features (HS-1/HS-2), read driver/orchestrator-swap/CLAUDE.md.
 
 ## wave_loop.py Refactoring (Complexity Reduction)
-
 **Date**: 2026-07-31
 
 **What**: Decomposed `_run_wave_inner` function (1206 lines, cyclomatic complexity 141, grade F) into 19 specialized phase functions, each with cyclomatic complexity <= 20 (grade C or better). Main function now CC 13, a 91% reduction in complexity. <!-- metrics-verified: radon -m cc driver/wave_loop.py -s -->
-
 **Why**: Reduced complexity improves maintainability, testability, and code comprehension. Large monolithic functions are difficult to reason about and modify safely. Extraction follows the documented 5-phase architecture: preflight validation, parallel build, bounded repair, orchestrator final-catch, and per-repo git ship.
-
 **How**: Extracted functions organized by phase:
 - **Preflight**: `_preflight_check_duplicate_slugs`, `_preflight_resolve_repos`, `_preflight_check_ownership`, `_resolve_verification_policy`, `_check_cost_ceiling`
 - **Build**: `_build_items_parallel`, `_dispatch_single_item` (former nested closure now explicit parameters)
@@ -108,13 +106,10 @@ Phases 1-3 shipped. All file I/O uses explicit `encoding="utf-8"`. For orchestra
 **Metrics**: `_run_wave_inner` CC 141 → 13 (grade F → C). Total extracted functions: 19. Max extracted CC: 17 (still grade C). Test pass rate: 32/32 (100%). <!-- metrics-verified: npm run test:py -- tests/test_wave_loop_rs3.py -v -->
 
 ## wave_scheduler.py Refactoring (Complexity Reduction)
-
 **Date**: 2026-07-31
 
 **What**: Decomposed `run_wave_scheduler` function (377 lines, cyclomatic complexity 82, grade F) into 10 specialized phase functions, each with cyclomatic complexity <= 20 (grade C or better). Main function now CC 15, an 82% reduction in complexity. <!-- metrics-verified: radon cc driver/wave_scheduler.py -s -->
-
 **Why**: Reduced complexity improves maintainability, testability, and code comprehension. The monolithic orchestrator mixed manifest loading, driver construction, dispatch, and outcome collection in a single 377-line function. Extraction follows the wave_loop pattern: identify phases, extract with explicit parameters (not closures), preserve all early-return paths exactly.
-
 **How**: Extracted functions organized by phase:
 - **Intake**: `_phase_intake_and_validate(tracker_path, max_items)` — tracker load + validation + disjoint selection (B/8)
 - **Manifest**: `_phase_build_manifest(selected_items, selected_ids, driver)` — manifest construction (A/4)
