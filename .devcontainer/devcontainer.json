@@ -1,0 +1,17 @@
+{
+  "name": "aesop-ubuntu-baseline",
+  "build": {
+    "dockerfile": "Dockerfile",
+    "context": ".."
+  },
+  "workspaceFolder": "/workspaces/aesop",
+  "remoteUser": "root",
+  "postCreateCommand": "node -v && npm -v && python3 -V && git --version",
+  "customizations": {
+    "vscode": {
+      "settings": {
+        "files.eol": "\n"
+      }
+    }
+  }
+}
