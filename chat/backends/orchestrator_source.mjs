@@ -50,8 +50,9 @@ function sleepAbortable(ms, signal) {
   return new Promise((resolve) => {
     if (signal?.aborted) { resolve(); return; }
     const onAbort = () => { clearTimeout(t); resolve(); };
+    // Ref'd on purpose: the caller awaits this promise. An unref'd timer lets the event loop drain
+    // while nothing else is live (no child process), and the pending poll is then dropped silently.
     const t = setTimeout(() => { signal?.removeEventListener?.('abort', onAbort); resolve(); }, ms);
-    t.unref?.();
     signal?.addEventListener?.('abort', onAbort, { once: true });
   });
 }

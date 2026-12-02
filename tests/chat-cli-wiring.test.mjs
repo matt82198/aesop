@@ -194,7 +194,7 @@ test('bin_cli_bare_chat_default_on_tty_enters_chat_and_prints_banner', async () 
     assert.equal(r.code, 0, `bare aesop --chat-default on a TTY must exit 0 after ctrl-d; got ${r.code}; stderr: ${r.stderr}`);
     assert.match(
       out,
-      /aesop \S+ - chat/,
+      /aesop \S+ · chat \(\/help\)/,
       `bare aesop --chat-default on a TTY must enter chat and print the chat banner; stdout:\n${out}`,
     );
   } finally {

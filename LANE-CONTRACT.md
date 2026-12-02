@@ -358,6 +358,19 @@ Hooks enforce these. Each line is the allowed shape, then the denied one.
    Run standalone Python probes from that scratchpad in isolated mode, for example `python -I probe.py`. This keeps scratch files such as `enum.py` off the import path so the probe loads the standard library.
 8. Worktree npm and npx: `cd` does not persist across tool calls, so run vitest and npx as one command, `cd <wt> && npx vitest run ...`, and in a fresh worktree run `cd <wt> && npm ci --no-audit --no-fund` first. The scene-test exception in the CI contract (item 2, no `cd &&` prefix) still applies to scene runs. This shape is for npm, npx and vitest only; scene tests keep their no-`cd &&` shape, and the two rules do not conflict. *Why: 2026-10-21 two false vitest failures came from running in the wrong cwd.*
 
+## Shapes that pass the gates
+Each line is a command form that passed the gates on a real run. Where a line repeats a rule above, the rule above is the source; this list is the lookup. A denial that names one of these shapes gets one retry in that shape (see "Shell and hook shapes").
+- **Push:** `git -C <literal wt> push origin HEAD:<branch>` in the foreground, as its own call. A pre-push hook can run past 180 s and be auto-backgrounded, so the ref moving is the proof, not the command returning: confirm with `git ls-remote --heads origin <branch>` and do not hand back before it moved.
+- **Commit message:** write the file with the Write tool, then `git commit -F <literal file>`. No heredoc, no `-m` with multi-line text, no `--amend` (a fix is a new commit).
+- **Secret scan:** `git add <literal paths>` and `python ~/scripts/secret_scan.py --staged` are two calls; add `--repo <literal wt>` when the cwd is not the repo. Before the push, `python ~/scripts/secret_scan.py --range origin/<base>..HEAD` (see "Secret scan follows the index state").
+- **Shell reads:** no `sed` or `awk` with `$( )` or a shell variable; no shell variable inside a `gh` command; no redirect-then-run in one command (the `> <scratch file>` redirect belongs to the run it captures, and reading the file is the next call).
+- **Scripts:** run a script by its literal absolute path under the lane scratchpad, never from a temp path (see "Shell and hook shapes").
+- **Waits:** no sleep or poll loop. The one allowed wait is a single foreground `gh run watch <id>` (or `gh pr checks <N> --watch`) with a 600000 ms timeout.
+- **ACR:** run `aesop-code-review pr-check` from a checkout of the PR's own repo. Seat `codex` for agy or Claude authored PRs, and `agy:gemini-4-hydrogen-high` for codex authored PRs. A same-family seat is refused, and a Claude CLI seat is never used.
+- **Hand-back:** one hand-back per result, first line a status word (section 8). A second report for the same result is refused.
+- **Docs and briefs:** write `$HOME` or `~`, never a drive-letter profile path. Git and gh arguments stay literal (Hook-safe shape 3).
+- **Hook tests:** a hook test must pass from the hook file and its test alone; a run that needs other files is not evidence.
+
 ## The brief
 A dispatch brief carries exactly these, and nothing else (everything else is this contract and is not repeated):
 1. The PURPOSE line: `PURPOSE: this artifact exists to <one line>; status: real|throwaway|oracle` (section 9b).
