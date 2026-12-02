@@ -599,11 +599,16 @@ def run_part(repo, name, spec, throwaway_wt=None, log_path=None, environ=None):
     out = (res.stdout or "") + "\n" + (res.stderr or "")
     if log_path is not None:
         if res.returncode:
+            # A failing part must be explainable: keep its output tail on disk (never in the envelope).
             _write_part_log(Path(log_path), res)
         else:
             Path(log_path).unlink(missing_ok=True)
+    # Only a digest of the command this part ran goes into the signed body (schema_version 2), never
+    # the argv or the command text: a receipt is published, and a command line can carry secrets.
+    ran_command = rc.canonical_command([str(a) for a in argv])
     return {"name": name, "exit_code": int(res.returncode), "test_count": parse_test_count(out),
-            "duration_s": round(time.monotonic() - t0, 3)}
+            "duration_s": round(time.monotonic() - t0, 3),
+            "command_sha256": rc.command_digest(ran_command)}
 
 
 PART_LOG_TAIL_LINES = 200
@@ -890,6 +895,7 @@ def run_matrix(repo, names, registry=None, jobs=1, wsl_status_fn=None):
 
     # Create a detached throwaway worktree for the matrix (only if repo is a git repo)
     wt = None
+    wsl_wt = None
     tmp_root = None
     if state_before is not None:
         # repo is a git repository; create worktree
@@ -904,11 +910,28 @@ def run_matrix(repo, names, registry=None, jobs=1, wsl_status_fn=None):
             raise ReceiptError("failed to create throwaway worktree: %s" % (res.stderr or "").strip())
 
     try:
+        # linux-shape copies its cwd with tar. The python shards import bench/ modules, which write
+        # bench/__pycache__ into the tree they run in; a new entry there while tar reads it makes tar
+        # exit 1 ("file changed as we read it") and fails the copy with no defect in the code under
+        # test. So the WSL leg gets its own detached worktree at the same HEAD, which no other part
+        # writes into. It is the full working tree (nothing tracked is excluded), just not shared.
+        if wt is not None and any(getattr(registry[n], "requires_wsl", False) for n in runnable):
+            wsl_wt = tmp_root / "wt-wsl"
+            res = subprocess.run(["git", "-C", str(repo), "worktree", "add", "--detach", "-q", str(wsl_wt), head_sha],
+                                 capture_output=True, encoding="utf-8", errors="replace", timeout=300)
+            if res.returncode != 0:
+                raise ReceiptError("failed to create WSL copy worktree: %s" % (res.stderr or "").strip())
+
+        def _part_cwd(name):
+            if wsl_wt is not None and getattr(registry[name], "requires_wsl", False):
+                return wsl_wt
+            return wt
+
         # Run all parts in the throwaway worktree (or caller repo if not a git repo)
         parts = []
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(jobs))) as pool:
             log_dir_sha = state_before["head"] if state_before is not None else None
-            futs = {pool.submit(run_part, repo, n, registry[n], wt,
+            futs = {pool.submit(run_part, repo, n, registry[n], _part_cwd(n),
                                 part_log_path(repo, log_dir_sha, n) if log_dir_sha else None): n
                     for n in runnable}
             for fut in concurrent.futures.as_completed(futs):
@@ -926,7 +949,9 @@ def run_matrix(repo, names, registry=None, jobs=1, wsl_status_fn=None):
                           file=sys.stderr, flush=True)
         parts.sort(key=lambda p: names.index(p["name"]))
     finally:
-        # Cleanup: remove the throwaway worktree
+        # Cleanup: remove the throwaway worktrees (the WSL copy tree first, then the matrix tree)
+        if wsl_wt is not None:
+            _remove_throwaway_worktree(repo, wsl_wt)
         if wt is not None:
             _remove_throwaway_worktree(repo, wt)
             try:
@@ -1024,7 +1049,7 @@ def build_receipt(repo, parts, skipped, slug=None, main_ref=None, profile="scope
     trunk = resolve_trunk(repo, main_ref)
     return {
         "schema": 1,
-        "schema_version": 1,
+        "schema_version": 2,
         "profile": profile,
         "repo": slug or repo_slug(repo) or "unknown",
         "head_sha": head,
