@@ -19,14 +19,17 @@ Exit codes:
   0: All tests passed
   1: Test failures, import failures, distribution errors, or no tests collected
 """
+import inspect
 import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 # Unconditional top-level insert is the repo's sanctioned sibling-import guard
@@ -186,6 +189,50 @@ _EXPECTED_RE = re.compile(r"^Shard \d+: expected (\d+) test\(s\)", re.MULTILINE)
 _CLASS_SKIPPED_RE = re.compile(r"^Shard \d+: class_skipped=(\d+)", re.MULTILINE)
 _UNITTEST_RAN_RE = re.compile(r"^Ran (\d+) tests?\b", re.MULTILINE)
 _TEST_LINE_RE = re.compile(r"^([A-Za-z_]\w*\s+\([^()\r\n]+\))", re.MULTILINE)
+# Machine count record: the runner's LAST stdout line. emit_receipt.run_part judges a py-shard
+# only by this line (mode, expected, ran, skipped); it never regexes the combined output.
+SHARD_COUNT_PREFIX = "AESOP_SHARD_COUNT"
+
+
+def shard_count_line(mode, expected, ran, skipped):
+    """Format the final machine count record (mode is 'unittest' or 'pytest')."""
+    return f"{SHARD_COUNT_PREFIX} mode={mode} expected={expected} ran={ran} skipped={skipped}"
+
+
+def pytest_native_names(module):
+    """Names of tests in module that unittest.TestLoader cannot count.
+
+    Covers module-level test functions and Test* classes that are not unittest.TestCase.
+    Only objects defined in the module itself count (imports are not the module's tests).
+    """
+    names = []
+    for name, obj in vars(module).items():
+        if getattr(obj, "__module__", None) != module.__name__:
+            continue
+        if inspect.isfunction(obj) and name.startswith("test"):
+            names.append(name)
+        elif inspect.isclass(obj) and name.startswith("Test") and not issubclass(obj, unittest.TestCase):
+            names.append(name)
+    return names
+
+
+def read_junit_counts(path):
+    """Return (passed, skipped) from a pytest --junitxml report, or None if unreadable."""
+    try:
+        root = ET.parse(path).getroot()
+    except (OSError, ET.ParseError):
+        return None
+    suite = root if root.tag == "testsuite" else root.find("testsuite")
+    if suite is None:
+        return None
+    try:
+        tests = int(suite.get("tests", "0"))
+        failures = int(suite.get("failures", "0"))
+        errors = int(suite.get("errors", "0"))
+        skipped = int(suite.get("skipped", "0"))
+    except ValueError:
+        return None
+    return max(tests - failures - errors - skipped, 0), skipped
 
 
 def last_started_test(output):
@@ -370,11 +417,29 @@ def main():
             except Exception as e:
                 print(f"ERROR: Failed to import tests.{test_name}: {e}", file=sys.stderr)
                 sys.exit(1)
+            # unittest.TestLoader cannot see pytest-native tests, so the expected count would be
+            # wrong. Refuse (RED) rather than judge a pytest run against an undercounted total.
+            native = pytest_native_names(module)
+            if native:
+                print(
+                    f"ERROR: tests.{test_name} has pytest-native tests the expected count cannot "
+                    f"include ({', '.join(native)}); refusing pytest mode for shard {shard_id}",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
             expected += count_loader.loadTestsFromModule(module).countTestCases()
         print(f"Shard {shard_id}: expected {expected} test(s)", flush=True)
         cmd = build_pytest_args(shard_files, timeout=timeout or None)
         print(f"  pytest mode: {' '.join(cmd)}")
-        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL)
+        with tempfile.TemporaryDirectory(prefix="shard-junit-") as junit_dir:
+            junit_path = Path(junit_dir) / "junit.xml"
+            proc = subprocess.run([*cmd, f"--junitxml={junit_path}"], stdin=subprocess.DEVNULL)
+            counts = read_junit_counts(junit_path)
+        if counts is not None:
+            # Printed last so it is the final stdout line. No report means no count line, which
+            # emit_receipt judges RED even when pytest exited 0.
+            passed, skipped = counts
+            print(shard_count_line("pytest", expected, passed, skipped), flush=True)
         sys.exit(proc.returncode)
 
     test_timings = {}
@@ -493,6 +558,7 @@ def main():
             flush=True,
         )
         sys.exit(1)
+    print(shard_count_line("unittest", expected_count, result.testsRun, result.class_skipped), flush=True)
     sys.exit(0)
 
 

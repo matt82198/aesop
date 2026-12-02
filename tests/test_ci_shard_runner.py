@@ -311,5 +311,89 @@ class TestSilentExitFailClosed(unittest.TestCase):
         self.assertIsNone(reason)
 
 
+class TestShardCountLine(unittest.TestCase):
+    """The runner's final stdout line is the machine count record emit_receipt judges by."""
+
+    @staticmethod
+    def _fake_module(*, bare_function=False):
+        import types
+
+        class _Case(unittest.TestCase):
+            def test_a(self):
+                pass
+
+            def test_b(self):
+                pass
+
+        module = types.ModuleType("tests.test_a")
+        module.Case = _Case
+        if bare_function:
+            def test_bare():  # pytest-native: invisible to unittest.TestLoader
+                pass
+            test_bare.__module__ = module.__name__  # defined in the shard module, as in real code
+            module.test_bare = test_bare
+        return module
+
+    def _run_main(self, *, pytest_mode, module, pytest_side_effect=None):
+        import tools.ci_shard_runner as csr
+
+        ls_result = unittest.mock.Mock(returncode=0, stdout="tests/test_a.py\n")
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            if cmd[:2] == ["git", "ls-files"]:
+                return ls_result
+            if pytest_side_effect is not None:
+                pytest_side_effect(cmd)
+            return unittest.mock.Mock(returncode=0)
+
+        env = {k: v for k, v in os.environ.items() if k != "PYTEST_TIMEOUT"}
+        if pytest_mode:
+            env["PYTEST_TIMEOUT"] = "120"
+        out, err = io.StringIO(), io.StringIO()
+        with unittest.mock.patch.dict(os.environ, env, clear=True), \
+                unittest.mock.patch.object(sys, "argv", ["ci_shard_runner.py", "0", "1"]), \
+                unittest.mock.patch("tools.ci_shard_runner._arm_isolation_tripwire"), \
+                unittest.mock.patch("test_network_isolation.apply_test_isolation_env"), \
+                unittest.mock.patch("tools.ci_shard_runner.subprocess.run", side_effect=fake_run), \
+                unittest.mock.patch.dict(sys.modules, {"tests": types.ModuleType("tests"),
+                                                       "tests.test_a": module}), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as cm:
+                csr.main()
+        return cm.exception.code, out.getvalue(), err.getvalue(), calls
+
+    def test_unittest_mode_final_stdout_line_is_count_record(self):
+        code, out, _err, _calls = self._run_main(pytest_mode=False, module=self._fake_module())
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip().splitlines()[-1],
+                         "AESOP_SHARD_COUNT mode=unittest expected=2 ran=2 skipped=0")
+
+    def test_pytest_mode_final_stdout_line_reports_junit_counts(self):
+        import xml.etree.ElementTree as ET
+
+        def write_junit(cmd):
+            junit = [a for a in cmd if a.startswith("--junitxml=")]
+            self.assertEqual(len(junit), 1, f"runner must request a junit report: {cmd}")
+            path = junit[0][len("--junitxml="):]
+            root = ET.Element("testsuites")
+            ET.SubElement(root, "testsuite", tests="2", failures="0", errors="0", skipped="1")
+            ET.ElementTree(root).write(path, encoding="utf-8", xml_declaration=True)
+
+        code, out, _err, _calls = self._run_main(
+            pytest_mode=True, module=self._fake_module(), pytest_side_effect=write_junit)
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip().splitlines()[-1],
+                         "AESOP_SHARD_COUNT mode=pytest expected=2 ran=1 skipped=1")
+
+    def test_pytest_mode_refuses_pytest_native_tests_it_cannot_count(self):
+        code, out, err, calls = self._run_main(
+            pytest_mode=True, module=self._fake_module(bare_function=True))
+        self.assertNotEqual(code, 0, "pytest-native tests make the expected count unknowable: refuse")
+        self.assertIn("pytest-native", err)
+        self.assertFalse([c for c in calls if "pytest" in c], "must refuse before delegating to pytest")
+
+
 if __name__ == "__main__":
     unittest.main()

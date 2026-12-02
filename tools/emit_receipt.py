@@ -37,13 +37,14 @@ import receipt_common as rc  # noqa: E402  (sys.path adjusted above)
 
 ReceiptError = rc.ReceiptError
 
-_TEST_COUNT_RES = (
-    re.compile(r"^Ran (\d+) tests?\b", re.MULTILINE),          # unittest (ci_shard_runner default)
-    re.compile(r"\b(\d+) passed\b"),                            # pytest summary
+# The ONLY thing run_part reads to judge a py-shard: the runner's final stdout line,
+# "AESOP_SHARD_COUNT mode=<unittest|pytest> expected=<E> ran=<R> skipped=<S>" (emitted by
+# tools/ci_shard_runner.py). No generic regex over the combined output: nested unittest
+# summaries and unrelated numbers must never set the verdict.
+SHARD_COUNT_PREFIX = "AESOP_SHARD_COUNT"
+_SHARD_COUNT_LINE_RE = re.compile(
+    r"^AESOP_SHARD_COUNT mode=(unittest|pytest) expected=(\d+) ran=(\d+) skipped=(\d+)$"
 )
-# Expected count printed by ci_shard_runner before the run (both unittest and pytest mode).
-_SHARD_EXPECTED_RE = re.compile(r"^Shard \d+: expected (\d+) test\(s\)", re.MULTILINE)
-_PYTEST_SKIPPED_RE = re.compile(r"\b(\d+) skipped\b")  # pytest summary, counted toward the total
 
 
 class PartSpec:
@@ -217,12 +218,37 @@ def _git(repo, *args):
     return res.stdout.strip()
 
 
-def parse_test_count(text):
-    for rx in _TEST_COUNT_RES:
-        m = rx.search(text or "")
-        if m:
-            return int(m.group(1))
-    return None
+def read_shard_count_line(stdout_text):
+    """Return (mode, expected, ran, skipped) from the FINAL non-empty stdout line, or None.
+
+    Only the last line is read: a line printed earlier (by a test, or a nested runner) can
+    never be mistaken for the verdict, and anything printed after the runner's own count
+    line makes the record unreadable.
+    """
+    lines = [ln for ln in (stdout_text or "").splitlines() if ln.strip()]
+    if not lines:
+        return None
+    m = _SHARD_COUNT_LINE_RE.match(lines[-1].rstrip())
+    if m is None:
+        return None
+    return m.group(1), int(m.group(2)), int(m.group(3)), int(m.group(4))
+
+
+def judge_shard_count(stdout_text, pytest_mode):
+    """Fail closed on a py-shard that exited 0. Returns (judged_rc, reason_or_None, record_or_None)."""
+    rec = read_shard_count_line(stdout_text)
+    if rec is None:
+        return 1, "shard exited 0 without a final %s line (cannot judge run)" % SHARD_COUNT_PREFIX, None
+    mode, expected, ran, skipped = rec
+    want = "pytest" if pytest_mode else "unittest"
+    if mode != want:
+        return 1, "count line says mode=%s but this run is %s mode" % (mode, want), rec
+    if ran + skipped < expected:
+        return 1, ("shard exited 0 after running %d (+%d skipped) of %d expected tests"
+                   % (ran, skipped, expected)), rec
+    if ran == 0 and skipped == 0:
+        return 1, "shard exited 0 with 0 tests run", rec
+    return 0, None, rec
 
 
 # Variables that are inputs to the pre-push HOOK (push-time overrides and lane-control state),
@@ -598,36 +624,16 @@ def run_part(repo, name, spec, throwaway_wt=None, log_path=None, environ=None):
             err_text = (err_text or "") + ("\nemit_receipt: part %s timed out after %ss; killed its process tree (FAILED)\n"
                                            % (name, "%g" % budget))
     res = subprocess.CompletedProcess(argv, returncode, out_text, err_text)
-    out = (res.stdout or "") + "\n" + (res.stderr or "")
     if name in _PY_SHARDS and res.returncode == 0:
-        if source.get("PYTEST_TIMEOUT") is not None:
-            # Pytest mode: the runner delegates to pytest, so judge the pytest summary against
-            # the expected count it printed first. A short run (a silent partial collection)
-            # is RED; a run with no summary or no expected line cannot be judged, so it is RED.
-            ran = parse_test_count(out)
-            exp_m = _SHARD_EXPECTED_RE.search(out)
-            skip_m = _PYTEST_SKIPPED_RE.search(out)
-            if ran is None:
-                reason = "shard exited 0 without pytest summary"
-                judged_rc = 1
-            elif exp_m is None:
-                reason = "shard exited 0 without 'Shard N: expected' line (cannot judge pytest run)"
-                judged_rc = 1
-            elif ran + (int(skip_m.group(1)) if skip_m else 0) < int(exp_m.group(1)):
-                reason = ("shard exited 0 after running %d of %s expected tests (pytest mode)"
-                          % (ran, exp_m.group(1)))
-                judged_rc = 1
-            else:
-                judged_rc, reason = 0, None
-        else:
-            import ci_shard_runner  # tools/ is on sys.path (see module header)
-            judged_rc, reason = ci_shard_runner.judge_shard_output(out, res.returncode)
+        # Judged by the runner's final AESOP_SHARD_COUNT stdout line only (see judge_shard_count).
+        # Missing, malformed, mismatched or short -> RED. Never a regex over the combined output.
+        judged_rc, reason, _record = judge_shard_count(
+            res.stdout or "", pytest_mode=source.get("PYTEST_TIMEOUT") is not None)
         if judged_rc != 0:
             msg = "emit_receipt: part %s failed closed: %s" % (name, reason)
             print(msg, file=sys.stderr, flush=True)
             err_text = (err_text or "") + ("\n%s\n" % msg)
             res = subprocess.CompletedProcess(argv, judged_rc, out_text, err_text)
-            out = (res.stdout or "") + "\n" + (res.stderr or "")
     if log_path is not None:
         # A failing part must be explainable: keep its output tail on disk (never in the envelope).
         # Judged after the fail-closed check above, so a shard the judge failed is logged too.
@@ -635,7 +641,9 @@ def run_part(repo, name, spec, throwaway_wt=None, log_path=None, environ=None):
             _write_part_log(Path(log_path), res)
         else:
             Path(log_path).unlink(missing_ok=True)
-    return {"name": name, "exit_code": int(res.returncode), "test_count": parse_test_count(out),
+    record = read_shard_count_line(res.stdout)  # test_count only ever comes from the count line
+    test_count = record[2] if record is not None else None
+    return {"name": name, "exit_code": int(res.returncode), "test_count": test_count,
             "duration_s": round(time.monotonic() - t0, 3)}
 
 

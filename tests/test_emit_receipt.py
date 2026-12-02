@@ -185,7 +185,8 @@ class TestBuildReceipt(unittest.TestCase):
 
 class TestRunMatrix(unittest.TestCase):
     def test_runs_runnable_parts_and_records_skips(self):
-        ok = [sys.executable, "-c", "import sys; print('Ran 7 tests in 0.01s'); sys.exit(0)"]
+        ok = [sys.executable, "-c", "import sys; print('Ran 7 tests in 0.01s'); "
+              "print('AESOP_SHARD_COUNT mode=unittest expected=7 ran=7 skipped=0'); sys.exit(0)"]
         bad = [sys.executable, "-c", "import sys; sys.exit(3)"]
         registry = {
             "good": emit.PartSpec(lambda repo: ok),
@@ -278,7 +279,7 @@ class TestWslRequiredPart(unittest.TestCase):
 
 class TestCliDryRunAndPost(unittest.TestCase):
     def _registry(self):
-        ok = [sys.executable, "-c", "print('Ran 2 tests in 0.00s')"]
+        ok = [sys.executable, "-c", "print('Ran 2 tests in 0.00s'); print('AESOP_SHARD_COUNT mode=unittest expected=2 ran=2 skipped=0')"]
         return {"py-shard-0": emit.PartSpec(lambda repo: ok), "browser-proofs": emit.PartSpec(None, "hosted only")}
 
     def test_dry_run_prints_envelope_and_never_calls_gh(self):
@@ -350,7 +351,7 @@ class TestRedGateExitCodes(unittest.TestCase):
     skipped parts (reason printed, never in `parts`) never make a receipt red.
     """
 
-    OK = [sys.executable, "-c", "print('Ran 2 tests in 0.00s')"]
+    OK = [sys.executable, "-c", "print('Ran 2 tests in 0.00s'); print('AESOP_SHARD_COUNT mode=unittest expected=2 ran=2 skipped=0')"]
     BAD = [sys.executable, "-c", "import sys; print('FAILED one'); sys.exit(1)"]
 
     def _registry(self, red):
@@ -430,7 +431,7 @@ class TestUnpushedRedSpool(unittest.TestCase):
     --pushed-red override (exit 4, the push goes ahead) keep spooling exactly as before.
     """
 
-    OK = [sys.executable, "-c", "print('Ran 2 tests in 0.00s')"]
+    OK = [sys.executable, "-c", "print('Ran 2 tests in 0.00s'); print('AESOP_SHARD_COUNT mode=unittest expected=2 ran=2 skipped=0')"]
     BAD = [sys.executable, "-c", "import sys; print('FAILED one'); sys.exit(1)"]
 
     def _registry(self, red):
@@ -532,6 +533,7 @@ class TestShardEnvScrubsTripwireArmed(unittest.TestCase):
              "import os, sys\n"
              "if 'AESOP_CI_SHARD_TRIPWIRE_ARMED' in os.environ: sys.exit(1)\n"
              "print('Ran 1 test in 0.00s')\n"
+             "print('AESOP_SHARD_COUNT mode=unittest expected=1 ran=1 skipped=0')\n"
              "sys.exit(0)"]
 
     def test_part_env_does_not_inherit_tripwire_armed(self):
@@ -574,7 +576,7 @@ class TestTrunkResolution(unittest.TestCase):
     def _emit(self, repo, tmp, *extra):
         out = Path(tmp) / "r.json"
         env = {"AESOP_RECEIPT_HMAC_SECRET": _hmac_secret()}
-        registry = {"py-shard-0": emit.PartSpec(lambda r: [sys.executable, "-c", "print('Ran 1 tests in 0.00s')"])}
+        registry = {"py-shard-0": emit.PartSpec(lambda r: [sys.executable, "-c", "print('Ran 1 tests in 0.00s'); print('AESOP_SHARD_COUNT mode=unittest expected=1 ran=1 skipped=0')"])}
         code = emit.main(["--repo", str(repo), "--matrix", "py-shard-0", "--scheme", "hmac-sha256",
                           "--dry-run", "--out", str(out)] + list(extra),
                          registry=registry, gh_runner=lambda args: None, environ=env)
@@ -620,7 +622,7 @@ class TestNonGithubRemotePost(unittest.TestCase):
     """A check-run only exists on github.com. Non-GitHub origins skip the POST; GitHub errors still block."""
 
     def _registry(self):
-        ok = [sys.executable, "-c", "print('Ran 1 tests in 0.00s')"]
+        ok = [sys.executable, "-c", "print('Ran 1 tests in 0.00s'); print('AESOP_SHARD_COUNT mode=unittest expected=1 ran=1 skipped=0')"]
         return {"py-shard-0": emit.PartSpec(lambda repo: ok)}
 
     def _bare_origin(self, tmp):
@@ -942,6 +944,7 @@ class TestShardSilentExitFailClosed(unittest.TestCase):
             "import sys\n"
             "print('Shard 0: expected 3 test(s)')\n"
             "print('2 passed, 1 skipped in 0.01s', file=sys.stderr)\n"
+            "print('AESOP_SHARD_COUNT mode=pytest expected=3 ran=2 skipped=1')\n"
             "sys.exit(0)\n"
         )
         spec = emit.PartSpec(lambda repo: [sys.executable, "-c", script])
@@ -956,6 +959,7 @@ class TestShardSilentExitFailClosed(unittest.TestCase):
             "import sys\n"
             "print('Shard 0: expected 2 test(s)')\n"
             "print('Ran 2 tests in 0.01s', file=sys.stderr)\n"
+            "print('AESOP_SHARD_COUNT mode=unittest expected=2 ran=2 skipped=0')\n"
             "sys.exit(0)\n"
         )
         spec = emit.PartSpec(lambda repo: [sys.executable, "-c", script])
@@ -964,6 +968,114 @@ class TestShardSilentExitFailClosed(unittest.TestCase):
             part = emit.run_part(repo, "py-shard-0", spec)
             self.assertEqual(part["exit_code"], 0)
             self.assertEqual(part["test_count"], 2)
+
+
+class TestShardCountLineOnly(unittest.TestCase):
+    """run_part judges a py-shard ONLY by the runner's final AESOP_SHARD_COUNT stdout line.
+
+    Generic regexes over the combined output (nested unittest summaries, '3 passed' in
+    unrelated output, a missing expected count, a silent exit 0) must never set the verdict.
+    """
+
+    def _run(self, script, pytest_mode):
+        spec = emit.PartSpec(lambda repo: [sys.executable, "-c", script])
+        env = {"PYTEST_TIMEOUT": "120"} if pytest_mode else {}
+        with unittest.mock.patch.dict(os.environ, env, clear=False):
+            if not pytest_mode:
+                os.environ.pop("PYTEST_TIMEOUT", None)
+            with tempfile.TemporaryDirectory() as tmp:
+                return emit.run_part(_mk_repo(tmp), "py-shard-1", spec)
+
+    def test_nested_unittest_summary_cannot_set_verdict(self):
+        # An inner suite's 'Ran 10 tests' must not satisfy an outer expected count of 3.
+        script = (
+            "import sys\n"
+            "print('Shard 1: expected 3 test(s)')\n"
+            "print('Ran 10 tests in 0.01s', file=sys.stderr)\n"
+            "sys.exit(0)\n"
+        )
+        part = self._run(script, pytest_mode=False)
+        self.assertNotEqual(part["exit_code"], 0, f"nested summary set the verdict: {part}")
+
+    def test_unrelated_pass_count_in_pytest_mode_cannot_set_verdict(self):
+        script = (
+            "import sys\n"
+            "print('Shard 1: expected 3 test(s)')\n"
+            "print('5 passed in 0.01s', file=sys.stderr)\n"
+            "sys.exit(0)\n"
+        )
+        part = self._run(script, pytest_mode=True)
+        self.assertNotEqual(part["exit_code"], 0, f"unrelated '5 passed' set the verdict: {part}")
+
+    def test_exit_zero_without_count_line_is_red_in_pytest_mode(self):
+        script = (
+            "import sys\n"
+            "print('Shard 1: expected 2 test(s)')\n"
+            "print('2 passed in 0.01s', file=sys.stderr)\n"
+            "sys.exit(0)\n"
+        )
+        part = self._run(script, pytest_mode=True)
+        self.assertNotEqual(part["exit_code"], 0, f"no count line must be RED: {part}")
+
+    def test_missing_or_malformed_expected_count_is_red(self):
+        script = (
+            "import sys\n"
+            "print('AESOP_SHARD_COUNT mode=unittest expected=? ran=2 skipped=0')\n"
+            "print('Ran 2 tests in 0.01s', file=sys.stderr)\n"
+            "sys.exit(0)\n"
+        )
+        part = self._run(script, pytest_mode=False)
+        self.assertNotEqual(part["exit_code"], 0, f"unparseable expected count must be RED: {part}")
+
+    def test_short_run_is_red_from_count_line_alone(self):
+        script = (
+            "import sys\n"
+            "print('AESOP_SHARD_COUNT mode=unittest expected=5 ran=2 skipped=0')\n"
+            "print('Ran 2 tests in 0.01s', file=sys.stderr)\n"
+            "sys.exit(0)\n"
+        )
+        part = self._run(script, pytest_mode=False)
+        self.assertNotEqual(part["exit_code"], 0, f"2 of 5 must be RED: {part}")
+
+    def test_count_line_must_be_the_final_stdout_line(self):
+        script = (
+            "import sys\n"
+            "print('AESOP_SHARD_COUNT mode=unittest expected=2 ran=2 skipped=0')\n"
+            "print('Ran 9 tests in 0.01s')\n"
+            "sys.exit(0)\n"
+        )
+        part = self._run(script, pytest_mode=False)
+        self.assertNotEqual(part["exit_code"], 0, f"count line not final must be RED: {part}")
+
+    def test_count_line_mode_must_match_the_run_mode(self):
+        script = (
+            "import sys\n"
+            "print('Shard 1: expected 2 test(s)')\n"
+            "print('2 passed in 0.01s', file=sys.stderr)\n"
+            "print('AESOP_SHARD_COUNT mode=unittest expected=2 ran=2 skipped=0')\n"
+            "sys.exit(0)\n"
+        )
+        part = self._run(script, pytest_mode=True)
+        self.assertNotEqual(part["exit_code"], 0, f"unittest line in pytest run must be RED: {part}")
+
+    def test_zero_tests_run_is_red_even_with_count_line(self):
+        script = (
+            "import sys\n"
+            "print('AESOP_SHARD_COUNT mode=unittest expected=0 ran=0 skipped=0')\n"
+            "sys.exit(0)\n"
+        )
+        part = self._run(script, pytest_mode=False)
+        self.assertNotEqual(part["exit_code"], 0)
+
+    def test_valid_pytest_count_line_with_skips_is_green(self):
+        script = (
+            "import sys\n"
+            "print('AESOP_SHARD_COUNT mode=pytest expected=3 ran=2 skipped=1')\n"
+            "sys.exit(0)\n"
+        )
+        part = self._run(script, pytest_mode=True)
+        self.assertEqual(part["exit_code"], 0, part)
+        self.assertEqual(part["test_count"], 2)
 
 
 if __name__ == "__main__":
