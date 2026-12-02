@@ -16,6 +16,8 @@ The config schema for the backend block:
     "is_local": bool(optional),               # optional for openai-compatible
     "allow_unverified_models": bool(optional) # default false; true lets a hosted
                                               # model without json_schema support build
+    "provider": "ollama"(optional)            # declares an Ollama server: the fixed /v1 window applies even on a
+                                              # URL not recognised as Ollama (openai_compatible_driver.is_ollama_base_url)
   }
 
 HS-1 unified two-seat schema (0.4.0): ONE namespaced block selects BOTH seats:
@@ -61,8 +63,10 @@ from pathlib import Path
 from typing import Dict, Optional
 from urllib.parse import urlparse
 
+import turn_gate as _turn_gate
 from agent_driver import AgentDriver, ROLE_WORKER
 from claude_code_driver import ClaudeCodeDriver
+from turn_context import declared_ollama
 
 
 def _codex_model_map(config: dict) -> dict:
@@ -356,10 +360,12 @@ def validate_api_key_env(name, where: str = "backend") -> None:
                 f"like a non-LLM secret ('{fragment}'); refusing to send "
                 f"it as a Bearer token to a configured endpoint"
             )
+    # The env var name is deliberately NOT logged (CodeQL clear-text logging):
+    # `where` identifies which config entry to review.
     print(
-        f"NOTICE: {where} api_key_env '{name}' is not a known LLM-provider "
+        f"NOTICE: {where} api_key_env is not a known LLM-provider "
         f"key env var; its value WILL be sent as a Bearer token to the "
-        f"configured base_url. If '{name}' holds anything other than an LLM "
+        f"configured base_url. If it holds anything other than an LLM "
         f"API key (master/encryption/signing/deploy material), this config "
         f"exfiltrates it -- verify before running live.",
         file=sys.stderr,
@@ -370,7 +376,14 @@ def validate_api_key_env(name, where: str = "backend") -> None:
 # blocks require an explicit base_url; the orchestrator seat may omit it).
 DEFAULT_ORCHESTRATOR_BASE_URL = "https://api.openai.com/v1"
 
-_VALID_WORKER_BACKENDS = ("claude", "codex", "openai-compatible", "anthropic")
+# "codex-exec" and "agy-headless" must match headless_cli_driver.PROFILES.
+_HEADLESS_WORKER_BACKENDS = ("codex-exec", "agy-headless")
+_VALID_WORKER_BACKENDS = (
+    "claude",
+    "codex",
+    "openai-compatible",
+    "anthropic",
+) + _HEADLESS_WORKER_BACKENDS
 _VALID_ORCHESTRATOR_BACKENDS = ("harness", "claude", "openai-compatible")
 
 
@@ -387,6 +400,18 @@ def _validate_worker_seat(block: dict) -> None:
         raise ValueError(
             f"Unknown backend '{backend_name}'. "
             f"Valid choices: {', '.join(_VALID_WORKER_BACKENDS)}"
+        )
+    if backend_name in _HEADLESS_WORKER_BACKENDS:
+        # Headless CLI seats: provider/model/env_passthrough/timeout_s are
+        # validated here so a bad seat fails at load time, not mid-wave.
+        from headless_cli_driver import validate_headless_options
+
+        validate_headless_options(
+            backend_name,
+            provider=block.get("provider"),
+            model=block.get("model"),
+            env_passthrough=block.get("env_passthrough", ()),
+            timeout_s=block.get("timeout_s", 600.0),
         )
     if backend_name == "codex":
         if "model" not in block:
@@ -714,6 +739,12 @@ def build_driver(config: Optional[dict] = None) -> AgentDriver:
         if not isinstance(model_map, dict):
             model_map = {}
 
+        # Optional declaration: provider "ollama" marks the endpoint as Ollama for the fixed /v1 window,
+        # whatever its URL (the URL rule alone does not cover every Ollama address).
+        provider = config.get("provider")
+        if provider is not None and not isinstance(provider, str):
+            raise ValueError("'provider' must be a string")
+
         return OpenAICompatibleDriver(
             base_url=base_url,
             model=model,
@@ -727,6 +758,9 @@ def build_driver(config: Optional[dict] = None) -> AgentDriver:
             allow_unverified_models=bool(
                 config.get("allow_unverified_models", False)
             ),
+            # Ruling 3: a declared provider decides (True for "ollama" in any case, False for any other declared provider);
+            # None (no provider declared, or a blank declaration) leaves the host and port rules in place (declared_ollama).
+            ollama=declared_ollama(provider),
         )
 
     if backend_name == "anthropic":
@@ -758,6 +792,23 @@ def build_driver(config: Optional[dict] = None) -> AgentDriver:
             max_owned_bytes=config.get("max_owned_bytes", 200_000),
             max_retries=config.get("max_retries", 2),
             timeout_s=config.get("timeout_s", 120.0),
+        )
+
+    if backend_name in _HEADLESS_WORKER_BACKENDS:
+        # Import here to avoid circular dependency.
+        try:
+            from headless_cli_driver import HeadlessCliDriver
+        except ImportError as exc:
+            raise RuntimeError(
+                "Cannot import HeadlessCliDriver. Make sure headless_cli_driver.py is in the driver/ directory."
+            ) from exc
+
+        return HeadlessCliDriver(
+            backend_name,
+            model=config.get("model"),
+            provider=config.get("provider"),
+            env_passthrough=config.get("env_passthrough", ()),
+            timeout_s=config.get("timeout_s", 600.0),
         )
 
     raise ValueError(f"Unknown backend '{backend_name}'")
@@ -891,3 +942,87 @@ def describe_backend(config: Optional[dict] = None) -> str:
         return driver.describe()
 
     return f"unknown backend '{backend_name}'"
+
+
+# ---- Chat provider registry seam (H-R26, H-R27).
+# Mirrors chat/harness.mjs validateProviderConfig rules, using the same Python guards above as the
+# source of truth for URL, loopback and key-env checks. The shared fixture
+# tests/fixtures/provider-config-cases.json is read by both sides.
+
+_CHAT_REFUSED_TYPES = ("cli", "exec", "claude", "anthropic")
+_CHAT_LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
+
+
+def _chat_host(base_url: str) -> str:
+    """Lowercased hostname with trailing dots and IPv6 brackets removed."""
+    host = (urlparse(base_url).hostname or "").lower().rstrip(".")
+    return host.strip("[]")
+
+
+def _chat_is_anthropic_host(host: str) -> bool:
+    return (
+        host == "anthropic.com" or host.endswith(".anthropic.com")
+        or host == "claude.ai" or host.endswith(".claude.ai")
+    )
+
+
+def validate_provider_entry(entry) -> tuple:
+    """Return (ok, reason) for one chat `providers.<id>` entry.
+
+    Refusals mirror chat/harness.mjs assertProviderAllowed: command-style types, Anthropic or
+    claude.ai hosts, claude*/anthropic/* model ids (except type orchestrator), non-loopback
+    http without allow_insecure, is_local with a non-loopback host, and key env names that
+    fail validate_api_key_env. Never raises; the reason never contains a key value or the URL.
+    """
+    if not isinstance(entry, dict):
+        return False, "provider entry must be an object"
+    ptype = entry.get("type")
+    if ptype in _CHAT_REFUSED_TYPES:
+        return False, f"type '{ptype}' is refused"
+    base_url = entry.get("base_url")
+    if not isinstance(base_url, str):
+        return False, "base_url must be a string"
+    try:
+        validate_base_url(base_url)
+    except ValueError:
+        return False, "invalid base_url"
+    host = _chat_host(base_url)
+    if _chat_is_anthropic_host(host):
+        return False, "Anthropic host is refused"
+    scheme = urlparse(base_url).scheme
+    if scheme == "http" and host not in _CHAT_LOOPBACK_HOSTS and entry.get("allow_insecure") is not True:
+        return False, "non-loopback http requires allow_insecure"
+    models = entry.get("models")
+    if isinstance(models, list) and ptype != "orchestrator":
+        for model in models:
+            if isinstance(model, str) and (model.startswith("claude") or model.startswith("anthropic/")):
+                return False, "a model id resolving to Claude is refused"
+    if entry.get("is_local") is True:
+        try:
+            validate_is_local_base_url(base_url)
+        except ValueError:
+            return False, "is_local requires a loopback base_url"
+    if "api_key_env" in entry:
+        try:
+            validate_api_key_env(entry["api_key_env"], where="providers")
+        except ValueError:
+            return False, "api_key_env is not an allowed key variable name"
+    # The turn engine's gate (turn_gate, a port of assertProviderAllowed) is applied last, so the
+    # seat reader can never accept an entry the turn engine refuses (percent-encoded Anthropic
+    # hosts, gateway model ids such as openrouter/anthropic/...). It does no I/O.
+    gate_ok, gate_reason = _turn_gate.check_provider(entry)
+    if not gate_ok:
+        return False, gate_reason
+    return True, None
+
+
+def load_provider_seat(entry) -> dict:
+    """Accept a chat-shaped `providers.<id>` entry as a driver seat definition, unchanged.
+
+    Raises:
+        ValueError: if the entry fails validate_provider_entry.
+    """
+    ok, reason = validate_provider_entry(entry)
+    if not ok:
+        raise ValueError(f"provider entry refused: {reason}")
+    return dict(entry)

@@ -1,15 +1,15 @@
 {
   "git": {
-    "merged_prs": 1078,
-    "merged_prs_source": "git-log",
-    "total_commits": 2708,
-    "project_age_days": 107,
+    "merged_prs": 1392,
+    "merged_prs_source": "gh-api",
+    "total_commits": 2928,
+    "project_age_days": 143,
     "wave_count": 31,
-    "insertions_deletions": 522885,
-    "files_tracked": 1414,
-    "distinct_coauthors": 21,
-    "authors_human": 0,
-    "model_tiers": 9,
+    "insertions_deletions": 577648,
+    "files_tracked": 1682,
+    "distinct_coauthors": 23,
+    "authors_human": 1,
+    "model_tiers": 10,
     "model_tier_names": [
       "Fable 5",
       "Fable 5.1",
@@ -18,6 +18,7 @@
       "Opus 4.6",
       "Opus 4.8",
       "Opus 5",
+      "Opus 5.5",
       "Sonnet 5",
       "Sonnet 5.5"
     ]
@@ -31,14 +32,14 @@
     "cumulative_tokens": null,
     "total_coding_hours": null
   },
-  "generated_at": "2026-10-27T07:36:27.436966+00:00",
-  "loc": 439666,
-  "head_sha": "24931b7333ffc1c3ac258d17c9df37f9ef726b98",
+  "generated_at": "2026-12-02T00:55:53.506012+00:00",
+  "loc": 486717,
+  "head_sha": "d65f17ad0a551dfa5d4b7c3484df97ddfbdcb249",
   "economics": {
     "token_ledger_available": false,
-    "merged_prs": 1078,
-    "merged_prs_source": "git-log",
-    "lines_of_code": 439666,
+    "merged_prs": 1392,
+    "merged_prs_source": "gh-api",
+    "lines_of_code": 486717,
     "wave_count": 31
   },
   "economics_caveats": {

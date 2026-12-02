@@ -342,3 +342,109 @@ test('render_frame_clips_to_rows_when_chrome_exceeds_rows', async () => {
     `a frame rendered with rows=3 must have at most 3 lines (clip, never scroll); got ${lines.length}:\n${stripAnsi(frame)}`,
   );
 });
+
+test('render_2000_line_transcript_repaint_cost_is_bounded_in_wt_and_conhost_modes', async () => {
+  const { renderFrame, wrapText } = await loadRender();
+  const transcript = [];
+  for (let i = 0; i < 320; i += 1) {
+    transcript.push({
+      role: 'user',
+      text: `Turn ${i}: profile chat repaint cost across 2000 wrapped lines in Windows Terminal and conhost.`,
+    });
+    const trace =
+      i % 4 === 0
+        ? ` trace=${'tools/ci_shard_runner.py:142:AssertionError:expected_zero_drift_'.repeat(16)}`
+        : '';
+    transcript.push({
+      role: 'assistant',
+      text: `Turn ${i} reply: verified ANSI SGR escapes, wide CJK (\u6f22\u5b57), and cursor-up repainting.${trace}`,
+      streaming: false,
+    });
+  }
+  const streamingReply = { role: 'assistant', text: 'Streaming reply:', streaming: true };
+  transcript.push(streamingReply);
+
+  const state = makeState({
+    transcript,
+    inputBuffer: 'typing in windows terminal',
+    cursor: 26,
+    mode: 'streaming',
+  });
+
+  // Confirm fixture genuinely exceeds 2,000 wrapped transcript lines at 80 columns.
+  const fullLines = renderFrame(state, { columns: 80, rows: 100000, color: false, unicode: false }).split('\n');
+  assert.ok(fullLines.length >= 2000, `fixture must have >= 2000 wrapped lines; got ${fullLines.length}`);
+
+  const wtOpts = { columns: 120, rows: 36, color: true, unicode: true };
+  const conhostOpts = { columns: 80, rows: 25, color: true, unicode: false };
+
+  // Warm initial cache + V8 JIT, and verify cached output equals a fresh-object render byte-for-byte.
+  const firstWt = renderFrame(state, wtOpts);
+  const freshState = makeState({
+    ...state,
+    transcript: transcript.map((m) => ({ ...m })),
+  });
+  assert.equal(firstWt, renderFrame(freshState, wtOpts), 'cached renderFrame must match fresh render byte-for-byte');
+  renderFrame(state, conhostOpts);
+
+  // Measure 120 incremental repaints (60 Windows Terminal 120x36 unicode + 60 conhost 80x25 ASCII)
+  // while keystrokes, spinnerTick, and streaming reply text advance on every frame.
+  const frames = 120;
+  const t0 = performance.now();
+  for (let i = 0; i < frames; i += 1) {
+    state.status.spinnerTick = i;
+    state.inputBuffer = `typing in windows terminal ${i}`;
+    state.cursor = state.inputBuffer.length;
+    if (i % 2 === 0) streamingReply.text += ' tok';
+    renderFrame(state, i % 2 === 0 ? wtOpts : conhostOpts);
+  }
+  const elapsedMs = performance.now() - t0;
+  const avgMs = elapsedMs / frames;
+  assert.ok(
+    avgMs < 1.5,
+    `2000-line transcript incremental repaint averaged ${avgMs.toFixed(2)}ms/frame (${elapsedMs.toFixed(1)}ms for ${frames} frames); must stay < 1.5ms/frame`,
+  );
+
+  // Also bound wrapText linear O(L) cost on a 20,000-char unspaced log/JSON word.
+  const longWord = '0123456789abcdef'.repeat(1250);
+  const tw0 = performance.now();
+  const wrapped = wrapText(longWord, 80);
+  const wrapElapsedMs = performance.now() - tw0;
+  assert.equal(wrapped.length, 250);
+  assert.ok(
+    wrapElapsedMs < 40,
+    `wrapText on a 20,000-char unspaced word took ${wrapElapsedMs.toFixed(1)}ms (quadratic regression); must stay < 40ms`,
+  );
+});
+
+test('render_emoji_variation_selectors_and_zwj_clusters_measure_and_wrap_accurately', async () => {
+  const { displayWidth, wrapText, renderFrame } = await loadRender();
+  assert.equal(displayWidth('🚀'), 2, 'U+1F680 rocket is 2 columns wide');
+  assert.equal(displayWidth('🚨'), 2, 'U+1F6A8 siren is 2 columns wide');
+  assert.equal(displayWidth('🪄'), 2, 'U+1FA84 wand (Extended-A) is 2 columns wide');
+  assert.equal(displayWidth('✅'), 2, 'U+2705 check mark is 2 columns wide');
+  assert.equal(displayWidth('⚠️'), 2, 'U+26A0 + U+FE0F VS16 warning emoji is 2 columns wide');
+  assert.equal(displayWidth('👍🏽'), 2, 'emoji + Fitzpatrick skin-tone modifier is 2 columns wide');
+  assert.equal(displayWidth('👨‍💻'), 2, 'ZWJ technologist cluster occupies 2 columns, not 5');
+  assert.equal(displayWidth('🏳️‍🌈'), 2, 'ZWJ flag cluster occupies 2 columns');
+  assert.equal(displayWidth('🇺🇸'), 2, 'regional indicator flag pair occupies 2 columns');
+  assert.equal(displayWidth('─'), 1, 'box-drawing horizontal bar stays 1 column');
+  assert.equal(displayWidth('│'), 1, 'box-drawing vertical bar stays 1 column');
+
+  const broken = wrapText('👨‍💻👨‍💻👨‍💻', 4);
+  assert.deepEqual(broken, ['👨‍💻👨‍💻', '👨‍💻'], 'hard wrap must not split inside a ZWJ grapheme cluster');
+
+  const state = makeState({
+    status: { model: 'qwen3-coder:30b', provider: 'ollama', cwd: '/w', tokens: 0, elapsedMs: 0, spinnerTick: 0 },
+    transcript: [{ role: 'assistant', text: 'Deploy 🚀🚀 status' }],
+  });
+  const frame = renderFrame(state, { columns: 24, rows: 20, color: false, unicode: true });
+  for (const line of stripAnsi(frame).split('\n')) {
+    assert.ok(
+      displayWidth(line) <= 24,
+      `rendered emoji line exceeds 24 display columns (${displayWidth(line)}): ${JSON.stringify(line)}`,
+    );
+  }
+  const deployLines = stripAnsi(frame).split('\n').filter((l) => l.includes('Deploy') || l.includes('status'));
+  assert.equal(deployLines.length, 2, '26-column assistant emoji line must wrap onto 2 lines at columns=24');
+});

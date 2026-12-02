@@ -13,10 +13,12 @@ stdlib-only, ASCII-only, Windows + Linux safe.
 """
 
 import json
+import math
 import os
 import sys
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlparse
 
 # Add driver to path for imports if needed.
 DRIVER_DIR = Path(__file__).resolve().parent
@@ -28,8 +30,162 @@ from backend_config import (  # noqa: E402
     validate_base_url,
     validate_is_local_base_url,
 )
+from activity_feed import observe_transport  # noqa: E402
 from codex_driver import CodexDriver  # noqa: E402
 from openai_transport import _AuthStripRedirectHandler, MAX_RESPONSE_SIZE  # noqa: E402
+from turn_context import DENSE_CHARS_PER_TOKEN, OLLAMA_REPLY_RESERVE, WindowRefusal, reported_count  # noqa: E402
+
+# Window of Ollama's OpenAI-compatible /v1 route. Source: driver/turn_context.py:8-9 (the /v1 route IGNORES
+# num_ctx and runs at 4096 tokens, silently cutting the START of longer input; finding f-db2dd2fa). This is
+# the window applied to every Ollama-targeted request on this route; it is deliberately NOT the 32768 bucket
+# of the native /api/chat route (turn_context.OLLAMA_NUM_CTX_MAX).
+OLLAMA_V1_FIXED_WINDOW = 4096
+# OLLAMA_REPLY_RESERVE (imported above from driver/turn_context.py:40, 1024 tokens) is the reply reserve when the
+# request omits max_tokens.
+# Ollama's documented default listen address and port (OLLAMA_HOST default 127.0.0.1:11434).
+OLLAMA_DEFAULT_PORT = 11434
+
+
+# The window refusal is one exception type (turn_context.WindowRefusal), so every retry and fallback loop can
+# recognise it and re-raise it at once. The old name is kept as an alias for existing importers.
+OllamaWindowRefusal = WindowRefusal
+
+
+def is_ollama_base_url(base_url) -> bool:
+    """True when base_url is treated as an Ollama server, for an endpoint with NO declaration (ruling 3).
+
+    A declaration decides first (guard_ollama_v1 `ollama`: True or False). Only when the config declares no
+    provider are these signals used, and any one of them is enough:
+      - port 11434 (Ollama's default listen port) on any host, loopback or not (so a non-Ollama service on that port
+        is guarded too when it is undeclared);
+      - a hostname containing "ollama", case-insensitive (ollama.internal, ollama-proxy.example.com).
+    A base_url that cannot be parsed is treated as Ollama (fail closed: the guard can only refuse more).
+    Remaining limit: an undeclared Ollama server on another port with no "ollama" in its hostname is not guarded.
+    """
+    try:
+        parsed = urlparse(base_url)
+        host = (parsed.hostname or "").lower()
+        port = parsed.port
+    except (ValueError, TypeError, AttributeError):
+        return True
+    return port == OLLAMA_DEFAULT_PORT or "ollama" in host
+
+
+def _reject_non_text_parts(messages) -> None:
+    """Refuse any content part that is not a text part (ruling 1, fail closed).
+
+    An image or other non-text part carries data this route cannot size from characters, so the request is refused
+    before any request is sent. No earlier code path rejects these parts on the OpenAI-compatible route.
+    """
+    for message in messages:
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if not (isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str)):
+                raise WindowRefusal(
+                    "non-text parts cannot be sized on this route, so the request is refused before it is sent. "
+                    f"The OpenAI-compatible Ollama route has a fixed window of {OLLAMA_V1_FIXED_WINDOW} tokens. "
+                    "Use the native Ollama route (/api/chat) for this input, or send text parts only."
+                )
+
+
+def _estimate_tokens(payload) -> int:
+    """Conservative (2 characters per token) estimate of the whole request (ruling 1).
+
+    The estimate is ceil(len(json.dumps(payload)) / 2). json.dumps with default arguments is exactly the body
+    make_openai_compatible_transport POSTs, so every field the server tokenizes is counted: all messages and roles,
+    content in any form, tool_calls and their arguments, tool results, names, the tools/functions schema,
+    response_format and system text. The serialized body is a superset of the messages and tools members, so it
+    cannot under-count them, and JSON escaping only adds characters. Counting message content alone under-counted a
+    30000-character tool_calls argument as 202 characters (review section A).
+    """
+    messages = payload.get("messages") if isinstance(payload, dict) else None
+    if isinstance(messages, list):
+        _reject_non_text_parts(messages)
+    return math.ceil(len(json.dumps(payload)) / DENSE_CHARS_PER_TOKEN)
+
+
+def _reply_reserve(payload) -> int:
+    """Use the default for an omitted limit, or validate the supplied positive integer."""
+    value = payload.get("max_tokens", OLLAMA_REPLY_RESERVE)
+    if isinstance(value, float) and value.is_integer() and value > 0:
+        return int(value)
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    raise WindowRefusal(f"max_tokens {value!r} must be a positive integer")
+
+
+def _usage_prompt_tokens(reply):
+    """The raw usage.prompt_tokens of a reply (any JSON type), or None when the reply has no usage object."""
+    usage = reply.get("usage") if isinstance(reply, dict) else None
+    return usage.get("prompt_tokens") if isinstance(usage, dict) else None
+
+
+def _reserve_refusal(reserve: int) -> str:
+    return (
+        f"max_tokens {reserve} is at or over the window {OLLAMA_V1_FIXED_WINDOW}, so no input fits and every request "
+        f"is refused. The OpenAI-compatible Ollama route has a fixed window of {OLLAMA_V1_FIXED_WINDOW} tokens and the "
+        f"reply must fit inside it: lower max_tokens below {OLLAMA_V1_FIXED_WINDOW}, or use the native Ollama route "
+        "(/api/chat, which `aesop ask` and the chat TUI use)."
+    )
+
+
+def _pre_request_refusal(estimate: int, reserve: int) -> str:
+    return (
+        f"input ~{estimate} tokens ({DENSE_CHARS_PER_TOKEN} characters per token) plus a reply reserve of {reserve} "
+        f"tokens is over the window {OLLAMA_V1_FIXED_WINDOW}. The OpenAI-compatible Ollama route has a fixed window of "
+        f"{OLLAMA_V1_FIXED_WINDOW} tokens and ignores num_ctx, so the start of longer input is cut and the "
+        "answer would cover only part of it. Use the native Ollama route (/api/chat, which `aesop ask` and the "
+        "chat TUI use) instead, or a smaller input."
+    )
+
+
+def _post_response_refusal(count) -> str:
+    shown = "Infinity" if count == math.inf else str(math.trunc(count))
+    return (
+        f"the reply reports prompt_tokens {shown}, at or over the window {OLLAMA_V1_FIXED_WINDOW}. "
+        "The OpenAI-compatible Ollama route has a fixed window and cut the input, so the answer is refused. "
+        "Use the native Ollama route (/api/chat) instead, or a smaller input."
+    )
+
+
+def guard_ollama_v1(transport, base_url, *, ollama: Optional[bool] = None):
+    """Wrap a transport with the fixed-window check for Ollama's /v1 route (findings f-c850a8af).
+
+    Ruling 3: an explicit declaration decides. `ollama` True guards the route on any base_url; `ollama` False leaves
+    it unguarded on any base_url (a declared non-Ollama provider, even on port 11434 or an "ollama" hostname).
+    With `ollama` None (no declaration) is_ollama_base_url(base_url) decides. An unguarded route gets the transport
+    back unchanged (same object). For a guarded route:
+      1. before any request, a max_tokens at or over the window raises WindowRefusal (every request is refused,
+         with the reason and the fix in the message); otherwise the estimate of the whole serialized request plus
+         the reply reserve (a positive integral max_tokens, default OLLAMA_REPLY_RESERVE) over OLLAMA_V1_FIXED_WINDOW
+         raises WindowRefusal with zero calls to the inner transport; non-text content parts are refused the same way;
+      2. after the response, a usage.prompt_tokens that is a usable count at or over the window (a finite number, a
+         numeric string, or +Infinity; see turn_context.reported_count) raises WindowRefusal. Any other usage value,
+         or no usage, returns the reply unchanged (the pre-request check already ran). Nothing here raises for a
+         malformed usage value.
+    """
+    guard = is_ollama_base_url(base_url) if ollama is None else bool(ollama)
+    if not guard:
+        return transport
+
+    def guarded(payload: dict) -> dict:
+        reserve = _reply_reserve(payload)
+        if reserve >= OLLAMA_V1_FIXED_WINDOW:
+            raise WindowRefusal(_reserve_refusal(reserve))
+        if isinstance(payload.get("max_tokens"), float):
+            payload = dict(payload, max_tokens=reserve)
+        estimate = _estimate_tokens(payload)
+        if estimate + reserve > OLLAMA_V1_FIXED_WINDOW:
+            raise WindowRefusal(_pre_request_refusal(estimate, reserve))
+        reply = transport(payload)
+        count = reported_count(_usage_prompt_tokens(reply))
+        if count is not None and (count == math.inf or count >= OLLAMA_V1_FIXED_WINDOW):
+            raise WindowRefusal(_post_response_refusal(count))
+        return reply
+
+    return guarded
 
 
 def make_openai_compatible_transport(
@@ -37,6 +193,7 @@ def make_openai_compatible_transport(
     api_key_env: str = "OPENAI_API_KEY",
     timeout_s: float = 120.0,
     is_local: bool = False,
+    ignore_env_proxy: bool = False,
 ):
     """Factory function: return a transport callable for an OpenAI-compatible endpoint.
 
@@ -48,6 +205,9 @@ def make_openai_compatible_transport(
             instead of raising. Requires a loopback base_url (validated here):
             the key waiver keys off this VALIDATED flag, never off the URL
             text (a substring check is spoofable, e.g. "localhost.attacker.example").
+        ignore_env_proxy: if True, HTTP(S)_PROXY / ALL_PROXY environment
+            variables are ignored for this transport (an empty ProxyHandler
+            is installed). Default False keeps urllib's env-proxy behavior.
 
     Returns:
         A transport callable (payload dict) -> dict matching the CodexDriver contract.
@@ -101,7 +261,10 @@ def make_openai_compatible_transport(
             # POST with hard timeout.
             # Create a custom opener with auth-stripping redirect handler.
             # This prevents Authorization header leakage on cross-origin redirects.
-            opener = urllib.request.build_opener(_AuthStripRedirectHandler())
+            handlers = [_AuthStripRedirectHandler()]
+            if ignore_env_proxy:
+                handlers.insert(0, urllib.request.ProxyHandler({}))
+            opener = urllib.request.build_opener(*handlers)
             with opener.open(request, timeout=timeout_s) as response:
                 status = response.status
                 # Cap response read at MAX_RESPONSE_SIZE bytes before parsing.
@@ -160,6 +323,7 @@ class OpenAICompatibleDriver(CodexDriver):
         max_retries: int = 2,
         timeout_s: float = 120.0,
         allow_unverified_models: bool = False,
+        ollama: Optional[bool] = None,
     ):
         """Initialize the OpenAI-compatible driver.
 
@@ -178,6 +342,9 @@ class OpenAICompatibleDriver(CodexDriver):
             max_owned_bytes: max total bytes of owned files (default 200KB).
             max_retries: max in-turn retries on malformed JSON (default 2).
             timeout_s: HTTP timeout in seconds (default 120).
+            ollama: The config's declaration of the provider (build_driver: True for provider "ollama", False for
+                any other declared provider, None when no provider is declared). A declaration decides: True guards
+                the fixed /v1 window, False does not. None falls back to is_ollama_base_url(base_url). Default None.
         """
         # SSRF guard: validate base_url UNCONDITIONALLY at construction
         # (parity with OpenAICompatibleOrchestratorBackend.__init__), so a
@@ -233,6 +400,12 @@ class OpenAICompatibleDriver(CodexDriver):
             timeout_s=timeout_s,
             allow_unverified_models=guard_allow,
         )
+        # Fixed-window check for Ollama's /v1 route (ruling 1/2): lives here, the lowest shared point, so every
+        # caller of this driver is covered. Non-Ollama base_urls get the transport back unchanged.
+        self._transport = guard_ollama_v1(self._transport, base_url, ollama=ollama)
+        # Mirror every model call to the shared activity feed (driver/activity_feed.py).
+        # Wrapping the transport keeps the reply and any raised exception unchanged.
+        self._transport = observe_transport(self._transport)
 
     def probe_capabilities(self) -> DriverCapabilities:
         """Honest capability matrix for OpenAI-compatible backend.
