@@ -23,7 +23,15 @@ def _ro_conn(db: Path):
     if not db.is_file(): return None
     c = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True); c.row_factory = sqlite3.Row; return c
 
-def _cols(c, tbl: str) -> set: return {r[1] for r in c.execute(f"PRAGMA table_info({tbl})").fetchall()} if c else set()
+# SQL text is always a compile-time literal; schema names and row values only ever travel as bound parameters.
+_THREADS_SQL = {
+    "recency_at_ms": "SELECT * FROM threads WHERE archived=0 ORDER BY recency_at_ms DESC LIMIT 24",
+    "updated_at_ms": "SELECT * FROM threads WHERE archived=0 ORDER BY updated_at_ms DESC LIMIT 24",
+    "rowid": "SELECT * FROM threads WHERE archived=0 ORDER BY rowid DESC LIMIT 24",
+}
+_LATEST_ITEM_SQL = "SELECT * FROM thread_items WHERE thread_id=? ORDER BY rowid DESC LIMIT 1"
+
+def _cols(c, tbl: str) -> set: return {r[0] for r in c.execute("SELECT name FROM pragma_table_info(?)", (tbl,)).fetchall()} if c else set()
 
 def _codex_workers(codex_root: Path) -> list:
     out, sdb, hdb, qdb = [], codex_root / "state_5.sqlite", codex_root / "thread_history_1.sqlite", codex_root / "queue_1.sqlite"
@@ -32,8 +40,8 @@ def _codex_workers(codex_root: Path) -> list:
         with closing(_ro_conn(sdb)) as sc:
             tc = _cols(sc, "threads")
             if not tc: return out
-            ord_by = "recency_at_ms DESC" if "recency_at_ms" in tc else ("updated_at_ms DESC" if "updated_at_ms" in tc else "rowid DESC")
-            threads = [dict(r) for r in sc.execute(f"SELECT * FROM threads WHERE archived=0 ORDER BY {ord_by} LIMIT 24").fetchall()]
+            order_key = "recency_at_ms" if "recency_at_ms" in tc else ("updated_at_ms" if "updated_at_ms" in tc else "rowid")
+            threads = [dict(r) for r in sc.execute(_THREADS_SQL[order_key]).fetchall()]
         qtids = set()
         if qdb.is_file():
             with closing(_ro_conn(qdb)) as qc:
@@ -41,13 +49,13 @@ def _codex_workers(codex_root: Path) -> list:
                     qtids = {str(r["thread_id"]) for r in map(dict, qc.execute("SELECT * FROM queued_items LIMIT 200")) if r.get("status") not in ("done", "completed", "cancelled")}
         hc = _ro_conn(hdb)
         try:
-            tcols, icols = _cols(hc, "thread_turns"), (_cols(hc, "thread_items") - {"item_json"})
-            isel = ", ".join(sorted(icols)) if icols else "*"
+            tcols, icols = _cols(hc, "thread_turns"), _cols(hc, "thread_items")
             for th in threads:
                 tid = str(th.get("id") or th.get("thread_id") or "")
                 if not tid or any("guardian_review" in str(v) for v in th.values() if v): continue
                 lt_r = dict(hc.execute("SELECT * FROM thread_turns WHERE thread_id=? ORDER BY rowid DESC LIMIT 1", (tid,)).fetchone() or {}) if "thread_id" in tcols else {}
-                li = dict(hc.execute(f"SELECT {isel} FROM thread_items WHERE thread_id=? ORDER BY rowid DESC LIMIT 1", (tid,)).fetchone() or {}) if "thread_id" in icols else {}
+                li = dict(hc.execute(_LATEST_ITEM_SQL, (tid,)).fetchone() or {}) if "thread_id" in icols else {}
+                li.pop("item_json", None)  # large raw payload; never used for classification
                 lt, itp = str(lt_r.get("status") or lt_r.get("state") or "").lower(), str(li.get("type") or li.get("kind") or li.get("item_type") or "").lower()
                 ist = str(li.get("status") or li.get("state") or ("completed" if "completed_at_ms" in li and li.get("completed_at_ms") is not None else ("running" if "completed_at_ms" in li and li else ""))).lower()
                 st = "blocked" if "block" in lt or "approval" in lt or "block" in ist or "approval" in itp else ("tool_use" if any(k in itp for k in ("tool", "command", "exec", "function")) and ist not in ("completed", "done", "failed", "cancelled") else ("streaming" if lt in ("in_progress", "running", "streaming", "active", "pending") or tid in qtids else "idle"))
