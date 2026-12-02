@@ -92,5 +92,82 @@ class SplitShapeTests(unittest.TestCase):
         self.assertEqual(blc.main(["--bogus"]), 2)
 
 
+TOOL_SRC = os.path.join(REPO_ROOT, "tools", "build_lane_contract.py")
+
+
+def _tool_copy():
+    """Temp checkout holding a copy of the builder and contract/ (never the real repo)."""
+    root = tempfile.mkdtemp()
+    os.makedirs(os.path.join(root, "tools"))
+    shutil.copy(TOOL_SRC, os.path.join(root, "tools", "build_lane_contract.py"))
+    shutil.copytree(os.path.join(REPO_ROOT, "contract"), os.path.join(root, "contract"))
+    return root
+
+
+def _run(root, *args):
+    """Run the copied builder CLI inside root; its REPO_ROOT is root."""
+    return subprocess.run(
+        [sys.executable, os.path.join(root, "tools", "build_lane_contract.py"), *args],
+        capture_output=True, encoding="utf-8", errors="replace", cwd=root)
+
+
+def _write_source(root, name, text):
+    with open(os.path.join(root, "contract", name + ".md"), "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(text)
+
+
+class FailClosedTests(unittest.TestCase):
+    def setUp(self):
+        self.root = _tool_copy()
+        self.addCleanup(shutil.rmtree, self.root, True)
+
+    def test_empty_source_write_refuses_and_names_file(self):
+        # Finding 1: an empty contract source must not produce a contract.
+        _write_source(self.root, "judgement", "")
+        proc = _run(self.root, "--write")
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("judgement.md", proc.stdout + proc.stderr)
+
+    def test_whitespace_only_source_refuses_and_names_file(self):
+        # Finding 1: whitespace-only counts as empty.
+        _write_source(self.root, "review", "  \n\n\t\n")
+        proc = _run(self.root, "--write")
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("review.md", proc.stdout + proc.stderr)
+
+    def test_check_never_passes_on_empty_source(self):
+        # Finding 1: --check must not exit 0 for a contract built from an empty section.
+        _write_source(self.root, "judgement", "")
+        _run(self.root, "--write")  # setup only; its result is asserted in the write test
+        proc = _run(self.root, "--check")
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("judgement.md", proc.stdout + proc.stderr)
+
+    def test_failed_write_leaves_existing_file_byte_identical(self):
+        # Finding 2: a build that fails must not truncate LANE-CONTRACT.md.
+        target = os.path.join(self.root, "LANE-CONTRACT.md")
+        old = b"previous contract bytes\n"
+        with open(target, "wb") as fh:
+            fh.write(old)
+        os.remove(os.path.join(self.root, "contract", "judgement.md"))
+        proc = _run(self.root, "--write")
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        with open(target, "rb") as fh:
+            self.assertEqual(fh.read(), old)
+
+    def test_successful_write_replaces_file_and_leaves_no_temp_files(self):
+        # Finding 2: the atomic path still writes the exact build output and cleans up.
+        target = os.path.join(self.root, "LANE-CONTRACT.md")
+        with open(target, "wb") as fh:
+            fh.write(b"stale\n")
+        proc = _run(self.root, "--write")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        with open(target, "rb") as fh:
+            written = fh.read()
+        with open(os.path.join(REPO_ROOT, "LANE-CONTRACT.md"), "rb") as fh:
+            self.assertEqual(written.replace(b"\r\n", b"\n"), fh.read().replace(b"\r\n", b"\n"))
+        self.assertEqual(sorted(os.listdir(self.root)), ["LANE-CONTRACT.md", "contract", "tools"])
+
+
 if __name__ == "__main__":
     unittest.main()
