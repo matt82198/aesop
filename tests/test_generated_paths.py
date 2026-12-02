@@ -273,6 +273,12 @@ class TestCliContract(CliTestCase):
         self.assertEqual(res.returncode, 1)
         self.assertIn("tools/INDEX.md", res.stderr)
 
+    def test_explicit_stdin_with_positional_path_never_exits_0_unchecked(self):
+        # Finding 2 (generated_paths.py:529): --stdin was silently ignored when a
+        # positional path was also given, so the piped generated path passed with exit 0.
+        res = self.run_cli(["--check", "--stdin", "README.md"], stdin_text="tools/INDEX.md\n")
+        self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+
 
 def _rmtree_chmod_onerror(func, path, exc_info):
     """shutil.rmtree onerror: clear the read-only bit, then retry the failed op.

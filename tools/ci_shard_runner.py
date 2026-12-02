@@ -592,9 +592,12 @@ def _run_shard(shard_id, total_shards, timing_file, emit_timing, prefix):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
             self.class_skipped = 0
+            self.method_skipped = 0
+            self._current_test = None
 
         def startTest(self, test):
             state["last_started"] = str(test)
+            self._current_test = test
             super().startTest(test)
             # Flush the test header immediately so a hard exit (e.g. os._exit)
             # still leaves the last started test visible in parent output.
@@ -606,6 +609,10 @@ def _run_shard(shard_id, total_shards, timing_file, emit_timing, prefix):
                 self.class_skipped += class_counts.get(desc[len("setUpClass ("):-1], 0)
             elif desc.startswith("setUpModule (") and desc.endswith(")"):
                 self.class_skipped += module_counts.get(desc[len("setUpModule ("):-1], 0)
+            elif test is self._current_test:
+                # A @skip'd method still gets startTest(), so unittest counts it in
+                # testsRun. Subtract it from ran and count it as skipped instead.
+                self.method_skipped += 1
             super().addSkip(test, reason)
 
     print(f"Shard {shard_id}: expected {expected_count} test(s)", flush=True)
@@ -626,8 +633,8 @@ def _run_shard(shard_id, total_shards, timing_file, emit_timing, prefix):
             sys.exit(1)
         if not result.wasSuccessful():
             sys.exit(1)
-        ran += result.testsRun
-        skipped += result.class_skipped
+        ran += result.testsRun - result.method_skipped
+        skipped += result.class_skipped + result.method_skipped
         if emit_timing:
             test_timings[f"tests/{name}.py"] = round(time.monotonic() - started, 3)
     if skipped:

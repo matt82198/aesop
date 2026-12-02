@@ -518,6 +518,11 @@ def main(argv: List[str]) -> int:
     if read_stdin and not do_check:
         sys.stderr.write("generated_paths: --stdin requires --check\n" + USAGE)
         return 2
+    if read_stdin and paths:
+        # Refuse rather than check one source and silently drop the other: exit 0
+        # must mean every path from every source was classified.
+        sys.stderr.write("generated_paths: --stdin takes no positional paths; pass one source\n" + USAGE)
+        return 2
     if not do_list and not do_check:
         return _emit_list(as_json)
     if do_list:

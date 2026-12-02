@@ -447,6 +447,41 @@ class TestShardCountLine(unittest.TestCase):
         self.assertEqual(out.strip().splitlines()[-1],
                          "AESOP_SHARD_COUNT mode=unittest expected=2 ran=2 skipped=0")
 
+    @staticmethod
+    def _method_skip_module(*, all_skipped):
+        import types
+
+        class _Case(unittest.TestCase):
+            @unittest.skip("method-level skip")
+            def test_a(self):
+                pass
+
+            if all_skipped:
+                @unittest.skip("method-level skip")
+                def test_b(self):
+                    pass
+            else:
+                def test_b(self):
+                    pass
+
+        module = types.ModuleType("tests.test_a")
+        module.Case = _Case
+        return module
+
+    def test_all_method_skipped_shard_fails_closed(self):
+        # Finding 1 (ci_shard_runner.py:629): unittest counts @skip methods in testsRun.
+        # A shard where nothing executed must not pass as ran=expected.
+        code, out, _err, _calls = self._run_main(
+            pytest_mode=False, module=self._method_skip_module(all_skipped=True))
+        self.assertNotEqual(code, 0, out)
+
+    def test_method_skips_are_reported_as_skipped_not_ran(self):
+        code, out, _err, _calls = self._run_main(
+            pytest_mode=False, module=self._method_skip_module(all_skipped=False))
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip().splitlines()[-1],
+                         "AESOP_SHARD_COUNT mode=unittest expected=2 ran=1 skipped=1")
+
     def test_timing_run_preserves_test_failures(self):
         module = self._fake_module()
         module.Case.test_a = lambda case: case.fail("timed failure")
@@ -563,11 +598,12 @@ def _run_main(argv, faulthandler_mock, runner_mock, timing_file=None):
 
 
 def _passing_runner(tests=2):
-    """Passing TextTestRunner stand-in whose run() reports `tests` executed, none class-skipped."""
+    """Passing TextTestRunner stand-in whose run() reports `tests` executed, none skipped."""
     runner = unittest.mock.Mock()
     runner.run.return_value.wasSuccessful.return_value = True
     runner.run.return_value.testsRun = tests
     runner.run.return_value.class_skipped = 0
+    runner.run.return_value.method_skipped = 0
     return runner
 
 
