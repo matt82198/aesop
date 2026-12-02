@@ -137,6 +137,39 @@ export function displayWidth(s) {
   return w;
 }
 
+const ANSI_SPLIT = /(\x1b\[[0-9;?]*[A-Za-z])/;
+export const stripAnsi = (s) => String(s).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+
+export function sliceByDisplayWidth(str, maxCols) {
+  if (!(maxCols > 0)) return '';
+  const parts = String(str).split(ANSI_SPLIT);
+  let out = '';
+  let cols = 0;
+  let sgr = false;
+  for (let i = 0; i < parts.length; i++) {
+    if (i % 2 === 1) {
+      out += parts[i];
+      if (parts[i].endsWith('m')) sgr = parts[i] !== SGR.reset && parts[i] !== '\x1b[m';
+      continue;
+    }
+    for (const { segment } of GRAPHEME_SEGMENTER.segment(parts[i])) {
+      const w = graphemeWidth(segment);
+      if (cols + w > maxCols || (w === 0 && cols >= maxCols)) return sgr ? `${out}${SGR.reset}` : out;
+      out += segment;
+      cols += w;
+    }
+  }
+  return out;
+}
+
+export function padEndDisplayWidth(str, targetCols) {
+  const cols = Math.max(0, Math.trunc(targetCols));
+  const s = String(str);
+  const clipped = displayWidth(stripAnsi(s)) > cols ? sliceByDisplayWidth(s, cols) : s;
+  const pad = cols - displayWidth(stripAnsi(clipped));
+  return pad > 0 ? `${clipped}${' '.repeat(pad)}` : clipped;
+}
+
 // Fast path for the common line: pure single-unit characters, no leading space, and it already fits.
 // Its wrap is the line itself, so the grapheme segmentation below is skipped.
 function isNarrowSingleLine(para, width) {
@@ -221,13 +254,16 @@ export function wrapText(text, width) {
  * `paint` styles each finished line (identity when color is off).
  * @returns {string[]}
  */
-function block(firstPrefix, restPrefix, text, columns, paint) {
+export function block(firstPrefix, restPrefix, text, columns, paint = (s) => s) {
   // The prefix gives way before the text does: it is clipped so at least one column stays for body.
-  const prefixLen = Math.min(Math.max(firstPrefix.length, restPrefix.length), Math.max(0, columns - 1));
-  const width = columns - prefixLen;
+  const prefixCols = Math.min(
+    Math.max(displayWidth(stripAnsi(firstPrefix)), displayWidth(stripAnsi(restPrefix))),
+    Math.max(0, columns - 1),
+  );
+  const width = Math.max(1, columns - prefixCols);
   return wrapText(text, width).map((body, i) => {
     const prefix = i === 0 ? firstPrefix : restPrefix;
-    return paint(`${prefix.slice(0, prefixLen)}${body}`);
+    return paint(`${sliceByDisplayWidth(prefix, prefixCols)}${body}`);
   });
 }
 
