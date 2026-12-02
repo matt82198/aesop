@@ -101,7 +101,7 @@ def _get_test_files(repo):
         if not output:
             return []
         return sorted([Path(line).stem for line in output.split("\n") if line])
-    except ReceiptError:
+    except (ReceiptError, OSError, subprocess.TimeoutExpired):
         return None
 
 
@@ -266,28 +266,96 @@ def scrubbed_part_env(environ):
 
 
 PART_TIMEOUT_ENV = "AESOP_RECEIPT_PART_TIMEOUT"
-# Below the pre-push hook's outer AESOP_RECEIPT_TIMEOUT (900s): a hung part goes RED on its own,
-# instead of the outer ceiling killing the hook and stranding the push with children orphaned.
-PART_TIMEOUT_DEFAULT_S = 600.0
 PART_TIMEOUT_EXIT = 124  # the coreutils `timeout` convention; any non-zero exit is red
 
+# Shard budgets are DERIVED from .github/shard-timing.json (the same file ci.yml passes to
+# ci_shard_runner.py), so the bound tracks the recorded workload instead of a hand-picked number.
+# shard budget = clamp(PART_BUDGET_MARGIN * recorded seconds of the files the runner assigns to
+# that shard, PART_BUDGET_FLOOR_S, PART_BUDGET_CEILING_S).
+# Measured inputs: the timing file records 410 files summing to ~1821s; the timing-aware 4-shard
+# split puts ~456s on each shard. On 2026-11-30 those shards took 730-821s of test time.
+# A 1.9 multiplier gives ~867s, leaving ~46s above the slowest measured test run.
+PART_BUDGET_MARGIN = 1.9
+PART_BUDGET_FLOOR_S = 600.0
+# Cap the part inside the outer hook budget (see OUTER_RECEIPT_TIMEOUT_S).
+PART_BUDGET_CEILING_S = 900.0
+# Used for a shard when the timing file or the tracked test list cannot be read. Stated, logged to
+# stderr, and set to the ceiling so an unreadable timing file never makes a healthy shard go red.
+PART_TIMEOUT_FALLBACK_S = PART_BUDGET_CEILING_S
+# Non-shard parts (fast gates) keep a fixed bound.
+PART_TIMEOUT_DEFAULT_S = 760.0
+# Allowance on top of the largest part budget for the outer pre-push hook timeout, covering the
+# fast parts, worktree setup and receipt signing. Mirrored by the AESOP_RECEIPT_TIMEOUT default in
+# hooks/pre-push-policy.sh (ceiling 900 + allowance 180 = 1080); keep the two in step.
+OUTER_TIMEOUT_ALLOWANCE_S = 180.0
+OUTER_RECEIPT_TIMEOUT_S = PART_BUDGET_CEILING_S + OUTER_TIMEOUT_ALLOWANCE_S
 
-def part_timeout_seconds(environ=None):
-    """Per-part wall-clock bound in seconds. Invalid, zero, negative or non-finite values fall back
-    to the default and say so on stderr: a bad value never disables the bound."""
+
+def shard_budget_from_load(load_s):
+    """Budget for a shard with `load_s` recorded seconds: margin times load, clamped to the floor
+    and ceiling. The clamp means a bound is never disabled and never unbounded."""
+    return min(PART_BUDGET_CEILING_S, max(PART_BUDGET_FLOOR_S, PART_BUDGET_MARGIN * float(load_s)))
+
+
+def shard_budget_seconds(shard_name, timing, test_files):
+    """Budget for `shard_name` (e.g. 'py-shard-2') from a timing map and the tracked test stems.
+
+    Uses ci_shard_runner's own assignment (timing-aware greedy bin-packing, same default weight
+    for untimed files), so the load summed here is the load the runner actually gives that shard.
+    """
+    import ci_shard_runner  # tools/ is on sys.path; the single source of the shard assignment
+    idx = int(shard_name.rsplit("-", 1)[1])
+    buckets = ci_shard_runner.distribute_shards_by_timing(list(test_files), len(_PY_SHARDS), timing)
+    load = sum(timing.get(stem, 1.0) for stem in buckets[idx])
+    return shard_budget_from_load(load)
+
+
+def _default_part_budget(name, repo):
+    """The budget a part gets when no env override is set. Shard parts derive from the recorded
+    timing under `repo`; a missing or unreadable input falls back to PART_TIMEOUT_FALLBACK_S
+    and says so on stderr."""
+    if name not in _PY_SHARDS:
+        return PART_TIMEOUT_DEFAULT_S
+    timing = _load_ci_timing(repo)
+    if not timing:
+        print("emit_receipt: .github/shard-timing.json is missing, invalid or empty under %s; "
+              "%s uses the fixed fallback %ds (budget not derived from recorded timing)"
+              % (repo, name, int(PART_TIMEOUT_FALLBACK_S)), file=sys.stderr)
+        return PART_TIMEOUT_FALLBACK_S
+    test_files = _get_test_files(repo)
+    if test_files is None:
+        print("emit_receipt: cannot list tracked test files under %s; %s uses the fixed fallback %ds "
+              "(budget not derived from recorded timing)" % (repo, name, int(PART_TIMEOUT_FALLBACK_S)),
+              file=sys.stderr)
+        return PART_TIMEOUT_FALLBACK_S
+    return shard_budget_seconds(name, timing, test_files)
+
+
+def _resolve_part_timeout(environ, get_default):
     environ = os.environ if environ is None else environ
     raw = environ.get(PART_TIMEOUT_ENV)
     if raw is None or not raw.strip():
-        return PART_TIMEOUT_DEFAULT_S
+        return get_default()
     try:
         value = float(raw)
     except ValueError:
         value = float("nan")
     if not math.isfinite(value) or value <= 0:
+        default = get_default()
         print("emit_receipt: invalid %s=%r; using the default %ds (the bound is never disabled)"
-              % (PART_TIMEOUT_ENV, raw, int(PART_TIMEOUT_DEFAULT_S)), file=sys.stderr)
-        return PART_TIMEOUT_DEFAULT_S
+              % (PART_TIMEOUT_ENV, raw, int(default)), file=sys.stderr)
+        return default
     return value
+
+
+def part_timeout_seconds(environ=None, default_s=None):
+    """Fixed per-part bound, with the same environment override as shard budgets."""
+    return _resolve_part_timeout(environ, lambda: PART_TIMEOUT_DEFAULT_S if default_s is None else default_s)
+
+
+def part_budget_seconds(name, repo, environ=None):
+    """Effective per-part bound: the env override when set, else the derived default for `name`."""
+    return _resolve_part_timeout(environ, lambda: _default_part_budget(name, repo))
 
 
 _TH32CS_SNAPPROCESS = 0x00000002
@@ -506,7 +574,7 @@ def run_part(repo, name, spec, throwaway_wt=None, log_path=None, environ=None):
     t0 = time.monotonic()
     source = os.environ if environ is None else environ
     env, _removed = scrub_child_env(source)
-    budget = part_timeout_seconds(source)
+    budget = part_budget_seconds(name, throwaway_wt or repo, environ=source)
 
     with tempfile.TemporaryDirectory(prefix="receipt-%s-" % name) as tmp:
         env["TMPDIR"] = tmp  # per-part temp dir, mirrors ci.yml's shard-specific TMPDIR
@@ -527,9 +595,12 @@ def run_part(repo, name, spec, throwaway_wt=None, log_path=None, environ=None):
                                            % (name, "%g" % budget))
     res = subprocess.CompletedProcess(argv, returncode, out_text, err_text)
     out = (res.stdout or "") + "\n" + (res.stderr or "")
-    if res.returncode != 0 and log_path is not None:
-        # A failing part must be explainable: keep its output tail on disk (never in the envelope).
-        _write_part_log(Path(log_path), res)
+    if log_path is not None:
+        if res.returncode:
+            # A failing part must be explainable: keep its output tail on disk (never in the envelope).
+            _write_part_log(Path(log_path), res)
+        else:
+            Path(log_path).unlink(missing_ok=True)
     # Only a digest of the command this part ran goes into the signed body (schema_version 2), never
     # the argv or the command text: a receipt is published, and a command line can carry secrets.
     ran_command = rc.canonical_command([str(a) for a in argv])
