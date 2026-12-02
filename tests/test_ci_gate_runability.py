@@ -1396,5 +1396,54 @@ class TestRefNameResolution(unittest.TestCase):
         self.assertEqual(code, 0, out)
 
 
+def _build_shadowed_repo(tmp: Path, origin_files: dict, local_files: dict) -> Path:
+    """origin/main holds origin_files; local branch main diverged to local_files; PR branch 'pr' has HEAD tree."""
+    root = tmp / 'repo'
+    root.mkdir()
+    _git(root, 'init', '-q')
+    _git(root, 'symbolic-ref', 'HEAD', 'refs/heads/main')
+    _write_tree(root, origin_files)
+    _git(root, 'add', '-A')
+    _git(root, 'commit', '-q', '--allow-empty', '-m', 'origin tip')
+    _git(root, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+    for rel in origin_files:
+        (root / rel).unlink()
+    _write_tree(root, local_files)
+    _git(root, 'add', '-A')
+    _git(root, 'commit', '-q', '--allow-empty', '-m', 'local main diverged')
+    _git(root, 'checkout', '-q', '-b', 'pr')
+    for rel in list(local_files):
+        if rel not in _head_files():
+            (root / rel).unlink()
+    _write_tree(root, _head_files())
+    _git(root, 'add', '-A')
+    _git(root, 'commit', '-q', '--allow-empty', '-m', 'head')
+    return root
+
+
+class TestBaseRefShadowedByLocalBranch(unittest.TestCase):
+    """Probe K: the base checkout's ref 'main' is origin's main; a local branch named main must not shadow it."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.tmp = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_local_main_with_file_does_not_pass_when_origin_main_lacks_it(self):
+        """Wrong PASS: local main has the verifier, origin/main (the real base) does not; must fail, naming the ref."""
+        root = _build_shadowed_repo(self.tmp, {}, {_VERIFIER: '# verifier\n'})
+        code, out = _run_gate(root)
+        self.assertEqual(code, 1, out)
+        self.assertIn("absent from ref 'main'", out)
+
+    def test_local_main_lacking_file_does_not_fail_when_origin_main_has_it(self):
+        """Control for the reverse shadow: origin/main has the verifier, local main does not; must pass."""
+        root = _build_shadowed_repo(self.tmp, {_VERIFIER: '# verifier\n'}, {})
+        code, out = _run_gate(root)
+        self.assertEqual(code, 0, out)
+
+
 if __name__ == '__main__':
     unittest.main()
