@@ -54,6 +54,11 @@ def _mk_repo(tmp):
     return repo
 
 
+def _fake_flag_value():
+    """A secret-looking flag value, assembled at runtime so no literal token sits in source."""
+    return "tok" + "-" + "ab12" * 6
+
+
 def _py_part(code):
     """A matrix part that runs an inline python snippet (cwd = throwaway worktree)."""
     return emit.PartSpec(lambda repo: [sys.executable, "-c", code])
@@ -94,7 +99,10 @@ class TestFailingPartLog(unittest.TestCase):
             registry = {"stub-ok": _py_part("print('fine')")}
             parts, _ = emit.run_matrix(repo, ["stub-ok"], registry=registry, jobs=1)
             self.assertFalse((repo / "state" / "receipts" / "parts" / head / "stub-ok.log").exists())
-            self.assertEqual(set(parts[0]), {"name", "exit_code", "test_count", "duration_s"})
+            # Additive only: the four original keys plus the command digest (no argv, no command text).
+            self.assertEqual(
+                set(parts[0]), {"name", "exit_code", "test_count", "duration_s", "command_sha256"}
+            )
 
     def test_failing_part_log_not_in_envelope(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -103,6 +111,23 @@ class TestFailingPartLog(unittest.TestCase):
             parts, skipped = emit.run_matrix(repo, ["stub-fail"], registry=registry, jobs=1)
             receipt = emit.build_receipt(repo, parts, skipped, slug="o/r", main_ref="HEAD")
             self.assertNotIn("secret-tail-text", repr(receipt))
+
+    def test_secret_looking_flag_value_in_argv_is_not_in_envelope_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _mk_repo(tmp)
+            argv = [sys.executable, "-c", "pass", "--token", _fake_flag_value()]
+            registry = {"stub-flag": emit.PartSpec(lambda _repo: list(argv))}
+            parts, skipped = emit.run_matrix(repo, ["stub-flag"], registry=registry, jobs=1)
+            receipt = emit.build_receipt(repo, parts, skipped, slug="o/r", main_ref="HEAD")
+            self.assertEqual(parts[0]["exit_code"], 0)
+            # The part is bound by digest of its canonical command, and the secret never appears.
+            self.assertEqual(
+                parts[0]["command_sha256"],
+                emit.rc.command_digest(emit.rc.canonical_command(argv)),
+            )
+            envelope_bytes = emit.rc.canonical_json(receipt).decode("ascii")
+            self.assertNotIn(_fake_flag_value(), envelope_bytes)
+            self.assertNotIn(_fake_flag_value(), repr(receipt))
 
 
 if __name__ == "__main__":

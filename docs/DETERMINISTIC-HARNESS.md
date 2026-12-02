@@ -45,11 +45,14 @@ The harness is organized into three layers:
 | Fleet backup, secret scan, and halt brake | Deterministic code | [../daemons/run-watchdog.sh](../daemons/run-watchdog.sh), [../daemons/selfheal.sh](../daemons/selfheal.sh), [../tools/secret_scan.py](../tools/secret_scan.py), and [../tools/halt.py](../tools/halt.py). |
 | Retry caps and heartbeat staleness | Deterministic code | [../tools/retry_ledger.py](../tools/retry_ledger.py) keeps a SQLite WAL ledger of task `start`, `heartbeat`, `fail`, `status`, and `stale` state. A task whose failures reach `max_retries` becomes BLOCKED, and `start` keeps it BLOCKED. |
 
+## Hand-back verifier
+
+[../tools/verify_handback.py](../tools/verify_handback.py) is a deterministic gate between worker completion and orchestrator review. It accepts a lane hand-back only when the signed receipt verifies, the worktree is clean, every changed path matches the declared scope, and the recorded test run exited 0. Its verdict is `ACCEPT`, `REJECT`, or `ERROR`, and `ERROR` fails closed when inputs or receipt material cannot be evaluated.
+
 ## Not yet shipped
 
-The four pieces below are designed but are not on `main`. Do not cite them as shipped until they land. The doc-truth test (tests/test_deterministic_harness_doc.py) fails while any path here exists, and fails while any cited path in the shipped sections is missing, so this section must be updated in the same change that lands one of them.
+The three pieces below are designed but are not on `main`. Do not cite them as shipped until they land. The doc-truth test (tests/test_deterministic_harness_doc.py) fails while any path here exists, and fails while any cited path in the shipped sections is missing, so this section must be updated in the same change that lands one of them.
 
-- `tools/verify_handback.py`: planned hand-back gate between worker completion and orchestrator review. Tracked in open PR 1485, not merged.
 - `schemas/gate-denial.v1.json` and `hooks/claude/gate-denial.mjs`: planned typed denial schema and shared emitter for pre-tool hook denials. The gate-denial schema and hook are not built, and no PR exists for them.
 
 ## Related pages
