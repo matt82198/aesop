@@ -75,6 +75,54 @@ def canonical_json(obj) -> bytes:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
 
 
+COMMAND_DIGEST_DOMAIN = "aesop-runner-command-v1\n"
+
+
+def canonical_command(argv) -> str:
+    """The one canonical string form of a runner part's command.
+
+    Rule, applied to each argv element in order: an element that is empty or contains any
+    whitespace is wrapped in double quotes, with no escaping (an element containing a double
+    quote is still just wrapped); any other element is kept verbatim. The results are joined with
+    exactly one ASCII space. The executable path is NOT normalised: argv[0] is used as given.
+    Raises TypeError when argv is not a list or tuple of strings.
+
+    A runner part is never published with its command text. The emitter stores only
+    command_digest(canonical_command(argv)) in the signed part. A hand-back's test_run.command is
+    checked by computing the same digest over that text, so a worker must compare with this
+    function (or command_digest) and not by hand. A command is not a secret, and a low-entropy
+    command can be guessed from its digest; that is accepted. There is no salt, because the gate
+    must be able to recompute the digest.
+
+    Print a digest to check a hand-back before submitting:
+      python tools/receipt_common.py "python -m unittest tests.test_verify_handback"
+    """
+    if not isinstance(argv, (list, tuple)) or not all(isinstance(a, str) for a in argv):
+        raise TypeError("argv must be a list of strings")
+    return " ".join(
+        '"' + a + '"' if (not a or any(ch.isspace() for ch in a)) else a for a in argv
+    )
+
+
+def command_digest(command: str) -> str:
+    """Lower-case hex SHA-256 of COMMAND_DIGEST_DOMAIN followed by the UTF-8 command text.
+
+    The fixed domain prefix keeps this digest distinct from any other hash in a receipt.
+    `command` must already be in canonical form (see canonical_command).
+    """
+    if not isinstance(command, str):
+        raise TypeError("command must be a string")
+    return hashlib.sha256((COMMAND_DIGEST_DOMAIN + command).encode("utf-8")).hexdigest()
+
+
+if __name__ == "__main__":
+    import sys as _sys
+
+    if len(_sys.argv) != 2:
+        raise SystemExit('usage: python tools/receipt_common.py "<command text>"')
+    print(command_digest(_sys.argv[1]))
+
+
 def _crypto():
     try:
         from cryptography.hazmat.primitives import serialization

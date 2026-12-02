@@ -604,10 +604,14 @@ def run_part(repo, name, spec, throwaway_wt=None, log_path=None, environ=None):
             _write_part_log(Path(log_path), res)
         else:
             Path(log_path).unlink(missing_ok=True)
+    # Only a digest of the command this part ran goes into the signed body (schema_version 2), never
+    # the argv or the command text: a receipt is published, and a command line can carry secrets.
+    ran_command = rc.canonical_command([str(a) for a in argv])
     record = read_shard_count_line(res.stdout)  # test_count only ever comes from the count line
     test_count = record[2] if record is not None else None
     return {"name": name, "exit_code": int(res.returncode), "test_count": test_count,
-            "duration_s": round(time.monotonic() - t0, 3)}
+            "duration_s": round(time.monotonic() - t0, 3),
+            "command_sha256": rc.command_digest(ran_command)}
 
 
 PART_LOG_TAIL_LINES = 200
@@ -1049,7 +1053,7 @@ def build_receipt(repo, parts, skipped, slug=None, main_ref=None, profile="scope
     trunk = resolve_trunk(repo, main_ref)
     return {
         "schema": 1,
-        "schema_version": 1,
+        "schema_version": 2,
         "profile": profile,
         "repo": slug or repo_slug(repo) or "unknown",
         "head_sha": head,
