@@ -7,14 +7,14 @@
 - **agent_driver.py** — the `AgentDriver` ABC + capability/request/result dataclasses. The contract. stdlib-only, no provider SDKs.
 - **claude_code_driver.py** — reference adapter (Claude Code parity): two ops concrete Python, three serviced by the harness.
 - **codex_driver.py** — Phase 2: OpenAI Chat Completions HTTP backend: dispatch_worker (file injection, JSON retry), run_command (own `command_timeout_s` knob, defaults to timeout_s), worker_status, get_tokens_spent. Transport injectable.
-- **proc_util.py** — `run_shell_bounded()`: shared run_command backing (RS-A F1/F7). Timeout
-  truly bounds wall-clock: child in own group/session; on expiry the WHOLE tree is killed
-  (taskkill /T /F Windows, killpg POSIX), exit 124 promptly, partial output preserved. Never
-  subprocess.run(shell=True, timeout=) — Windows kills only cmd.exe then re-blocks on the orphaned grandchild.
-- **openai_transport.py** — stdlib urllib transport for the OpenAI endpoint; injectable
-  seam (FakeTransport in tests: no API key or network).
-- **openai_compatible_driver.py** — OpenAI-compatible backend (Ollama, OpenRouter, etc.);
-  construct-time validate_base_url; key waiver only via loopback-validated is_local.
+- **headless_cli_driver.py** — `HeadlessCliDriver` (AgentDriver) for local headless agent CLIs. One isolated process per `dispatch_worker()` in the request workdir. Profiles (`PROFILES`): `codex-exec` (`codex exec`, prompt on stdin, `--approve-for-me` for automatic review in `workspace-write`, `--output-last-message` as the text channel; configured `openai` or `local_eval` via `-c model_provider=...`, open-weight via `--oss --local-provider {ollama,lmstudio}`) and `agy-headless` (`agy -p ... --output-format json --mode accept-edits`; no provider flag, so a `provider` override is rejected). `model` passes as `-m` (codex-exec) or `--model` (agy-headless). `validate_headless_options()` runs at config load. Env is an allow-list (`DEFAULT_ENV_ALLOWLIST` plus `seats.worker.env_passthrough`). Never sets `WorkerResult.verified`. Backend names `codex-exec` and `agy-headless` are wired in `backend_config.py` (`_HEADLESS_WORKER_BACKENDS`) and selectable via `--driver` in `wave_loop.py`.
+- **worker_pool.py** — Uniform mem-pointer pool router (`qwen`, `codex-exec`, `codex-app`, `agy-headless`, `agy-interactive`, `claude`/`orchestrator`), `AgyPoolGovernor` (`max_concurrent=3`, `stagger_ms=10000`), and `chat/peer_bus.mjs::dispatchPoolTarget`. Tests: `tests/test_worker_pool.py`, `tests/chat-worker-pool.test.mjs`.
+- **proc_util.py** — `run_shell_bounded()`: shared run_command backing (RS-A F1/F7). Timeout truly bounds wall-clock: child in own group/session; on expiry the WHOLE tree is killed (taskkill /T /F Windows, killpg POSIX), exit 124 promptly, partial output preserved. Never subprocess.run(shell=True, timeout=) — Windows kills only cmd.exe then re-blocks on the orphaned grandchild.
+- **openai_transport.py** — stdlib urllib transport for the OpenAI endpoint; injectable seam (FakeTransport in tests: no API key or network).
+- **openai_compatible_driver.py** — OpenAI-compatible backend (Ollama, OpenRouter, etc.); construct-time validate_base_url; key waiver only via loopback-validated is_local. Ollama `/v1` window checks: `openai_compatible_driver.py::guard_ollama_v1`.
+- **turn_backend.py / turn.py** — TUI driver P1: `python -m driver.turn [--json] [--model p/m] [--system s] [--timeout s] "prompt"`, one turn over openai_compatible_driver (proxy env ignored), exit codes = aesop ask (0/2/3/4/5/6). Claude ids/hosts refused (6) before any socket. run_turn mirrors start/chunk/end to the activity feed (activity_feed.py). P2 (turn_stream.py, turn_frames.py): `--stream`, `--frames` (AESOP-PIPE/1), `--serve` (one child, many turns, cancel), `--base-url`; `http.client` streaming, harness failure classes, `CancelToken`.
+  P3 (turn_context.py): Ollama `/api/chat`, bucketed sticky `num_ctx`; input that fits no bucket at 2 chars/token is REFUSED before any request (`error: ollama: window: input ~N tokens ...`, exit 4, f-c850a8af; never a cut view). P3 backstop (f-c850a8af, turn_stream.py `_refuse_full_window`, turn_context.py `reported_window_refusal`): when the native Ollama done frame reports `prompt_eval_count` >= the sent num_ctx, the streamed reply is refused after printing (`error: ollama: window: server reported a full window ...`, exit 4, never sent to a fallback); a reply below the window or with no reported count is unchanged. P4 (turn_gate.py): the boundary gate (port of assertProviderAllowed), run before stdin and per request; zero sockets counted. P5 (turn_engine.py): the routed engine behind `--serve`. P6: `aesop ask` runs through it. Full contract: driver/TURN.md. Tests: test_turn_{backend,cli,stream,serve,context,gate,engine}, test_activity_feed.
+- **Turn engine (spec H-R26)** — the driver is the one turn engine: lanes, the chat TUI, `aesop ask` and codex/gemini/agy turns all run through `python -m driver.turn`; `chat/` is a thin spawn adapter reading AESOP-PIPE/1 frames (`stdio/frames.mjs`) from one driver child per session, and where the Node harness and the driver disagree the driver wins. Non-Anthropic only: Claude ids and hosts are refused (exit 6) before any socket, `backend: claude` and the Codex CLI are barred from TUI turns ("codex" = the OpenAI HTTP backend), `/model orchestrator/seat` is the only Claude path. The Node harness stays the default until a golden-transcript parity test passes; `AESOP_CHAT_BACKEND=driver` selects the driver before that.
 - **verification_policy.py** — Maps verification tier -> orchestrator tuning (validate_all_json, spot_check_frac, repair_cap, require_adversarial_review).
 - **wave_loop.py** — the wave ENGINE: preflight ownership guard, parallel build,
   bounded repair (identical-failure repeats: 1st -> fresh-context redispatch via repeat_failure.py, 2nd -> item error identical-failure-repeat; repair_cap unchanged), per-repo batched git ship, recovery journal. Halt kill-switch checks
@@ -27,7 +27,7 @@
 - **brief_lint.py** — Brief lint, called in `_dispatch_and_journal` after build_manifest_item and before the first model call. ast-reads the item's acceptance test (explicit `acceptanceTestFile` key, else a `.py` token in testCmd), collects asserted string literals and names imported from the module under test, and checks the prompt contains them. Default appends a "Required names and strings" section and logs `brief-lint-added` to state_dir/brief_lint.log. Strict (item `briefLintStrict: true` or env `AESOP_BRIEF_LINT_STRICT=1`) raises BriefLintRefusal, so the item is marked failed and never dispatched. Tests: test_brief_lint_asserted_names.
 - **anthropic_driver.py** — Anthropic Messages API driver for bench seam (direct HTTP, no SDK).
 - **anthropic_transport.py** — stdlib urllib transport for the Anthropic endpoint.
-- **backend_config.py** — Seat config builder: reads `aesop.config.json` seats block, constructs driver instances.
+- **backend_config.py** — Seat config builder: reads `aesop.config.json` seats block, constructs driver instances. Also the chat provider seam (H-R26, H-R27): `validate_provider_entry(entry)` returns `(ok, reason)` for a chat `providers.<id>` entry using the same URL, loopback and key-env guards, and `load_provider_seat(entry)` accepts a valid entry unchanged as a seat; checked against `tests/fixtures/provider-config-cases.json` by `tests/test_provider_config_conformance.py`.
 - **context_pack.py** — Context-pack assembly for orchestrator decisions (allowlist-only reads).
   `add_evidence_to_pack()` is the ONLY supported way to attach already-in-memory evidence
   text to a pack built outside `build_context_pack()` — pure in-memory, never touches
@@ -36,6 +36,7 @@
   the placeholder name as a literal relative path against the process cwd — harmless only by
   coincidence when cwd == repo_root, `ContextPackViolation` otherwise).
 - **wave_scheduler.py** — Wave-manifest scheduler: builds worker driver from config, dispatches wave items. Tracker status marks are journaled via `WriteAPI.tracker_update_item` (F-01); never write tracker.json directly, and `tools/stateapi_lint.py` (scans driver/) fails closed on any raw tracker.json write here. wave_loop.py (2026-11-18) selects its worker via `resolve_worker_driver`; resolver error exits 1 (no Claude fallback); gap: no `--execute`, so the unset-key gate is skipped from this CLI. Tests: `tests/test_google_worker_seat.py::WaveLoopCliSeatTests`.
+- **fleet_probe.py / cross_llm_bus.py** — Read-only 6-surface fleet presence probe (`--once` JSON, `--serve` `AESOP-PIPE/1`, Node client `chat/fleet_client.mjs`) and incremental `CrossLlmBus` sidecar (`tui-cursors.json` only, dual-post dedupe, 3-tier correlation, token redaction). Fail-closed invariants: loopback is decided on the resolved addresses (never the hostname spelling), the name is resolved once and the `/api/ps` connection goes to that validated literal address with the original Host header (a re-resolution cannot reach another host; plain http only), proxy env vars are ignored, redirects from ollama are refused, and the bus cursor advances only past complete lines. When a bus file grows past the 64 KiB between-polls window, the skipped middle is counted in `CrossLlmBus.skipped_bytes` and logged, never dropped silently. Tests: `tests/test_fleet_probe.py`, `tests/test_cross_llm_bus.py`, `tests/chat-fleet-client.test.mjs`.
 - **decisions/** — Decision type schema registry (sibling lane owns schemas; absent = optional).
   Test corpora (corpus-*.jsonl) use profile-agnostic paths in evidence/examples (~/aesop, testuser, not hardcoded machine-specific paths) to support multi-profile shared checkouts.
 - **../tests/** — test_agent_driver (contract), test_codex_driver_e2e (offline + gated
@@ -87,13 +88,10 @@ takes a RED stub to green via real test exit 0.
 Phases 1-3 shipped. All file I/O uses explicit `encoding="utf-8"`. For orchestrator-backend selection and seat-swap features (HS-1/HS-2), read driver/orchestrator-swap/CLAUDE.md.
 
 ## wave_loop.py Refactoring (Complexity Reduction)
-
 **Date**: 2026-07-31
 
 **What**: Decomposed `_run_wave_inner` function (1206 lines, cyclomatic complexity 141, grade F) into 19 specialized phase functions, each with cyclomatic complexity <= 20 (grade C or better). Main function now CC 13, a 91% reduction in complexity. <!-- metrics-verified: radon -m cc driver/wave_loop.py -s -->
-
 **Why**: Reduced complexity improves maintainability, testability, and code comprehension. Large monolithic functions are difficult to reason about and modify safely. Extraction follows the documented 5-phase architecture: preflight validation, parallel build, bounded repair, orchestrator final-catch, and per-repo git ship.
-
 **How**: Extracted functions organized by phase:
 - **Preflight**: `_preflight_check_duplicate_slugs`, `_preflight_resolve_repos`, `_preflight_check_ownership`, `_resolve_verification_policy`, `_check_cost_ceiling`
 - **Build**: `_build_items_parallel`, `_dispatch_single_item` (former nested closure now explicit parameters)
@@ -108,13 +106,10 @@ Phases 1-3 shipped. All file I/O uses explicit `encoding="utf-8"`. For orchestra
 **Metrics**: `_run_wave_inner` CC 141 → 13 (grade F → C). Total extracted functions: 19. Max extracted CC: 17 (still grade C). Test pass rate: 32/32 (100%). <!-- metrics-verified: npm run test:py -- tests/test_wave_loop_rs3.py -v -->
 
 ## wave_scheduler.py Refactoring (Complexity Reduction)
-
 **Date**: 2026-07-31
 
 **What**: Decomposed `run_wave_scheduler` function (377 lines, cyclomatic complexity 82, grade F) into 10 specialized phase functions, each with cyclomatic complexity <= 20 (grade C or better). Main function now CC 15, an 82% reduction in complexity. <!-- metrics-verified: radon cc driver/wave_scheduler.py -s -->
-
 **Why**: Reduced complexity improves maintainability, testability, and code comprehension. The monolithic orchestrator mixed manifest loading, driver construction, dispatch, and outcome collection in a single 377-line function. Extraction follows the wave_loop pattern: identify phases, extract with explicit parameters (not closures), preserve all early-return paths exactly.
-
 **How**: Extracted functions organized by phase:
 - **Intake**: `_phase_intake_and_validate(tracker_path, max_items)` — tracker load + validation + disjoint selection (B/8)
 - **Manifest**: `_phase_build_manifest(selected_items, selected_ids, driver)` — manifest construction (A/4)

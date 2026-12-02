@@ -98,4 +98,4 @@ shape lives in wave_scheduler.py's module docstring.
 
 **Increments 0-4a SHIPPED.** HS-1 (unified config: backend_config.py) + HS-2 (wave-loop orchestrator integration: run_wave) provide the seating infrastructure. Increment 3 adjudication_gate implements conservative two-tier escalation (proof: 28 passing tests, bench/results/hs2-swap-proof-2026-07-25.md; merge manual in pilot). RS3-W round-2 robustness + RS5 claim lifecycle active in wave_loop.py.
 
-Next increment: increment 5 (micro-kernel formalization: docs/MICROKERNEL.md, file-brain/dispatch/verify/run_command/git/gh syscall table) — primarily documentation, outside driver/ domain scope.
+Next increment: increment 5 (micro-kernel formalization: docs/archive/MICROKERNEL.md, file-brain/dispatch/verify/run_command/git/gh syscall table) — primarily documentation, outside driver/ domain scope.

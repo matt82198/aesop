@@ -1,10 +1,13 @@
 import { test } from 'node:test';
 import { strict as assert } from 'node:assert';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { PassThrough, Writable } from 'node:stream';
 
 // S1 spec for the `aesop chat` wiring in bin/cli.js. These tests spawn the real CLI, which is
 // the only file in the chat suite allowed to do so. Every spawn uses a fresh temp cwd that
@@ -331,4 +334,279 @@ test('bin_cli_has_one_chat_entry_decider_before_the_scaffold_path', async () => 
     scaffoldAt > callAt && callAt >= 0,
     `the shouldEnterChat call (offset ${callAt}) must come before the scaffold path (offset ${scaffoldAt}); a second chat-entry block after the scaffold is dead code`,
   );
+});
+
+// ---------------------------------------------------------------------------------------------
+// History save: a failed write is shown in the chat and keeps the session running; the write is
+// atomic (temp file, then rename) so a failed write never corrupts the existing history file.
+// Drives the real runChat in-process with a fake TTY. AESOP_CHAT_HISTORY always points at a temp
+// dir, so the real home is never touched.
+// ---------------------------------------------------------------------------------------------
+
+function fakeChatTTY() {
+  const stdin = new PassThrough();
+  stdin.isTTY = true;
+  stdin.setRawMode = () => {};
+  const out = [];
+  const stdout = new Writable({
+    write(chunk, _enc, cb) {
+      out.push(Buffer.from(chunk).toString('utf8'));
+      cb();
+    },
+  });
+  stdout.isTTY = true;
+  stdout.columns = 80;
+  stdout.rows = 24;
+  const stderr = new Writable({
+    write(_chunk, _enc, cb) {
+      cb();
+    },
+  });
+  return { stdin, stdout, stderr, text: () => out.join('') };
+}
+
+async function loadChatCliModule() {
+  return import(pathToFileURL(join(repoRoot, 'chat', 'cli.mjs')).href);
+}
+
+async function loadEchoBackend() {
+  return import(pathToFileURL(join(repoRoot, 'tests', 'helpers', 'chat-echo-source.mjs')).href);
+}
+
+async function waitUntil(predicate, ms = 3000) {
+  const started = Date.now();
+  while (!predicate()) {
+    if (Date.now() - started > ms) return false;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  return true;
+}
+
+function resolvesWithin(promise, ms = 5000) {
+  let timer;
+  const limit = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`runChat did not exit within ${ms} ms`)), ms);
+  });
+  return Promise.race([promise, limit]).finally(() => clearTimeout(timer));
+}
+
+// Starts an interactive chat with the given history file and submits one line.
+async function startChatAndSubmit(historyFile, line) {
+  const { runChat } = await loadChatCliModule();
+  const { echoSource } = await loadEchoBackend();
+  const io = fakeChatTTY();
+  const done = runChat({
+    stdin: io.stdin,
+    stdout: io.stdout,
+    stderr: io.stderr,
+    env: { AESOP_CHAT_HISTORY: historyFile },
+    source: echoSource,
+  });
+  io.stdin.write(line);
+  io.stdin.write('\r');
+  return { io, done };
+}
+
+test('chat_history_write_failure_shows_status_line_and_keeps_running', async () => {
+  const dir = freshTempDir();
+  try {
+    // A directory at the history path: loading finds no file, and the save cannot replace a directory.
+    const historyFile = join(dir, 'history-path-is-a-directory.json');
+    mkdirSync(historyFile);
+    const { io, done } = await startChatAndSubmit(historyFile, 'hello there');
+    try {
+      const shown = await waitUntil(() => /history not saved: \S+/.test(io.text()));
+      assert.ok(shown, `a failed history save must show "history not saved: <reason>" in the chat; last output: ${io.text().slice(-300)}`);
+      // The session keeps running after the failure: the next submit still reaches the backend and renders.
+      io.stdin.write('still alive');
+      io.stdin.write('\r');
+      const replied = await waitUntil(() => io.text().includes('still'));
+      assert.ok(replied, 'the chat must keep accepting and answering input after a failed history save');
+    } finally {
+      io.stdin.write('\x03\x03');
+    }
+    assert.equal(await resolvesWithin(done), 0, 'ctrl-c twice must still exit 0 after a failed history save');
+  } finally {
+    safeRm(dir);
+  }
+});
+
+test('chat_history_failed_write_leaves_existing_file_untouched', async () => {
+  const dir = freshTempDir();
+  try {
+    const historyFile = join(dir, 'chat-history.json');
+    const original = `${JSON.stringify(['earlier line'], null, 2)}\n`;
+    writeFileSync(historyFile, original, 'utf8');
+    // The save writes its temp file at `<file>.<pid>.tmp` first. A directory there makes that
+    // write fail, so the rename never runs and the existing history file must stay byte-identical.
+    mkdirSync(`${historyFile}.${process.pid}.tmp`);
+    const { io, done } = await startChatAndSubmit(historyFile, 'fresh line');
+    try {
+      const shown = await waitUntil(() => /history not saved: \S+/.test(io.text()));
+      assert.ok(shown, 'the failed save must be reported in the chat');
+    } finally {
+      io.stdin.write('\x03\x03');
+    }
+    await resolvesWithin(done);
+    assert.equal(
+      readFileSync(historyFile, 'utf8'),
+      original,
+      'a failed history write must never corrupt or partially replace the existing history file',
+    );
+  } finally {
+    safeRm(dir);
+  }
+});
+
+// Makes reads of one history file throw EBUSY after the first read (the startup load), so only the
+// save-time re-read fails. Writes and renames are untouched. Returns a restore function.
+function failHistoryReadsAfterStartup(historyFile) {
+  const original = fs.readFileSync;
+  let reads = 0;
+  fs.readFileSync = function patchedReadFileSync(path, ...rest) {
+    if (String(path) === historyFile && ++reads > 1) {
+      const err = new Error('EBUSY: resource busy or locked, read');
+      err.code = 'EBUSY';
+      throw err;
+    }
+    return original.call(this, path, ...rest);
+  };
+  syncBuiltinESMExports();
+  return () => {
+    fs.readFileSync = original;
+    syncBuiltinESMExports();
+  };
+}
+
+test('chat_history_save_read_error_never_shrinks_existing_history', async () => {
+  const dir = freshTempDir();
+  try {
+    const historyFile = join(dir, 'chat-history.json');
+    const seeded = Array.from({ length: 5 }, (_, i) => `old line ${i + 1}`);
+    const original = `${JSON.stringify(seeded, null, 2)}\n`;
+    writeFileSync(historyFile, original, 'utf8');
+    const restore = failHistoryReadsAfterStartup(historyFile);
+    let io;
+    let done;
+    try {
+      ({ io, done } = await startChatAndSubmit(historyFile, 'fresh line'));
+      const shown = await waitUntil(() => /history not saved: EBUSY/.test(io.text()));
+      assert.ok(shown, `a transient read error during save must show "history not saved: EBUSY"; last output: ${io.text().slice(-300)}`);
+    } finally {
+      restore();
+      io.stdin.write('\x03\x03');
+    }
+    assert.equal(await resolvesWithin(done), 0, 'ctrl-c twice must still exit 0 after a refused history save');
+    assert.equal(
+      readFileSync(historyFile, 'utf8'),
+      original,
+      'a save whose re-read failed must leave the existing history untouched, never shrink it to the new line',
+    );
+  } finally {
+    safeRm(dir);
+  }
+});
+
+test('chat_history_happy_path_appends_and_caps_at_500_with_no_notice', async () => {
+  const dir = freshTempDir();
+  try {
+    const historyFile = join(dir, 'chat-history.json');
+    const seeded = Array.from({ length: 600 }, (_, i) => `line-${i}`);
+    writeFileSync(historyFile, `${JSON.stringify(seeded, null, 2)}\n`, 'utf8');
+    const { io, done } = await startChatAndSubmit(historyFile, 'fresh line');
+    const saved = await waitUntil(() => {
+      try {
+        return JSON.parse(readFileSync(historyFile, 'utf8')).at(-1) === 'fresh line';
+      } catch {
+        return false;
+      }
+    });
+    try {
+      assert.ok(saved, 'a successful submit must append the line to the history file');
+      const entries = JSON.parse(readFileSync(historyFile, 'utf8'));
+      assert.equal(entries.length, 500, 'history must stay capped at 500 lines');
+      assert.equal(entries[0], 'line-101', 'the oldest lines are the ones dropped by the cap');
+      assert.equal(entries.at(-1), 'fresh line');
+      assert.ok(!/history not saved/.test(io.text()), 'a successful save must show no status line');
+    } finally {
+      io.stdin.write('\x03\x03');
+    }
+    await resolvesWithin(done);
+  } finally {
+    safeRm(dir);
+  }
+});
+
+test('chat_bracketed_paste_coalesces_intermediate_repaints_and_flushes_if_paste_end_lost', async () => {
+  const { runChat } = await import(pathToFileURL(chatCliPath).href);
+  const dir = freshTempDir();
+  try {
+    const historyFile = join(dir, 'chat-history.json');
+    const makeIo = () => {
+      const stdin = new PassThrough();
+      stdin.isTTY = true;
+      stdin.setRawMode = () => {};
+      const writes = [];
+      const stdout = new Writable({
+        write(chunk, _enc, cb) {
+          writes.push(Buffer.from(chunk).toString('utf8'));
+          cb();
+        },
+      });
+      stdout.isTTY = true;
+      stdout.columns = 80;
+      stdout.rows = 24;
+      const stderr = new Writable({ write(_c, _e, cb) { cb(); } });
+      return { stdin, stdout, stderr, writes };
+    };
+
+    const io1 = makeIo();
+    const submitted = [];
+    const source = async function* (line) {
+      submitted.push(line);
+      yield 'ok';
+    };
+    const done1 = runChat({
+      stdin: io1.stdin,
+      stdout: io1.stdout,
+      stderr: io1.stderr,
+      env: { AESOP_CHAT_HISTORY: historyFile, NO_COLOR: '1' },
+      source,
+    });
+    await waitUntil(() => io1.writes.join('').includes('\x1b[?2004h'));
+    const beforePasteWrites = io1.writes.length;
+    const payload = 'x'.repeat(300);
+    io1.stdin.write(`\x1b[200~${payload}\x1b[201~`);
+    await new Promise((r) => setTimeout(r, 50));
+    const pasteRepaints = io1.writes.length - beforePasteWrites;
+    assert.ok(
+      pasteRepaints <= 3,
+      `300-char bracketed paste must coalesce intermediate repaints (<=3 writes), got ${pasteRepaints}`,
+    );
+    io1.stdin.write('\r');
+    assert.ok(await waitUntil(() => submitted.length === 1), 'plain Enter submits coalesced paste');
+    assert.equal(submitted[0], payload);
+    io1.stdin.write('\x03\x03');
+    await resolvesWithin(done1);
+
+    // Lost paste-end fallback: pasted buffer still flushes onto screen after PASTE_IDLE_MS.
+    const io2 = makeIo();
+    const done2 = runChat({
+      stdin: io2.stdin,
+      stdout: io2.stdout,
+      stderr: io2.stderr,
+      env: { AESOP_CHAT_HISTORY: historyFile, NO_COLOR: '1' },
+      source,
+    });
+    await waitUntil(() => io2.writes.join('').includes('\x1b[?2004h'));
+    io2.stdin.write('\x1b[200~unterminated-paste-text');
+    assert.ok(
+      await waitUntil(() => io2.writes.join('').includes('unterminated-paste-text')),
+      'paste without paste-end must flush to the frame once PASTE_IDLE_MS elapses',
+    );
+    io2.stdin.write('\x03\x03');
+    await resolvesWithin(done2);
+  } finally {
+    safeRm(dir);
+  }
 });

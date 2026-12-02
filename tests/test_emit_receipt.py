@@ -71,6 +71,17 @@ def _hmac_secret():
     return "unit" + "-" + "test" + "-" + "receipt" + "-" + "value" + "-" + "0" * 16
 
 
+class _IsolatedMatrixLock:
+    """Mixin: each test gets its own matrix lock dir. main() takes the box-wide lock, so a test that
+    runs inside a matrix already holding the real lock would wait on it and fail closed."""
+
+    def setUp(self):
+        super().setUp()
+        lock_tmp = tempfile.TemporaryDirectory(prefix="receipt-lock-")
+        self.addCleanup(lock_tmp.cleanup)
+        self.lock_env = {emit.MATRIX_LOCK_DIR_ENV: str(Path(lock_tmp.name) / "receipt-matrix.lock")}
+
+
 class TestCanonicalJson(unittest.TestCase):
     def test_sorted_keys_no_whitespace_and_stable(self):
         a = {"b": 1, "a": {"z": [1, 2], "y": "s"}}
@@ -257,7 +268,7 @@ class TestWslRequiredPart(unittest.TestCase):
         self.assertIn("--require-wsl", spec.cmd(TOOLS.parent))
 
 
-class TestCliDryRunAndPost(unittest.TestCase):
+class TestCliDryRunAndPost(_IsolatedMatrixLock, unittest.TestCase):
     def _registry(self):
         ok = [sys.executable, "-c", "print('Ran 2 tests in 0.00s')"]
         return {"py-shard-0": emit.PartSpec(lambda repo: ok), "browser-proofs": emit.PartSpec(None, "hosted only")}
@@ -272,7 +283,7 @@ class TestCliDryRunAndPost(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo = _mk_repo(tmp)
             out = Path(tmp) / "r.json"
-            env = {"AESOP_RECEIPT_HMAC_SECRET": _hmac_secret()}
+            env = {**self.lock_env, "AESOP_RECEIPT_HMAC_SECRET": _hmac_secret()}
             code = emit.main(["--repo", str(repo), "--matrix", "py-shard-0,browser-proofs", "--scheme", "hmac-sha256",
                               "--slug", "o/r", "--dry-run", "--post", "--out", str(out)],
                              registry=self._registry(), gh_runner=tripwire, environ=env)
@@ -295,7 +306,7 @@ class TestCliDryRunAndPost(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             repo = _mk_repo(tmp)
-            env = {"AESOP_RECEIPT_HMAC_SECRET": _hmac_secret()}
+            env = {**self.lock_env, "AESOP_RECEIPT_HMAC_SECRET": _hmac_secret()}
             code = emit.main(["--repo", str(repo), "--matrix", "py-shard-0", "--scheme", "hmac-sha256",
                               "--slug", "o/r", "--post"], registry=self._registry(), gh_runner=gh_403_then_ok, environ=env)
             self.assertEqual(code, 0)
@@ -310,7 +321,7 @@ class TestCliDryRunAndPost(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             repo = _mk_repo(tmp)
-            env = {"AESOP_RECEIPT_HMAC_SECRET": _hmac_secret()}
+            env = {**self.lock_env, "AESOP_RECEIPT_HMAC_SECRET": _hmac_secret()}
             code = emit.main(["--repo", str(repo), "--matrix", "py-shard-0", "--scheme", "hmac-sha256",
                               "--slug", "o/r", "--post"], registry=self._registry(), gh_runner=gh_fail, environ=env)
             self.assertEqual(code, 2)
@@ -319,11 +330,11 @@ class TestCliDryRunAndPost(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo = _mk_repo(tmp)
             code = emit.main(["--repo", str(repo), "--matrix", "py-shard-0", "--scheme", "hmac-sha256",
-                              "--slug", "o/r", "--dry-run"], registry=self._registry(), gh_runner=None, environ={})
+                              "--slug", "o/r", "--dry-run"], registry=self._registry(), gh_runner=None, environ=dict(self.lock_env))
             self.assertEqual(code, 2)
 
 
-class TestRedGateExitCodes(unittest.TestCase):
+class TestRedGateExitCodes(_IsolatedMatrixLock, unittest.TestCase):
     """--fail-on-red / --pushed-red: the exit code the pre-push hook reads (docs/archive/RECEIPT-GATE.md).
 
     0 = green (or red without --fail-on-red: legacy contract), 3 = red and blocked,
@@ -353,7 +364,7 @@ class TestRedGateExitCodes(unittest.TestCase):
         argv = ["--repo", str(repo), "--matrix", "py-shard-0,py-shard-1,browser-proofs", "--scheme", "hmac-sha256",
                 "--slug", "o/r", "--post", "--out", str(out)] + extra
         code = emit.main(argv, registry=self._registry(red), gh_runner=gh,
-                         environ={"AESOP_RECEIPT_HMAC_SECRET": _hmac_secret()})
+                         environ={**self.lock_env, "AESOP_RECEIPT_HMAC_SECRET": _hmac_secret()})
         return code, json.loads(out.read_text(encoding="utf-8")), posted
 
     def test_red_required_part_blocks_with_exit_3_and_still_posts_failure_receipt(self):
@@ -403,6 +414,102 @@ class TestRedGateExitCodes(unittest.TestCase):
         self.assertNotIn("pushed_red", env_json["receipt"])
 
 
+class TestUnpushedRedSpool(_IsolatedMatrixLock, unittest.TestCase):
+    """A red receipt for a sha GitHub does not have yet must not be spooled when --fail-on-red blocks the push.
+
+    The only spooling path is check-run 403 then commit-comment 422 (commit not found). The push is
+    refused (exit 3), so nothing will ever publish a red spool for that sha. Green receipts and the
+    --pushed-red override (exit 4, the push goes ahead) keep spooling exactly as before.
+    """
+
+    OK = [sys.executable, "-c", "print('Ran 2 tests in 0.00s')"]
+    BAD = [sys.executable, "-c", "import sys; print('FAILED one'); sys.exit(1)"]
+
+    def _registry(self, red):
+        return {"py-shard-0": emit.PartSpec(lambda repo: self.OK),
+                "py-shard-1": emit.PartSpec(lambda repo: self.BAD if red else self.OK),
+                "browser-proofs": emit.PartSpec(None, "not runnable here: hosted browsers only")}
+
+    def _run_unpushed(self, tmp, red, extra):
+        spool = Path(tmp) / "spool"
+
+        def gh_commit_unknown(args):
+            # check-runs: 403 forces the commit-comment fallback; the comment POST 422s (sha not on GitHub).
+            if "check-runs" in args[1]:
+                return (1, "", "HTTP 403: Resource not accessible by personal access token")
+            return (1, "", "HTTP 422: No commit found for SHA")
+
+        repo = _mk_repo(tmp)
+        argv = ["--repo", str(repo), "--matrix", "py-shard-0,py-shard-1,browser-proofs", "--scheme", "hmac-sha256",
+                "--slug", "o/r", "--post"] + extra
+        environ = {**self.lock_env, "AESOP_RECEIPT_HMAC_SECRET": _hmac_secret(), rc.SPOOL_ENV: str(spool)}
+        code = emit.main(argv, registry=self._registry(red), gh_runner=gh_commit_unknown, environ=environ)
+        spooled = sorted(spool.glob("*.json")) if spool.is_dir() else []
+        return code, spooled
+
+    def test_red_blocked_by_fail_on_red_writes_no_spool_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code, spooled = self._run_unpushed(tmp, red=True, extra=["--fail-on-red"])
+        self.assertEqual(code, 3)
+        self.assertEqual(spooled, [])
+
+    def test_green_unpushed_still_spools(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code, spooled = self._run_unpushed(tmp, red=False, extra=["--fail-on-red"])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(spooled), 1)
+
+    def test_red_with_pushed_red_override_still_spools(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code, spooled = self._run_unpushed(tmp, red=True, extra=["--fail-on-red", "--pushed-red"])
+        self.assertEqual(code, 4)
+        self.assertEqual(len(spooled), 1)
+
+    def test_red_without_fail_on_red_still_spools(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code, spooled = self._run_unpushed(tmp, red=True, extra=[])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(spooled), 1)
+
+    def test_red_blocked_records_one_refused_line_beside_spool(self):
+        """The refused push leaves no spool, so the refusal itself is recorded locally: one JSON line in
+        refused-receipts.jsonl beside the spool dir (head sha, conclusion, timestamp, reason). Never posted."""
+        with tempfile.TemporaryDirectory() as tmp:
+            code, spooled = self._run_unpushed(tmp, red=True, extra=["--fail-on-red"])
+            head = emit._git(Path(tmp) / "repo", "rev-parse", "HEAD")
+            refused = Path(tmp) / "refused-receipts.jsonl"
+            lines = refused.read_text(encoding="utf-8").splitlines() if refused.is_file() else []
+        self.assertEqual(code, 3)
+        self.assertEqual(spooled, [])
+        self.assertEqual(len(lines), 1, "a refused red push must leave exactly one local refused record")
+        record = json.loads(lines[0])
+        self.assertEqual(record["head_sha"], head)
+        self.assertEqual(record["conclusion"], "failure")
+        self.assertEqual(record["reason"], "push refused, not spooled")
+        self.assertRegex(record["timestamp"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+
+    def test_unrecordable_refusal_still_blocks_the_push(self):
+        """If the refused record cannot be written the push is still blocked (exit 3), and the failure is named."""
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "refused-receipts.jsonl").mkdir()  # a directory where the log must go: the append fails
+            code, spooled = self._run_unpushed(tmp, red=True, extra=["--fail-on-red"])
+        self.assertEqual(code, 3)
+        self.assertEqual(spooled, [])
+
+    def test_green_and_pushed_red_write_no_refused_record(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            green_code, _ = self._run_unpushed(tmp, red=False, extra=["--fail-on-red"])
+            green_refused = (Path(tmp) / "refused-receipts.jsonl").exists()
+        with tempfile.TemporaryDirectory() as tmp:
+            override_code, override_spooled = self._run_unpushed(tmp, red=True, extra=["--fail-on-red", "--pushed-red"])
+            override_refused = (Path(tmp) / "refused-receipts.jsonl").exists()
+        self.assertEqual(green_code, 0)
+        self.assertFalse(green_refused, "a green receipt is not a refusal")
+        self.assertEqual(override_code, 4)
+        self.assertEqual(len(override_spooled), 1)
+        self.assertFalse(override_refused, "the pushed-red override goes ahead and spools, it is not refused")
+
+
 class TestShardEnvScrubsTripwireArmed(unittest.TestCase):
     """The shard env emit_receipt builds must not inherit AESOP_CI_SHARD_TRIPWIRE_ARMED.
 
@@ -450,12 +557,12 @@ def _mk_trunk_repo(tmp, remote_refs):
     return repo
 
 
-class TestTrunkResolution(unittest.TestCase):
+class TestTrunkResolution(_IsolatedMatrixLock, unittest.TestCase):
     """The emitter resolves the trunk the way hooks/pre-push-policy.sh gate_trunk_ref does."""
 
     def _emit(self, repo, tmp, *extra):
         out = Path(tmp) / "r.json"
-        env = {"AESOP_RECEIPT_HMAC_SECRET": _hmac_secret()}
+        env = {**self.lock_env, "AESOP_RECEIPT_HMAC_SECRET": _hmac_secret()}
         registry = {"py-shard-0": emit.PartSpec(lambda r: [sys.executable, "-c", "print('Ran 1 tests in 0.00s')"])}
         code = emit.main(["--repo", str(repo), "--matrix", "py-shard-0", "--scheme", "hmac-sha256",
                           "--dry-run", "--out", str(out)] + list(extra),
@@ -498,7 +605,7 @@ class TestTrunkResolution(unittest.TestCase):
             self.assertEqual(r["base_sha"], _git(repo, "merge-base", "HEAD", "origin/master"))
 
 
-class TestNonGithubRemotePost(unittest.TestCase):
+class TestNonGithubRemotePost(_IsolatedMatrixLock, unittest.TestCase):
     """A check-run only exists on github.com. Non-GitHub origins skip the POST; GitHub errors still block."""
 
     def _registry(self):
@@ -521,7 +628,7 @@ class TestNonGithubRemotePost(unittest.TestCase):
             repo = _mk_repo(tmp)
             _git(repo, "remote", "add", "origin", str(self._bare_origin(tmp)))
             out = Path(tmp) / "r.json"
-            env = {"AESOP_RECEIPT_HMAC_SECRET": _hmac_secret()}
+            env = {**self.lock_env, "AESOP_RECEIPT_HMAC_SECRET": _hmac_secret()}
             code = emit.main(["--repo", str(repo), "--matrix", "py-shard-0", "--scheme", "hmac-sha256",
                               "--post", "--out", str(out)],
                              registry=self._registry(), gh_runner=tripwire, environ=env)
@@ -542,7 +649,7 @@ class TestNonGithubRemotePost(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo = _mk_repo(tmp)
             _git(repo, "remote", "add", "origin", "https://github.com/o/r.git")
-            env = {"AESOP_RECEIPT_HMAC_SECRET": _hmac_secret()}
+            env = {**self.lock_env, "AESOP_RECEIPT_HMAC_SECRET": _hmac_secret()}
             code = emit.main(["--repo", str(repo), "--matrix", "py-shard-0", "--scheme", "hmac-sha256",
                               "--post"], registry=self._registry(), gh_runner=gh_404, environ=env)
             self.assertEqual(code, 2)

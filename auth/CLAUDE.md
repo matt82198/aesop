@@ -29,3 +29,7 @@
 **Platform gap**: the store file is mode 0600 on POSIX; on win32 `writeStore` runs `icacls /inheritance:r /grant:r <user>:F` on the temp file (and `(OI)(CI)F` on the directory), so only the current user is granted (row f-dc34e7d6).
 
 **Invariants**: imports are `node:` builtins and relative files only (`tests/auth-zero-dependency.test.mjs`). Auth verbs never scaffold into cwd. Tests: `tests/auth-cli.test.mjs`, `tests/auth-store.test.mjs`.
+
+## Shared peer approval
+
+`aesop auth approval` creates scoped requests, publishes passkey proofs through the peerbus, verifies a proof against a pending request, and atomically claims it on the configured executor. Each peer verifies with an independently provisioned public pin in the protected installation. The approval command has no control-channel operation. Enrollment, verification, and claim recovery are described in [the operator guide](../docs/peer-approval.md).
