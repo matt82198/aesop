@@ -264,11 +264,22 @@ class TestShardMapMatchesCIRunner(unittest.TestCase):
         self.assertEqual(owning, {self.SHARDS[ci_shard]})
 
 
+class _IsolatedMatrixLock:
+    """Mixin: each test gets its own matrix lock dir. main() takes the box-wide lock, so a test that
+    runs inside a matrix already holding the real lock would wait on it and fail closed."""
+
+    def setUp(self):
+        super().setUp()
+        lock_tmp = tempfile.TemporaryDirectory(prefix="receipt-lock-")
+        self.addCleanup(lock_tmp.cleanup)
+        self.lock_env = {emit_receipt.MATRIX_LOCK_DIR_ENV: str(Path(lock_tmp.name) / "receipt-matrix.lock")}
+
+
 class _MatrixCaptured(Exception):
     """Raised by the fake run_matrix to stop main() right after the matrix is chosen."""
 
 
-class TestScopedFallbackUsesInjectedRegistry(unittest.TestCase):
+class TestScopedFallbackUsesInjectedRegistry(_IsolatedMatrixLock, unittest.TestCase):
     """Both fail-closed fallbacks in main()'s shard selection must run the parts of the
     registry actually injected into main(), never DEFAULT_MATRIX."""
 
@@ -300,7 +311,7 @@ class TestScopedFallbackUsesInjectedRegistry(unittest.TestCase):
                 emit_receipt.main(
                     ["--repo", str(self.REPO), "--scheme", "hmac-sha256"],
                     registry=self.REGISTRY,
-                    environ={emit_receipt.rc.HMAC_ENV: "test-secret"},
+                    environ={**self.lock_env, emit_receipt.rc.HMAC_ENV: "test-secret"},
                 )
         return captured["names"]
 
@@ -328,7 +339,7 @@ def _zero_shard_secret():
     return "unit" + "-" + "zero" + "-" + "shard" + "-" + "value" + "-" + "0" * 16
 
 
-class TestZeroShardConclusionIsNotSuccess(unittest.TestCase):
+class TestZeroShardConclusionIsNotSuccess(_IsolatedMatrixLock, unittest.TestCase):
     """A scoped push that selects ZERO python shards ran no tests of the changed code. Its
     check-run conclusion must not read "success": the receipt is posted, not blocking, but the
     conclusion is distinct from a real pass."""
@@ -378,7 +389,7 @@ class TestZeroShardConclusionIsNotSuccess(unittest.TestCase):
             argv = ["--repo", str(repo), "--scheme", "hmac-sha256", "--slug", "o/r", "--main-ref",
                     "origin/main", "--post", "--out", str(out)] + extra
             code = emit_receipt.main(argv, registry=self._registry(), gh_runner=gh,
-                                     environ={"AESOP_RECEIPT_PROFILE": profile,
+                                     environ={**self.lock_env, "AESOP_RECEIPT_PROFILE": profile,
                                               "AESOP_RECEIPT_HMAC_SECRET": _zero_shard_secret()})
             envelope = json.loads(out.read_text(encoding="utf-8"))
         return code, envelope, posted

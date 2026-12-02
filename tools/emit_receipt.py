@@ -12,6 +12,7 @@ main-full cross-check), not from this tool.
 
 import argparse
 import concurrent.futures
+import contextlib
 import datetime
 import hashlib
 import json
@@ -26,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -677,6 +679,184 @@ def _default_wsl_status():
     return linux_shape_check.wsl_status()
 
 
+# ---------------------------------------------------------------------------
+# Box-wide matrix lock. Several emitter runs on one box each start four python shards at once;
+# the shards then starve each other and hit PART_TIMEOUT. One emitter runs its matrix at a time.
+# The lock is a per-user directory (never inside a worktree): mkdir is the atomic claim, an
+# owner.json record names the holder (pid, token, start time), and a lock whose owner pid is dead
+# is broken by an atomic rename. Waiting happens BEFORE any part starts, so the wait never draws
+# on a part's PART_TIMEOUT budget. A waiter that expires fails CLOSED (ReceiptError, exit 2).
+# ---------------------------------------------------------------------------
+MATRIX_LOCK_DIR_ENV = "AESOP_RECEIPT_MATRIX_LOCK_DIR"
+MATRIX_LOCK_WAIT_ENV = "AESOP_RECEIPT_MATRIX_LOCK_WAIT"
+# Waiting is bounded well under the hook's outer AESOP_RECEIPT_TIMEOUT (900s). Wait time is
+# counted against that outer bound, not against any part's budget.
+MATRIX_LOCK_DEFAULT_WAIT_S = 300.0
+MATRIX_LOCK_POLL_S = 0.5
+# A lock dir with no readable owner record is broken only once it is this old: the creator writes
+# the record a few milliseconds after mkdir, so a young recordless dir may be a live claim.
+MATRIX_LOCK_NO_OWNER_GRACE_S = 10.0
+MATRIX_LOCK_OWNER_FILE = "owner.json"
+_SYNCHRONIZE = 0x00100000
+_STILL_ACTIVE = 259
+_ERROR_ACCESS_DENIED = 5
+
+
+def default_matrix_lock_dir(environ=None):
+    """Per-user lock directory, outside every worktree. AESOP_RECEIPT_MATRIX_LOCK_DIR overrides it."""
+    environ = os.environ if environ is None else environ
+    override = (environ.get(MATRIX_LOCK_DIR_ENV) or "").strip()
+    if override:
+        return Path(override)
+    return Path.home() / ".aesop" / "locks" / "receipt-matrix.lock"
+
+
+def matrix_lock_wait_seconds(environ=None):
+    """Bounded lock wait in seconds. Invalid, negative or non-finite values fall back to the default
+    and say so on stderr: a bad value never makes the wait unbounded."""
+    environ = os.environ if environ is None else environ
+    raw = environ.get(MATRIX_LOCK_WAIT_ENV)
+    if raw is None or not raw.strip():
+        return MATRIX_LOCK_DEFAULT_WAIT_S
+    try:
+        value = float(raw)
+    except ValueError:
+        value = float("nan")
+    if not math.isfinite(value) or value < 0:
+        print("emit_receipt: invalid %s=%r; using the default %ds" % (MATRIX_LOCK_WAIT_ENV, raw,
+                                                                      int(MATRIX_LOCK_DEFAULT_WAIT_S)),
+              file=sys.stderr)
+        return MATRIX_LOCK_DEFAULT_WAIT_S
+    return value
+
+
+def _pid_alive(pid):
+    """True when pid names a live process. Never signals it: on Windows os.kill(pid, 0) would
+    TerminateProcess, so the check uses OpenProcess + GetExitCodeProcess there."""
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = kernel32.OpenProcess(_SYNCHRONIZE | _PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            # Access denied means the process exists but is not ours to open: treat as alive.
+            return ctypes.get_last_error() == _ERROR_ACCESS_DENIED
+        try:
+            code = wintypes.DWORD()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return True  # cannot tell: fail closed, treat as alive
+            return code.value == _STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _read_owner(lock_dir):
+    """The owner record of a lock dir, or None when it is missing or unreadable."""
+    try:
+        data = json.loads((Path(lock_dir) / MATRIX_LOCK_OWNER_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("pid"), int):
+        return None
+    return data
+
+
+def _lock_is_stale(lock_dir):
+    """A lock is stale when its owner pid is dead, or when it has no owner record and is old."""
+    owner = _read_owner(lock_dir)
+    if owner is not None:
+        return not _pid_alive(owner["pid"])
+    try:
+        age = time.time() - Path(lock_dir).stat().st_mtime
+    except OSError:
+        return False  # vanished meanwhile: the caller simply retries the mkdir
+    return age >= MATRIX_LOCK_NO_OWNER_GRACE_S
+
+
+def _break_stale_lock(lock_dir):
+    """Move a stale lock aside with an atomic rename, so only one breaker can win, then delete it.
+    Returns True when this call removed the stale lock."""
+    lock_dir = Path(lock_dir)
+    aside = lock_dir.with_name("%s.stale-%d-%s" % (lock_dir.name, os.getpid(), uuid.uuid4().hex[:8]))
+    try:
+        os.rename(str(lock_dir), str(aside))
+    except OSError:
+        return False  # another emitter broke it first
+    shutil.rmtree(str(aside), ignore_errors=True)
+    return True
+
+
+def acquire_matrix_lock(lock_dir, wait_s, poll_s=MATRIX_LOCK_POLL_S):
+    """Take the box-wide matrix lock, waiting at most wait_s seconds. Returns the owner token.
+
+    Raises ReceiptError when the wait expires (fail closed: no matrix part runs) or the owner
+    record cannot be written. A live holder is never taken over."""
+    lock_dir = Path(lock_dir)
+    lock_dir.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + wait_s
+    token = uuid.uuid4().hex
+    while True:
+        try:
+            os.mkdir(str(lock_dir))
+        except FileExistsError:
+            if _lock_is_stale(lock_dir) and _break_stale_lock(lock_dir):
+                continue
+        else:
+            record = {"pid": os.getpid(), "token": token,
+                      "started": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+            tmp = lock_dir / ("%s.tmp-%s" % (MATRIX_LOCK_OWNER_FILE, token[:8]))
+            try:
+                tmp.write_text(json.dumps(record, sort_keys=True), encoding="utf-8")
+                os.replace(str(tmp), str(lock_dir / MATRIX_LOCK_OWNER_FILE))
+            except OSError as exc:
+                shutil.rmtree(str(lock_dir), ignore_errors=True)
+                raise ReceiptError("could not record the matrix lock owner in %s: %s" % (lock_dir, exc))
+            return token
+        if time.monotonic() >= deadline:
+            holder = _read_owner(lock_dir) or {}
+            raise ReceiptError(
+                "receipt matrix lock %s still held by pid %s (since %s) after waiting %ss; "
+                "failing closed: no matrix part ran. Another emitter is running its matrix on this box. "
+                "If no emitter is running, remove the lock dir by hand: rm -rf -- %s"
+                % (lock_dir, holder.get("pid", "unknown"), holder.get("started", "unknown"),
+                   "%g" % wait_s, lock_dir))
+        time.sleep(min(poll_s, max(0.0, deadline - time.monotonic())))
+
+
+def release_matrix_lock(lock_dir, token):
+    """Remove the lock only while this emitter's token is the recorded owner."""
+    owner = _read_owner(lock_dir)
+    if owner is not None and owner.get("token") == token:
+        shutil.rmtree(str(lock_dir), ignore_errors=True)
+
+
+@contextlib.contextmanager
+def matrix_lock(lock_dir, wait_s=None, poll_s=MATRIX_LOCK_POLL_S):
+    """Hold the box-wide matrix lock for the body. Released in finally, also when the body raises.
+    The wait happens before the try, so a failed acquire never releases someone else's lock."""
+    wait = MATRIX_LOCK_DEFAULT_WAIT_S if wait_s is None else float(wait_s)
+    token = acquire_matrix_lock(lock_dir, wait, poll_s=poll_s)
+    try:
+        yield token
+    finally:
+        release_matrix_lock(lock_dir, token)
+
+
 def run_matrix(repo, names, registry=None, jobs=1, wsl_status_fn=None):
     """Run every runnable part (in parallel up to `jobs`) in a detached throwaway worktree;
     return (parts, skipped). Caller tree is verified untouched via tripwire.
@@ -1082,7 +1262,10 @@ def main(argv=None, registry=None, gh_runner=None, environ=None):
             else:  # full
                 names = list(DEFAULT_MATRIX)
 
-        parts, skipped = run_matrix(repo, names, registry=registry, jobs=args.jobs)
+        # One emitter's matrix at a time on this box. Acquired before any part starts, so the wait
+        # never counts against a part's PART_TIMEOUT budget; an expired wait raises ReceiptError (exit 2).
+        with matrix_lock(default_matrix_lock_dir(environ), wait_s=matrix_lock_wait_seconds(environ)):
+            parts, skipped = run_matrix(repo, names, registry=registry, jobs=args.jobs)
         skipped = skipped + scope_skips
         receipt = build_receipt(repo, parts, skipped, slug=args.slug, main_ref=trunk, profile=profile)
         if args.post:
