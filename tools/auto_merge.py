@@ -397,6 +397,7 @@ def main():
         round_results = []
         merged = 0
         fixed = 0
+        waiting = 0
 
         for pr in target_prs:
             num, title, branch = pr['number'], pr['title'], pr['headRefName']
@@ -429,6 +430,9 @@ def main():
                         fixed += 1
 
             else:
+                # A pending check (in_progress) is not a verdict: it is re-read after the loop's wait.
+                if status == 'pending':
+                    waiting += 1
                 round_results.append((num, 'SKIP', detail, title))
 
         if not args.json:
@@ -448,7 +452,8 @@ def main():
                 print('\nAll targeted PRs merged!')
             break
 
-        if args.loop and round_num < max_rounds and fixed > 0:
+        # Wait whenever this round acted on something CI must re-run for (a fix) or is still running (pending).
+        if args.loop and round_num < max_rounds and (fixed > 0 or waiting > 0):
             if not args.json:
                 print(f'\nWaiting {args.wait}s for CI to re-run...')
             time.sleep(args.wait)
