@@ -9,7 +9,8 @@
 - A backslash that is not the last character is literal text.
 - ctrl-c once shows a hint; ctrl-c twice exits.
 - ctrl-d on an empty line exits; on a non-empty line it deletes the character under the cursor.
-- TAB expands to the next 8-column tab stop, counted from the screen column after the `> ` prefix (the buffer column restarts after each newline).
+- TAB expands to the next 8-column tab stop, counted from the screen column after the `> ` prefix (the buffer column restarts after each newline); on a lone `/prefix` or `@prefix` (with `key.workerIds`) TAB completes.
+- UI chords (`chat/input.mjs` pure `{type: 'ui', ...}` effects): `Shift+Tab` / `Alt+W` cycles the swarm drawer, `Ctrl+O` toggles inline pointer raw expansion, `Alt+[` / `Alt+]` focuses pointers, `Alt+Y` cites a pointer, `Alt+1`..`Alt+5` switches stream filters (`all|chat|bus|workers|ptrs`), and `PageUp` / `PageDown` scrolls (`+5` / `-5`).
 - Esc leaves paste mode (it binds nothing else yet). ctrl-c also leaves paste mode, and still only hints on the first press.
 - A paste with no paste-end marker is not stuck: after PASTE_IDLE_MS (400 ms) with no key, paste mode ends and a plain Enter submits.
 
@@ -30,10 +31,12 @@ Node stdlib only, ESM `.mjs`. No `package.json` inside `chat/`. The TTY decision
 ## Contract
 
 **Files**
-- `chat/render.mjs` — pure. `renderFrame(state, {columns, rows, color, unicode})` returns lines joined by `\n`; `resolveColor({env, argv, isTTY})` (NO_COLOR and `--no-color` off, FORCE_COLOR on); `resolveUnicode({env, unicode})` (first of LC_ALL, LC_CTYPE, LANG decides; UTF-8 on).
+- `chat/chrome.mjs` — pure `Claude Code × Antigravity` layout (`renderClaudeAgyFrame`), delegated from `renderFrame` when `state.chrome === 'claude-agy'` (2-row 5-family presence ribbon, `54`-col wide split / compact accordion roster + inspector, Cross-LLM `──►` cards, `Ctrl+O` lossless pointer chips, floating `@`/`/` popup, `❯ ` composer).
+- `chat/render.mjs` — pure. `renderFrame(state, {columns, rows, color, unicode})` returns lines joined by `\n`, memoizing wrapped lines for completed user/assistant/tool/system entries in a `WeakMap` (streaming and feed/peer rows are never cached), walking the transcript newest-first so only the visible window is assembled, and wrapping by grapheme cluster in one linear pass; `resolveColor({env, argv, isTTY})` (NO_COLOR and `--no-color` off, FORCE_COLOR on); `resolveUnicode({env, unicode})` (first of LC_ALL, LC_CTYPE, LANG decides; UTF-8 on).
 - `chat/input.mjs` — pure reducer. `createInputState()`; `applyKey(state, key)` returns `{state, effect}` for readline-shaped keys; `parseSlash(line)` returns `{command, arg?}`, `{error}`, or `null`.
 - `chat/session.mjs` — `class Session({columns, rows, color, status, onFrame, source?})`. `submit(line, chunks?)` returns a promise; `resize(columns, rows)` sets the size the next frame uses. `state` holds `transcript` and `status`. `pipeSource(line, {stdin?})` is the default backend (the pipe runtime; `stdin` injects the pipe input and each stdout write streams out as it arrives). The session exports no echo backend; the test-only `echoSource` lives in `tests/helpers/chat-echo-source.mjs`.
 - `chat/cli.mjs` — `runChat({argv, stdin, stdout, stderr, env, source?})` returns an exit code. Input history persists in the JSON-array file named by env `AESOP_CHAT_HISTORY` (loaded on start, appended on submit, capped at 500 lines). The save is atomic: it writes `<file>.<pid>.tmp` beside the target, then renames over it. A failed save never ends the session and never corrupts the existing file; it shows one status line in the chat, `history not saved: <error code>`; unset (or empty) defaults to `~/.aesop/chat-history.json` (os.homedir(); tests redirect HOME/USERPROFILE via tests/helpers/isolated-env.mjs, so the default never touches the real home). `shouldEnterChat({interactive, args, env})` is the bare-invocation seam: true only on a TTY with `--chat-default` or `AESOP_DEFAULT=chat`. `bin/cli.js` dynamic-imports this file for both the `chat` verb and the bare case.
+- `chat/job_control.mjs` — job registry for TUI-launched workers (`registerPending`, `confirm`, `register`, `statusAll`, `followUp`, `stop`). Identity is decided once at registration; unknown or unconfirmed jobs are never RUNNING and never signalled. UNWIRED: no caller imports it yet (marker `// unwired-ok` in the file); slash commands `/jobs`, `/watch`, `/send`, `/stop` are a later lane after PR 1496. Tests: `tests/chat-job-control.test.mjs`.
 
 **Slash commands**: `/feed on|off|<N>` (see Activity feed), `/help`, `/model <provider>/<model>` (or an alias), `/models`, `/auth`, `/detect`, `/clear`, `/codex`, `/codex-app`, `/agy`, `/use`, `/peers`, `/exit`, `/quit`.
 
@@ -75,7 +78,7 @@ Node stdlib only, ESM `.mjs`. No `package.json` inside `chat/`. The TTY decision
 ## How to test
 
 ```
-node --test tests/chat-render.test.mjs tests/chat-input.test.mjs tests/chat-cli-wiring.test.mjs tests/chat-zero-dependency.test.mjs
+node --test tests/chat-render.test.mjs tests/chat-input.test.mjs tests/chat-chrome.test.mjs tests/chat-input-popup.test.mjs tests/chat-cli-wiring.test.mjs tests/chat-zero-dependency.test.mjs
 node --test tests/chat-visual.test.mjs
 node --test tests/stdio-cli-wiring.test.mjs tests/stdio-pipe.test.mjs tests/stdio-zero-dependency.test.mjs
 ```
@@ -140,6 +143,8 @@ The screen (and `aesop peers use`) prints one receipt line: the request was writ
 Inbox lines carry no proof of who wrote them: the sender name is an unverified label, and any local process can append to the inbox file.
 Roster rows with an unescaped pipe (write `\|`) or a wrong cell count are listed as skipped, with line numbers, by `/peers` and `aesop peers`. A row with a control or escape character in any cell is malformed: it is skipped and reported, never repaired into a kind. If no row is valid, the output names the file, the skipped count and the lines (`ROSTER-EMPTY`). A bidi or zero-width character in any roster cell, joiners included, makes the row malformed too: identifiers allow none.
 Config: `AESOP_PEERS`, else `~/.aesop/peers.json`, created with defaults on first use; a bad file is an error naming it. Sender paths are overridable (`AESOP_PEER_PYTHON`, `AESOP_PEER_CODEX_SEND`, `AESOP_PEER_CONSOLE_SEND`, `AESOP_PEER_LAUNCH_TUI`, `AESOP_PEER_CODEX_TIMEOUT_MS`) so tests stub them. Feed rows use `kind: "peer"` with `to` (or `dir: "in"` plus `from` for posts); the TUI draws a `->` header with elapsed time, the full body (40 lines, then `(+N lines)`), then a `<-` outcome line. Peer stdout is captured for the SENT id only and is never rendered or written to the feed. `aesop post --from <name> "<text>"` (bin/cli.js, `postCli`) writes one inbound peer event. Tests: `tests/chat-peer-bus.test.mjs`.
+
+`@<worker_id> [--wt <dir>] [--files a,b] <body>` mentions parse through `parseTargetMention` and dispatch via `dispatchPoolTarget` to `driver/worker_pool.py` (`windowsHide: true`), recording CAS `input_ptr` and `output_ptr` on `activity.jsonl` peer events and supporting multi-line UTF-8 inbox pointers. `callerLabel` in `chat/activity_feed.mjs` resolves env vars without spawning `tasklist`. Tests: `tests/chat-worker-pool.test.mjs`, `tests/test_worker_pool.py`.
 
 ## Spec
 
