@@ -13,7 +13,9 @@ The config schema for the backend block:
     "base_url": "..."(optional),              # required for openai-compatible
     "api_key_env": "..."(optional),           # optional; env var for API key
     "tier": N(optional),                      # deprecated; ignored if present
-    "is_local": bool(optional)                # optional for openai-compatible
+    "is_local": bool(optional),               # optional for openai-compatible
+    "provider": "ollama"(optional)            # declares an Ollama server: the fixed /v1 window applies even on a
+                                              # URL not recognised as Ollama (openai_compatible_driver.is_ollama_base_url)
   }
 
 HS-1 unified two-seat schema (0.4.0): ONE namespaced block selects BOTH seats:
@@ -62,6 +64,7 @@ from urllib.parse import urlparse
 import turn_gate as _turn_gate
 from agent_driver import AgentDriver, ROLE_WORKER
 from claude_code_driver import ClaudeCodeDriver
+from turn_context import declared_ollama
 
 
 def _codex_model_map(config: dict) -> dict:
@@ -371,7 +374,14 @@ def validate_api_key_env(name, where: str = "backend") -> None:
 # blocks require an explicit base_url; the orchestrator seat may omit it).
 DEFAULT_ORCHESTRATOR_BASE_URL = "https://api.openai.com/v1"
 
-_VALID_WORKER_BACKENDS = ("claude", "codex", "openai-compatible", "anthropic")
+# "codex-exec" and "agy-headless" must match headless_cli_driver.PROFILES.
+_HEADLESS_WORKER_BACKENDS = ("codex-exec", "agy-headless")
+_VALID_WORKER_BACKENDS = (
+    "claude",
+    "codex",
+    "openai-compatible",
+    "anthropic",
+) + _HEADLESS_WORKER_BACKENDS
 _VALID_ORCHESTRATOR_BACKENDS = ("harness", "claude", "openai-compatible")
 
 
@@ -388,6 +398,18 @@ def _validate_worker_seat(block: dict) -> None:
         raise ValueError(
             f"Unknown backend '{backend_name}'. "
             f"Valid choices: {', '.join(_VALID_WORKER_BACKENDS)}"
+        )
+    if backend_name in _HEADLESS_WORKER_BACKENDS:
+        # Headless CLI seats: provider/model/env_passthrough/timeout_s are
+        # validated here so a bad seat fails at load time, not mid-wave.
+        from headless_cli_driver import validate_headless_options
+
+        validate_headless_options(
+            backend_name,
+            provider=block.get("provider"),
+            model=block.get("model"),
+            env_passthrough=block.get("env_passthrough", ()),
+            timeout_s=block.get("timeout_s", 600.0),
         )
     if backend_name == "codex":
         if "model" not in block:
@@ -715,6 +737,12 @@ def build_driver(config: Optional[dict] = None) -> AgentDriver:
         if not isinstance(model_map, dict):
             model_map = {}
 
+        # Optional declaration: provider "ollama" marks the endpoint as Ollama for the fixed /v1 window,
+        # whatever its URL (the URL rule alone does not cover every Ollama address).
+        provider = config.get("provider")
+        if provider is not None and not isinstance(provider, str):
+            raise ValueError("'provider' must be a string")
+
         return OpenAICompatibleDriver(
             base_url=base_url,
             model=model,
@@ -725,6 +753,9 @@ def build_driver(config: Optional[dict] = None) -> AgentDriver:
             max_owned_bytes=config.get("max_owned_bytes", 200_000),
             max_retries=config.get("max_retries", 2),
             timeout_s=config.get("timeout_s", 120.0),
+            # Ruling 3: a declared provider decides (True for "ollama" in any case, False for any other declared provider);
+            # None (no provider declared, or a blank declaration) leaves the host and port rules in place (declared_ollama).
+            ollama=declared_ollama(provider),
         )
 
     if backend_name == "anthropic":
@@ -756,6 +787,23 @@ def build_driver(config: Optional[dict] = None) -> AgentDriver:
             max_owned_bytes=config.get("max_owned_bytes", 200_000),
             max_retries=config.get("max_retries", 2),
             timeout_s=config.get("timeout_s", 120.0),
+        )
+
+    if backend_name in _HEADLESS_WORKER_BACKENDS:
+        # Import here to avoid circular dependency.
+        try:
+            from headless_cli_driver import HeadlessCliDriver
+        except ImportError as exc:
+            raise RuntimeError(
+                "Cannot import HeadlessCliDriver. Make sure headless_cli_driver.py is in the driver/ directory."
+            ) from exc
+
+        return HeadlessCliDriver(
+            backend_name,
+            model=config.get("model"),
+            provider=config.get("provider"),
+            env_passthrough=config.get("env_passthrough", ()),
+            timeout_s=config.get("timeout_s", 600.0),
         )
 
     raise ValueError(f"Unknown backend '{backend_name}'")
