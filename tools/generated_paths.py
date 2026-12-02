@@ -526,7 +526,10 @@ def main(argv: List[str]) -> int:
             return 2
         return _emit_list(as_json)
 
-    if not paths and (read_stdin or (not sys.stdin.isatty() and _stdin_has_input())):
+    if not paths and (read_stdin or not sys.stdin.isatty()):
+        if not read_stdin and not _stdin_has_input():
+            sys.stderr.write("generated_paths: path input is pending; use --stdin to wait for the producer\n")
+            return 2
         paths = [line for line in sys.stdin.read().splitlines() if line.strip()]
     return _emit_check(paths, as_json)
 

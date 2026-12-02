@@ -266,7 +266,7 @@ class TestCliContract(CliTestCase):
                     proc.stdout.close()
                 if proc.stderr:
                     proc.stderr.close()
-            self.assertEqual(rc, 0)
+            self.assertEqual(rc, 2, "an open pipe with no data yet cannot certify an empty path list")
 
     def test_check_explicit_stdin_flag_reads_piped_paths(self):
         res = self.run_cli(["--check", "--stdin"], stdin_text="tools/INDEX.md\n")

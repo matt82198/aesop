@@ -39,14 +39,8 @@ import receipt_common as rc  # noqa: E402  (sys.path adjusted above)
 
 ReceiptError = rc.ReceiptError
 
-# The ONLY thing run_part reads to judge a py-shard: the runner's final stdout line,
-# "AESOP_SHARD_COUNT mode=<unittest|pytest> expected=<E> ran=<R> skipped=<S>" (emitted by
-# tools/ci_shard_runner.py). No generic regex over the combined output: nested unittest
-# summaries and unrelated numbers must never set the verdict.
-SHARD_COUNT_PREFIX = "AESOP_SHARD_COUNT"
-_SHARD_COUNT_LINE_RE = re.compile(
-    r"^AESOP_SHARD_COUNT mode=(unittest|pytest) expected=(\d+) ran=(\d+) skipped=(\d+)$"
-)
+read_shard_count_line = rc.read_shard_count_line
+judge_shard_count = rc.judge_shard_count
 
 
 class PartSpec:
@@ -218,39 +212,6 @@ def _git(repo, *args):
     if res.returncode != 0:
         raise ReceiptError("git %s failed: %s" % (" ".join(args), (res.stderr or "").strip()))
     return res.stdout.strip()
-
-
-def read_shard_count_line(stdout_text):
-    """Return (mode, expected, ran, skipped) from the FINAL non-empty stdout line, or None.
-
-    Only the last line is read: a line printed earlier (by a test, or a nested runner) can
-    never be mistaken for the verdict, and anything printed after the runner's own count
-    line makes the record unreadable.
-    """
-    lines = [ln for ln in (stdout_text or "").splitlines() if ln.strip()]
-    if not lines:
-        return None
-    m = _SHARD_COUNT_LINE_RE.match(lines[-1].rstrip())
-    if m is None:
-        return None
-    return m.group(1), int(m.group(2)), int(m.group(3)), int(m.group(4))
-
-
-def judge_shard_count(stdout_text, pytest_mode):
-    """Fail closed on a py-shard that exited 0. Returns (judged_rc, reason_or_None, record_or_None)."""
-    rec = read_shard_count_line(stdout_text)
-    if rec is None:
-        return 1, "shard exited 0 without a final %s line (cannot judge run)" % SHARD_COUNT_PREFIX, None
-    mode, expected, ran, skipped = rec
-    want = "pytest" if pytest_mode else "unittest"
-    if mode != want:
-        return 1, "count line says mode=%s but this run is %s mode" % (mode, want), rec
-    if ran + skipped < expected:
-        return 1, ("shard exited 0 after running %d (+%d skipped) of %d expected tests"
-                   % (ran, skipped, expected)), rec
-    if ran == 0 and skipped == 0:
-        return 1, "shard exited 0 with 0 tests run", rec
-    return 0, None, rec
 
 
 # Variables that are inputs to the pre-push HOOK (push-time overrides and lane-control state),

@@ -23,6 +23,7 @@ import inspect
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -44,6 +45,8 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 _TOOLS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(_REPO_ROOT))
 sys.path.insert(0, str(_TOOLS_DIR))
+
+from receipt_common import SHARD_COUNT_PREFIX, judge_shard_count
 
 
 def distribute_shards(test_files, shard_id, total_shards):
@@ -113,12 +116,13 @@ def load_timing_data(path):
     return timing
 
 
-def build_pytest_args(shard_files, timeout=None):
+def build_pytest_args(shard_files, timeout=None, expected=None):
     """Build pytest command-line args for shard files.
 
     Args:
         shard_files: list of test module stems (e.g., ['test_foo', 'test_bar'])
         timeout: per-test timeout in seconds (int) or None/0 to disable
+        expected: independent preflight count to verify against pytest collection
 
     Returns:
         list of command-line args suitable for subprocess.run
@@ -126,8 +130,49 @@ def build_pytest_args(shard_files, timeout=None):
     cmd = [sys.executable, "-m", "pytest", "-v"]
     if timeout:
         cmd.append(f"--timeout={timeout}")
+    if expected is not None:
+        cmd.extend(["-p", "tools.ci_shard_runner", f"--aesop-shard-expected={expected}"])
     cmd.extend(f"tests/{name}.py" for name in shard_files)
     return cmd
+
+
+def pytest_addoption(parser):
+    """These hooks are loaded only by the delegated pytest command."""
+    parser.addoption("--aesop-shard-expected", type=int)
+
+
+def pytest_collection_finish(session):
+    expected = session.config.getoption("--aesop-shard-expected")
+    collected = len(session.items)
+    if expected is not None and (not collected or collected != expected):
+        import pytest
+        raise pytest.UsageError(f"pytest collected {collected} tests; shard expected {expected}")
+    junit_path = session.config.getoption("--junitxml")
+    if expected is not None and junit_path:
+        session.config.pluginmanager.register(_PytestCompletion(session.items, Path(junit_path)))
+
+
+class _PytestCompletion:
+    """Record completed items and subtest outcomes separately from JUnit's aggregate."""
+
+    def __init__(self, items, junit_path):
+        self.pending = {item.nodeid for item in items}
+        self.path = junit_path.with_suffix(".counts")
+        self.subtests_passed = 0
+        self.subtests_skipped = 0
+
+    def pytest_runtest_logfinish(self, nodeid):
+        self.pending.remove(nodeid)
+
+    def pytest_runtest_logreport(self, report):
+        import pytest
+        if isinstance(report, getattr(pytest, "SubtestReport", ())):
+            self.subtests_passed += int(report.when == "call" and report.passed)
+            self.subtests_skipped += int(report.skipped)
+
+    def pytest_sessionfinish(self, session, exitstatus):
+        if exitstatus == 0 and not self.pending:
+            self.path.write_text(f"{self.subtests_passed} {self.subtests_skipped}", encoding="ascii")
 
 
 def _parse_args(argv):
@@ -185,13 +230,8 @@ def _parse_args(argv):
 
 
 _ISOLATION_ARMED_ENV = "AESOP_CI_SHARD_TRIPWIRE_ARMED"
-_EXPECTED_RE = re.compile(r"^Shard \d+: expected (\d+) test\(s\)", re.MULTILINE)
-_CLASS_SKIPPED_RE = re.compile(r"^Shard \d+: class_skipped=(\d+)", re.MULTILINE)
-_UNITTEST_RAN_RE = re.compile(r"^Ran (\d+) tests?\b", re.MULTILINE)
+_RUN_ID_ENV = "AESOP_CI_SHARD_RUN_ID"
 _TEST_LINE_RE = re.compile(r"^([A-Za-z_]\w*\s+\([^()\r\n]+\))", re.MULTILINE)
-# Machine count record: the runner's LAST stdout line. emit_receipt.run_part judges a py-shard
-# only by this line (mode, expected, ran, skipped); it never regexes the combined output.
-SHARD_COUNT_PREFIX = "AESOP_SHARD_COUNT"
 
 
 def shard_count_line(mode, expected, ran, skipped):
@@ -199,7 +239,7 @@ def shard_count_line(mode, expected, ran, skipped):
     return f"{SHARD_COUNT_PREFIX} mode={mode} expected={expected} ran={ran} skipped={skipped}"
 
 
-def pytest_native_names(module):
+def _pytest_native_names(module):
     """Names of tests in module that unittest.TestLoader cannot count.
 
     Covers module-level test functions and Test* classes that are not unittest.TestCase.
@@ -217,22 +257,30 @@ def pytest_native_names(module):
 
 
 def read_junit_counts(path):
-    """Return (passed, skipped) from a pytest --junitxml report, or None if unreadable."""
+    """Read completed pytest item counts, subtracting independently observed subtests."""
     try:
         root = ET.parse(path).getroot()
-    except (OSError, ET.ParseError):
+        observed = Path(path).with_suffix(".counts").read_text(encoding="ascii")
+    except (OSError, UnicodeError, ET.ParseError):
         return None
-    suite = root if root.tag == "testsuite" else root.find("testsuite")
-    if suite is None:
+    if root.tag == "testsuites" and len(root) == 1:
+        root = root[0]
+    if root.tag != "testsuite":
+        return None
+    fields = [root.get(key, "") for key in ("tests", "failures", "errors", "skipped")]
+    extras = re.fullmatch(r"([0-9]+) ([0-9]+)", observed)
+    if extras is None or not all(re.fullmatch("[0-9]+", field) for field in fields):
         return None
     try:
-        tests = int(suite.get("tests", "0"))
-        failures = int(suite.get("failures", "0"))
-        errors = int(suite.get("errors", "0"))
-        skipped = int(suite.get("skipped", "0"))
+        tests, failures, errors, skipped = map(int, fields)
+        sub_passed, sub_skipped = map(int, extras.groups())
     except ValueError:
         return None
-    return max(tests - failures - errors - skipped, 0), skipped
+    passed = tests - skipped - sub_passed
+    skipped -= sub_skipped
+    if failures != 0 or errors != 0 or passed <= 0 or skipped < 0:
+        return None
+    return passed, skipped
 
 
 def last_started_test(output):
@@ -241,31 +289,16 @@ def last_started_test(output):
     return matches[-1] if matches else None
 
 
-def judge_shard_output(output, exit_code, expected_count=None):
-    """Fail closed when a shard exits 0 without a complete 'Ran N tests' summary.
-
-    Returns (judged_exit_code, failure_reason_or_None).
-    """
+def judge_shard_output(output, exit_code, expected_count=None, *, pytest_mode=False, stderr=""):
+    """Judge the outer result record. Test headers are diagnostic only."""
     if exit_code != 0:
         return exit_code, None
-    text = output or ""
-    if expected_count is None:
-        exp_m = _EXPECTED_RE.search(text)
-        expected_count = int(exp_m.group(1)) if exp_m else None
-    skip_m = _CLASS_SKIPPED_RE.search(text)
-    class_skipped = int(skip_m.group(1)) if skip_m else 0
-    last_test = last_started_test(text) or "unknown"
-    m = _UNITTEST_RAN_RE.search(text)
-    if m is None:
-        return 1, f"shard exited 0 without 'Ran N tests' summary (last test started: {last_test})"
-    ran_count = int(m.group(1))
-    if expected_count is not None and (ran_count + class_skipped) < expected_count:
-        return 1, (
-            f"shard exited 0 after running {ran_count} (+{class_skipped} class-skipped) "
-            f"of {expected_count} expected tests (last test started: {last_test})"
-        )
-    if ran_count == 0 and class_skipped == 0:
-        return 1, f"shard exited 0 with 0 tests run (last test started: {last_test})"
+    _, reason, record = judge_shard_count(output, pytest_mode)
+    if reason is None and expected_count is not None and record[1] != expected_count:
+        reason = f"completion record disagrees with collection count {expected_count}"
+    if reason:
+        last_test = last_started_test(stderr) or last_started_test(output) or "unknown"
+        return 1, f"{reason} (last test started: {last_test})"
     return 0, None
 
 
@@ -309,9 +342,13 @@ def _arm_isolation_tripwire(target_argv):
     silent mid-shard exit 0 never reads as green.
     """
     if os.environ.get(_ISOLATION_ARMED_ENV):
-        return
+        # Consume the run ID before importing tests. A nested shard cannot
+        # accidentally supply this invocation's completion record.
+        return os.environ.pop(_RUN_ID_ENV, "")
     env = dict(os.environ)
     env[_ISOLATION_ARMED_ENV] = "1"
+    run_id = secrets.token_hex(16)
+    env[_RUN_ID_ENV] = run_id
     tripwire = _TOOLS_DIR / "test_isolation_tripwire.py"
     proc = subprocess.Popen(
         [sys.executable, str(tripwire), "--", *target_argv],
@@ -331,26 +368,28 @@ def _arm_isolation_tripwire(target_argv):
     rc = proc.wait()
     t_out.join()
     t_err.join()
-    skip_judge = (
-        "-h" in target_argv
-        or "--help" in target_argv
-        or "--emit-timing" in target_argv
-        or os.environ.get("PYTEST_TIMEOUT") is not None
-    )
-    if not skip_judge:
-        combined = "".join(out_chunks) + "\n" + "".join(err_chunks)
-        judged_rc, reason = judge_shard_output(combined, rc)
-        if reason:
-            print(f"ERROR: {reason}", file=sys.stderr, flush=True)
-            sys.exit(judged_rc)
-    sys.exit(rc)
+    if rc:
+        sys.exit(rc)
+    last_line = "".join(out_chunks).rstrip().rsplit("\n", 1)[-1]
+    prefix = run_id + " "
+    record = last_line[len(prefix):] if last_line.startswith(prefix) else ""
+    _, reason = judge_shard_output(record, rc, pytest_mode="PYTEST_TIMEOUT" in env,
+                                   stderr="".join(err_chunks))
+    if reason:
+        print(f"ERROR: {reason}", file=sys.stderr, flush=True)
+        sys.exit(1)
+    print(record, flush=True)
+    sys.exit(0)
 
 
 def main():
     """Run Python tests for the assigned shard."""
     # sys.path already carries _REPO_ROOT/_TOOLS_DIR from module import time
     # (see the module-level guard above).
-    _arm_isolation_tripwire([sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
+    shard_id, total_shards, timing_file, emit_timing = _parse_args(sys.argv[1:])
+    run_id = _arm_isolation_tripwire([sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
+    # A directly invoked armed child (and in-process callers) uses the public format.
+    prefix = f"{run_id} " if run_id else ""
 
     # Defense-in-depth: tests/__init__.py already applies this on first import of
     # the `tests` package (the universal hook, reached by every path below), but
@@ -360,8 +399,6 @@ def main():
     # unmocked merge_train/merge_queue subprocess test pushed real branches).
     from test_network_isolation import apply_test_isolation_env
     apply_test_isolation_env()
-
-    shard_id, total_shards, timing_file, emit_timing = _parse_args(sys.argv[1:])
 
     try:
         result = subprocess.run(
@@ -404,10 +441,10 @@ def main():
     pytest_timeout = os.environ.get("PYTEST_TIMEOUT")
     if pytest_timeout is not None:
         timeout = int(pytest_timeout) if pytest_timeout else 0
-        # Report the expected count before delegating, so emit_receipt can judge a pytest
-        # run that passed fewer tests than this shard owns (the "Shard N: expected" line is
-        # the same contract the unittest path prints below).
+        # Check pytest's actual collection and completed JUnit outcomes against
+        # the shard's independently counted suite.
         expected = 0
+        pytest_files = []
         count_loader = unittest.TestLoader()
         for test_name in shard_files:
             try:
@@ -419,7 +456,7 @@ def main():
                 sys.exit(1)
             # unittest.TestLoader cannot see pytest-native tests, so the expected count would be
             # wrong. Refuse (RED) rather than judge a pytest run against an undercounted total.
-            native = pytest_native_names(module)
+            native = _pytest_native_names(module)
             if native:
                 print(
                     f"ERROR: tests.{test_name} has pytest-native tests the expected count cannot "
@@ -428,23 +465,28 @@ def main():
                 )
                 sys.exit(1)
             expected += count_loader.loadTestsFromModule(module).countTestCases()
+            pytest_files.append(test_name)
+        if not expected:
+            sys.exit(f"ERROR: no tests collected for shard {shard_id}")
         print(f"Shard {shard_id}: expected {expected} test(s)", flush=True)
-        cmd = build_pytest_args(shard_files, timeout=timeout or None)
+        cmd = build_pytest_args(pytest_files, timeout=timeout or None, expected=expected)
         print(f"  pytest mode: {' '.join(cmd)}")
         with tempfile.TemporaryDirectory(prefix="shard-junit-") as junit_dir:
             junit_path = Path(junit_dir) / "junit.xml"
             proc = subprocess.run([*cmd, f"--junitxml={junit_path}"], stdin=subprocess.DEVNULL)
             counts = read_junit_counts(junit_path)
-        if counts is not None:
-            # Printed last so it is the final stdout line. No report means no count line, which
-            # emit_receipt judges RED even when pytest exited 0.
-            passed, skipped = counts
-            print(shard_count_line("pytest", expected, passed, skipped), flush=True)
-        sys.exit(proc.returncode)
+        if proc.returncode:
+            sys.exit(proc.returncode)
+        if counts is None or sum(counts) != expected:
+            print(f"ERROR: pytest report does not account for {expected} expected tests: {counts}",
+                  file=sys.stderr, flush=True)
+            sys.exit(1)
+        print(prefix + shard_count_line("pytest", expected, *counts), flush=True)
+        sys.exit(0)
 
-    test_timings = {}
     loader = unittest.TestLoader()
     suite = unittest.TestSuite()
+    timed_suites = {}
     failed_imports = []
 
     skipped_modules = []
@@ -452,7 +494,9 @@ def main():
     for test_name in shard_files:
         try:
             module = __import__(f"tests.{test_name}", fromlist=[test_name])
-            suite.addTests(loader.loadTestsFromModule(module))
+            module_suite = loader.loadTestsFromModule(module)
+            suite.addTest(module_suite)
+            timed_suites[test_name] = module_suite
         except unittest.SkipTest as e:
             # A module-level raise unittest.SkipTest is a deliberate, self-documenting
             # skip -- pytest and `unittest discover` both honor it. It subclasses
@@ -489,26 +533,6 @@ def main():
         )
         sys.exit(1)
 
-    if emit_timing:
-        for test_name in shard_files:
-            t0 = time.monotonic()
-            per_module_suite = unittest.TestSuite()
-            try:
-                module = __import__(f"tests.{test_name}", fromlist=[test_name])
-                per_module_suite.addTests(loader.loadTestsFromModule(module))
-            except Exception:
-                pass
-            runner = unittest.TextTestRunner(verbosity=2)
-            runner.run(per_module_suite)
-            elapsed = time.monotonic() - t0
-            test_timings[f"tests/{test_name}.py"] = round(elapsed, 3)
-
-        timing_out = f"shard-{shard_id}-timing.json"
-        with open(timing_out, "w", encoding="utf-8") as f:
-            json.dump(test_timings, f, indent=2)
-        print(f"Timing written to {timing_out}")
-        sys.exit(0)
-
     class_counts, module_counts = _count_tests_by_scope(suite)
     state = {"last_started": None}
 
@@ -534,31 +558,42 @@ def main():
 
     print(f"Shard {shard_id}: expected {expected_count} test(s)", flush=True)
     runner = unittest.TextTestRunner(verbosity=2, resultclass=_TrackingResult)
-    try:
-        result = runner.run(suite)
-    except SystemExit as exc:
+    ran = skipped = 0
+    test_timings = {f"tests/{name}.py": 0.0 for name, _ in skipped_modules}
+    for name, group in (timed_suites.items() if emit_timing else [(None, suite)]):
+        started = time.monotonic()
+        try:
+            result = runner.run(group)
+        except SystemExit as exc:
+            print(
+                f"ERROR: shard {shard_id} aborted via SystemExit({exc.code}) before test summary "
+                f"(last test started: {state['last_started'] or 'unknown'})",
+                file=sys.stderr,
+                flush=True,
+            )
+            sys.exit(1)
+        if not result.wasSuccessful():
+            sys.exit(1)
+        ran += result.testsRun
+        skipped += result.class_skipped
+        if emit_timing:
+            test_timings[f"tests/{name}.py"] = round(time.monotonic() - started, 3)
+    if skipped:
+        print(f"Shard {shard_id}: class_skipped={skipped}", flush=True)
+    if not ran or ran + skipped != expected_count:
         print(
-            f"ERROR: shard {shard_id} aborted via SystemExit({exc.code}) before test summary "
-            f"(last test started: {state['last_started'] or 'unknown'})",
-            file=sys.stderr,
-            flush=True,
-        )
-        sys.exit(1)
-    if result.class_skipped:
-        print(f"Shard {shard_id}: class_skipped={result.class_skipped}", flush=True)
-    if not result.wasSuccessful():
-        sys.exit(1)
-    if (result.testsRun + result.class_skipped) < expected_count or (
-        result.testsRun == 0 and result.class_skipped == 0
-    ):
-        print(
-            f"ERROR: shard {shard_id} ran {result.testsRun} (+{result.class_skipped} class-skipped) "
+            f"ERROR: shard {shard_id} ran {ran} (+{skipped} class-skipped) "
             f"of {expected_count} expected tests (last test started: {state['last_started'] or 'unknown'})",
             file=sys.stderr,
             flush=True,
         )
         sys.exit(1)
-    print(shard_count_line("unittest", expected_count, result.testsRun, result.class_skipped), flush=True)
+    if emit_timing:
+        timing_out = f"shard-{shard_id}-timing.json"
+        with open(timing_out, "w", encoding="utf-8") as f:
+            json.dump(test_timings, f, indent=2)
+        print(f"Timing written to {timing_out}")
+    print(prefix + shard_count_line("unittest", expected_count, ran, skipped), flush=True)
     sys.exit(0)
 
 
