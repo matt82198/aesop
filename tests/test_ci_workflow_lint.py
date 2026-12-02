@@ -1598,3 +1598,151 @@ class PipInstallSingleSourceTest(unittest.TestCase):
         # Control: packages outside requirements-ci.txt (playwright) stay inline by design.
         exit_code, findings = self._lint_run("pip install playwright && playwright install chromium")
         self.assertEqual((exit_code, findings), (0, []))
+
+
+class Ps1SyntaxCheckGateStrengthTest(unittest.TestCase):
+    """ps1-syntax-check in ci.yml must invoke the real PowerShell AST parser via pwsh.
+
+    tools/check-ps1-syntax.sh is a local non-gating convenience for POSIX hosts without
+    PowerShell; substituting it into the windows-latest CI gate weakens a gate under an
+    unchanged name.
+    """
+
+    ROOT = Path(__file__).resolve().parent.parent
+    CI_YML = ROOT / ".github" / "workflows" / "ci.yml"
+    PS1_PARSER = ROOT / "tools" / "check-ps1-syntax.ps1"
+
+    # Executable form only: a line that starts with `&` (after indentation) and names the
+    # parser script. Callers strip PowerShell comments before matching.
+    _PS1_PARSER_INVOKE = re.compile(
+        r'^\s*&\s+["\']?(?:\./)?tools/check-ps1-syntax\.ps1["\']?(?:\s|$)',
+        re.MULTILINE,
+    )
+
+    @staticmethod
+    def _strip_ps_comments(text):
+        """Drop PowerShell block comments (<# #>) and line comments (# ...) from text.
+
+        Fail-closed: stripping only ever removes text, so an invocation that is
+        truncated or commented out cannot match afterwards.
+        """
+        text = re.sub(r"<#.*?#>", "", text, flags=re.DOTALL)
+        return "\n".join(re.sub(r"(^|\s)#.*$", "", line) for line in text.splitlines())
+
+    @staticmethod
+    def _validate_ps1_syntax_job(ci_doc, ps1_source):
+        job = (ci_doc.get("jobs") or {}).get("ps1-syntax-check")
+        if not isinstance(job, dict):
+            return "jobs.ps1-syntax-check missing"
+        if job.get("runs-on") != "windows-latest":
+            return f"expected runs-on 'windows-latest', got {job.get('runs-on')!r}"
+        if job.get("continue-on-error"):
+            return "ps1-syntax-check must not set continue-on-error"
+        # This validator does not evaluate expressions. Any if: on the job is refused,
+        # because a literal false (or any expression) can disable the gate silently.
+        if "if" in job:
+            return "jobs.ps1-syntax-check must not set if: (validator does not evaluate conditions)"
+        steps = [s for s in (job.get("steps") or []) if s.get("name") == "Check PowerShell syntax"]
+        if len(steps) != 1:
+            return f"expected 1 'Check PowerShell syntax' step, got {len(steps)}"
+        step = steps[0]
+        if step.get("shell") != "pwsh":
+            return f"expected shell 'pwsh', got {step.get('shell')!r}"
+        if step.get("continue-on-error"):
+            return "step must not set continue-on-error"
+        if "if" in step:
+            return "'Check PowerShell syntax' step must not set if: (validator does not evaluate conditions)"
+        run_norm = Ps1SyntaxCheckGateStrengthTest._strip_ps_comments(step.get("run") or "").replace("\\", "/")
+        if not Ps1SyntaxCheckGateStrengthTest._PS1_PARSER_INVOKE.search(run_norm):
+            return f"expected executable tools/check-ps1-syntax.ps1 invocation, got {step.get('run')!r}"
+        if "check-ps1-syntax.sh" in run_norm:
+            return "must not substitute check-ps1-syntax.sh for PowerShell AST parser"
+        parser_source = Ps1SyntaxCheckGateStrengthTest._strip_ps_comments(ps1_source)
+        if "[System.Management.Automation.Language.Parser]::ParseInput" not in parser_source:
+            return "tools/check-ps1-syntax.ps1 missing executable PowerShell AST Parser::ParseInput"
+        return None
+
+    def test_ci_ps1_syntax_check_invokes_pwsh_ast_parser(self):
+        import yaml
+        ci_doc = yaml.safe_load(self.CI_YML.read_text(encoding="utf-8", errors="replace"))
+        self.assertTrue(self.PS1_PARSER.is_file(), "tools/check-ps1-syntax.ps1 missing")
+        ps1_source = self.PS1_PARSER.read_text(encoding="utf-8", errors="replace")
+        err = self._validate_ps1_syntax_job(ci_doc, ps1_source)
+        self.assertIsNone(err, f"ps1-syntax-check gate weakened: {err}")
+
+    def test_validator_rejects_bash_approximation_substitution(self):
+        import yaml
+        ci_doc = yaml.safe_load(self.CI_YML.read_text(encoding="utf-8", errors="replace"))
+        ps1_source = self.PS1_PARSER.read_text(encoding="utf-8", errors="replace")
+        mutated = json.loads(json.dumps(ci_doc))
+        for step in mutated["jobs"]["ps1-syntax-check"]["steps"]:
+            if step.get("name") == "Check PowerShell syntax":
+                step["shell"] = "bash"
+                step["run"] = "bash ./tools/check-ps1-syntax.sh .\n"
+        err = self._validate_ps1_syntax_job(mutated, ps1_source)
+        self.assertIsNotNone(err)
+        self.assertIn("pwsh", err)
+
+    def _ps1_source(self):
+        return self.PS1_PARSER.read_text(encoding="utf-8", errors="replace")
+
+    def _mutated_ci_doc(self, mutate):
+        import yaml
+        doc = yaml.safe_load(self.CI_YML.read_text(encoding="utf-8", errors="replace"))
+        mutate(doc)
+        return doc
+
+    @staticmethod
+    def _ps1_step(doc):
+        job = doc["jobs"]["ps1-syntax-check"]
+        return next(s for s in job["steps"] if s.get("name") == "Check PowerShell syntax")
+
+    def test_validator_rejects_commented_out_parser_invocation(self):
+        """Mutant: the parser line is commented out; the script path must not count as an invocation."""
+        import yaml
+        text = self.CI_YML.read_text(encoding="utf-8", errors="replace")
+        line = r'          & ".\tools\check-ps1-syntax.ps1" -RepoRoot "."'
+        self.assertIn(line, text, "real ci.yml invocation line not found; mutant would be a no-op")
+        mutated = yaml.safe_load(text.replace(line, "          # " + line.lstrip()))
+        err = self._validate_ps1_syntax_job(mutated, self._ps1_source())
+        self.assertIsNotNone(err)
+        self.assertIn("invocation", err)
+
+    def test_validator_rejects_commented_out_parser_in_block_comment(self):
+        """Mutant: the parser line sits inside a PowerShell block comment."""
+        doc = self._mutated_ci_doc(lambda d: None)
+        step = self._ps1_step(doc)
+        step["run"] = "<#\n& \"./tools/check-ps1-syntax.ps1\" -RepoRoot \".\"\n#>\n"
+        err = self._validate_ps1_syntax_job(doc, self._ps1_source())
+        self.assertIsNotNone(err)
+        self.assertIn("invocation", err)
+
+    def test_validator_rejects_commented_out_parseinput_in_script(self):
+        """Mutant: the AST ParseInput call is commented out inside the parser script."""
+        ps1 = self._ps1_source()
+        call = "[System.Management.Automation.Language.Parser]::ParseInput"
+        self.assertIn(call, ps1, "real parser script call not found; mutant would be a no-op")
+        doc = self._mutated_ci_doc(lambda d: None)
+        err = self._validate_ps1_syntax_job(doc, ps1.replace(call, "# " + call))
+        self.assertIsNotNone(err)
+        self.assertIn("ParseInput", err)
+
+    def test_validator_rejects_false_if_on_job(self):
+        """Mutant: job disabled with if: false (GitHub skips the job entirely)."""
+        for value in (False, "false", "${{ false }}"):
+            with self.subTest(value=value):
+                def mutate(d, value=value):
+                    d["jobs"]["ps1-syntax-check"]["if"] = value
+                err = self._validate_ps1_syntax_job(self._mutated_ci_doc(mutate), self._ps1_source())
+                self.assertIsNotNone(err)
+                self.assertIn("if:", err)
+
+    def test_validator_rejects_false_if_on_parser_step(self):
+        """Mutant: the parser step disabled with if: false."""
+        for value in (False, "false", "${{ false }}"):
+            with self.subTest(value=value):
+                def mutate(d, value=value):
+                    self._ps1_step(d)["if"] = value
+                err = self._validate_ps1_syntax_job(self._mutated_ci_doc(mutate), self._ps1_source())
+                self.assertIsNotNone(err)
+                self.assertIn("if:", err)
