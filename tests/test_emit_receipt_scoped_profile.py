@@ -4,6 +4,7 @@ TDD: Scoped receipt profile tests.
 Tests the new AESOP_RECEIPT_PROFILE="scoped" default that runs only changed-file-owning shards.
 """
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -16,6 +17,23 @@ _TOOLS_DIR = Path(__file__).resolve().parent.parent / "tools"
 sys.path.insert(0, str(_TOOLS_DIR))
 
 import emit_receipt
+
+# run_part judges a py-shard by PYTEST_TIMEOUT (set = pytest mode, unset = unittest mode), and
+# the windows-shard job exports PYTEST_TIMEOUT=120. The fake shards here print mode=unittest, so
+# this module pins the environment to unittest mode (same isolation as test_emit_receipt.py).
+_ENV_PATCH = None
+
+
+def setUpModule():
+    global _ENV_PATCH
+    _ENV_PATCH = mock.patch.dict(os.environ)
+    _ENV_PATCH.start()
+    os.environ.pop("PYTEST_TIMEOUT", None)
+
+
+def tearDownModule():
+    if _ENV_PATCH is not None:
+        _ENV_PATCH.stop()
 
 
 class TestScopedProfileSelection(unittest.TestCase):
