@@ -167,5 +167,38 @@ class TestBashIdentityIsArgv0NotArguments(unittest.TestCase):
             self.assertIsNone(find_bash_process_by_script(script, proc_root=""))
 
 
+class TestResolveBashCliRejectsWslLauncher(unittest.TestCase):
+    """A WSL bash.exe on PATH reads WSL's process table; the probe must never use it."""
+
+    WSL_SYSTEM32 = r"C:\Windows\System32\bash.exe"
+    WSL_STORE = r"C:\ProgramData\Microsoft\WindowsApps\bash.exe"
+    GIT_BASH = r"C:\Program Files\Git\bin\bash.exe"
+
+    def test_wsl_system32_on_path_falls_through_to_git_bash(self):
+        with mock.patch("launch_tui.shutil.which", side_effect=lambda x: self.WSL_SYSTEM32 if x == "bash" else None), \
+                mock.patch("launch_tui.os.path.exists", return_value=True):
+            self.assertEqual(launch_tui._resolve_bash_cli(), self.GIT_BASH)
+
+    def test_wsl_windowsapps_alias_on_path_falls_through_to_git_bash(self):
+        with mock.patch("launch_tui.shutil.which", side_effect=lambda x: self.WSL_STORE if x == "bash" else None), \
+                mock.patch("launch_tui.os.path.exists", return_value=True):
+            self.assertEqual(launch_tui._resolve_bash_cli(), self.GIT_BASH)
+
+    def test_only_wsl_available_reports_unknown(self):
+        present = {self.WSL_SYSTEM32}
+        with mock.patch("launch_tui.shutil.which", side_effect=lambda x: self.WSL_SYSTEM32 if x == "bash" else None), \
+                mock.patch("launch_tui.os.path.exists", side_effect=lambda p: p in present):
+            self.assertIsNone(launch_tui._resolve_bash_cli())
+
+    def test_probe_does_not_scan_when_bash_unknown(self):
+        """With no usable bash the probe reports None and never runs a process-table scan."""
+        calls = []
+        with mock.patch("launch_tui._resolve_bash_cli", return_value=None), \
+                mock.patch("launch_tui.os.name", "nt"), \
+                mock.patch("launch_tui.subprocess.run", side_effect=lambda *a, **k: calls.append(a) or None):
+            self.assertIsNone(find_bash_process_by_script("D:\\demo\\run.sh", proc_root=""))
+        self.assertEqual(calls, [])
+
+
 if __name__ == "__main__":
     unittest.main()

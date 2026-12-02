@@ -111,10 +111,24 @@ def find_terminal():
     )
 
 
+def _is_wsl_launcher(path):
+    """True when path is the WSL bash launcher (System32\\bash.exe or WindowsApps alias).
+
+    WSL's bash reads the WSL distro's process table, never the Windows-side Git Bash
+    process the TUI launched, so the probe must not use it.
+    """
+    norm = path.replace("/", "\\").lower()
+    return norm.endswith("\\system32\\bash.exe") or "\\windowsapps\\" in norm
+
+
 def _resolve_bash_cli():
-    """Locate a non-GUI bash binary for process inspection."""
+    """Locate the Git Bash binary whose /proc is this box's process table.
+
+    A WSL launcher found on PATH is skipped and resolution falls through to the Git
+    Bash locations. Returns None (unknown) when no Git Bash is found; never a WSL binary.
+    """
     which_bash = shutil.which("bash")
-    if which_bash and os.path.exists(which_bash):
+    if which_bash and os.path.exists(which_bash) and not _is_wsl_launcher(which_bash):
         return which_bash
     win_git_bash = r"C:\Program Files\Git\bin\bash.exe"
     if os.path.exists(win_git_bash):
@@ -124,7 +138,7 @@ def _resolve_bash_cli():
         candidate = Path(which_git).parent.parent / "bin" / "bash.exe"
         if candidate.exists():
             return str(candidate)
-    return "bash"
+    return None
 
 
 def _script_match_patterns(script_path):
@@ -201,6 +215,9 @@ def find_bash_process_by_script(script_path, proc_root="/proc"):
         # 2. Windows: inspect Git Bash /proc via bash -c (positional args, no shell interpolation)
         if os.name == "nt":
             bash_bin = _resolve_bash_cli()
+            if bash_bin is None:
+                # Unknown: no Git Bash to inspect. Report no PID rather than guess.
+                return None
             # argv[0] must be bash; the target must appear in an argument. The probe
             # skips its own PID (its cmdline names the target) and forks nothing in the loop.
             sh_probe = (
