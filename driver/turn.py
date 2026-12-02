@@ -28,6 +28,7 @@ stdlib-only, ASCII-only, Windows + Linux safe.
 
 import argparse
 import json
+import os
 import queue
 import sys
 import threading
@@ -50,8 +51,10 @@ from turn_backend import (  # noqa: E402
     TurnResult,
 )
 from turn_engine import EngineError, TurnEngine  # noqa: E402
+from fact_guard import summarize_return_lossless  # noqa: E402
 from turn_frames import FrameWriter  # noqa: E402
 from turn_gate import parse_url, refusal_for  # noqa: E402
+from turn_ptr_loop import get_cas  # noqa: E402
 from turn_stream import CancelToken, StreamResult, run_stream_turn  # noqa: E402
 
 PROG = "python -m driver.turn"
@@ -83,6 +86,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--stream", action="store_true", help="write text deltas to stdout as they arrive")
     parser.add_argument("--frames", action="store_true", help="write an AESOP-PIPE/1 frames stream")
     parser.add_argument("--serve", action="store_true", help="serve many turns: JSON requests on stdin, frames on stdout")
+    parser.add_argument("--pointer-mode", action="store_true", help="enable CAS pointer turn mode")
     parser.add_argument("--model", default=None, help="provider/model, or a bare model id on the default provider")
     parser.add_argument("--base-url", default=None, help="OpenAI-compatible base URL to use instead of the built-in local provider")
     parser.add_argument("--system", default=None, help="system prompt text")
@@ -350,18 +354,19 @@ def _read_requests(stream):
             yield exc
 
 
-def _serve(entry, default_model, stdin, stdout) -> int:
+def _serve(entry, default_model, stdin, stdout, *, pointer_mode=False, connect=None) -> int:
     """Serve turns until stdin ends. Turns run one at a time on a worker thread."""
     writer = FrameWriter(_binary(stdout))
     writer.control(_hello())
     pending = queue.Queue()
     tokens = {}
     tokens_lock = threading.Lock()
+    ptr_default = pointer_mode or os.environ.get("AESOP_CHAT_POINTERS") == "1"
 
     def bad_request(reason, turn_id=None):
         writer.control(_event("notify", turn_id, text=f"error: driver: bad-request: {reason}"))
 
-    engine = TurnEngine()
+    engine = TurnEngine(connect=connect)
     default_registry = {"providers": {entry["id"]: entry["raw"]}, "routes": {}}
 
     def run_messages(request):
@@ -390,11 +395,14 @@ def _serve(entry, default_model, stdin, stdout) -> int:
         if "prompt" in request:
             # A one-shot turn (aesop ask): the same builder the one-shot CLI uses, sent as it is.
             preset = _build_messages(request["prompt"], request["context"], request["system"])
+        use_ptr = bool(raw.get("pointer_mode")) if "pointer_mode" in raw else ptr_default
         try:
             result = engine.run_turn(
                 registry, selection, request.get("line", request.get("prompt")),
                 task=raw.get("task") if isinstance(raw.get("task"), str) else "chat",
                 cancel=request["token"], on_delta=writer.data, now=now, env=env, messages=preset,
+                pointer_mode=use_ptr,
+                on_receipt=(lambda ip: writer.control({"type": "receipt", "id": turn_id, "input_ptr": ip})) if use_ptr else None,
                 notify=lambda text: writer.control(_event("notify", turn_id, text=text)),
                 flash=lambda text: writer.control(_event("flash", turn_id, text=text)),
                 usage=lambda report: writer.control(_event("usage", turn_id, usage=report)),
@@ -407,6 +415,8 @@ def _serve(entry, default_model, stdin, stdout) -> int:
             "type": "done", "id": turn_id, "ok": result.ok, "exit": result.exit_code,
             "provider": result.provider, "model": result.model, "text": result.text, "elapsed_ms": result.elapsed_ms,
         }
+        if result.input_ptr is not None: done.update(input_ptr=result.input_ptr, output_ptr=result.output_ptr)
+        if result.dispatches: done["dispatches"] = list(result.dispatches)
         if not result.ok:
             done["error"] = result.error or "unknown error"
         if result.refused:
@@ -415,12 +425,14 @@ def _serve(entry, default_model, stdin, stdout) -> int:
             done["cancelled"] = True
         writer.control(done)
 
+    def run_digest(request):
+        engine.cas = get_cas(engine.cas); raw = request["raw"]
+        digest = summarize_return_lossless(request["output_ptr"], engine.cas, ollama_url=entry["raw"].get("base_url"), model=raw.get("model"), direct=bool(raw.get("direct")), connect=connect)
+        writer.control({"type": "done", "id": request["id"], "ok": True, "exit": EXIT_OK, "output_ptr": request["output_ptr"], "model": getattr(digest, "model", None), "text": str(digest)})
+
     def run_one(request):
         try:
-            if "messages" in request:
-                run_messages(request)
-            else:
-                run_line(request)
+            run_digest(request) if "output_ptr" in request else (run_messages(request) if "messages" in request else run_line(request))
         finally:
             with tokens_lock:
                 tokens.pop(request["id"], None)
@@ -449,6 +461,10 @@ def _serve(entry, default_model, stdin, stdout) -> int:
                 token = tokens.get(turn_id)
             if token is not None:
                 token.cancel()
+            continue
+        if op == "digest_return":
+            out_ptr = request.get("output_ptr")
+            pending.put({"id": turn_id, "output_ptr": out_ptr, "raw": request}) if isinstance(out_ptr, str) and out_ptr.strip() else bad_request("digest_return needs output_ptr", turn_id)
             continue
         if op != "turn":
             bad_request("unknown op", turn_id)
@@ -489,7 +505,7 @@ def _serve(entry, default_model, stdin, stdout) -> int:
     return EXIT_OK
 
 
-def main(argv=None, *, stdin=None, stdout=None, stderr=None, transport=None, cancel=None) -> int:
+def main(argv=None, *, stdin=None, stdout=None, stderr=None, transport=None, cancel=None, connect=None) -> int:
     """Run one turn (or serve turns) and return the exit code.
 
     Streams, the P1 transport and the cancel token are injectable.
@@ -564,7 +580,7 @@ def main(argv=None, *, stdin=None, stdout=None, stderr=None, transport=None, can
     provider = TurnProvider(base.name, base.base_url, model_id or base.model, is_local=base.is_local)
 
     if args.serve:
-        return _serve(_provider_entry(provider), provider.model, stdin, stdout)
+        return _serve(_provider_entry(provider), provider.model, stdin, stdout, pointer_mode=args.pointer_mode, connect=connect)
 
     context = _read_context(stdin)
     messages = _build_messages(prompt, context, args.system)

@@ -10,6 +10,8 @@ The driver is the one turn engine (spec H-R26 in `docs/specs/chat-model-harness.
 - `turn_stream.py` (P2): `stream_request`, `stream_once`, `run_stream_turn`, `CancelToken`, `TurnFailure`. One streamed request to one provider entry `{"id", "raw"}` (the chat registry shape).
 - `turn_context.py` (P3): `size_ollama_context`, `ContextSizer` (sticky window), `is_ollama`.
 - `turn_frames.py` (P2): `FrameWriter`, `encode_frame`, `encode_end`, `decode_stream` for the AESOP-PIPE/1 grammar that `stdio/frames.mjs` decodes.
+- `turn_ptr_loop.py`: sticky-16k CAS pointer loop (`POINTER_STICKY_CTX = 16384`, `build_pointer_messages`, `execute_ptr_tool` for `ptr_inspect`/`ptr_slice`/`ptr_search`/`dispatch_intent`, max 6 rounds over native Ollama `/api/chat`).
+- `fact_guard.py`: read-provenance fact guard (`build_allowed_corpus`, `filter_grounded_lines`, `summarize_return_lossless` with warm `/api/ps` selection and lossless `--direct`/offline fallback).
 - `turn.py`: the CLI.
 
 ## Modes
@@ -61,7 +63,8 @@ E <exit>
 
 Requests are one JSON object per stdin line:
 
-- `{"op":"turn","id":<id>,"line":"text"}`: a routed turn through the session's engine (next section). Optional fields: `task` (default `chat`), `selection` `{"provider","model"}`, `registry`, `keys`, `now`, `model`.
+- `{"op":"turn","id":<id>,"line":"text"}`: a routed turn through the session's engine (next section). Optional fields: `task` (default `chat`), `selection` `{"provider","model"}`, `registry`, `keys`, `now`, `model`, `pointer_mode` (or `--pointer-mode` / `AESOP_CHAT_POINTERS=1`, emitting a `receipt` control frame with `input_ptr` before streaming and adding `input_ptr` + `output_ptr` on `done`).
+- `{"op":"digest_return","id":<id>,"output_ptr":"sha256:..."}`: lossless grounded return summary via `fact_guard.summarize_return_lossless` (optional `"direct": true` skips HTTP).
 - `{"op":"turn","id":<id>,"prompt":"text","context":"stdin text","system":"text"}`: a one-shot turn (`aesop ask`). The messages come from the one-shot builder above; routing, fallback and the gate are the engine's, but no session context is sent and the turn is not remembered. `context` and `system` are optional; the routed fields (`selection`, `registry`, `keys`) apply.
 - `{"op":"turn","id":<id>,"messages":[...]}`: one stateless request with exactly these messages to the provider the child was started with. No context, no routing.
 - `{"op":"cancel","id":<id>}` closes that turn's socket; the turn ends with `cancelled` and the session keeps serving.
