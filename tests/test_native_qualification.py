@@ -3,9 +3,12 @@ import contextlib
 import io
 import json
 import os
+import socket
+import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -62,6 +65,49 @@ class NativeQualificationTests(unittest.TestCase):
                 else:
                     self.assertEqual(gateway.model_digest("chosen"), "expected")
                 self.assertEqual(json.loads(backend.call_args.args[1]), {"model": "chosen"})
+
+    def test_gateway_tls_handshakes_1_2_and_pins_minimum_1_2(self):
+        def handshake(version):
+            with tempfile.TemporaryDirectory() as tmp:
+                tls = Path(tmp)
+                qualify.certificates(tls)
+                server_ctx = qualify.server_context(tls)
+                listener = socket.create_server(("127.0.0.1", 0))
+                outcome = {}
+
+                def accept_once():
+                    try:
+                        conn, _ = listener.accept()
+                        with conn, server_ctx.wrap_socket(conn, server_side=True):
+                            outcome["server"] = "ok"
+                    except (OSError, ssl.SSLError) as exc:
+                        outcome["server"] = exc
+
+                thread = threading.Thread(target=accept_once, daemon=True)
+                thread.start()
+                client_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                client_ctx.check_hostname = False
+                client_ctx.verify_mode = ssl.CERT_NONE
+                client_ctx.minimum_version = version
+                client_ctx.maximum_version = version
+                try:
+                    with socket.create_connection(listener.getsockname(), timeout=5) as raw:
+                        with client_ctx.wrap_socket(raw) as sock:
+                            outcome["client"] = sock.version()
+                except (OSError, ssl.SSLError) as exc:
+                    outcome["client"] = exc
+                thread.join(5)
+                listener.close()
+                return outcome
+
+        ok = handshake(ssl.TLSVersion.TLSv1_2)
+        self.assertEqual(ok.get("client"), "TLSv1.2", ok)
+        self.assertEqual(ok.get("server"), "ok", ok)
+        with tempfile.TemporaryDirectory() as tmp:
+            tls = Path(tmp)
+            qualify.certificates(tls)
+            self.assertGreaterEqual(qualify.server_context(tls).minimum_version,
+                                    ssl.TLSVersion.TLSv1_2)
 
     def test_missing_arm_is_usage_error_before_reading_schedule(self):
         args = ["qualify.py", "--kernel", ".", "--factory", "absent", "--out", "absent",

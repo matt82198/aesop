@@ -139,3 +139,5 @@ Tests for tools/verify_gates_wired.py (Guardrail G2.6), the documented-gates-are
 **Historical note**: The exhaustive per-file suite listings and dropped-reason changelogs below this line were removed to eliminate the conflict-magnet in PR merges (every test-adding PR conflicted with every other). Suite discovery is now deterministic and automated via `python tools/list_test_suites.py` and `bash tools/run_shell_tests.sh`. Counts in the headers above are gate-verified by `python tools/verify_test_suite_count.py --check` (CI blocking gate).
 
 Map of all domains: /CLAUDE.md
+
+The `chat-approval-*.test.mjs` suites cover the shared approval CLI, its passkey verifier, the browser operator workflow and duplicate claims. All keys and receipt stores used by tests are disposable fixtures.

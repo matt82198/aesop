@@ -281,5 +281,66 @@ class ServeProtocolTests(unittest.TestCase):
             self.assertEqual([c["ok"] for c in control if c["type"] == "done"], [True, True, True])
 
 
+class OllamaWindowRefusalTests(unittest.TestCase):
+    """Finding f-c850a8af backstop on the routed engine (the default `aesop ask` path).
+
+    A native Ollama reply whose reported prompt count fills the window it was sent with is refused:
+    the text already streamed stays printed, the turn ends with an error line and exit 4, and the
+    refused reply is never sent on to a fallback provider.
+    """
+
+    @staticmethod
+    def ndjson_reply(prompt_count):
+        def handler(reply, request, n):
+            reply.head(200, "application/x-ndjson")
+            reply.write(json.dumps({"message": {"content": "hel"}}) + "\n")
+            reply.write(json.dumps({"message": {"content": "lo"}}) + "\n")
+            done = {"done": True, "eval_count": 2}
+            if prompt_count is not None:
+                done["prompt_eval_count"] = prompt_count
+            reply.write(json.dumps(done))
+        return handler
+
+    def test_a_window_filled_reply_is_refused_and_never_sent_to_the_fallback(self):
+        with FakeServer(self.ndjson_reply(8192)) as a, FakeServer(echo_count) as b:
+            engine = turn_engine.TurnEngine()
+            registry = {
+                "providers": {"ollama": raw_for(a.url, type="ollama", num_ctx_buckets=[8192]), "B": raw_for(b.url)},
+                "routes": {"code": route(pick("ollama"), fallback=[pick("B")], fallback_on="any")},
+            }
+            run = Run(engine, registry, pick("ollama"), "write x", task="code")
+            self.assertEqual(run.deltas, ["hel", "lo"])
+            self.assertEqual(len(run.lines), 1, run.lines)
+            self.assertTrue(run.lines[0].startswith("error: ollama: window: server reported a full window"), run.lines)
+            self.assertEqual((run.result.ok, run.result.exit_code, run.result.refused), (False, 4, True))
+            self.assertEqual(run.result.text, "hello")
+            self.assertEqual(b.posts(), [], "a refused reply must not be re-sent to another provider")
+
+    def test_a_count_below_the_window_or_none_is_a_normal_reply(self):
+        for count in (7, None):
+            with self.subTest(count=count):
+                with FakeServer(self.ndjson_reply(count)) as a:
+                    engine = turn_engine.TurnEngine()
+                    registry = {"providers": {"ollama": raw_for(a.url, type="ollama", num_ctx_buckets=[8192])}, "routes": {}}
+                    run = Run(engine, registry, pick("ollama"), "hi")
+                self.assertEqual((run.result.ok, run.result.exit_code, run.result.refused), (True, 0, False))
+                self.assertEqual(run.lines, [])
+                self.assertEqual(run.result.text, "hello")
+
+    def test_a_pre_request_window_refusal_is_final_and_never_falls_back(self):
+        """Ruling 1 on the routed engine: an input that fits no window is refused before any request, and even
+        fallback_on "any" does not send it to another provider (no fallback past a window refusal)."""
+        with FakeServer(echo_count) as a, FakeServer(echo_count) as b:
+            registry = {
+                "providers": {"ollama": raw_for(a.url, type="ollama", num_ctx_buckets=[8192]), "B": raw_for(b.url)},
+                "routes": {"code": route(pick("ollama"), fallback=[pick("B")], fallback_on="any")},
+            }
+            run = Run(turn_engine.TurnEngine(), registry, pick("ollama"), "x" * 20000, task="code")
+            self.assertEqual((run.result.ok, run.result.exit_code, run.result.refused), (False, 4, True))
+            self.assertEqual(len(run.lines), 1, run.lines)
+            self.assertTrue(run.lines[0].startswith("error: ollama: window: input ~"), run.lines)
+            self.assertEqual((a.posts(), b.posts()), ([], []))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -16,8 +16,11 @@ to the native `/api/chat` route with an explicit `options.num_ctx`.
 - It is sticky: Ollama reloads the model whenever `num_ctx` changes, so per
   process and per (provider, base_url, model) a request never sends a smaller
   window than the last one. A growth is announced once.
-- When the prompt alone exceeds the window a warning line is emitted before
-  the reply.
+- Fail closed (finding f-c850a8af): the conservative estimate counts
+  DENSE_CHARS_PER_TOKEN (2) characters per token. When that estimate plus the
+  reply reserve fits no bucket, the turn is REFUSED (`plan.refusal`) before any
+  request is sent. A truncated view is never answered. The window for a
+  dense-but-fitting input is raised to the bucket the conservative estimate needs.
 
 This is a port of sizeOllamaContext and the sticky logic in chat/harness.mjs.
 Both sides run tests/fixtures/num-ctx-cases.json, so they cannot drift.
@@ -27,13 +30,30 @@ stdlib-only, ASCII-only, Windows + Linux safe.
 """
 
 import math
+import re
 import threading
 from dataclasses import dataclass
+from typing import Optional
 
 CHARS_PER_TOKEN = 3.5
+# Conservative density for the fail-closed check (finding f-c850a8af). Sizing keeps CHARS_PER_TOKEN.
+DENSE_CHARS_PER_TOKEN = 2
 OLLAMA_REPLY_RESERVE = 1024
 OLLAMA_NUM_CTX_MAX = 32768
 OLLAMA_NUM_CTX_BUCKETS = (8192, 16384, 32768)
+
+
+class WindowRefusal(RuntimeError):
+    """A turn refused because a fixed window would cut its input (finding f-c850a8af). Final, never a retry.
+
+    The message always starts `ollama: window:`. It is raised by the fixed-window guard and by the usage backstop
+    of the OpenAI-compatible /v1 route. Every retry or fallback loop re-raises it at once: codex_driver's transport
+    retry loop does not retry it, and turn_engine never sends the turn on to another provider after it.
+    """
+
+    def __init__(self, reason: str):
+        super().__init__(f"ollama: window: {reason}")
+        self.reason = reason
 
 
 @dataclass(frozen=True)
@@ -48,15 +68,35 @@ class SizedContext:
 
 @dataclass(frozen=True)
 class ContextPlan:
-    """What to send (`num_ctx`) and what to tell the user (`notes`, in order)."""
+    """What to send (`num_ctx`), what to tell the user (`notes`, in order), and whether to refuse.
+
+    `refusal` is the reason the turn must not be sent; when set, `num_ctx` is the largest window.
+    """
 
     num_ctx: int
     notes: tuple
+    refusal: Optional[str] = None
+
+
+def declared_ollama(value) -> Optional[bool]:
+    """The one normalisation of a declared provider name (PR 1512 round 3), used by every caller.
+
+    The text is stripped of surrounding whitespace and case-folded. "ollama", "Ollama" and " OLLAMA " are Ollama
+    (True). An empty or whitespace-only string, or no value at all, is NOT a declaration (None): the host and port
+    rules decide, as when the field is absent. Any other non-empty string is a declared other provider (False), the
+    intended opt-out from the fixed /v1 window guard.
+    """
+    if not isinstance(value, str):
+        return None
+    text = value.strip().casefold()
+    if text == "":
+        return None
+    return text == "ollama"
 
 
 def is_ollama(entry: dict) -> bool:
-    """True for the Ollama provider (id or type `ollama`), which uses the native /api/chat route."""
-    return entry.get("id") == "ollama" or (entry.get("raw") or {}).get("type") == "ollama"
+    """True for the Ollama provider (id or type `ollama`, declared per declared_ollama), which uses the native /api/chat route."""
+    return declared_ollama(entry.get("id")) is True or declared_ollama((entry.get("raw") or {}).get("type")) is True
 
 
 def js_length(value) -> int:
@@ -99,11 +139,8 @@ def _positive(value):
     return None
 
 
-def size_ollama_context(messages, raw=None) -> SizedContext:
-    """Choose the context window for one request to Ollama."""
-    raw = raw or {}
-    chars = sum(js_length(message.get("content") if isinstance(message, dict) else None) for message in messages)
-    prompt_tokens = math.ceil(chars / CHARS_PER_TOKEN)
+def _window_buckets(raw):
+    """The cap and the ascending buckets a provider may use (filtered by num_ctx_max and model_max_ctx)."""
     cap = _positive(raw.get("num_ctx_max")) or OLLAMA_NUM_CTX_MAX
     model_max = _positive(raw.get("model_max_ctx"))
     if model_max is not None:
@@ -114,9 +151,83 @@ def size_ollama_context(messages, raw=None) -> SizedContext:
     buckets = sorted({b for b in source if b <= cap})
     if not buckets:
         buckets = [cap]
+    return cap, buckets
+
+
+def _total_chars(messages) -> int:
+    return sum(js_length(message.get("content") if isinstance(message, dict) else None) for message in messages)
+
+
+def size_ollama_context(messages, raw=None) -> SizedContext:
+    """Choose the context window for one request to Ollama (estimate at CHARS_PER_TOKEN)."""
+    raw = raw or {}
+    prompt_tokens = math.ceil(_total_chars(messages) / CHARS_PER_TOKEN)
+    cap, buckets = _window_buckets(raw)
     need = prompt_tokens + OLLAMA_REPLY_RESERVE
     num_ctx = next((b for b in buckets if b >= need), buckets[-1])
     return SizedContext(num_ctx=num_ctx, prompt_tokens=prompt_tokens, truncates=prompt_tokens > num_ctx, cap=cap)
+
+
+def conservative_tokens(messages) -> int:
+    """Token estimate at DENSE_CHARS_PER_TOKEN: dense text (hex, base64, minified code) tokenizes far denser
+    than CHARS_PER_TOKEN, so this is the density the fail-closed check must hold for."""
+    return math.ceil(_total_chars(messages) / DENSE_CHARS_PER_TOKEN)
+
+
+def refusal_reason(estimate: int, window: int) -> str:
+    """The user-facing reason for an input that does not fit the largest window (finding f-c850a8af)."""
+    return (
+        f"input ~{estimate} tokens ({DENSE_CHARS_PER_TOKEN} characters per token) does not fit the model window {window}; "
+        "the answer would cover only part of the input. Use a smaller input, or a model with a bigger context window."
+    )
+
+
+_NUMERIC_TEXT_RE = re.compile(r"[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+_INFINITY_TEXT_RE = re.compile(r"\+?inf(?:inity)?", re.IGNORECASE)
+
+
+def reported_count(value):
+    """The server-reported prompt count as a number, or None when it is no usable count (PR 1512 round 3).
+
+    Accept nonnegative numbers, including +Infinity. Reject NaN and values with a negative sign, including -0.0.
+    ASCII strings can contain a decimal literal or a spelling of positive infinity. Positive overflow is +Infinity.
+    Booleans, lists, objects, null and all other strings are no usable count.
+    """
+    if isinstance(value, str) and value.isascii():
+        text = value.strip(" \t\r\n\f\v")
+        if _INFINITY_TEXT_RE.fullmatch(text):
+            return math.inf
+        if text.startswith("-") or not _NUMERIC_TEXT_RE.fullmatch(text):
+            return None
+        value = float(text)
+    if isinstance(value, float):
+        return None if math.isnan(value) or math.copysign(1, value) < 0 else value
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
+
+
+def reported_window_refusal(prompt_tokens, num_ctx) -> Optional[str]:
+    """The reason to refuse a reply whose server-reported prompt count fills the window it was sent with.
+
+    Ollama reports the prompt tokens it actually evaluated (`prompt_eval_count`, or `usage.prompt_tokens`).
+    A count at or above `num_ctx` means the window was full, so truncation cannot be ruled out and the
+    answer is refused (backstop to the estimate, finding f-c850a8af). +Infinity refuses too. None when the
+    count is absent, not usable (see reported_count) or comfortably below the window.
+    """
+    count = reported_count(prompt_tokens)
+    if count is None:
+        return None
+    if count == math.inf:
+        shown = "Infinity"
+    elif count < num_ctx:
+        return None
+    else:
+        shown = str(math.trunc(count))
+    return (
+        f"server reported a full window ({shown} prompt tokens >= num_ctx {num_ctx}); "
+        "the answer may cover only part of the input. Use a smaller input, or a model with a bigger context window."
+    )
 
 
 class ContextSizer:
@@ -131,9 +242,18 @@ class ContextSizer:
         self._lock = threading.Lock()
 
     def plan(self, provider_id: str, base: str, model: str, messages, raw=None) -> ContextPlan:
-        """Return the window to send and the lines to show, and remember the window."""
+        """Return the window to send and the lines to show, and remember the window.
+
+        A refused plan changes nothing: no window is remembered, so the model is not reloaded.
+        """
+        raw = raw or {}
+        _, buckets = _window_buckets(raw)
+        estimate = conservative_tokens(messages)
+        fitting = [b for b in buckets if b >= estimate + OLLAMA_REPLY_RESERVE]
+        if not fitting:
+            return ContextPlan(num_ctx=buckets[-1], notes=(), refusal=refusal_reason(estimate, buckets[-1]))
         sized = size_ollama_context(messages, raw)
-        num_ctx = sized.num_ctx
+        num_ctx = max(sized.num_ctx, fitting[0])
         notes = []
         key = f"{provider_id}|{base}|{model}"
         with self._lock:
@@ -143,8 +263,6 @@ class ContextSizer:
             elif last is not None and num_ctx > last:
                 notes.append(f"growing model window to {num_ctx} (Ollama reloads the model; this can take ~20 s)")
             self._last[key] = num_ctx
-        if sized.truncates:
-            notes.append(f"warning: input ~{sized.prompt_tokens} tokens exceeds the model window {num_ctx}; the start will be cut")
         return ContextPlan(num_ctx=num_ctx, notes=tuple(notes))
 
 

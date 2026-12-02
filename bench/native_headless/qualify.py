@@ -68,13 +68,19 @@ def call(*args, cwd=None):
                                    encoding="utf-8", errors="replace").strip()
 
 
+def server_context(tls):
+    """TLS server context for the local gateway; TLS 1.0 and 1.1 are refused."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_cert_chain(tls / "server.crt", tls / "server.key")
+    return context
+
+
 def serve(port_file, tls, model):
     digest = gateway.model_digest(model)
     with ThreadingHTTPServer(("127.0.0.1", 0), gateway.Gateway) as server:
         server.model = model
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.load_cert_chain(tls / "server.crt", tls / "server.key")
-        server.socket = context.wrap_socket(server.socket, server_side=True)
+        server.socket = server_context(tls).wrap_socket(server.socket, server_side=True)
         port_file.write_text(json.dumps([server.server_port, digest]), encoding="utf-8")
         server.serve_forever()
 
