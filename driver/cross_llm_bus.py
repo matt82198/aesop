@@ -66,9 +66,12 @@ class CrossLlmBus:
         if prev == size: return []
         off = max(0, size - max_bytes) if prev is None else (0 if size < prev else max(prev, size - 65536))
         try:
-            with open(path, "rb") as fh: fh.seek(off); txt = fh.read(size - off).decode("utf-8", errors="replace")
+            with open(path, "rb") as fh: fh.seek(off); raw = fh.read(size - off)
         except OSError: return []
-        offsets[key] = size
+        nl = raw.rfind(b"\n")
+        complete = raw[:nl + 1] if nl >= 0 else b""  # a trailing partial line stays unread until its newline lands
+        offsets[key] = off + len(complete)
+        txt = complete.decode("utf-8", errors="replace")
         return [ln for ln in (txt.splitlines()[1:] if off > (prev or 0) and "\n" in txt else txt.splitlines()) if ln.strip()]
 
     def poll(self) -> list:

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Read-only 6-surface fleet presence probe and AESOP-PIPE/1 server (Wave 1 Slice P3)."""
-import argparse, ctypes, json, os, sqlite3, sys, time, urllib.request
+import argparse, ctypes, ipaddress, json, os, socket, sqlite3, sys, time, urllib.request
 from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlparse
@@ -66,6 +66,20 @@ def _codex_workers(codex_root: Path) -> list:
     except sqlite3.Error: pass
     return out
 
+def _resolve_addrs(host: str) -> list:
+    """Every address the name resolves to; an unresolvable name yields none (fail closed)."""
+    try: return sorted({ai[4][0].split("%")[0] for ai in socket.getaddrinfo(host, None)})
+    except (OSError, UnicodeError, ValueError): return []
+
+def _is_loopback_host(host: str) -> bool:
+    """Loopback is decided on the resolved addresses, never on how the hostname is spelled."""
+    addrs = _resolve_addrs(host) if host else []
+    return bool(addrs) and all(ipaddress.ip_address(a).is_loopback for a in addrs)
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect from the local ollama is an error, never a hop to another address."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl): return None
+
 def collect_workers(env=None, now_ms=None, ollama_get=None) -> list:
     roots, now_ms = resolve_roots(env), (int(time.time() * 1000) if now_ms is None else int(now_ms))
     workers, open_ask, open_agy = [], {}, set()
@@ -77,10 +91,10 @@ def collect_workers(env=None, now_ms=None, ollama_get=None) -> list:
     base = roots["ollama"][:-3] if roots["ollama"].endswith("/v1") else roots["ollama"]
     host = (urlparse(base).hostname or "").lower()
     try:
-        if host not in ("127.0.0.1", "localhost", "::1") and not host.startswith("127."): raise OSError("non-loopback")
+        if not _is_loopback_host(host): raise OSError("non-loopback")
         if ollama_get is not None: ps = ollama_get(f"{base}/api/ps")
         else:
-            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(f"{base}/api/ps", timeout=0.5) as r: ps = json.loads(r.read().decode("utf-8", errors="replace"))
+            with urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect).open(f"{base}/api/ps", timeout=0.5) as r: ps = json.loads(r.read().decode("utf-8", errors="replace"))
         for m in ((ps or {}).get("models") or [{"name": "local:idle"}]):
             nm = str(m.get("name") or m.get("model") or "local"); tag = nm.split(":", 1)[1].split("-")[0] if ":" in nm else nm.split("/")[-1][:12]
             workers.append({"worker_id": f"qwen:{tag}", "surface": "qwen", "status": qwen_st, "metrics": {"vram_bytes": int(m.get("size_vram") or m.get("size") or 0), "ctx_window": int(m.get("context_length") or m.get("ctx_window") or 0)}})

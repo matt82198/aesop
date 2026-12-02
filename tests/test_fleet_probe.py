@@ -1,5 +1,6 @@
-import io, json, os, sqlite3, tempfile, unittest
+import io, json, os, sqlite3, tempfile, threading, unittest
 from contextlib import closing, redirect_stdout
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 from driver.fleet_probe import collect_workers, main
@@ -99,3 +100,65 @@ class TestFleetProbeHostileValues(unittest.TestCase):
             self.assertEqual(len(c.execute("SELECT name FROM sqlite_master WHERE name='thread_items'").fetchall()), 1)
         rc = _ro_conn(codex / "thread_history_1.sqlite")
         with closing(rc), self.assertRaises(sqlite3.Error): rc.execute("CREATE TABLE should_fail (a)")
+
+    def test_hostile_order_by_column_name_never_reaches_sql(self):
+        from driver.fleet_probe import _codex_workers, _cols
+        codex = self.root / "cx-order"; codex.mkdir()
+        hostile = "1 DESC; DROP TABLE threads; -- _ms"
+        with closing(sqlite3.connect(codex / "state_5.sqlite")) as c:
+            c.execute(f'CREATE TABLE threads (id TEXT, archived INTEGER, "{hostile}" INTEGER)')
+            c.execute("INSERT INTO threads (id, archived) VALUES ('t-hostile', 0)"); c.commit()
+        with closing(sqlite3.connect(codex / "state_5.sqlite")) as c:
+            self.assertIn(hostile, _cols(c, "threads"))
+        out = _codex_workers(codex)
+        self.assertEqual([w["worker_id"] for w in out], ["codex-app:t-hostil"])
+        with closing(sqlite3.connect(codex / "state_5.sqlite")) as c:
+            self.assertEqual(len(c.execute("SELECT name FROM sqlite_master WHERE name='threads'").fetchall()), 1)
+
+
+class TestFleetProbeNetworkGuards(unittest.TestCase):
+    """The qwen/ollama probe only talks to loopback, decided on the resolved address, and never follows redirects."""
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(); root = Path(self._tmp.name)
+        self.env = {"AESOP_HOME": str(root / "a"), "AESOP_CLAUDE_HOME": str(root / "cl"), "AESOP_CODEX_HOME": str(root / "cx"), "AESOP_CONDUCTOR_HOME": str(root / "co")}
+    def tearDown(self): self._tmp.cleanup()
+
+    def test_hostname_prefix_is_not_loopback(self):
+        import socket
+        real_getaddrinfo = socket.getaddrinfo
+        def fake_getaddrinfo(host, *args, **kwargs):
+            if host == "127.evil.example": return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+            return real_getaddrinfo(host, *args, **kwargs)
+        calls = []
+        env = dict(self.env, AESOP_OLLAMA_URL="http://127.evil.example:11434/v1")
+        with patch("socket.getaddrinfo", side_effect=fake_getaddrinfo):
+            workers = collect_workers(env=env, now_ms=0, ollama_get=lambda url: calls.append(url) or {"models": [{"name": "qwen:leak"}]})
+        self.assertEqual(calls, [])
+        self.assertEqual([w["worker_id"] for w in workers if w["surface"] == "qwen"], ["qwen:offline"])
+
+    def test_literal_loopback_is_still_probed(self):
+        calls = []
+        env = dict(self.env, AESOP_OLLAMA_URL="http://127.0.0.1:11434/v1")
+        workers = collect_workers(env=env, now_ms=0, ollama_get=lambda url: calls.append(url) or {"models": [{"name": "qwen:ok"}]})
+        self.assertEqual(calls, ["http://127.0.0.1:11434/api/ps"])
+        self.assertIn("qwen:ok", [w["worker_id"] for w in workers])
+
+    def test_redirects_from_loopback_are_refused_not_followed(self):
+        hits = []
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args): pass
+            def do_GET(self):
+                hits.append(self.path)
+                if self.path == "/api/ps":
+                    self.send_response(302); self.send_header("Location", "/moved"); self.send_header("Content-Length", "0"); self.end_headers(); return
+                body = b'{"models":[{"name":"qwen:leaked"}]}'
+                self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            env = dict(self.env, AESOP_OLLAMA_URL=f"http://127.0.0.1:{srv.server_address[1]}/v1")
+            workers = collect_workers(env=env, now_ms=0)
+        finally:
+            srv.shutdown(); srv.server_close()
+        self.assertEqual([w["worker_id"] for w in workers if w["surface"] == "qwen"], ["qwen:offline"])
+        self.assertNotIn("/moved", hits)

@@ -36,3 +36,32 @@ test('fleet_client rejects poll cleanly without uncaught FramingError on oversiz
   await assert.rejects(pending, /frame|exited/i);
   await client.close();
 });
+
+const controlFrame = (payload) => `F control application/json ${Buffer.byteLength(payload)}\n${payload}\n`;
+
+test('fleet_client ignores a null or non-object control payload instead of throwing', async () => {
+  const stdout = new PassThrough(), stdin = new PassThrough();
+  const fakeProc = Object.assign(new EventEmitter(), { stdout, stdin, stderr: new PassThrough(), kill() { this.emit('exit', 1); this.emit('close', 1); } });
+  const client = createFleetClient({ spawn: () => fakeProc, setTimeout: () => 0, clearTimeout: () => {} }), pending = client.poll({ nowMs: 100 });
+  assert.doesNotThrow(() => stdout.write(`AESOP-PIPE/1\n${controlFrame('null')}`));
+  assert.doesNotThrow(() => stdout.write(controlFrame('7')));
+  stdout.write(controlFrame('{"type":"done","id":1,"workers":[],"bus":[]}'));
+  const outcome = await Promise.race([pending.then(() => 'resolved', (e) => `rejected: ${e.message}`), new Promise((r) => setImmediate(() => r('still pending')))]);
+  assert.equal(outcome, 'resolved');
+  await client.close();
+});
+
+test('fleet_client rejects a stalled poll after the injected timeout', async () => {
+  const stdout = new PassThrough(), stdin = new PassThrough();
+  const fakeProc = Object.assign(new EventEmitter(), { stdout, stdin, stderr: new PassThrough(), kill() { this.emit('exit', 1); this.emit('close', 1); } });
+  const timers = [];
+  const fakeSetTimeout = (fn, ms) => { const handle = { fn, ms, cleared: false }; timers.push(handle); return handle; };
+  const fakeClearTimeout = (handle) => { if (handle) handle.cleared = true; };
+  const client = createFleetClient({ spawn: () => fakeProc, setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout, pollTimeoutMs: 2500 });
+  const pending = client.poll({ nowMs: 100 });
+  assert.equal(timers.length, 1, 'poll must arm exactly one timer');
+  assert.equal(timers[0].ms, 2500);
+  timers[0].fn();
+  await assert.rejects(pending, /timed out/i);
+  await client.close();
+});
