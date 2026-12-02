@@ -238,8 +238,8 @@ test('codex app headless is a codex-app spec that says it lives only while the T
   assert.ok(spec.prompt.includes(brief) && !spec.prompt.includes('\n'));
 });
 
-test('codex cli through the runner and haiku are orchestrator requests with a well-formed request object', () => {
-  for (const kind of ['codex-cli-runner', 'haiku']) {
+test('haiku is an orchestrator request with a well-formed request object', () => {
+  for (const kind of ['haiku']) {
     const spec = launchSpec(kind, base, env, deps);
     assert.equal(spec.via, 'orchestrator', kind);
     assert.deepEqual(spec.request, { kind, brief, worktree, title: base.title }, kind);
@@ -257,10 +257,9 @@ test('the brief is a pointer line: the brief body is never inlined into any argu
   }
 });
 
-test('KINDS lists exactly the seven roster kinds', () => {
+test('KINDS lists exactly the six live roster kinds', () => {
   assert.deepEqual([...KINDS].sort(), [
-    'agy-headless', 'agy-interactive', 'codex-app-headless', 'codex-cli', 'codex-cli-runner',
-    'codex-interactive', 'haiku',
+    'agy-headless', 'agy-interactive', 'codex-app-headless', 'codex-cli', 'codex-interactive', 'haiku',
   ]);
 });
 
@@ -280,6 +279,12 @@ test('every route names a snapshot kind (every run)', () => {
     assert.ok(routed.has(kind), `route for ${kind} names no roster label in the snapshot`);
   }
   assert.deepEqual(Object.keys(KIND_ROUTES).sort(), [...KINDS].sort());
+});
+
+test('codex cli through the agent is one kind with codex cli: its label is no roster row, and codex cli keeps its process route (every run)', () => {
+  assertRefused(() => kindForRosterLabel('codex cli (launched through agent)'), 'UNHANDLED_ROSTER_KIND');
+  assert.equal(KIND_ROUTES['codex-cli'], 'process');
+  assert.equal(classify(launchSpec('codex-cli', base, env, deps)), 'process');
 });
 
 test('the live roster, when present, lists exactly the snapshot kinds; absent, this check is SKIPPED', (t) => {
@@ -1038,7 +1043,6 @@ const EXPECTATION = {
   'agy-interactive': true,
   'codex-interactive': true,
   'codex-cli': false,
-  'codex-cli-runner': false,
   haiku: false,
 };
 for (const kind of KINDS) {

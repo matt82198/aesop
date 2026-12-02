@@ -21,7 +21,6 @@ export const KINDS = Object.freeze([
   'agy-interactive',
   'codex-interactive',
   'codex-cli',
-  'codex-cli-runner',
   'haiku',
 ]);
 
@@ -32,7 +31,6 @@ export const ROSTER_LABELS = Object.freeze({
   'agy-interactive': 'agy',
   'codex-interactive': 'codex',
   'codex-cli': 'codex cli',
-  'codex-cli-runner': 'codex cli (launched through agent)',
   haiku: 'haiku',
 });
 
@@ -43,7 +41,6 @@ export const KIND_ROUTES = Object.freeze({
   'agy-interactive': 'visible',
   'codex-interactive': 'visible',
   'codex-cli': 'process',
-  'codex-cli-runner': 'orchestrator',
   haiku: 'orchestrator',
 });
 
@@ -497,7 +494,6 @@ export function launchSpec(kind, opts = {}, env = process.env, deps = {}) {
       }
       return plain('agy', [`--print=${prompt}`, '--output-format=json', `--print-timeout=${duration}`, `--settings=${settings}`]);
     }
-    case 'codex-cli-runner':
     case 'haiku':
       return { kind, via: 'orchestrator', expectsLauncherExit: false, request: { kind, brief, worktree, title } };
     default:
