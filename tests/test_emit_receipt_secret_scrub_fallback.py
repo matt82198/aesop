@@ -126,7 +126,18 @@ class TestPartEnvExcludesSigningSecrets(unittest.TestCase):
         self.assertEqual(child_env.get("PATH"), "/bin")
 
 
-class TestScopedFallbackFailsClosed(unittest.TestCase):
+class _IsolatedMatrixLock:
+    """Mixin: each test gets its own matrix lock dir. main() takes the box-wide lock, so a test that
+    runs inside a matrix already holding the real lock would wait on it and fail closed."""
+
+    def setUp(self):
+        super().setUp()
+        lock_tmp = tempfile.TemporaryDirectory(prefix="receipt-lock-")
+        self.addCleanup(lock_tmp.cleanup)
+        self.lock_env = {emit_receipt.MATRIX_LOCK_DIR_ENV: str(Path(lock_tmp.name) / "receipt-matrix.lock")}
+
+
+class TestScopedFallbackFailsClosed(_IsolatedMatrixLock, unittest.TestCase):
     """F4: an underivable changed-file set selects the full matrix, never an empty scope."""
 
     def _run_main(self, repo, extra):
@@ -139,7 +150,7 @@ class TestScopedFallbackFailsClosed(unittest.TestCase):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             code = emit_receipt.main(argv, registry=_all_runnable_registry(), gh_runner=None,
-                                     environ={"AESOP_RECEIPT_HMAC_SECRET": _dummy("scope")})
+                                     environ={**self.lock_env, "AESOP_RECEIPT_HMAC_SECRET": _dummy("scope")})
         env_json = json.loads(out_path.read_text(encoding="utf-8"))
         return code, env_json["receipt"], buf.getvalue()
 
