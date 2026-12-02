@@ -528,7 +528,7 @@ def _ref_candidates(ref: str) -> Optional[tuple]:
     """The git names to try for a checkout ref, or None when the value is refused.
 
     A full 40-hex sha is tried as an object only. A plain branch name is tried only as its qualified branch
-    refs, refs/heads/<name> then refs/remotes/origin/<name>. A bare name is never handed to git: a short hex
+    refs, refs/remotes/origin/<name> then refs/heads/<name> (origin's branch first, so a diverged local branch cannot shadow it). A bare name is never handed to git: a short hex
     name (`abcd`) would be read as an abbreviated object and `HEAD` as the checked-out commit, so the answer
     could come from something other than the named branch. Revision syntax (`main~1`, `main^`, `main@{1}`),
     `..`, a doubled or trailing `/`, a trailing `.` or `.lock`, and option-shaped names are refused too.
@@ -539,7 +539,7 @@ def _ref_candidates(ref: str) -> Optional[tuple]:
         return None
     if ref.endswith(("/", ".", ".lock")):
         return None
-    return ("refs/heads/" + ref, "refs/remotes/origin/" + ref)
+    return ("refs/remotes/origin/" + ref, "refs/heads/" + ref)
 
 
 def _ref_commit(repo_root: str, ref: str) -> Optional[str]:
