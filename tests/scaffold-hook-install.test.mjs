@@ -27,7 +27,7 @@ const HOOK_SOURCE = path.join(
   '..', 'hooks', 'pre-push-policy.sh'
 );
 
-function runCli(targetDir, args = []) {
+function runCli(targetDir, args = [], extraEnv = {}) {
   const timeout = Number(process.env.AESOP_TEST_CHILD_TIMEOUT_MS) || 30000;
   // --no-skills: this file doesn't test skill installation; without it every
   // scaffold call would write into the real ~/.claude/skills/ (isolation contract
@@ -38,7 +38,7 @@ function runCli(targetDir, args = []) {
   const res = spawnSync(process.execPath, [CLI, targetDir, ...args, '--no-skills'], {
     encoding: 'utf8',
     cwd: path.dirname(targetDir),
-    env: { ...process.env, AESOP_SKIP_PUSH_GATE_ARTIFACTS: '1' },
+    env: { ...process.env, AESOP_SKIP_PUSH_GATE_ARTIFACTS: '1', ...extraEnv },
     timeout,
     killSignal: 'SIGKILL'
   });
@@ -238,7 +238,7 @@ test('scaffold without git repo does not crash (no hook install)', () => {
   assert.ok(!fs.existsSync(hookPath) || true, 'Scaffold should handle missing .git gracefully');
 });
 
-test('scaffold refuses to install hook when .git/hooks is a symlink', () => {
+test('scaffold refuses to install hook when .git/hooks is a symlink', (t) => {
   const tempDir = createTestDir();
   const targetDir = path.join(tempDir, 'fleet-symlink-hooks');
 
@@ -261,8 +261,8 @@ test('scaffold refuses to install hook when .git/hooks is a symlink', () => {
   try {
     fs.symlinkSync(evilDir, gitHooksDir, isWindows() ? 'junction' : 'dir');
   } catch (e) {
-    // If symlink creation fails, skip this test (e.g., no admin on Windows without junction support)
-    console.log('Skipping symlink test (junction/symlink not available)');
+    // If symlink creation fails, mark as skipped (e.g., no admin on Windows without junction support)
+    t.skip(`symlink creation unavailable (${e.code || e.message})`);
     return;
   }
 
@@ -288,7 +288,7 @@ test('scaffold refuses to install hook when .git/hooks is a symlink', () => {
   );
 });
 
-test('scaffold refuses to install hook when hook dest file is a symlink', () => {
+test('scaffold refuses to install hook when hook dest file is a symlink', (t) => {
   const tempDir = createTestDir();
   const targetDir = path.join(tempDir, 'fleet-symlink-hook-file');
 
@@ -312,8 +312,8 @@ test('scaffold refuses to install hook when hook dest file is a symlink', () => 
   try {
     fs.symlinkSync(evilFile, hookPath);
   } catch (e) {
-    // If symlink creation fails, skip
-    console.log('Skipping hook-file symlink test');
+    // If symlink creation fails, mark as skipped rather than silently passing
+    t.skip(`hook-file symlink creation unavailable (${e.code || e.message})`);
     return;
   }
 
@@ -342,7 +342,7 @@ test('scaffold refuses to install hook when hook dest file is a symlink', () => 
   }
 });
 
-test('scaffold refuses to follow a pre-existing symlinked .git in target dir (escape guard)', () => {
+test('scaffold refuses to follow a pre-existing symlinked .git in target dir (escape guard)', (t) => {
   // Regression test for symlink-escape: PR #24 guarded .git/hooks and .git/hooks/pre-push
   // being symlinks, but not .git itself. A pre-existing target dir with a symlinked/junction
   // .git pointing outside the target must not cause any file to be written outside targetDir.
@@ -360,8 +360,8 @@ test('scaffold refuses to follow a pre-existing symlinked .git in target dir (es
   try {
     fs.symlinkSync(evilDir, gitDir, isWindows() ? 'junction' : 'dir');
   } catch (e) {
-    // If symlink/junction creation fails (no privilege), skip gracefully
-    console.log('Skipping .git symlink-escape test (junction/symlink not available)');
+    // If symlink/junction creation fails (no privilege), mark as skipped
+    t.skip(`.git symlink creation unavailable (${e.code || e.message})`);
     return;
   }
 
@@ -399,6 +399,99 @@ test('scaffold into a clean pre-existing target dir still works (happy path pres
 
   const hookPath = path.join(targetDir, '.git', 'hooks', 'pre-push');
   assert.ok(fs.existsSync(hookPath), 'Hook should still be installed for a real .git dir');
+});
+
+/**
+ * Build a main repo with one commit and a linked worktree of it.
+ * In a linked worktree `.git` is a FILE and the per-worktree git dir lives
+ * under `<main>/.git/worktrees/<name>`, which git never reads for hooks.
+ * @returns {{mainDir: string, wtDir: string, tempDir: string}}
+ */
+function createLinkedWorktree() {
+  const tempDir = createTestDir();
+  const mainDir = path.join(tempDir, 'main');
+  const wtDir = path.join(tempDir, 'wt');
+  fs.mkdirSync(mainDir, { recursive: true });
+  gitCmd(mainDir, ['init']);
+  gitCmd(mainDir, ['config', 'user.email', 'test@example.com']);
+  gitCmd(mainDir, ['config', 'user.name', 'Test User']);
+  fs.writeFileSync(path.join(mainDir, 'README.md'), 'fixture\n');
+  gitCmd(mainDir, ['add', 'README.md']);
+  gitCmd(mainDir, ['commit', '-m', 'init']);
+  gitCmd(mainDir, ['worktree', 'add', '--no-track', '-b', 'wt-branch', wtDir, 'HEAD']);
+  return { mainDir, wtDir, tempDir };
+}
+
+// Force `git rev-parse --git-common-dir` (and every other git call) to fail, the
+// way the reproduction did: a GIT_DIR that does not exist makes git refuse to run.
+function gitBrokenEnv(tempDir) {
+  return { GIT_DIR: path.join(tempDir, 'no-such-git-dir') };
+}
+
+test('linked worktree: when git cannot answer, install fails loudly and writes no hook under .git/worktrees', () => {
+  const { mainDir, wtDir, tempDir } = createLinkedWorktree();
+
+  const res = runCli(wtDir, [], gitBrokenEnv(tempDir));
+
+  assert.notEqual(res.status, 0,
+    `Installer must exit non-zero when git cannot report its hooks dir. stdout: ${res.stdout} stderr: ${res.stderr}`);
+  assert.ok(!/Copied pre-push policy hook/.test(res.stdout),
+    `Installer must not print pre-push success. stdout: ${res.stdout}`);
+  assert.ok(!/Installed pre-commit waveguard hook/.test(res.stdout),
+    `Installer must not print waveguard success. stdout: ${res.stdout}`);
+  const guessedHook = path.join(mainDir, '.git', 'worktrees', 'wt', 'hooks', 'pre-push');
+  assert.ok(!fs.existsSync(guessedHook),
+    `No hook may be written to a directory git never reads: ${guessedHook}`);
+});
+
+test('linked worktree: hook lands where git reports hooks live, and success is printed only then', () => {
+  const { mainDir, wtDir } = createLinkedWorktree();
+
+  const res = runCli(wtDir);
+  assert.equal(res.status, 0, `Scaffold should succeed in a linked worktree. stderr: ${res.stderr}`);
+
+  const reported = gitCmd(wtDir, ['rev-parse', '--git-path', 'hooks']).stdout.trim();
+  const hookPath = path.join(path.resolve(wtDir, reported), 'pre-push');
+  assert.ok(fs.existsSync(hookPath), `Hook should exist at git-reported path ${hookPath}`);
+  assert.equal(fs.readFileSync(hookPath, 'utf8'), fs.readFileSync(HOOK_SOURCE, 'utf8'));
+  assert.ok(!fs.existsSync(path.join(mainDir, '.git', 'worktrees', 'wt', 'hooks', 'pre-push')),
+    'Hook must not be written to the per-worktree git dir');
+  assert.ok(/Copied pre-push policy hook/.test(res.stdout), 'Success should be printed after verification');
+});
+
+test('linked worktree: honours core.hooksPath', () => {
+  const { mainDir, wtDir, tempDir } = createLinkedWorktree();
+  const customHooks = path.join(tempDir, 'custom-hooks');
+  fs.mkdirSync(customHooks, { recursive: true });
+  gitCmd(mainDir, ['config', 'core.hooksPath', customHooks]);
+
+  const res = runCli(wtDir);
+  assert.equal(res.status, 0, `Scaffold should succeed. stderr: ${res.stderr}`);
+  assert.ok(fs.existsSync(path.join(customHooks, 'pre-push')),
+    'Hook must be installed in the core.hooksPath directory git reads');
+});
+
+test('plain repo: honours core.hooksPath, installs there, and names that directory in the success line', () => {
+  const tempDir = createTestDir();
+  const targetDir = path.join(tempDir, 'fleet-plain-hookspath');
+  const customHooks = path.join(tempDir, 'custom-hooks');
+  fs.mkdirSync(targetDir, { recursive: true });
+  fs.mkdirSync(customHooks, { recursive: true });
+  gitCmd(targetDir, ['init']);
+  gitCmd(targetDir, ['config', 'user.email', 'test@example.com']);
+  gitCmd(targetDir, ['config', 'user.name', 'Test User']);
+  gitCmd(targetDir, ['config', 'core.hooksPath', customHooks]);
+
+  const res = runCli(targetDir);
+  assert.equal(res.status, 0, `Scaffold should succeed. stderr: ${res.stderr}`);
+
+  const customHook = path.join(customHooks, 'pre-push');
+  assert.ok(fs.existsSync(customHook),
+    `Hook must be installed in the core.hooksPath directory git reads: ${customHook}`);
+  assert.ok(!fs.existsSync(path.join(targetDir, '.git', 'hooks', 'pre-push')),
+    'Hook must not be written to .git/hooks when core.hooksPath points elsewhere');
+  assert.ok(res.stdout.includes(customHook),
+    `Success line must name the core.hooksPath directory. stdout: ${res.stdout}`);
 });
 
 function isWindows() {

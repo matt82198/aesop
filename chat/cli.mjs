@@ -18,13 +18,45 @@
  * @module chat/cli
  */
 
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import { dirname, join } from 'node:path';
 import readline from 'node:readline';
 import { detectMode } from '../stdio/tty.mjs';
-import { applyKey, createInputState } from './input.mjs';
+import { PASTE_IDLE_MS, applyKey, createInputState, parseSlash } from './input.mjs';
+import { driverSource } from './driver_source.mjs';
+import { applyFeedEvent, feedPath, lastJobs, tailFeed } from './activity_feed.mjs';
+import { PEER_COMMANDS, runPeerCommand, useReceiptLine } from './peer_bus.mjs';
+import { applyDefaultProvider, authLines, detectLines, harnessSource, listModelLines, loadRegistry, matchRoute, probeProvider, resolveSelection } from './harness.mjs';
 // Stdlib-only history store. A missing, unreadable or malformed file starts with empty history.
+// AESOP_CHAT_BACKEND values. Unset or empty means pipe. Any other value is an error line (H-R28).
+const BACKEND_VALUES = new Set(['pipe', 'orchestrator', 'harness', 'driver']);
+// Per-viewer selection memory (H-R10): {provider, model} only, never a key. Stored under the state root.
+function selectionFile(settings) {
+  return join(settings.AESOP_STATE_ROOT || join(os.homedir(), '.aesop'), 'chat-selection.json');
+}
+function loadSelection(file, registry) {
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8'));
+    if (typeof parsed?.provider !== 'string' || typeof parsed?.model !== 'string') return null;
+    const picked = resolveSelection(registry, `${parsed.provider}/${parsed.model}`);
+    return picked.error ? null : { provider: picked.provider, model: picked.model };
+  } catch {
+    return null;
+  }
+}
+// Atomic write; a failed save is silent because the selection is only a convenience.
+function saveSelection(file, selection) {
+  const tmp = `${file}.${process.pid}.tmp`;
+  try {
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(tmp, `${JSON.stringify({ provider: selection.provider, model: selection.model })}\n`, 'utf8');
+    renameSync(tmp, file);
+  } catch {
+    try { rmSync(tmp, { force: true }); } catch { /* best effort */ }
+  }
+}
+
 function loadHistory(file) {
   if (!file) return [];
   try {
@@ -34,16 +66,36 @@ function loadHistory(file) {
     return [];
   }
 }
-// Atomic save: the whole history is written to a temp file beside the target, then renamed over it,
-// so a failed write never leaves the existing file truncated or half-written. A failure never ends
-// the session; it returns a short reason (the error code) that the caller shows in the chat, or
-// null on success.
-function saveHistory(file, history) {
+// Read used only by the save merge. ENOENT (no file yet) and malformed JSON count as empty history.
+// Any other read error (EBUSY, EPERM, EACCES, EISDIR, ...) is rethrown so the save refuses to write:
+// an empty merge would otherwise rename a one-line file over the whole existing history.
+function readHistoryForSave(file) {
+  let text;
+  try {
+    text = readFileSync(file, 'utf8');
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return [];
+    throw err;
+  }
+  try {
+    const parsed = JSON.parse(text);
+    return Array.isArray(parsed) ? parsed.filter((l) => typeof l === 'string').slice(-HISTORY_FILE_LIMIT) : [];
+  } catch {
+    return [];
+  }
+}
+// Atomic save: the line is merged into the file as it is now on disk (re-read here, so a second
+// instance's lines survive), written to a temp file beside the target, then renamed over it. A failed
+// write never leaves the existing file truncated or half-written. A failure never ends the session;
+// it returns a short reason (the error code) that the caller shows in the chat, or null on success.
+function saveHistory(file, line) {
   if (!file) return null;
   const tmp = `${file}.${process.pid}.tmp`;
   try {
     mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(tmp, `${JSON.stringify(history.slice(-HISTORY_FILE_LIMIT), null, 2)}\n`, 'utf8');
+    const merged = readHistoryForSave(file);
+    if (merged[merged.length - 1] !== line) merged.push(line);
+    writeFileSync(tmp, `${JSON.stringify(merged.slice(-HISTORY_FILE_LIMIT), null, 2)}\n`, 'utf8');
     renameSync(tmp, file);
     return null;
   } catch (err) {
@@ -55,7 +107,7 @@ function saveHistory(file, history) {
     return (err && err.code) || 'unknown error';
   }
 }
-import { resolveColor, resolveUnicode } from './render.mjs';
+import { displayWidth, resolveColor, resolveUnicode } from './render.mjs';
 import { Session, pipeSource } from './session.mjs';
 import { selectBackend } from './backends/orchestrator_source.mjs';
 
@@ -65,8 +117,16 @@ const HELP_TEXT = [
   'Slash commands:',
   '  /help                  list these commands',
   '  /model <prov>/<model>  switch provider and model (transcript is kept)',
+  '  /models                list configured providers and models',
   '  /auth                  show credential status (no network call)',
+  '  /detect                probe loopback candidates only, on request',
   '  /clear                 clear the transcript',
+  '  /feed on|off|<N>       show background `aesop ask` jobs (N: replay the last N jobs)',
+  '  /codex <task>          Codex CLI task in a visible window; start and end shown in the feed',
+  '  /codex-app <msg>       send one message to the Codex app thread from peers config',
+  '  /agy <msg>             send one printable ASCII line to the agy CLI pid from peers config',
+  '  /use <kind> <task>     request a roster worker kind from the orchestrator inbox (sender "matt" is an unverified label)',
+  '  /peers                 worker roster, peer-bus commands, peers config, and last peer status',
   '  /exit, /quit           leave chat (ctrl-c twice also quits)',
   '',
   'Keys: enter submits; end a line with a backslash then enter to continue it;',
@@ -80,6 +140,12 @@ const HELP_TEXT = [
 // never wiped (no ESC[2J, no ESC[H).
 const CURSOR_UP = (n) => `\x1b[${n}A`;
 const CLEAR_TO_END = '\x1b[J';
+const SGR_PATTERN = /\x1b\[[0-9;]*m/g;
+// Physical terminal rows that logical lines occupy at `columns`: a line wider than the terminal
+// wraps onto extra rows, and an empty line still takes one.
+function physicalRows(lines, columns) {
+  return lines.reduce((n, l) => n + Math.max(1, Math.ceil(displayWidth(l) / columns)), 0);
+}
 // Bracketed paste mode: the terminal wraps pasted text in ESC[200~ / ESC[201~.
 const PASTE_ON = '\x1b[?2004h';
 const PASTE_OFF = '\x1b[?2004l';
@@ -109,7 +175,7 @@ export async function runChat({
   stdout = process.stdout,
   stderr = process.stderr,
   env = process.env,
-  source = selectBackend(env) ?? pipeSource,
+  source,
 } = {}) {
   if (argv.includes('--help') || argv.includes('-h')) {
     stdout.write(`${HELP_TEXT}\n`);
@@ -143,31 +209,170 @@ function runInteractive({ argv, stdin, stdout, env, source }) {
   // Unset (or empty) AESOP_CHAT_HISTORY falls back to ~/.aesop/chat-history.json.
   const historyFile = env.AESOP_CHAT_HISTORY || join(os.homedir(), '.aesop', 'chat-history.json');
   const history = loadHistory(historyFile);
-  // Number of terminal lines the last frame drew; the next frame moves back over them.
-  let drawnLines = 0;
+  // Plain text of the lines the last frame drew. After a resize the terminal reflows those lines
+  // at the new width, so the next frame moves back over the physical rows they now occupy.
+  let drawnPlain = [];
+  // AESOP_CHAT_BACKEND=harness selects the model-agnostic provider registry (chat/harness.mjs).
+  const backendValue = env.AESOP_CHAT_BACKEND;
+  const badBackend = backendValue !== undefined && backendValue !== '' && !BACKEND_VALUES.has(backendValue);
+  // Default backend: the model harness (local Ollama unless the config declares providers). An injected
+  // source, or an explicit AESOP_CHAT_BACKEND=pipe|orchestrator, keeps the old behaviour.
+  // AESOP_CHAT_BACKEND=driver runs the same registry, commands and keys, but every turn goes through the
+  // aesop turn engine (driver/turn.py) by way of chat/driver_source.mjs. It takes the same config lookup and
+  // built-in Ollama default as the unset case. The harness stays the default (spec H-R26).
+  const driver = !source && backendValue === 'driver';
+  const implicitHarness = !source && (backendValue === undefined || backendValue === '' || driver);
+  const harness = backendValue === 'harness' || implicitHarness;
+  let configPath = env.AESOP_CHAT_CONFIG;
+  if (!configPath && implicitHarness) {
+    const local = join(process.cwd(), 'aesop.config.json');
+    if (existsSync(local)) configPath = local;
+  }
+  const registry = harness ? loadRegistry(configPath) : null;
+  const defaulted = implicitHarness ? applyDefaultProvider(registry) : false;
+  const stateFile = selectionFile(env);
+  const selection = registry ? (loadSelection(stateFile, registry) ?? registry.defaultSelection) : null;
+  const status = { cwd: process.cwd() };
+  if (harness) Object.assign(status, { provider: selection ? selection.provider : null, model: selection ? selection.model : null });
+  // AESOP_CHAT_BACKEND=orchestrator (F1) selects the orchestrator inbox backend; an injected source wins.
+  const backend = { source: source ?? selectBackend(env) ?? pipeSource };
+  if (badBackend) {
+    // Never a silent default: the value is named, and turns get the error instead of a backend (H-R28).
+    backend.source = async function* () { /* no backend for an unknown value */ };
+  }
+  // Harness hooks: /model is checked against the registry (an unknown name leaves the selection
+  // unchanged); /models lists providers and aliases with probes that send only GET /models.
+  const hooks = harness
+    ? {
+      setModel: (arg) => {
+        const picked = resolveSelection(registry, arg);
+        if (picked.error) return picked.error;
+        session.state.status.provider = picked.provider;
+        session.state.status.model = picked.model;
+        if (registry) saveSelection(stateFile, picked);
+        return null;
+      },
+      listModels: () => listModelLines(registry, env),
+      auth: () => authLines(registry, env),
+      detect: () => detectLines(registry, env),
+    }
+    : {};
+  let restored = false;
   const session = new Session({
     columns: stdout.columns || 80,
     rows: stdout.rows || 24,
     color: resolveColor({ env, argv, isTTY: true }),
     unicode: resolveUnicode({ env }),
-    status: { cwd: process.cwd() },
+    status,
+    hooks,
     onFrame: (frame) => {
-      const up = drawnLines > 1 ? CURSOR_UP(drawnLines - 1) : '';
-      drawnLines = frame.split('\n').length;
+      if (restored) return;
+      const rows = physicalRows(drawnPlain, stdout.columns || 80);
+      const up = rows > 1 ? CURSOR_UP(rows - 1) : '';
+      drawnPlain = frame.split('\n').map((l) => l.replace(SGR_PATTERN, ''));
       stdout.write(`\r${up}${CLEAR_TO_END}${frame}`);
     },
   });
+  if (badBackend) {
+    session.state.transcript.push({ role: 'system', text: `error: AESOP_CHAT_BACKEND: unknown value "${backendValue}" (use pipe, orchestrator, harness or driver)` });
+  }
+  if (harness) {
+    // Fallback, error and cancel lines go to the transcript as they happen (H-R12, H-R19, H-R21).
+    const notify = (text) => session.state.transcript.push({ role: 'system', text });
+    // A skip notice is flashed for one frame: the transcript repaints every frame, so a line kept there
+    // would be drawn again on each repaint (H-R16 announces the skip once).
+    const flash = (text) => { session.setHint(text); session.setHint(null); };
+    backend.source = (driver ? driverSource : harnessSource)(registry, () => ({ provider: session.state.status.provider, model: session.state.status.model }), env, {
+      notify,
+      flash,
+      usage: (u) => session.setUsage(u),
+    });
+    for (const text of registry.notices) session.state.transcript.push({ role: 'system', text });
+    if (defaulted) {
+      // Startup reachability probe (GET /models on the loopback default). Unreachable is a visible line;
+      // the session stays usable and never falls back to echo.
+      const entry = registry.providers.get('ollama');
+      probeProvider(entry, env, 1500).then((status) => {
+        if (restored || status === 'reachable') return;
+        notify('error: ollama: connect: cannot reach ollama at http://127.0.0.1:11434 — is it running?');
+        session.emit();
+      }).catch(() => {});
+    }
+    if (!selection) session.state.transcript.push({ role: 'system', text: 'no provider configured (see /help)' });
+  }
 
   return new Promise((resolve) => {
     let input = { ...createInputState(), history, historyIndex: history.length };
     let chain = Promise.resolve();
 
+    // Activity feed: background `aesop ask` jobs appended by other processes (chat/activity_feed.mjs).
+    // Tailing starts at the current end of the file. Entries are display-only transcript rows
+    // (role 'feed'); they never reach backend.source, so they are never part of the model context.
+    const feedFile = feedPath(env);
+    const feedJobs = new Map();
+    let feedOn = true;
+    // Peer rows (chat/peer_bus.mjs) show even when /feed is off: they are the dispatch record Matt watches.
+    // While a peer row runs, a 1 s ticker stamps runningMs and repaints so its header shows elapsed time.
+    let peerTick = null;
+    const runningPeers = () => session.state.transcript.filter((m) => m.kind === 'peer' && (m.status === null || m.status === undefined));
+    const stopPeerTick = () => { if (peerTick) { clearInterval(peerTick); peerTick = null; } };
+    const ensurePeerTick = () => {
+      if (peerTick) return;
+      peerTick = setInterval(() => {
+        const running = runningPeers();
+        if (running.length === 0) { stopPeerTick(); return; }
+        const now = Date.now();
+        for (const m of running) m.runningMs = now - m.startedAt;
+        session.emit();
+      }, 1000);
+      peerTick.unref?.();
+    };
+    const feedEvent = (ev) => {
+      if (!feedOn && ev.kind !== 'peer') return;
+      if (applyFeedEvent(feedJobs, session.state.transcript, ev)) session.emit();
+      if (ev.kind === 'peer') ensurePeerTick();
+    };
+    let feedTail = tailFeed({ file: feedFile, onEvent: feedEvent });
+    const stopFeed = () => { stopPeerTick(); if (feedTail) { feedTail.stop(); feedTail = null; } };
+    // Peer slash commands run without blocking the turn queue: a codex task can take hours.
+    const peerCommand = (slash) => {
+      const notifyPeer = (text) => { session.state.transcript.push({ role: 'system', text }); session.emit(); };
+      // /use writes a request line and launches nothing, so its screen text is the plain receipt built from
+      // the result (what was written, where, and that no worker started), never a feed row.
+      runPeerCommand({ command: slash.command, arg: slash.arg ?? '', env, notify: notifyPeer })
+        .then((res) => { if (slash.command === 'use' && res) notifyPeer(useReceiptLine(res)); })
+        .catch((err) => notifyPeer(`error: ${err && err.message ? err.message : err}`));
+    };
+    const feedCommand = (arg) => {
+      const sys = (text) => session.state.transcript.push({ role: 'system', text });
+      if (arg === 'off') { feedOn = false; sys('activity feed off (/feed on to resume)'); }
+      else if (arg === 'on') { feedOn = true; sys('activity feed on'); }
+      else if (/^\d+$/.test(arg ?? '')) {
+        const events = lastJobs(feedFile, Number(arg));
+        const shown = new Map();
+        for (const ev of events) applyFeedEvent(shown, session.state.transcript, ev);
+        for (const [id, entry] of shown) feedJobs.set(id, entry);
+        if (shown.size === 0) sys('activity feed: no jobs recorded');
+      } else sys(`activity feed is ${feedOn ? 'on' : 'off'}; usage: /feed on|off|<N>`);
+      session.emit();
+    };
+
     // The terminal is restored exactly once, whichever exit path runs first: finish (/exit, ctrl-c
     // twice, ctrl-d), a process 'exit' (written synchronously), or SIGTERM / SIGHUP / SIGINT. Later calls are no-ops.
-    let restored = false;
+    let pasteFlushTimer = null;
+    const clearPasteFlush = () => {
+      if (pasteFlushTimer !== null) {
+        clearTimeout(pasteFlushTimer);
+        pasteFlushTimer = null;
+      }
+    };
     const restoreTerminal = () => {
       if (restored) return;
       restored = true;
+      // The driver backend owns a child process; end it on every exit path. Other backends have no close.
+      try { backend.source.close?.(); } catch { /* best effort: never changes the exit code */ }
+      stopFeed();
+      clearPasteFlush();
       stdin.removeListener('keypress', onKeypress);
       if (typeof stdout.removeListener === 'function') stdout.removeListener('resize', onResize);
       process.removeListener('exit', onProcessExit);
@@ -204,16 +409,47 @@ function runInteractive({ argv, stdin, stdout, env, source }) {
       resolve(code);
     };
 
+    // The abort controller for the turn in flight. In harness mode ctrl-c while a reply streams aborts
+    // the request (H-R21); the pipe backend keeps the hint-then-quit behaviour.
+    let turnAbort = null;
     const submit = (line) => {
+      const slash = harness && matchRoute(registry, line) ? null : parseSlash(line);
+      if (
+        slash &&
+        !slash.error &&
+        (slash.command === 'exit' || slash.command === 'quit') &&
+        (turnAbort || session.state.mode === 'streaming')
+      ) {
+        if (turnAbort) turnAbort.abort();
+        session.state.exit = true;
+        finish(0);
+        return;
+      }
       let notice = null;
+      // Consecutive duplicates store one entry, matching the reducer.
       if (line.trim() !== '') {
-        history.push(line);
-        const failure = saveHistory(historyFile, history);
+        if (history[history.length - 1] !== line) history.push(line);
+        const failure = saveHistory(historyFile, line);
         if (failure) notice = `history not saved: ${failure}`;
       }
       chain = chain.then(async () => {
+        if (/^\/feed(\s|$)/.test(line.trim())) {
+          feedCommand(line.trim().split(/\s+/)[1]);
+          return;
+        }
+        const peerSlash = parseSlash(line.trim());
+        if (peerSlash && !peerSlash.error && PEER_COMMANDS.has(peerSlash.command)) {
+          peerCommand(peerSlash);
+          return;
+        }
+        // Only the turn at the front of the queue owns Ctrl-C.
+        turnAbort = harness ? new AbortController() : null;
         // Slash commands run inside the session; only a plain turn ever reaches the backend source.
-        const chunks = line.startsWith('/') ? undefined : source(line);
+        // A harness route turn (`/code ...`) reaches the backend with its task class; other slash lines are commands.
+        const routed = harness ? matchRoute(registry, line) : null;
+        const signal = turnAbort?.signal;
+        const chunks = routed ? backend.source(routed.body, { task: routed.task, signal })
+          : line.startsWith('/') ? undefined : backend.source(line, signal ? { signal } : undefined);
         await session.submit(line, chunks);
         // A failed history save is shown as one visible status line; the session keeps running.
         if (notice) {
@@ -226,6 +462,8 @@ function runInteractive({ argv, stdin, stdout, env, source }) {
         // the session keeps running so ctrl-d can still exit cleanly.
         session.state.transcript.push({ role: 'system', text: `error: ${err && err.message ? err.message : err}` });
         session.emit();
+      }).finally(() => {
+        turnAbort = null;
       });
     };
 
@@ -237,6 +475,11 @@ function runInteractive({ argv, stdin, stdout, env, source }) {
     const onKeypress = (str, key) => {
       const before = input;
       try {
+        if (turnAbort && !turnAbort.signal.aborted && session.state.mode === 'streaming' && key && key.ctrl && key.name === 'c') {
+          // Ctrl-c during a streamed harness reply aborts that request; the turn shows "cancelled".
+          turnAbort.abort();
+          return;
+        }
         handleKey(str, key);
       } catch (err) {
         // A throw while handling a key (a failed render, for example) is shown as an error line and
@@ -253,7 +496,7 @@ function runInteractive({ argv, stdin, stdout, env, source }) {
     };
 
     const handleKey = (str, key) => {
-      const result = applyKey(input, toKey(str, key));
+      const result = applyKey(input, { ...toKey(str, key), now: Date.now() });
       input = result.state;
       const effect = result.effect;
       if (effect && effect.type === 'quit') {
@@ -261,13 +504,32 @@ function runInteractive({ argv, stdin, stdout, env, source }) {
         return;
       }
       if (effect && effect.type === 'hint') {
+        clearPasteFlush();
         session.setHint(effect.text);
-      } else if (effect && effect.type === 'submit') {
+        session.setInput(input);
+        return;
+      }
+      if (effect && effect.type === 'submit') {
+        clearPasteFlush();
         session.setHint(null);
         session.setInput(input);
         submit(effect.line);
         return;
       }
+      if (session.state.hint) {
+        // Any key other than ctrl-c retires the quit hint.
+        session.setHint(null);
+      }
+      if (input.pasting) {
+        clearPasteFlush();
+        pasteFlushTimer = setTimeout(() => {
+          pasteFlushTimer = null;
+          if (!restored) session.setInput(input);
+        }, PASTE_IDLE_MS);
+        pasteFlushTimer.unref?.();
+        return;
+      }
+      clearPasteFlush();
       session.setInput(input);
     };
 
