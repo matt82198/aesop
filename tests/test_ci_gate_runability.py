@@ -1012,5 +1012,389 @@ class TestBaseCheckoutRefResolution(unittest.TestCase):
         self.assertIn('cannot be resolved locally', out)
 
 
+# The shape of .github/workflows/ci.yml on main: a base checkout whose ref is the GitHub expression
+# `${{ github.base_ref }}`, then a step running the file from that checkout.
+_EXPR_BASE_WORKFLOW = """name: CI
+
+on:
+  pull_request:
+    branches: [main]
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout the BASE tree (G2.7 tool source of trust)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.base_ref }}
+          path: base
+          fetch-depth: 1
+
+      - name: Run the base copy
+        run: python base/tools/verify_receipt.py --help
+"""
+
+
+def _clone_without_origin_head(tmp: Path, upstream_files: dict, head_files: dict) -> Path:
+    """A clone shaped like an actions/checkout: origin's branches fetched, but no refs/remotes/origin/HEAD.
+
+    upstream_files is the default branch ('main') of the remote; head_files is the tree checked out
+    on branch `pr`, which is what the gate measures. The clone's origin is a local path, so
+    `git ls-remote origin HEAD` answers without the network.
+    """
+    upstream = tmp / 'upstream'
+    upstream.mkdir()
+    _git(upstream, 'init', '-q')
+    _git(upstream, 'symbolic-ref', 'HEAD', 'refs/heads/main')
+    _write_tree(upstream, upstream_files)
+    _git(upstream, 'add', '-A')
+    _git(upstream, 'commit', '-q', '--allow-empty', '-m', 'upstream main')
+    root = tmp / 'pr'
+    _git(tmp, 'clone', '-q', str(upstream), str(root))
+    _git(root, 'remote', 'set-head', 'origin', '-d')
+    _git(root, 'checkout', '-q', '-b', 'pr')
+    _git(root, 'rm', '-r', '-q', '--ignore-unmatch', '--', '.')
+    _write_tree(root, head_files)
+    _git(root, 'add', '-A')
+    _git(root, 'commit', '-q', '--allow-empty', '-m', 'head')
+    return root
+
+
+def _run_gate_ci_env(root: Path, ref: str = None) -> tuple:
+    """Run the gate with the Actions variables cleared, then set GITHUB_REF to `ref` when given.
+
+    ref=None is a run with no Actions branch context at all; ref='refs/heads/main' is a push to main.
+    """
+    env = {k: v for k, v in os.environ.items()
+           if k not in ('GITHUB_EVENT_PATH', 'GITHUB_BASE_REF', 'GITHUB_REF')}
+    if ref is not None:
+        env['GITHUB_REF'] = ref
+    result = subprocess.run([sys.executable, str(_BASE_GATE), '--root', str(root)],
+                            capture_output=True, text=True, encoding='utf-8', env=env)
+    return result.returncode, result.stdout + result.stderr
+
+
+class TestBaseRefExpressionResolution(unittest.TestCase):
+    """`ref: ${{ github.base_ref }}` is resolved to the repository's default branch, never passed to git as a ref."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.tmp = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _head(self):
+        return {
+            '.github/workflows/ci.yml': _EXPR_BASE_WORKFLOW,
+            'tools/required-checks.json': json.dumps({'required_contexts': ['gate']}),
+        }
+
+    def test_base_ref_expression_on_push_resolves_to_pushed_branch_without_origin_head(self):
+        """The CI defect: on a push to main, github.base_ref is empty and actions/checkout falls back to
+        the triggering ref (GITHUB_REF). origin/HEAD is unset on a CI checkout, so the expression had no
+        name and failed closed. The file is on that branch, so the gate must pass."""
+        root = _clone_without_origin_head(self.tmp, {_VERIFIER: '# verifier\n'}, self._head())
+        code, out = _run_gate_ci_env(root, ref='refs/heads/main')
+        self.assertEqual(code, 0, out)
+
+    def test_fallback_expression_on_push_judges_the_fallback_branch_not_the_pushed_one(self):
+        """The ACR P1: on a push to `feature`, github.base_ref is empty, so `${{ github.base_ref || 'main' }}`
+        evaluates to the literal 'main' and Actions checks out main. The verifier exists only on feature, so
+        the gate must judge main and report the missing file, not pass on the pushed branch."""
+        head = dict(self._head())
+        head['.github/workflows/ci.yml'] = _EXPR_BASE_WORKFLOW.replace(
+            '${{ github.base_ref }}', "${{ github.base_ref || 'main' }}")
+        head[_VERIFIER] = '# verifier\n'
+        root = _clone_without_origin_head(self.tmp, {}, head)
+        _git(root, 'branch', 'feature')
+        code, out = _run_gate_ci_env(root, ref='refs/heads/feature')
+        self.assertEqual(code, 1, out)
+        self.assertIn('base/tools/verify_receipt.py', out)
+
+    def test_base_ref_expression_with_no_branch_knowledge_fails_closed(self):
+        """No GITHUB_REF, no GITHUB_BASE_REF, no origin/HEAD: the default branch cannot be known, so a
+        finding that names the ref is the only honest answer."""
+        root = _clone_without_origin_head(self.tmp, {_VERIFIER: '# verifier\n'}, self._head())
+        code, out = _run_gate_ci_env(root)
+        self.assertEqual(code, 1, out)
+        self.assertIn('cannot be resolved locally', out)
+        self.assertIn('${{ github.base_ref }}', out)
+
+    def test_base_ref_expression_file_absent_from_default_branch_is_a_finding(self):
+        """Control: the branch lacks the file the base copy runs; that is a finding and it is named."""
+        root = _clone_without_origin_head(self.tmp, {}, self._head())
+        code, out = _run_gate_ci_env(root, ref='refs/heads/main')
+        self.assertEqual(code, 1, out)
+        self.assertIn('base/tools/verify_receipt.py', out)
+
+    def test_literal_unresolvable_ref_is_still_a_finding(self):
+        """Control: a literal ref that exists nowhere locally still fails closed and is named."""
+        head = dict(self._head())
+        head['.github/workflows/ci.yml'] = _EXPR_BASE_WORKFLOW.replace('${{ github.base_ref }}', 'no-such-branch')
+        root = _clone_without_origin_head(self.tmp, {_VERIFIER: '# verifier\n'}, head)
+        code, out = _run_gate_ci_env(root, ref='refs/heads/main')
+        self.assertEqual(code, 1, out)
+        self.assertIn("ref 'no-such-branch'", out)
+        self.assertIn('cannot be resolved locally', out)
+
+    def test_unknown_expression_is_a_finding_that_says_it_cannot_be_evaluated(self):
+        """An expression this checker does not evaluate is a finding that names the expression."""
+        head = dict(self._head())
+        head['.github/workflows/ci.yml'] = _EXPR_BASE_WORKFLOW.replace('${{ github.base_ref }}', '${{ github.head_ref }}')
+        root = _clone_without_origin_head(self.tmp, {_VERIFIER: '# verifier\n'}, head)
+        code, out = _run_gate_ci_env(root, ref='refs/heads/main')
+        self.assertEqual(code, 1, out)
+        self.assertIn('github.head_ref', out)
+        self.assertIn('GitHub expression', out)
+
+
+def _run_gate_for_env(root: Path, **env_vars: str) -> tuple:
+    """Run the gate with the Actions variables cleared, then set the given ones (name=value)."""
+    env = {k: v for k, v in os.environ.items()
+           if k not in ('GITHUB_EVENT_PATH', 'GITHUB_BASE_REF', 'GITHUB_REF', 'GITHUB_EVENT_NAME')}
+    env.update(env_vars)
+    result = subprocess.run([sys.executable, str(_BASE_GATE), '--root', str(root)],
+                            capture_output=True, text=True, encoding='utf-8', env=env)
+    return result.returncode, result.stdout + result.stderr
+
+
+_REQUIRED_CHECKS = json.dumps({'required_contexts': ['gate']})
+
+
+class TestCheckoutRefValidation(unittest.TestCase):
+    """A checkout ref reaches git only as a plain branch name or a full 40-hex sha.
+
+    Revision syntax (`main~1`, `main^`, `main@{1}`) resolves in git to a commit other than the one the
+    checkout names, so a ref in that form must be refused, never resolved."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.tmp = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _pr_clone(self, workflow: str) -> Path:
+        """A PR clone whose main has two commits: the verifier exists in the parent of main only."""
+        base = Path(tempfile.mkdtemp(dir=self.tmp))
+        upstream = base / 'upstream'
+        upstream.mkdir()
+        _git(upstream, 'init', '-q')
+        _git(upstream, 'symbolic-ref', 'HEAD', 'refs/heads/main')
+        _write_tree(upstream, {_VERIFIER: '# verifier\n', '.github/workflows/ci.yml': workflow,
+                               'tools/required-checks.json': _REQUIRED_CHECKS})
+        _git(upstream, 'add', '-A')
+        _git(upstream, 'commit', '-q', '-m', 'parent: verifier present')
+        (upstream / _VERIFIER).unlink()
+        _git(upstream, 'add', '-A')
+        _git(upstream, 'commit', '-q', '-m', 'main: verifier removed')
+        root = base / 'pr'
+        _git(base, 'clone', '-q', str(upstream), str(root))
+        _git(root, 'remote', 'set-head', 'origin', '-d')
+        # Give refs/heads/main a reflog history so `main@{1}` names the parent (verifier present), not a
+        # missing entry: the revision-syntax subcases must each resolve in git and still be refused.
+        parent = _git(root, 'rev-parse', 'main~1')
+        tip = _git(root, 'rev-parse', 'main')
+        _git(root, 'update-ref', '-m', 'test: move to parent', 'refs/heads/main', parent)
+        _git(root, 'update-ref', '-m', 'test: back to tip', 'refs/heads/main', tip)
+        _git(root, 'checkout', '-q', '-b', 'pr')
+        _write_tree(root, {'.github/workflows/ci.yml': workflow, 'tools/required-checks.json': _REQUIRED_CHECKS})
+        _git(root, 'add', '-A')
+        _git(root, 'commit', '-q', '--allow-empty', '-m', 'head')
+        return root
+
+    def test_revision_syntax_checkout_ref_is_refused_not_resolved(self):
+        """`main~1` is the parent of main, which still holds the verifier. Git would resolve it and the gate
+        would pass against a tree no checkout produces. The ref is refused and the finding names it."""
+        for ref in ('main~1', 'main^', 'main@{1}'):
+            with self.subTest(ref=ref):
+                workflow = _EXPR_BASE_WORKFLOW.replace('${{ github.base_ref }}', ref)
+                root = self._pr_clone(workflow)
+                code, out = _run_gate_for_env(root, GITHUB_REF='refs/heads/main')
+                self.assertEqual(code, 1, out)
+                self.assertIn(f"ref '{ref}'", out)
+                self.assertIn('cannot be resolved locally', out)
+
+    def test_payload_base_sha_in_revision_syntax_is_refused_not_resolved(self):
+        """The payload's base.sha is a ref too. A value that is not a full sha is refused, never rev-parsed."""
+        workflow = _EXPR_BASE_WORKFLOW.replace('${{ github.base_ref }}',
+                                               "${{ github.event.pull_request.base.sha || 'main' }}")
+        root = self._pr_clone(workflow)
+        event = self.tmp / 'event.json'
+        event.write_text(json.dumps({'pull_request': {'base': {'sha': 'main~1'}}}), encoding='utf-8')
+        code, out = _run_gate_for_env(root, GITHUB_EVENT_PATH=str(event), GITHUB_EVENT_NAME='pull_request')
+        self.assertEqual(code, 1, out)
+        self.assertIn('cannot be resolved locally', out)
+
+
+def _remote_with_pr(tmp: Path, workflow: str) -> tuple:
+    """A remote whose main (the PR base) holds the verifier and the workflow; pr is one empty commit on top.
+
+    Returns (remote_path, base_sha, pr_sha)."""
+    remote = tmp / 'remote'
+    remote.mkdir()
+    _git(remote, 'init', '-q')
+    _git(remote, 'symbolic-ref', 'HEAD', 'refs/heads/main')
+    _write_tree(remote, {_VERIFIER: '# verifier\n', '.github/workflows/ci.yml': workflow,
+                         'tools/required-checks.json': _REQUIRED_CHECKS})
+    _git(remote, 'add', '-A')
+    _git(remote, 'commit', '-q', '-m', 'main')
+    base_sha = _git(remote, 'rev-parse', 'HEAD')
+    _git(remote, 'checkout', '-q', '-b', 'pr')
+    _git(remote, 'commit', '-q', '--allow-empty', '-m', 'pr')
+    pr_sha = _git(remote, 'rev-parse', 'HEAD')
+    _git(remote, 'checkout', '-q', 'main')
+    return remote, base_sha, pr_sha
+
+
+class TestHostedCheckoutShape(unittest.TestCase):
+    """The refs a hosted run really has, per evidence from the windows-shard job of CI runs.
+
+    push / schedule: the checkout fetches +refs/heads/<branch>:refs/remotes/origin/<branch> at depth 1 and
+    checks it out; there is no origin/HEAD. pull_request: the checkout fetches only the PR head sha at depth 1,
+    so neither the base branch nor the base commit exists until the workflow fetches them."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.tmp = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_push_checkout_resolves_base_from_remote_tracking_ref_alone(self):
+        """A push checkout has refs/remotes/origin/main and no local main; the triggering branch is GITHUB_REF."""
+        remote, _base, _pr = _remote_with_pr(self.tmp, _EXPR_BASE_WORKFLOW)
+        hosted = self.tmp / 'hosted'
+        _git(self.tmp, 'clone', '-q', remote.as_uri(), str(hosted))
+        _git(hosted, 'remote', 'set-head', 'origin', '-d')
+        _git(hosted, 'checkout', '-q', '--detach')
+        _git(hosted, 'branch', '-q', '-D', 'main')
+        code, out = _run_gate_for_env(hosted, GITHUB_REF='refs/heads/main', GITHUB_EVENT_NAME='push')
+        self.assertEqual(code, 0, out)
+
+    def test_pull_request_checkout_without_base_fetch_fails_closed(self):
+        """The hosted PR checkout alone (head sha, depth 1) has no base branch: a finding that names it."""
+        remote, _base, pr_sha = _remote_with_pr(self.tmp, _EXPR_BASE_WORKFLOW)
+        hosted = self.tmp / 'hosted'
+        _git(self.tmp, 'init', '-q', str(hosted))
+        _git(hosted, 'fetch', '-q', '--no-tags', '--depth=1', remote.as_uri(), pr_sha)
+        _git(hosted, 'checkout', '-q', '--detach', 'FETCH_HEAD')
+        code, out = _run_gate_for_env(hosted, GITHUB_BASE_REF='main', GITHUB_EVENT_NAME='pull_request')
+        self.assertEqual(code, 1, out)
+        self.assertIn("ref 'main'", out)
+        self.assertIn('cannot be resolved locally', out)
+
+    def test_pull_request_checkout_with_base_branch_fetched_passes(self):
+        """The same hosted PR checkout after the base branch is fetched at depth 1, as the workflow step does."""
+        remote, _base, pr_sha = _remote_with_pr(self.tmp, _EXPR_BASE_WORKFLOW)
+        hosted = self.tmp / 'hosted'
+        _git(self.tmp, 'init', '-q', str(hosted))
+        _git(hosted, 'fetch', '-q', '--no-tags', '--depth=1', remote.as_uri(), pr_sha)
+        _git(hosted, 'checkout', '-q', '--detach', 'FETCH_HEAD')
+        _git(hosted, 'fetch', '-q', '--no-tags', '--depth=1', remote.as_uri(),
+             '+refs/heads/main:refs/remotes/origin/main')
+        code, out = _run_gate_for_env(hosted, GITHUB_BASE_REF='main', GITHUB_EVENT_NAME='pull_request')
+        self.assertEqual(code, 0, out)
+
+    def test_pull_request_payload_base_sha_is_resolved_only_once_its_commit_is_fetched(self):
+        """A workflow that checks out github.event.pull_request.base.sha needs that commit object locally."""
+        workflow = _EXPR_BASE_WORKFLOW.replace('${{ github.base_ref }}',
+                                               "${{ github.event.pull_request.base.sha || 'main' }}")
+        remote, base_sha, pr_sha = _remote_with_pr(self.tmp, workflow)
+        event = self.tmp / 'event.json'
+        event.write_text(json.dumps({'pull_request': {'base': {'sha': base_sha}}}), encoding='utf-8')
+        hosted = self.tmp / 'hosted'
+        _git(self.tmp, 'init', '-q', str(hosted))
+        _git(hosted, 'fetch', '-q', '--no-tags', '--depth=1', remote.as_uri(), pr_sha)
+        _git(hosted, 'checkout', '-q', '--detach', 'FETCH_HEAD')
+        code, out = _run_gate_for_env(hosted, GITHUB_EVENT_PATH=str(event), GITHUB_EVENT_NAME='pull_request')
+        self.assertEqual(code, 1, out)
+        self.assertIn('cannot be resolved locally', out)
+        _git(hosted, 'fetch', '-q', '--no-tags', '--depth=1', remote.as_uri(), base_sha)
+        code, out = _run_gate_for_env(hosted, GITHUB_EVENT_PATH=str(event), GITHUB_EVENT_NAME='pull_request')
+        self.assertEqual(code, 0, out)
+
+
+def _two_commit_upstream(base: Path) -> tuple:
+    """An upstream whose main lacks the verifier at the tip; its parent holds it. Returns (upstream, parent_sha)."""
+    upstream = base / 'upstream'
+    upstream.mkdir()
+    _git(upstream, 'init', '-q')
+    _git(upstream, 'symbolic-ref', 'HEAD', 'refs/heads/main')
+    _write_tree(upstream, {_VERIFIER: '# verifier\n', '.github/workflows/ci.yml': _EXPR_BASE_WORKFLOW,
+                           'tools/required-checks.json': _REQUIRED_CHECKS})
+    _git(upstream, 'add', '-A')
+    _git(upstream, 'commit', '-q', '-m', 'parent: verifier present')
+    parent = _git(upstream, 'rev-parse', 'HEAD')
+    (upstream / _VERIFIER).unlink()
+    _git(upstream, 'add', '-A')
+    _git(upstream, 'commit', '-q', '-m', 'main: verifier removed')
+    return upstream, parent
+
+
+def _pr_checkout(base: Path, upstream: Path, workflow: str) -> Path:
+    """A clone of upstream with a pr branch carrying `workflow` as its ci.yml (origin/HEAD unset, as on CI)."""
+    root = base / 'pr'
+    _git(base, 'clone', '-q', str(upstream), str(root))
+    _git(root, 'remote', 'set-head', 'origin', '-d')
+    _git(root, 'checkout', '-q', '-b', 'pr')
+    _write_tree(root, {'.github/workflows/ci.yml': workflow, 'tools/required-checks.json': _REQUIRED_CHECKS})
+    _git(root, 'add', '-A')
+    _git(root, 'commit', '-q', '--allow-empty', '-m', 'head')
+    return root
+
+
+class TestRefNameResolution(unittest.TestCase):
+    """A checkout ref is resolved only as refs/heads/<name>, refs/remotes/origin/<name>, or a full 40-hex sha.
+
+    A bare name is never handed to git: git would read a short hex name as an abbreviated object, and
+    `HEAD` as the checked-out commit, so the answer could come from something other than the named branch."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.tmp = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_branch_named_like_an_object_prefix_is_never_read_as_the_object(self):
+        """Control: branch `p4` exists only as refs/remotes/origin/p4 (tip lacks the verifier), and `p4` is also
+        the abbreviated sha of the parent commit (which holds the verifier). The answer must come from the
+        branch tip (a finding: absent) and never from the object (a pass)."""
+        base = Path(tempfile.mkdtemp(dir=self.tmp))
+        upstream, parent = _two_commit_upstream(base)
+        name = parent[:4]
+        _git(upstream, 'branch', name, 'HEAD')
+        root = _pr_checkout(base, upstream, _EXPR_BASE_WORKFLOW.replace('${{ github.base_ref }}', name))
+        code, out = _run_gate_for_env(root, GITHUB_REF='refs/heads/main')
+        self.assertEqual(code, 1, out)
+        self.assertIn('absent from ref', out)
+
+    def test_head_is_refused_not_read_as_the_checked_out_commit(self):
+        """`ref: HEAD` would name the checkout's own commit. The pr head here carries the verifier, so a pass
+        would mean HEAD was resolved; it must be refused and named as unresolvable."""
+        base = Path(tempfile.mkdtemp(dir=self.tmp))
+        upstream, _parent = _two_commit_upstream(base)
+        root = _pr_checkout(base, upstream, _EXPR_BASE_WORKFLOW.replace('${{ github.base_ref }}', 'HEAD'))
+        _write_tree(root, {_VERIFIER: '# verifier\n'})
+        _git(root, 'add', '-A')
+        _git(root, 'commit', '-q', '-m', 'head with verifier')
+        code, out = _run_gate_for_env(root, GITHUB_REF='refs/heads/main')
+        self.assertEqual(code, 1, out)
+        self.assertIn("ref 'HEAD'", out)
+        self.assertIn('cannot be resolved locally', out)
+
+    def test_hex_named_branch_resolves_from_its_remote_tracking_ref(self):
+        """Control: a branch whose name is hex (`dead`) is still a branch: it resolves from refs/remotes/origin/dead."""
+        base = Path(tempfile.mkdtemp(dir=self.tmp))
+        upstream, parent = _two_commit_upstream(base)
+        _git(upstream, 'branch', 'dead', parent)
+        root = _pr_checkout(base, upstream, _EXPR_BASE_WORKFLOW.replace('${{ github.base_ref }}', 'dead'))
+        code, out = _run_gate_for_env(root, GITHUB_REF='refs/heads/main')
+        self.assertEqual(code, 0, out)
+
+
 if __name__ == '__main__':
     unittest.main()
