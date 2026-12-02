@@ -101,7 +101,7 @@ def _get_test_files(repo):
         if not output:
             return []
         return sorted([Path(line).stem for line in output.split("\n") if line])
-    except ReceiptError:
+    except (ReceiptError, OSError, subprocess.TimeoutExpired):
         return None
 
 
@@ -266,28 +266,96 @@ def scrubbed_part_env(environ):
 
 
 PART_TIMEOUT_ENV = "AESOP_RECEIPT_PART_TIMEOUT"
-# Below the pre-push hook's outer AESOP_RECEIPT_TIMEOUT (900s): a hung part goes RED on its own,
-# instead of the outer ceiling killing the hook and stranding the push with children orphaned.
-PART_TIMEOUT_DEFAULT_S = 600.0
 PART_TIMEOUT_EXIT = 124  # the coreutils `timeout` convention; any non-zero exit is red
 
+# Shard budgets are DERIVED from .github/shard-timing.json (the same file ci.yml passes to
+# ci_shard_runner.py), so the bound tracks the recorded workload instead of a hand-picked number.
+# shard budget = clamp(PART_BUDGET_MARGIN * recorded seconds of the files the runner assigns to
+# that shard, PART_BUDGET_FLOOR_S, PART_BUDGET_CEILING_S).
+# Measured inputs: the timing file records 410 files summing to ~1821s; the timing-aware 4-shard
+# split puts ~456s on each shard. On 2026-11-30 those shards took 730-821s of test time.
+# A 1.9 multiplier gives ~867s, leaving ~46s above the slowest measured test run.
+PART_BUDGET_MARGIN = 1.9
+PART_BUDGET_FLOOR_S = 600.0
+# Cap the part inside the outer hook budget (see OUTER_RECEIPT_TIMEOUT_S).
+PART_BUDGET_CEILING_S = 900.0
+# Used for a shard when the timing file or the tracked test list cannot be read. Stated, logged to
+# stderr, and set to the ceiling so an unreadable timing file never makes a healthy shard go red.
+PART_TIMEOUT_FALLBACK_S = PART_BUDGET_CEILING_S
+# Non-shard parts (fast gates) keep a fixed bound.
+PART_TIMEOUT_DEFAULT_S = 760.0
+# Allowance on top of the largest part budget for the outer pre-push hook timeout, covering the
+# fast parts, worktree setup and receipt signing. Mirrored by the AESOP_RECEIPT_TIMEOUT default in
+# hooks/pre-push-policy.sh (ceiling 900 + allowance 180 = 1080); keep the two in step.
+OUTER_TIMEOUT_ALLOWANCE_S = 180.0
+OUTER_RECEIPT_TIMEOUT_S = PART_BUDGET_CEILING_S + OUTER_TIMEOUT_ALLOWANCE_S
 
-def part_timeout_seconds(environ=None):
-    """Per-part wall-clock bound in seconds. Invalid, zero, negative or non-finite values fall back
-    to the default and say so on stderr: a bad value never disables the bound."""
+
+def shard_budget_from_load(load_s):
+    """Budget for a shard with `load_s` recorded seconds: margin times load, clamped to the floor
+    and ceiling. The clamp means a bound is never disabled and never unbounded."""
+    return min(PART_BUDGET_CEILING_S, max(PART_BUDGET_FLOOR_S, PART_BUDGET_MARGIN * float(load_s)))
+
+
+def shard_budget_seconds(shard_name, timing, test_files):
+    """Budget for `shard_name` (e.g. 'py-shard-2') from a timing map and the tracked test stems.
+
+    Uses ci_shard_runner's own assignment (timing-aware greedy bin-packing, same default weight
+    for untimed files), so the load summed here is the load the runner actually gives that shard.
+    """
+    import ci_shard_runner  # tools/ is on sys.path; the single source of the shard assignment
+    idx = int(shard_name.rsplit("-", 1)[1])
+    buckets = ci_shard_runner.distribute_shards_by_timing(list(test_files), len(_PY_SHARDS), timing)
+    load = sum(timing.get(stem, 1.0) for stem in buckets[idx])
+    return shard_budget_from_load(load)
+
+
+def _default_part_budget(name, repo):
+    """The budget a part gets when no env override is set. Shard parts derive from the recorded
+    timing under `repo`; a missing or unreadable input falls back to PART_TIMEOUT_FALLBACK_S
+    and says so on stderr."""
+    if name not in _PY_SHARDS:
+        return PART_TIMEOUT_DEFAULT_S
+    timing = _load_ci_timing(repo)
+    if not timing:
+        print("emit_receipt: .github/shard-timing.json is missing, invalid or empty under %s; "
+              "%s uses the fixed fallback %ds (budget not derived from recorded timing)"
+              % (repo, name, int(PART_TIMEOUT_FALLBACK_S)), file=sys.stderr)
+        return PART_TIMEOUT_FALLBACK_S
+    test_files = _get_test_files(repo)
+    if test_files is None:
+        print("emit_receipt: cannot list tracked test files under %s; %s uses the fixed fallback %ds "
+              "(budget not derived from recorded timing)" % (repo, name, int(PART_TIMEOUT_FALLBACK_S)),
+              file=sys.stderr)
+        return PART_TIMEOUT_FALLBACK_S
+    return shard_budget_seconds(name, timing, test_files)
+
+
+def _resolve_part_timeout(environ, get_default):
     environ = os.environ if environ is None else environ
     raw = environ.get(PART_TIMEOUT_ENV)
     if raw is None or not raw.strip():
-        return PART_TIMEOUT_DEFAULT_S
+        return get_default()
     try:
         value = float(raw)
     except ValueError:
         value = float("nan")
     if not math.isfinite(value) or value <= 0:
+        default = get_default()
         print("emit_receipt: invalid %s=%r; using the default %ds (the bound is never disabled)"
-              % (PART_TIMEOUT_ENV, raw, int(PART_TIMEOUT_DEFAULT_S)), file=sys.stderr)
-        return PART_TIMEOUT_DEFAULT_S
+              % (PART_TIMEOUT_ENV, raw, int(default)), file=sys.stderr)
+        return default
     return value
+
+
+def part_timeout_seconds(environ=None, default_s=None):
+    """Fixed per-part bound, with the same environment override as shard budgets."""
+    return _resolve_part_timeout(environ, lambda: PART_TIMEOUT_DEFAULT_S if default_s is None else default_s)
+
+
+def part_budget_seconds(name, repo, environ=None):
+    """Effective per-part bound: the env override when set, else the derived default for `name`."""
+    return _resolve_part_timeout(environ, lambda: _default_part_budget(name, repo))
 
 
 _TH32CS_SNAPPROCESS = 0x00000002
@@ -506,7 +574,7 @@ def run_part(repo, name, spec, throwaway_wt=None, log_path=None, environ=None):
     t0 = time.monotonic()
     source = os.environ if environ is None else environ
     env, _removed = scrub_child_env(source)
-    budget = part_timeout_seconds(source)
+    budget = part_budget_seconds(name, throwaway_wt or repo, environ=source)
 
     with tempfile.TemporaryDirectory(prefix="receipt-%s-" % name) as tmp:
         env["TMPDIR"] = tmp  # per-part temp dir, mirrors ci.yml's shard-specific TMPDIR
@@ -527,9 +595,11 @@ def run_part(repo, name, spec, throwaway_wt=None, log_path=None, environ=None):
                                            % (name, "%g" % budget))
     res = subprocess.CompletedProcess(argv, returncode, out_text, err_text)
     out = (res.stdout or "") + "\n" + (res.stderr or "")
-    if res.returncode != 0 and log_path is not None:
-        # A failing part must be explainable: keep its output tail on disk (never in the envelope).
-        _write_part_log(Path(log_path), res)
+    if log_path is not None:
+        if res.returncode:
+            _write_part_log(Path(log_path), res)
+        else:
+            Path(log_path).unlink(missing_ok=True)
     return {"name": name, "exit_code": int(res.returncode), "test_count": parse_test_count(out),
             "duration_s": round(time.monotonic() - t0, 3)}
 
@@ -662,7 +732,18 @@ def run_matrix(repo, names, registry=None, jobs=1, wsl_status_fn=None):
                                 part_log_path(repo, log_dir_sha, n) if log_dir_sha else None): n
                     for n in runnable}
             for fut in concurrent.futures.as_completed(futs):
-                parts.append(fut.result())
+                part = fut.result()
+                parts.append(part)
+                if part["exit_code"] == 0:
+                    tests_note = " tests=%s" % part["test_count"] if part.get("test_count") is not None else ""
+                    print("[pre-push] shard %-26s ok%s (%.1fs)" % (part["name"], tests_note, part["duration_s"]),
+                          file=sys.stderr, flush=True)
+                else:
+                    log = part_log_path(repo, log_dir_sha, part["name"]) if log_dir_sha else None
+                    log_note = " log=%s" % log if (log is not None and log.is_file()) else ""
+                    print("[pre-push] BLOCKED shard %s (%.1fs): exit=%d%s"
+                          % (part["name"], part["duration_s"], part["exit_code"], log_note),
+                          file=sys.stderr, flush=True)
         parts.sort(key=lambda p: names.index(p["name"]))
     finally:
         # Cleanup: remove the throwaway worktree
@@ -800,7 +881,9 @@ def exit_code_for(parts, args):
     """Exit code the pre-push hook reads (docs/archive/RECEIPT-GATE.md). Red = any part exit != 0.
 
     0 = green, or red without --fail-on-red (legacy contract: the verifier judges red);
-    3 = red and --fail-on-red (the hook blocks the push; the failure receipt is already posted);
+    3 = red and --fail-on-red (the hook blocks the push; the failure receipt is posted on the head sha
+        when a channel accepts it, otherwise it is not spooled and the refusal is recorded locally in
+        REFUSED_LOG_NAME beside the spool dir);
     4 = red with --pushed-red (the emergency override was used; the receipt is stamped pushed_red).
     """
     if conclusion_for(parts) != "failure":
@@ -817,18 +900,46 @@ def wrap_receipt_text(envelope):
     return rc.COMMENT_MARKER + "\n```json\n" + json.dumps(envelope, sort_keys=True) + "\n```\n"
 
 
+REFUSED_LOG_NAME = "refused-receipts.jsonl"
+REFUSED_REASON = "push refused, not spooled"
+
+
+def refused_log_path(spool_dir):
+    """Local record of refused red receipts: a sibling of the spool dir. Never posted anywhere."""
+    return Path(spool_dir).parent / REFUSED_LOG_NAME
+
+
+def record_refused_receipt(spool_dir, head_sha, conclusion, now=None):
+    """Append one JSON line for a red receipt whose push --fail-on-red refused (exit 3, not spooled).
+
+    The line records the head sha, the conclusion, a UTC timestamp and the reason, so the refusal
+    leaves a durable local trace even though no spool file exists for it. Returns the log path.
+    Pruned by receipt_flush with the same --max-age-days rule as the spool and the flush logs.
+    """
+    now = datetime.datetime.now(datetime.timezone.utc) if now is None else now
+    line = {"head_sha": head_sha, "conclusion": conclusion,
+            "timestamp": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "reason": REFUSED_REASON}
+    path = refused_log_path(spool_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(str(path), "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(line, sort_keys=True) + "\n")
+    return path
+
+
 def _default_gh_runner(args):
     res = subprocess.run(["gh"] + list(args), capture_output=True, encoding="utf-8", errors="replace", timeout=60)
     return res.returncode, res.stdout or "", res.stderr or ""
 
 
-def post_receipt(envelope, slug, gh_runner, spool_dir=None):
+def post_receipt(envelope, slug, gh_runner, spool_dir=None, spool_ok=True):
     """Publish on the head sha: check-run first, commit comment on 403.
 
     If commit-comment fails with 422 (commit not found), spool the receipt to
-    spool_dir if provided, return "spooled".
+    spool_dir if provided, return "spooled". When spool_ok is False (the caller's push is
+    refused, so nothing will ever publish a spool for this sha), write nothing and return
+    "not-spooled".
 
-    Returns the channel used: "check-run", "commit-comment", or "spooled".
+    Returns the channel used: "check-run", "commit-comment", "spooled", or "not-spooled".
     """
     receipt = envelope["receipt"]
     text = wrap_receipt_text(envelope)
@@ -862,6 +973,8 @@ def post_receipt(envelope, slug, gh_runner, spool_dir=None):
         return "commit-comment"
     # Check if this is a 422 (commit not found) - spool if possible, otherwise fail
     if "422" in str(code2) or "422" in err2 or "No commit found" in err2:
+        if not spool_ok:
+            return "not-spooled"
         if spool_dir:
             # Spool the envelope for later posting
             try:
@@ -1006,9 +1119,24 @@ def main(argv=None, registry=None, gh_runner=None, environ=None):
         elif args.post:
             # Spool directory survives worktree removal via env override or git-common-dir
             spool_dir = rc.resolve_spool_dir(repo=str(repo), environ=environ)
-            channel = post_receipt(envelope, receipt["repo"], gh_runner, spool_dir=spool_dir)
+            # exit 3 = --fail-on-red blocks this push: a red spool for an unpushed sha would never be
+            # published by anything but a later push of that exact sha, so it is not written at all.
+            push_blocked = exit_code_for(parts, args) == 3
+            channel = post_receipt(envelope, receipt["repo"], gh_runner, spool_dir=spool_dir,
+                                   spool_ok=not push_blocked)
             if channel == "spooled":
                 print("spooled receipt for %s (publish after push)" % receipt["head_sha"][:12])
+            elif channel == "not-spooled":
+                print("red receipt for %s not spooled: --fail-on-red blocks this push" % receipt["head_sha"][:12])
+                # Nothing is spooled for a refused push, so the refusal itself is the local trace. A failure
+                # to write it is named, and the push stays blocked (exit 3 is returned below regardless).
+                try:
+                    where = record_refused_receipt(spool_dir, receipt["head_sha"],
+                                                   conclusion_for(parts, shards_ran=_shards_ran(parts)))
+                    print("refused receipt recorded (local only, never posted): %s" % where)
+                except OSError as e:
+                    print("WARN: could not record refused receipt for %s: %s (push is still blocked)"
+                          % (receipt["head_sha"][:12], e), file=sys.stderr)
             else:
                 print("posted via %s on %s as %s" % (channel, receipt["head_sha"][:12], rc.CHECK_NAME))
         if receipt.get("pushed_red"):

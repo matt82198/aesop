@@ -152,7 +152,9 @@ const isPipeDispatch = args[0] === 'pipe' || (isBareInvocation && !interactiveSe
 const isAuthDispatch = args[0] === 'auth' || args[0] === 'model';
 // One-shot offload to a local model: `aesop ask` (chat/ask.mjs). Its flags pass through untouched.
 const isAskDispatch = args[0] === 'ask';
-const isNamespaceDispatch = isPipeDispatch || isChatDispatch || isAuthDispatch || isAskDispatch || (args.length >= 1 && Object.prototype.hasOwnProperty.call(pythonNamespaces, args[0]));
+// Peer-bus post: `aesop post --from <name> "<text>"` (chat/peer_bus.mjs) writes one peer event to the feed.
+const isPostDispatch = args[0] === 'post';
+const isNamespaceDispatch = isPipeDispatch || isChatDispatch || isAuthDispatch || isAskDispatch || isPostDispatch || (args.length >= 1 && Object.prototype.hasOwnProperty.call(pythonNamespaces, args[0]));
 // Auth/model verbs: AUTH_CLI answers `auth ...` and `model ...` with the inherited stdio.
 const AUTH_CLI = path.join(__dirname, '..', 'auth', 'cli.mjs');
 /**
@@ -183,6 +185,10 @@ function runAuthChild(childArgs) {
 // bare CONTROL_CHANNEL_MESSAGE line. The line and the predicate each have exactly one copy, in stdio/pipe.mjs.
 if (args.some((arg) => arg === '--control' || arg.startsWith('--control='))) {
   runAuthChild(args);
+}
+
+if (args[0] === 'excerpt') {
+  return require('./excerpt').run(args.slice(1));
 }
 
 if (!isNamespaceDispatch) {
@@ -246,6 +252,27 @@ if (isAskDispatch) {
     })
     .catch((err) => {
       console.error(`Error: ask failed: ${err && err.message ? err.message : err}`);
+      process.exitCode = 2;
+    });
+  return;
+}
+
+// Peer post: `aesop post --from <name> "<text>"` writes one peer event to the activity feed (chat/peer_bus.mjs).
+// Exit 0 posted, 1 feed not writable, 2 usage.
+if (isPostDispatch) {
+  const peerBus = path.join(__dirname, '..', 'chat', 'peer_bus.mjs');
+  import(require('url').pathToFileURL(peerBus).href)
+    .then((mod) => mod.postCli({
+      argv: args.slice(1),
+      env: process.env,
+      stdout: process.stdout,
+      stderr: process.stderr,
+    }))
+    .then((code) => {
+      process.exitCode = code;
+    })
+    .catch((err) => {
+      console.error(`Error: post failed: ${err && err.message ? err.message : err}`);
       process.exitCode = 2;
     });
   return;
@@ -671,6 +698,9 @@ function getFlag(flagName) {
 // Resolve real git directory, handling worktree case
 // In a worktree, .git is a FILE containing 'gitdir: <path>'; return the common git dir.
 // Returns the actual git directory path, or null if resolution fails.
+// For a linked worktree this returns the COMMON git dir (used for the symlink guard only);
+// hook locations come from resolveGitHooksDir. Throws if git cannot answer for a linked worktree:
+// the per-worktree git dir (.git/worktrees/<name>) is never guessed, because git never reads hooks there.
 function resolveRealGitDir(targetDir) {
   const gitDirPath = path.join(targetDir, '.git');
 
@@ -679,54 +709,93 @@ function resolveRealGitDir(targetDir) {
     return null;
   }
 
-  // Check if .git is a file (worktree case)
+  let stat;
   try {
-    const stat = fs.statSync(gitDirPath);
-    if (stat.isFile()) {
-      // Worktree case: .git is a file pointing to the real git dir
-      // Use git rev-parse --git-common-dir to get the actual hooks directory
-      try {
-        const commonDir = execSync('git rev-parse --git-common-dir', {
-          cwd: targetDir,
-          stdio: 'pipe',
-          timeout: 5000,
-          encoding: 'utf8',
-          windowsHide: true
-        }).trim();
-
-        if (commonDir) {
-          // Resolve relative paths (git may return .git or relative paths)
-          return path.resolve(targetDir, commonDir);
-        }
-      } catch (e) {
-        // git command failed; fall back to parsing the gitdir pointer manually
-        try {
-          const content = fs.readFileSync(gitDirPath, 'utf8');
-          const match = content.match(/^gitdir:\s*(.+)$/m);
-          if (match && match[1]) {
-            let gitdirPath = match[1].trim();
-            // If gitdir is relative, resolve it relative to targetDir
-            if (!path.isAbsolute(gitdirPath)) {
-              gitdirPath = path.join(targetDir, gitdirPath);
-            }
-            return gitdirPath;
-          }
-        } catch (e2) {
-          // Failed to read/parse .git file
-        }
-      }
-      return null;
-    } else if (stat.isDirectory()) {
-      // Regular git directory case
-      return gitDirPath;
-    } else {
-      // .git exists but is neither a file nor a directory (symlink/other)
-      return null;
-    }
+    stat = fs.statSync(gitDirPath);
   } catch (e) {
-    // stat failed
     return null;
   }
+
+  if (stat.isDirectory()) {
+    // Regular git directory case
+    return gitDirPath;
+  }
+  if (!stat.isFile()) {
+    // .git exists but is neither a file nor a directory (symlink/other)
+    return null;
+  }
+
+  // Worktree case: .git is a file pointing to the per-worktree git dir
+  return resolveLinkedWorktreeCommonDir(targetDir);
+}
+
+// Ask git for the common git dir of a linked worktree. Throws a clear error when git cannot answer.
+function resolveLinkedWorktreeCommonDir(targetDir) {
+  let commonDir = '';
+  try {
+    commonDir = execSync('git rev-parse --git-common-dir', {
+      cwd: targetDir,
+      stdio: 'pipe',
+      timeout: 5000,
+      encoding: 'utf8',
+      windowsHide: true
+    }).trim();
+  } catch (e) {
+    commonDir = '';
+  }
+  if (!commonDir) {
+    throw new Error(
+      `git could not resolve the git directory for linked worktree "${targetDir}". ` +
+      'Refusing to guess a hooks directory; fix git and re-run scaffold.'
+    );
+  }
+  return path.resolve(targetDir, commonDir);
+}
+
+// True when gitDir is the plain <targetDir>/.git directory (a normal, non-worktree install).
+function isPlainGitDir(targetDir, gitDir) {
+  return path.resolve(gitDir) === path.resolve(path.join(targetDir, '.git'));
+}
+
+// Return the hooks directory git actually reads. Every checkout asks git itself
+// (`git rev-parse --git-path hooks`, which honours core.hooksPath), so a plain repo with
+// core.hooksPath set installs where git will run the hook. When git is silent, a plain repo
+// falls back to <gitDir>/hooks (the origin/main behaviour); a linked worktree throws, because
+// its per-worktree git dir is never guessed.
+function resolveGitHooksDir(targetDir, gitDir) {
+  let reported = '';
+  try {
+    reported = execSync('git rev-parse --git-path hooks', {
+      cwd: targetDir,
+      stdio: 'pipe',
+      timeout: 5000,
+      encoding: 'utf8',
+      windowsHide: true
+    }).trim();
+  } catch (e) {
+    reported = '';
+  }
+  if (!reported) {
+    if (isPlainGitDir(targetDir, gitDir)) {
+      return path.join(gitDir, 'hooks');
+    }
+    throw new Error(
+      `git could not report where hooks live for linked worktree "${targetDir}". ` +
+      'Refusing to guess a hooks directory; fix git and re-run scaffold.'
+    );
+  }
+  return path.resolve(targetDir, reported);
+}
+
+// Human-readable location of an installed hook, for success messages. A plain repo whose hooks
+// dir is the default <gitDir>/hooks is shown as .git/hooks/<file>; any other dir (a linked
+// worktree, or a core.hooksPath override) is shown in full.
+function hookDisplayPath(targetDir, gitDir, hooksDir, hookFile) {
+  const atDefaultPlainHooks = isPlainGitDir(targetDir, gitDir) &&
+    path.resolve(hooksDir) === path.resolve(gitDir, 'hooks');
+  return atDefaultPlainHooks
+    ? `.git/hooks/${hookFile}`
+    : path.join(hooksDir, hookFile);
 }
 
 // Help text. Takes a writer so the unknown-option path can send it to stderr.
@@ -764,10 +833,12 @@ Commands (Node.js):
   dash                    Launch the web dashboard (spawns python3 ui/serve.py or python fallback; add --demo for a seeded zero-key snapshot)
   status                  One-shot fleet status snapshot (heartbeats, dashboard port, git branch)
   fleet                   One-shot fleet snapshot (agents, heartbeats, tracker lanes, orchestrator status)
+  excerpt                 Extract numbered CI failures: aesop excerpt --log <file|-> [--job ID] [--step NAME] [--jobs jobs.json]
   reproduce               Offline verification suite (repo: full test suite; installed: self-checks)
   pipe                    Stdio filter (stdio/CLAUDE.md): raw bytes or framed streams, --input-format/--output-format.
                           Bare aesop without a TTY on stdin/stdout is this filter; with a TTY, bare aesop scaffolds
                           (or opens chat with --chat-default or AESOP_DEFAULT=chat).
+  post                    Peer-bus message into the chat feed: aesop post --from <name> "<text>" (chat/CLAUDE.md)
   ask                     One-shot prompt to a local open-weight model, no TTY needed (chat/CLAUDE.md):
                           aesop ask [--model p/m] [--system t] [--json] [--timeout s] "<prompt>"; piped stdin is appended
   chat                    Interactive chat TUI on a terminal (chat/CLAUDE.md); --chat-default or AESOP_DEFAULT=chat makes bare aesop open it
@@ -1585,7 +1656,7 @@ function installPreCommitWaveguard(targetDir, templateRoot) {
   }
 
   // Ensure hooks directory exists
-  const gitHooksDir = path.join(gitDir, 'hooks');
+  const gitHooksDir = resolveGitHooksDir(targetDir, gitDir);
   if (!fs.existsSync(gitHooksDir)) {
     try {
       fs.mkdirSync(gitHooksDir, { recursive: true });
@@ -1691,7 +1762,6 @@ exit 0
     fs.unlinkSync(preCommitDest);
   }
   fs.writeFileSync(preCommitDest, wrapperScript);
-  console.log('✓ Installed pre-commit waveguard hook to .git/hooks/pre-commit');
 
   // Ensure hook is executable
   try {
@@ -1703,6 +1773,12 @@ exit 0
       console.warn(`  chmod +x "${preCommitDest}"`);
     }
   }
+
+  // Verify the hook exists where git reads it before claiming success
+  if (!fs.existsSync(preCommitDest)) {
+    throw new Error(`pre-commit waveguard hook is not at ${preCommitDest} after writing; refusing to report success.`);
+  }
+  console.log(`✓ Installed pre-commit waveguard hook to ${hookDisplayPath(targetDir, gitDir, gitHooksDir, 'pre-commit')}`);
 }
 
 function installPrePushHook(targetDir, templateRoot) {
@@ -1728,7 +1804,7 @@ function installPrePushHook(targetDir, templateRoot) {
   }
 
   // Ensure hooks directory exists
-  const gitHooksDir = path.join(gitDir, 'hooks');
+  const gitHooksDir = resolveGitHooksDir(targetDir, gitDir);
   if (!fs.existsSync(gitHooksDir)) {
     try {
       fs.mkdirSync(gitHooksDir, { recursive: true });
@@ -1801,7 +1877,6 @@ function installPrePushHook(targetDir, templateRoot) {
     fs.unlinkSync(hookDest);
   }
   fs.copyFileSync(hookSource, hookDest);
-  console.log('✓ Copied pre-push policy hook to .git/hooks/pre-push');
 
   // Ensure hook is executable
   try {
@@ -1813,6 +1888,12 @@ function installPrePushHook(targetDir, templateRoot) {
       console.warn(`  chmod +x "${hookDest}"`);
     }
   }
+
+  // Verify the hook exists where git reads it before claiming success
+  if (!fs.existsSync(hookDest)) {
+    throw new Error(`pre-push hook is not at ${hookDest} after writing; refusing to report success.`);
+  }
+  console.log(`✓ Copied pre-push policy hook to ${hookDisplayPath(targetDir, gitDir, gitHooksDir, 'pre-push')}`);
 }
 
 // Main execution function (skip if runtime command detected)
