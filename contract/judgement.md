@@ -19,7 +19,7 @@ Five CI failures this week came from checks lanes could run locally. This ordere
 5. **Tool index** — If tools/ changed, `python tools/gen_tool_index.py --regenerate` and commit the update.
 6. **Push cwd** — Always push from the worktree; never `git -C <primary> push`.
 7. **PR head** — `gh pr create --base main --head <branch>` explicitly, then verify `gh pr view N --json headRefName,headRefOid`.
-8. **Receipt emission** — Receipts are automatic and `AESOP_RECEIPT_EMIT=0` is inert (see "Receipts" in section 4). A lane that needs a faster push waits for the hook.
+8. **Receipt emission** — Receipts are automatic and `AESOP_RECEIPT_EMIT=0` is inert (see "Receipts" in section 4). Never set `AESOP_RECEIPT_EMIT`. A lane that needs a faster push uses nothing; it waits for the hook. A push without a receipt means the gates did not run: fix it, don't bypass it.
 
 ## 6. Boundaries (continued): merge and landing mechanics
 - **Merge authority: a lane never runs a merge that completes immediately.** No bare `gh pr merge`, never `--admin`,
@@ -55,10 +55,12 @@ Five CI failures this week came from checks lanes could run locally. This ordere
     deleted until MERGED is confirmed.
 - **Mode 1 arming, in detail.** A PR must never wait for a session daemon or manual merge to complete. Native
   auto-merge is the merge actor in Mode 1; AesopMergeQueue is disabled. To re-run required checks on an armed PR without
-  code changes, re-push the branch (a plain push, or a local merge of the default branch per section 3 when the PR is BEHIND). Never update a PR
-  branch server-side (section 3: no receipt can exist for it).
+  code changes, re-push the branch (a plain push, or a local merge of the default branch per section 3 when the PR is BEHIND). Never ask
+  GitHub to update a PR branch server-side: that creates a merge head no box ran the gates on, so no receipt can exist for it.
   A `gh workflow run` dispatch creates a separate check suite that branch protection ignores.
   A Mode 1 PR that goes DIRTY because a sibling landed first is repaired by the merge in section 8c, never by the orchestrator editing the branch.
+- Pushing to a PR with auto-merge armed means pushing first and then re-arming with `gh pr merge <N> --repo <o/r> --squash --auto --match-head-commit <full head sha>` (discovery 2026-10-21).
+- A stacked PR (base not the default branch) is never armed, because the orchestrator retargets it after the parent merges (discovery 2026-10-21).
 
 - **Fully machine-generated paths (`tools/INDEX.md`, `state/ledger/*.jsonl`, etc. — `tools/generated_paths.py::REGISTRY`)
   are push-blocked by `hooks/pre-push-policy.sh check_generated_paths()`.** The only override is

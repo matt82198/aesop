@@ -221,6 +221,11 @@ looks like. Matching the gate's contract is also what makes reproduction and rev
 - Anti-vacuity proofs are two blocks: BEFORE (failure with the fix removed) and AFTER (pass with fix restored).
   The four-part pass condition for a lane that changes files (branch on origin, gates cited, watched-to-fail,
   PR MERGED) is stated once, in "7. Definition of DONE" (judgement step).
+- **All four of these are MANDATORY, or the lane FAILED — no partial credit:**
+  1. The branch exists on origin: `git ls-remote --heads origin <branch>`.
+  2. Every gate is cited with literal output (exact tool output, not "it passed").
+  3. Anti-vacuity proofs are two blocks: BEFORE (failure with the fix removed) and AFTER (pass with fix restored).
+  4. The PR number and MERGED state are confirmed via `gh pr view --json state`.
 
 ## 6. Boundaries (all lanes)
 - Stay inside your declared files. If the chain leaves them, **STOP and hand off** — a clean hand-off
