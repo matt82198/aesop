@@ -245,7 +245,7 @@ class TestPytestModeExpectedCount(unittest.TestCase):
     def test_pytest_checks_its_own_collection_against_preflight(self):
         import tools.ci_shard_runner as csr
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(dir=csr._REPO_ROOT) as tmp:
             path = Path(tmp, "test_sample.py")
             path.write_text("import unittest\nclass T(unittest.TestCase):\n"
                             "    def test_one(self):\n        with self.subTest(): pass\n"
