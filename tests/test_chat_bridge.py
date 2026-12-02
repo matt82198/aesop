@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """F1 chat bridge (tools/chat_bridge.py): reply writer and bounded serve loop (R9, R12)."""
 import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -158,6 +159,60 @@ class TestPendingTurnsInbox(unittest.TestCase):
             b"- [2026-11-21T00:00:00Z] chat(tE): a\\\\u2028b\n"
         )
         self.assertEqual(self.bridge.pending_turns(), [("tE", "a\\u2028b")])
+
+    def test_reply_unicode_separators_round_trip_and_keep_sequence(self):
+        for sep in ("\u2028", "\u2029"):
+            turn = f"t{ord(sep)}"
+            with self.subTest(turn=turn):
+                self.inbox.write_bytes(f"- [x] chat({turn}): hello\n".encode())
+                chunk = f"one{sep}two"
+                self.bridge.append_reply(turn, chunk, final=True)
+                self.assertEqual([r["chunk"] for r in self.bridge.read_records(turn)], [chunk])
+                self.assertEqual(self.bridge.pending_turns(), [])
+                self.bridge.append_reply(turn, "next")
+                self.assertEqual([r["seq"] for r in self.bridge.read_records(turn)], [0, 1])
+
+    def _assert_damaged_reply_is_isolated(self, data):
+        self.bridge.reply_path("ok").unlink(missing_ok=True)
+        self.inbox.write_bytes(b"- [x] chat(bad): damaged\n- [x] chat(ok): healthy\n")
+        path = self.bridge.reply_path("bad")
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(data)
+        seat = mock.Mock(return_value=["answer"])
+        with mock.patch.object(self.bridge, "load_seat", return_value=seat):
+            with mock.patch("sys.stderr", new_callable=io.StringIO) as errors:
+                self.assertEqual(self.bridge.serve(1, 0), 0)
+        seat.assert_called_once_with("healthy")
+        self.assertIn("bad", errors.getvalue())
+        self.assertTrue(self.bridge.read_records("ok")[-1]["final"])
+        self.assertEqual(path.read_bytes(), data)
+        with self.assertRaises(ValueError):
+            self.bridge.read_records("bad")
+        with self.assertRaises(ValueError):
+            self.bridge.append_reply("bad", "", final=True)
+        self.assertEqual(path.read_bytes(), data)
+
+    def test_reply_without_terminating_lf_is_refused(self):
+        for data in (b'{"turn_id":', b'{"turn_id":"bad","final":false}', b'{"turn_id":"bad","final":false}\r'):
+            with self.subTest(data=data):
+                self._assert_damaged_reply_is_isolated(data)
+
+    def test_reply_records_require_matching_turn_and_boolean_final(self):
+        for record in ({"turn_id": "bad", "final": "false"}, None, {"turn_id": "other", "final": True}):
+            with self.subTest(record=record):
+                self._assert_damaged_reply_is_isolated(json.dumps(record).encode() + b"\n")
+
+    def test_reply_damage_anywhere_invalidates_a_final(self):
+        final = b'{"turn_id":"bad","final":true}\n'
+        for data in (
+            b"broken\n" + final,
+            final + b"\xff\n",
+            final + b"[" * 2000 + b"]" * 2000 + b"\n",
+            b'{"turn_id":"bad","final":false,"final":true}\n',
+            b'{"turn_id":"bad","final":true,"chunk":NaN}\n',
+        ):
+            with self.subTest(prefix=data[:60]):
+                self._assert_damaged_reply_is_isolated(data)
 
 
 if __name__ == "__main__":

@@ -68,16 +68,38 @@ def unescape(text: str) -> str:
     return UNESCAPE_RE.sub(_unescape_one, text)
 
 
+def _unique_fields(pairs):
+    record = dict(pairs)
+    if len(record) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return record
+
+
+def _reject_constant(token):
+    raise ValueError(f"invalid JSON constant {token}")
+
+
 def read_records(turn_id: str) -> list:
-    p = reply_path(turn_id)
-    if not p.exists():
+    """Return every record, or refuse the whole log if any record is ambiguous."""
+    try:
+        stream = reply_path(turn_id).open("rb")
+    except FileNotFoundError:
         return []
     recs = []
-    for line in p.read_text(encoding="utf-8").splitlines():
-        try:
-            recs.append(json.loads(line))
-        except ValueError:
-            continue
+    with stream:
+        for number, line in enumerate(stream, 1):
+            location = f"turn {turn_id}, reply line {number}"
+            if not line.endswith(b"\n"):
+                raise ValueError(f"{location}: missing terminating LF")
+            try:
+                record = json.loads(line.decode("utf-8"), object_pairs_hook=_unique_fields,
+                                    parse_constant=_reject_constant)
+            except (ValueError, RecursionError) as exc:
+                raise ValueError(f"{location}: invalid JSON ({exc})") from exc
+            if (not isinstance(record, dict) or record.get("turn_id") != turn_id
+                    or not isinstance(record.get("final"), bool)):
+                raise ValueError(f"{location}: expected an object with matching turn_id and boolean final")
+            recs.append(record)
     return recs
 
 
@@ -102,8 +124,16 @@ def pending_turns() -> list:
         if line.endswith("\r"):
             line = line[:-1]
         m = LINE_RE.match(line)
-        if m and not any(r.get("final") for r in read_records(m.group(1))):
-            turns.append((m.group(1), unescape(m.group(2))))
+        if not m:
+            continue
+        turn_id = m.group(1)
+        try:
+            records = read_records(turn_id)
+        except (OSError, ValueError) as exc:
+            print(f"chat_bridge: {exc}", file=sys.stderr)
+            continue
+        if not any(r["final"] for r in records):
+            turns.append((turn_id, unescape(m.group(2))))
     return turns
 
 
@@ -153,7 +183,11 @@ def main(argv=None) -> int:
     s.add_argument("--interval", type=float, default=1.0)
     args = ap.parse_args(argv)
     if args.cmd == "reply":
-        append_reply(args.turn_id, args.text, args.final)
+        try:
+            append_reply(args.turn_id, args.text, args.final)
+        except (OSError, ValueError) as exc:
+            print(f"chat_bridge: {exc}", file=sys.stderr)
+            return 1
         return 0
     return serve(args.max_iterations, args.interval)
 
