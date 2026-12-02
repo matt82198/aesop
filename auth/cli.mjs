@@ -434,10 +434,14 @@ async function authLogout(argv, io) {
  */
 async function authVerb(argv, io) {
   const [verb, ...rest] = argv;
+  if (verb === 'approval') {
+    const { runApproval } = await import('./approval.mjs');
+    return runApproval(rest, io);
+  }
   if (verb === 'login') return authLogin(rest, io);
   if (verb === 'status') return authStatus(rest, io);
   if (verb === 'logout') return authLogout(rest, io);
-  throw new UsageError(verb ? 'unknown auth verb (use login, status, logout)' : 'auth requires a verb: login, status, or logout');
+  throw new UsageError(verb ? 'unknown auth verb (use login, status, logout, approval)' : 'auth requires a verb: login, status, or logout');
 }
 
 /**

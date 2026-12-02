@@ -5,7 +5,7 @@ Each dispatch_worker() call runs ONE isolated headless CLI process in the
 request's workdir and returns its outcome. Profiles:
 
   * "codex-exec"   -- ``codex exec``. The prompt is written to stdin (``-``),
-    ``--cd <workdir>`` and ``--sandbox workspace-write`` bound the worker, and
+    ``--approve-for-me`` selects automatic review with workspace-write in ``--cd <workdir>``, and
     ``--output-last-message <tmpfile>`` is the text channel. Open-weight:
     ``--oss --local-provider {ollama,lmstudio}`` plus ``-m <model>``.
   * "agy-headless" -- ``agy -p <prompt> --output-format json --print-timeout 0
@@ -36,21 +36,22 @@ import uuid
 from pathlib import Path
 from typing import Dict, Iterable, Optional, Tuple
 
-from agent_driver import (
-    WORKER_DONE,
-    WORKER_FAILED,
-    WORKER_UNKNOWN,
-    AgentDriver,
-    CommandResult,
-    DriverCapabilities,
-    WorkerRequest,
-    WorkerResult,
-    WorkerStatus,
-)
-from proc_util import run_shell_bounded
+if __package__:
+    from .agent_driver import (
+        WORKER_DONE, WORKER_FAILED, WORKER_UNKNOWN, AgentDriver, CommandResult,
+        DriverCapabilities, WorkerRequest, WorkerResult, WorkerStatus,
+    )
+    from .proc_util import run_shell_bounded
+else:  # Standalone callers run with the driver directory on their import path.
+    from agent_driver import (
+        WORKER_DONE, WORKER_FAILED, WORKER_UNKNOWN, AgentDriver, CommandResult,
+        DriverCapabilities, WorkerRequest, WorkerResult, WorkerStatus,
+    )
+    from proc_util import run_shell_bounded
 
 PROFILES = ("codex-exec", "agy-headless")
 OPEN_WEIGHT_PROVIDERS = ("ollama", "lmstudio")
+CONFIGURED_PROVIDERS = ("local_eval", "openai")
 
 DEFAULT_TIMEOUT_S = 600.0
 _COMMAND_TIMEOUT_S = 600.0
@@ -121,10 +122,10 @@ def validate_headless_options(
                 "agy-headless has no provider flag; remove 'provider' "
                 "(open-weight routing is codex-exec only)"
             )
-        if provider not in OPEN_WEIGHT_PROVIDERS:
+        if provider not in (*OPEN_WEIGHT_PROVIDERS, *CONFIGURED_PROVIDERS):
             raise ValueError(
                 f"provider {provider!r} not supported for codex-exec; "
-                f"valid: {', '.join(OPEN_WEIGHT_PROVIDERS)}"
+                f"valid: {', '.join((*OPEN_WEIGHT_PROVIDERS, *CONFIGURED_PROVIDERS))}"
             )
     if model is not None:
         if not isinstance(model, str) or not model.strip() or model.startswith("-"):
@@ -209,6 +210,7 @@ class HeadlessCliDriver(AgentDriver):
         provider: Optional[str] = None,
         env_passthrough: Iterable[str] = (),
         timeout_s: float = DEFAULT_TIMEOUT_S,
+        output_dir: Optional[str] = None,
     ):
         env_names = tuple(env_passthrough)
         validate_headless_options(
@@ -223,6 +225,7 @@ class HeadlessCliDriver(AgentDriver):
         self._model = model
         self._provider = provider
         self._timeout_s = float(timeout_s)
+        self._output_dir = output_dir
         self._env_allowlist = DEFAULT_ENV_ALLOWLIST + env_names
         self._statuses: Dict[str, WorkerStatus] = {}
 
@@ -248,7 +251,7 @@ class HeadlessCliDriver(AgentDriver):
         )
 
     # -- Operation 2: dispatch ---------------------------------------------
-    def dispatch_worker(self, request: WorkerRequest) -> WorkerResult:
+    def dispatch_worker(self, request: WorkerRequest, *, persist_output_path: Optional[str] = None) -> WorkerResult:
         """Run one headless CLI process in request.workdir and report its outcome."""
         worker_id = f"{self._profile}-{uuid.uuid4().hex[:12]}"
         model = request.model if request.model is not None else self._model
@@ -275,6 +278,7 @@ class HeadlessCliDriver(AgentDriver):
                 "errors": "replace",
                 "timeout": self._timeout_s,
                 "check": False,
+                "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
             }
             if self._profile == "codex-exec":
                 kwargs["input"] = request.prompt
@@ -318,6 +322,10 @@ class HeadlessCliDriver(AgentDriver):
                 text = _read_text_if_exists(last_message)
             else:
                 text = _parse_agy_text(completed.stdout)
+            out_p = persist_output_path or (os.path.join(self._output_dir, f"{worker_id}.txt") if self._output_dir else None)
+            if out_p:
+                Path(out_p).parent.mkdir(parents=True, exist_ok=True)
+                Path(out_p).write_text(text, encoding="utf-8")
             return self._result(worker_id, ok=True, text=text, files_written=files)
 
     # -- Operation 3: status -----------------------------------------------
@@ -364,12 +372,13 @@ class HeadlessCliDriver(AgentDriver):
             "exec",
             "--cd",
             workdir,
-            "--sandbox",
-            "workspace-write",
+            "--approve-for-me",
             "--output-last-message",
             last_message,
         ]
-        if self._provider is not None:
+        if self._provider in CONFIGURED_PROVIDERS:
+            argv += ["-c", f'model_provider="{self._provider}"']
+        elif self._provider is not None:
             argv += ["--oss", "--local-provider", self._provider]
         if model is not None:
             argv += ["-m", model]

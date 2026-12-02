@@ -250,6 +250,9 @@ def _done_message(result: StreamResult, turn_id=None) -> dict:
         obj["id"] = turn_id
     if not result.ok:
         obj["error"] = result.error or "unknown error"
+    if result.refused:
+        # A window-full refusal: the text above may be a cut answer, so the object says it is refused.
+        obj["refused"] = True
     if result.cancelled:
         obj["cancelled"] = True
     return obj
@@ -289,6 +292,9 @@ def _run_collected(entry, model, messages, timeout_s, token, json_mode, stdout, 
         }
         if not result.ok:
             obj["error"] = result.error or "unknown error"
+        if result.refused:
+            # A window-full refusal keeps the streamed text but is marked, so it never reads as an answer.
+            obj["refused"] = True
         stdout.write(json.dumps(obj) + "\n")
     elif result.ok:
         stdout.write(result.text + "\n")
@@ -403,6 +409,8 @@ def _serve(entry, default_model, stdin, stdout) -> int:
         }
         if not result.ok:
             done["error"] = result.error or "unknown error"
+        if result.refused:
+            done["refused"] = True
         if result.cancelled:
             done["cancelled"] = True
         writer.control(done)
