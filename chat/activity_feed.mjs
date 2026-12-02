@@ -2,47 +2,40 @@
 // `aesop chat` tails it, so offloaded work shows up in one terminal. Stdlib only. Feed failures never
 // propagate: a writer warns once on stderr and goes quiet, a reader just stops seeing events.
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readSync, renameSync, statSync, watch } from 'node:fs';
-import { execFileSync } from 'node:child_process';
 import { basename, dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
+import { homedir } from 'node:os';
 
 export const ROTATE_BYTES = 5 * 1024 * 1024;
 export const PREVIEW_BYTES = 2048;
 const PROMPT_CAP = 1024;
 const CHUNK_SPLIT = 600; // chars per chunk line, so a line stays far below one atomic append
 
-/** Feed path: AESOP_ACTIVITY_FEED, else <AESOP_STATE_ROOT or repo state/>/chat/activity.jsonl. */
+/**
+ * Feed path: AESOP_ACTIVITY_FEED, else ONE per-user file shared by every checkout:
+ * <HOME || USERPROFILE || homedir()>/.aesop/state/chat/activity.jsonl.
+ * The same rule lives in driver/activity_feed.py (feed_path); keep the two in step. The directory
+ * is created lazily by the writer and the tail, never by this function.
+ */
 export function feedPath(env = process.env) {
   if (env.AESOP_ACTIVITY_FEED) return env.AESOP_ACTIVITY_FEED;
-  const root = env.AESOP_STATE_ROOT || join(dirname(fileURLToPath(import.meta.url)), '..', 'state');
-  return join(root, 'chat', 'activity.jsonl');
+  const home = env.HOME || env.USERPROFILE || homedir();
+  return join(home, '.aesop', 'state', 'chat', 'activity.jsonl');
 }
 
 const GENERIC = /^(node|nodejs|bash|sh|zsh|dash|fish|cmd|powershell|pwsh|conhost|python3?|env|npm|npx|git-bash|windowsterminal)(\.exe)?$/i;
 
-/** Best-effort name of the parent process; null when unknown or generic. */
-function parentName() {
-  try {
-    let name = '';
-    if (process.platform === 'win32') {
-      const out = execFileSync('tasklist', ['/FI', `PID eq ${process.ppid}`, '/FO', 'CSV', '/NH'], { timeout: 1500, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
-      name = /^"([^"]+)"/.exec(out.trim())?.[1] ?? '';
-    } else {
-      name = execFileSync('ps', ['-o', 'comm=', '-p', String(process.ppid)], { timeout: 1500, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
-    }
-    name = basename(name);
-    return name && !GENERIC.test(name) ? name.replace(/\.exe$/i, '') : null;
-  } catch {
-    return null;
-  }
+/** Best-effort name of the parent process from env vars only (no blocking tasklist/ps spawn). */
+function parentName(env = process.env) {
+  const name = basename(String(env.AESOP_PARENT || env.TERM_PROGRAM || '')).replace(/\.exe$/i, '');
+  return name && !GENERIC.test(name) ? name : null;
 }
 
 /** Caller label: --from, else AESOP_CALLER, else the parent process name, else "agent". */
 export function callerLabel(from, env = process.env) {
   if (from) return from;
   if (env.AESOP_CALLER) return env.AESOP_CALLER;
-  return parentName() ?? 'agent';
+  return parentName(env) ?? 'agent';
 }
 
 function cap(text, bytes) {
@@ -198,6 +191,43 @@ export function tailFeed({ file, onEvent, intervalMs = 1000 }) {
 }
 
 /**
+ * Peer-bus rows (kind 'peer'): outbound dispatches start running and end with an outcome; inbound posts
+ * arrive finished. Display-only, like ask rows.
+ */
+function applyPeerEvent(jobs, transcript, ev) {
+  let entry = jobs.get(ev.job);
+  if (ev.type === 'start') {
+    if (entry) return false;
+    const inbound = ev.dir === 'in';
+    entry = {
+      role: 'feed', kind: 'peer', dir: inbound ? 'in' : 'out', job: ev.job,
+      peer: (inbound ? ev.from : ev.to) ?? 'peer', body: ev.prompt ?? '', startedAt: ev.ts ?? Date.now(),
+      status: null, exit: null, elapsedMs: 0, sent: undefined, reason: undefined,
+    };
+    if (inbound) {
+      entry.status = ev.status ?? 'ok';
+      entry.exit = ev.exit ?? null;
+      entry.elapsedMs = ev.elapsed_ms ?? 0;
+    }
+    if (ev.input_ptr) entry.input_ptr = ev.input_ptr;
+    jobs.set(ev.job, entry);
+    transcript.push(entry);
+    return true;
+  }
+  if (!entry) return false;
+  if (ev.type === 'end') {
+    entry.status = ev.status ?? 'ok';
+    entry.exit = ev.exit ?? null;
+    entry.elapsedMs = ev.elapsed_ms ?? 0;
+    entry.sent = ev.sent;
+    entry.reason = ev.reason;
+    if (ev.output_ptr) entry.output_ptr = ev.output_ptr;
+    return true;
+  }
+  return false;
+}
+
+/**
  * Applies a feed event to the transcript. Entries are `role: 'feed'` and live only in the display
  * transcript; they are never handed to a model source. Returns true when the transcript changed.
  * @param {Map<string, object>} jobs job id -> transcript entry
@@ -205,6 +235,7 @@ export function tailFeed({ file, onEvent, intervalMs = 1000 }) {
  * @param {object} ev
  */
 export function applyFeedEvent(jobs, transcript, ev) {
+  if (ev.kind === 'peer') return applyPeerEvent(jobs, transcript, ev);
   let entry = jobs.get(ev.job);
   if (ev.type === 'start') {
     if (entry) return false;

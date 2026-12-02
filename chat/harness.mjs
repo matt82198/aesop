@@ -246,10 +246,11 @@ export function validateProviderConfig(config) {
  * accepted; comments, keepalives and other lines yield ''. Returns DONE on the SSE terminal frame.
  * @param {string} line line without its trailing CR
  * @param {(usage: object) => void} [onUsage] receives a frame's `usage` object when it carries one (H-R22)
+ * @param {(count: unknown) => void} [onCount] receives a done frame's `prompt_eval_count` raw, whatever its type
  * @returns {string|typeof DONE}
  * @throws {TurnFailure} bad-response when a frame is not JSON
  */
-function parseStreamLine(line, onUsage) {
+function parseStreamLine(line, onUsage, onCount) {
   const text = line.trim();
   if (text === '' || text.startsWith(':')) return '';
   let payload;
@@ -268,6 +269,7 @@ function parseStreamLine(line, onUsage) {
     throw new TurnFailure('bad-response', 'malformed stream frame');
   }
   if (obj && typeof obj.usage === 'object' && obj.usage !== null && onUsage) onUsage(obj.usage);
+  if (obj && obj.done === true && obj.prompt_eval_count !== undefined && onCount) onCount(obj.prompt_eval_count);
   if (obj && obj.done === true && typeof obj.prompt_eval_count === 'number' && onUsage) {
     onUsage({ prompt_tokens: obj.prompt_eval_count, completion_tokens: Number(obj.eval_count) || 0 });
   }
@@ -386,6 +388,8 @@ function providerMessage(body) {
 
 /** Ollama context sizing: chars-per-token estimate, reply reserve, floor, default cap. */
 export const CHARS_PER_TOKEN = 3.5;
+/** Conservative density for the fail-closed check (finding f-c850a8af). Sizing keeps CHARS_PER_TOKEN. */
+export const DENSE_CHARS_PER_TOKEN = 2;
 export const OLLAMA_REPLY_RESERVE = 1024;
 export const OLLAMA_NUM_CTX_FLOOR = 4096;
 export const OLLAMA_NUM_CTX_MAX = 32768;
@@ -394,9 +398,48 @@ export const OLLAMA_NUM_CTX_BUCKETS = [8192, 16384, 32768];
 /** Last num_ctx sent per (provider, base_url, model) in this process; it only grows so Ollama stops reloading. */
 const lastNumCtx = new Map();
 
-/** True for the Ollama provider (id or type `ollama`), which is sent to the native /api/chat. */
+/** True for the Ollama provider (id or type `ollama`), which is sent to the native /api/chat. The declared name is
+ * case-folded and stripped, as driver/turn_context.py declared_ollama does (PR 1512 round 3): "Ollama" is Ollama too. */
 function isOllama(entry) {
-  return entry.id === 'ollama' || entry.raw.type === 'ollama';
+  return declaredOllamaName(entry.id) || declaredOllamaName(entry.raw.type);
+}
+
+/** True when a declared provider name is "ollama" after strip and case-fold; any other value is not Ollama. */
+function declaredOllamaName(value) {
+  return typeof value === 'string' && value.trim().toLowerCase() === 'ollama';
+}
+
+/**
+ * Token estimate at DENSE_CHARS_PER_TOKEN. Dense text (hex, base64, minified code) tokenizes far denser than
+ * CHARS_PER_TOKEN, so the fail-closed check uses this density (finding f-c850a8af).
+ * @param {{role: string, content: string}[]} messages
+ * @returns {number}
+ */
+export function conservativeTokens(messages) {
+  const chars = messages.reduce((n, m) => n + String(m.content).length, 0);
+  return Math.ceil(chars / DENSE_CHARS_PER_TOKEN);
+}
+
+/** The user-facing reason for input that does not fit the largest window (identical to turn_context.refusal_reason). */
+export function refusalReason(estimate, window) {
+  return `input ~${estimate} tokens (${DENSE_CHARS_PER_TOKEN} characters per token) does not fit the model window ${window}; `
+    + 'the answer would cover only part of the input. Use a smaller input, or a model with a bigger context window.';
+}
+
+/**
+ * The cap and the ascending buckets a provider may use: the buckets filtered to num_ctx_max and model_max_ctx.
+ * @param {{num_ctx_max?: number, model_max_ctx?: number, num_ctx_buckets?: number[]}} raw provider config
+ * @returns {{cap: number, buckets: number[]}}
+ */
+export function ollamaWindowBuckets(raw = {}) {
+  let cap = Number(raw.num_ctx_max) > 0 ? Math.floor(Number(raw.num_ctx_max)) : OLLAMA_NUM_CTX_MAX;
+  if (Number(raw.model_max_ctx) > 0) cap = Math.min(cap, Math.floor(Number(raw.model_max_ctx)));
+  const custom = Array.isArray(raw.num_ctx_buckets)
+    ? raw.num_ctx_buckets.map(Number).filter((n) => Number.isFinite(n) && n > 0).map(Math.floor) : [];
+  const source = custom.length ? custom : OLLAMA_NUM_CTX_BUCKETS;
+  let buckets = [...new Set(source)].filter((n) => n <= cap).sort((x, y) => x - y);
+  if (!buckets.length) buckets = [cap];
+  return { cap, buckets };
 }
 
 /**
@@ -413,13 +456,7 @@ function isOllama(entry) {
 export function sizeOllamaContext(messages, raw = {}) {
   const chars = messages.reduce((n, m) => n + String(m.content).length, 0);
   const promptTokens = Math.ceil(chars / CHARS_PER_TOKEN);
-  let cap = Number(raw.num_ctx_max) > 0 ? Math.floor(Number(raw.num_ctx_max)) : OLLAMA_NUM_CTX_MAX;
-  if (Number(raw.model_max_ctx) > 0) cap = Math.min(cap, Math.floor(Number(raw.model_max_ctx)));
-  const custom = Array.isArray(raw.num_ctx_buckets)
-    ? raw.num_ctx_buckets.map(Number).filter((n) => Number.isFinite(n) && n > 0).map(Math.floor) : [];
-  const source = custom.length ? custom : OLLAMA_NUM_CTX_BUCKETS;
-  let buckets = [...new Set(source)].filter((n) => n <= cap).sort((x, y) => x - y);
-  if (!buckets.length) buckets = [cap];
+  const { cap, buckets } = ollamaWindowBuckets(raw);
   const need = promptTokens + OLLAMA_REPLY_RESERVE;
   const numCtx = buckets.find((n) => n >= need) ?? buckets[buckets.length - 1];
   return { numCtx, promptTokens, truncates: promptTokens > numCtx, cap };
@@ -468,7 +505,7 @@ function clockNow() {
  * @param {ReturnType<typeof loadRegistry>} registry
  * @param {() => {provider: string|null, model: string|null}} getSelection live status selection
  * @param {Record<string, string|undefined>} [env] source of key env vars (api_key_env)
- * @param {{notify?: (text: string) => void}} [options] receives transcript system lines
+ * @param {{notify?: (text: string) => void, responseSchema?: object}} [options] receives transcript system lines and optionally constrains native Ollama output
  * @returns {(line: string, opts?: {task?: string}) => AsyncGenerator<string>}
  */
 export function harnessSource(registry, getSelection, env = process.env, options = {}) {
@@ -544,8 +581,13 @@ export function harnessSource(registry, getSelection, env = process.env, options
   // An abort on `signal` destroys the request, so the server sees the connection close (H-R21).
   async function* streamOnce(entry, model, line, signal, prior = []) {
     const id = entry.id;
-    const outcome = { ok: false, yielded: 0, failure: null, usage: null, text: '' };
+    const outcome = { ok: false, yielded: 0, failure: null, usage: null, text: '', refused: false };
     const reportOwn = (u) => { outcome.usage = u; };
+    // Every done frame's prompt_eval_count of this turn, raw: any one at or above the sent window refuses the turn.
+    const promptCounts = [];
+    const reportCount = (c) => { promptCounts.push(c); };
+    // The window sent with this request (native Ollama only); the reported prompt counts are checked against it at the end.
+    let sentNumCtx = null;
     try {
       assertProviderAllowed({ ...entry.raw, id }, model);
     } catch (err) {
@@ -562,16 +604,33 @@ export function harnessSource(registry, getSelection, env = process.env, options
     const base = String(entry.raw.base_url).replace(/\/+$/, '');
     const messages = [...prior, { role: 'user', content: String(line) }];
     const native = isOllama(entry);
+    if (options.responseSchema && !native) {
+      outcome.failure = new TurnFailure('config', 'structured output requires a native Ollama provider');
+      return outcome;
+    }
     let payload = { model, stream: true, messages };
     if (native) {
+      // Fail closed (finding f-c850a8af): when the conservative estimate fits no bucket the input is refused
+      // before any request, so Ollama never answers from a silently cut view. A refusal remembers no window.
+      const { buckets } = ollamaWindowBuckets(entry.raw);
+      const estimate = conservativeTokens(messages);
+      const fitting = buckets.find((n) => n >= estimate + OLLAMA_REPLY_RESERVE);
+      if (fitting === undefined) {
+        // Round 3 (PR 1512): a window refusal is final, as on the Python path, so the turn never falls back to another provider.
+        outcome.refused = true;
+        outcome.failure = new TurnFailure('window', refusalReason(estimate, buckets[buckets.length - 1]));
+        return outcome;
+      }
       const sized = sizeOllamaContext(messages, entry.raw);
+      sized.numCtx = Math.max(sized.numCtx, fitting);
       const key = `${id}|${base}|${model}`;
       const last = lastNumCtx.get(key);
       if (last !== undefined && sized.numCtx < last && last <= sized.cap) sized.numCtx = last;
       else if (last !== undefined && sized.numCtx > last) notify(`growing model window to ${sized.numCtx} (Ollama reloads the model; this can take ~20 s)`);
       lastNumCtx.set(key, sized.numCtx);
+      sentNumCtx = sized.numCtx;
       payload = { model, stream: true, messages, options: { num_ctx: sized.numCtx } };
-      if (sized.truncates) notify(`warning: input ~${sized.promptTokens} tokens exceeds the model window ${sized.numCtx}; the start will be cut`);
+      if (options.responseSchema) payload.format = options.responseSchema;
     }
     const body = JSON.stringify(payload);
     const headers = { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body), accept: native ? 'application/x-ndjson' : 'text/event-stream' };
@@ -651,7 +710,7 @@ export function harnessSource(registry, getSelection, env = process.env, options
           pending += decoder.write(chunk);
           let nl = pending.indexOf('\n');
           while (nl >= 0) {
-            const delta = parseStreamLine(pending.slice(0, nl).replace(/\r$/, ''), reportOwn);
+            const delta = parseStreamLine(pending.slice(0, nl).replace(/\r$/, ''), reportOwn, reportCount);
             pending = pending.slice(nl + 1);
             if (delta === DONE) { done = true; break; }
             if (delta !== '') {
@@ -667,7 +726,7 @@ export function harnessSource(registry, getSelection, env = process.env, options
         if (!done) {
           pending += decoder.end();
           if (pending.trim() !== '') {
-            const delta = parseStreamLine(pending.replace(/\r$/, ''), reportOwn);
+            const delta = parseStreamLine(pending.replace(/\r$/, ''), reportOwn, reportCount);
             if (delta !== DONE && delta !== '') {
               noteFirst();
               outcome.yielded += 1;
@@ -678,7 +737,15 @@ export function harnessSource(registry, getSelection, env = process.env, options
         }
       }
       clearTimeout(timer);
-      outcome.ok = true;
+      // Finding f-c850a8af backstop: a reply whose reported prompt count filled its window is refused, never answered.
+      const counts = [...promptCounts, outcome.usage?.prompt_tokens];
+      const windowRefusal = counts.map((c) => reportedCountRefusal(c, sentNumCtx)).find((r) => r) ?? null;
+      if (windowRefusal) {
+        outcome.refused = true;
+        outcome.failure = new TurnFailure('window', windowRefusal);
+      } else {
+        outcome.ok = true;
+      }
     } catch (err) {
       clearTimeout(timer);
       if (err instanceof TurnFailure) outcome.failure = err;
@@ -733,6 +800,11 @@ export function harnessSource(registry, getSelection, env = process.env, options
         return;
       }
       const failure = outcome.failure;
+      if (outcome.refused) {
+        // A window-full reply is refused even after its text was printed: it is never a result, and never sent on to another provider.
+        notify(`error: ${cand.provider}: window: ${failure.reason}`);
+        return;
+      }
       if (outcome.yielded > 0) {
         // A failure after the first chunk is never re-sent to another provider (H-R14).
         recordFailure(cand.provider);
@@ -748,6 +820,62 @@ export function harnessSource(registry, getSelection, env = process.env, options
     }
     if (attempted === 0) notify(`error: ${ordered[0].provider}: server: no candidate available, circuit open`);
   };
+}
+
+/** A decimal number as text: the same pattern as driver/turn_context.py _NUMERIC_TEXT_RE. */
+const NUMERIC_TEXT = /^[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/;
+/** The spellings of +infinity: the same pattern as driver/turn_context.py _INFINITY_TEXT_RE (case-insensitive). */
+const INFINITY_TEXT = /^\+?inf(?:inity)?$/i;
+
+/**
+ * The server-reported prompt count as a number, or null when it is no usable count (mirrors
+ * driver/turn_context.py reported_count). Accept nonnegative numbers, including +Infinity.
+ * ASCII strings can contain a decimal literal or a spelling of positive infinity. Positive overflow is +Infinity.
+ * NaN and values with a negative sign (including -0) are no usable count.
+ * @param {unknown} value
+ * @returns {number|null}
+ */
+export function reportedCount(value) {
+  if (typeof value === 'string' && !/[^\x00-\x7f]/.test(value)) {
+    const text = value.trim();
+    if (INFINITY_TEXT.test(text)) return Infinity;
+    if (text.startsWith('-') || !NUMERIC_TEXT.test(text)) return null;
+    value = Number(text);
+  }
+  return typeof value === 'number' && value >= 0 && !Object.is(value, -0) ? value : null;
+}
+
+/**
+ * The reason to refuse a reply whose one server-reported prompt count (native Ollama `prompt_eval_count`) fills
+ * the window it was sent with, so truncation cannot be ruled out (finding f-c850a8af). Null when the count is
+ * not usable (reportedCount) or comfortably below the window. Mirrors driver/turn_context.py reported_window_refusal.
+ * @param {unknown} rawCount the count as the frame carried it
+ * @param {number|null} numCtx the window sent with the request, or null when no window was sent
+ * @returns {string|null}
+ */
+export function reportedCountRefusal(rawCount, numCtx) {
+  if (numCtx === null || numCtx === undefined) return null;
+  const count = reportedCount(rawCount);
+  if (count === null) return null;
+  let shown;
+  if (count === Infinity) {
+    shown = 'Infinity';
+  } else if (count < numCtx) {
+    return null;
+  } else {
+    shown = String(Math.trunc(count));
+  }
+  return `server reported a full window (${shown} prompt tokens >= num_ctx ${numCtx}); the answer may cover only part of the input. Use a smaller input, or a model with a bigger context window.`;
+}
+
+/**
+ * The refusal for a usage report's prompt count (see reportedCountRefusal).
+ * @param {{prompt_tokens?: unknown}|null|undefined} usage usage reported for the reply
+ * @param {number|null} numCtx the window sent with the request, or null when no window was sent
+ * @returns {string|null}
+ */
+export function reportedWindowRefusal(usage, numCtx) {
+  return reportedCountRefusal(usage?.prompt_tokens, numCtx);
 }
 
 /**

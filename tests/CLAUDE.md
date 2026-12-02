@@ -17,6 +17,8 @@ Run: `bash tools/run_shell_tests.sh` or `npm run test:sh`
 **Node**: Discovered dynamically from `tests/*.test.mjs`.
 Organized by category: CLI scaffolding, config management, signal collection, drift detection, dashboard UI, fleet/MCP APIs, test templating, orchestration core.
 Run: `npm run test:node` or `node --import ./tests/helpers/isolated-env.mjs --test --test-force-exit --test-timeout=60000 tests/*.test.mjs`
+CI failure excerpts: `tests/ci-excerpt.test.mjs` checks the public CLI against ten sanitized frozen log windows in `tests/fixtures/ci-excerpt.json`, restoring omitted leading lines to verify original positions. It checks all 50 adjudicated fields (suite, subcase, assertion, physical line, timestamp) plus job, step, full ID and parent heading.
+Its multi-step fixture resolves GitHub pointers against the original step text and file pointers against the concatenated input. Repeated assertion text at different timestamps makes a wrong landing observable.
 **HOME isolation (GAP fixed 2026-10-06)**: every Node test invocation MUST load `tests/helpers/isolated-env.mjs` via `--import` (wired into `npm run test:node`/`npm test` and `.github/workflows/ci.yml`'s Node steps, both wrapped with `python tools/test_isolation_tripwire.py` for behavioral proof). `tests/isolated-home-tripwire.test.mjs` is the red-first tripwire: it fails under plain `node --test` (no `--import`) and passes only via the wired command -- proving the fixture is actually loaded, not just present on disk (PR #831 shipped the fixture but never wired it into any invocation).
 
 **Python**: Discovered dynamically from `tests/test_*.py`.
@@ -135,3 +137,5 @@ Tests for tools/verify_gates_wired.py (Guardrail G2.6), the documented-gates-are
 **Historical note**: The exhaustive per-file suite listings and dropped-reason changelogs below this line were removed to eliminate the conflict-magnet in PR merges (every test-adding PR conflicted with every other). Suite discovery is now deterministic and automated via `python tools/list_test_suites.py` and `bash tools/run_shell_tests.sh`. Counts in the headers above are gate-verified by `python tools/verify_test_suite_count.py --check` (CI blocking gate).
 
 Map of all domains: /CLAUDE.md
+
+The `chat-approval-*.test.mjs` suites cover the shared approval CLI, its passkey verifier, the browser operator workflow and duplicate claims. All keys and receipt stores used by tests are disposable fixtures.

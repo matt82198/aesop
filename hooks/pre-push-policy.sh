@@ -2575,13 +2575,14 @@ check_emit_receipt() {
   # matrix never ran, so there is no conclusion to gate on (see hooks/CLAUDE.md).
   # Return value: 0 = allowed, 1 = blocked. main() exits 1 on 1.
   #
-  # BOUNDED, not just fail-open: the default matrix re-runs all 4 python
-  # shards (the whole repo's test suite), which measured ~500s for the
-  # slowest shard alone on this box -- a git hook must never be able to hang
-  # a push indefinitely. Wrapped in `timeout`; AESOP_RECEIPT_TIMEOUT overrides
-  # the default 900s bound. A timeout WARNs and fails open exactly like every
-  # other branch here -- it is not a verification failure, just a slow run
-  # that ran out of patience.
+  # BOUNDED: the default matrix re-runs all 4 python shards (the whole repo's
+  # test suite), and a git hook must never be able to hang a push indefinitely.
+  # Wrapped in `timeout`; AESOP_RECEIPT_TIMEOUT overrides the default 1080s bound.
+  # 1080s = tools/emit_receipt.py OUTER_RECEIPT_TIMEOUT_S (PART_BUDGET_CEILING_S 900
+  # + OUTER_TIMEOUT_ALLOWANCE_S 180): the outer bound must never fire before a
+  # healthy shard's own derived budget (see emit_receipt.py part_budget_seconds).
+  # A timeout is FAIL CLOSED (exit 124 blocks the push below): the matrix never
+  # reported a conclusion, so nothing is allowed on it.
   #
   # AESOP_RECEIPT_EMIT=0 is INERT. No orchestrator-only mechanism for it exists
   # (none in hooks/CLAUDE.md or STATE.md), so a lane cannot skip emission by
@@ -2662,7 +2663,7 @@ check_emit_receipt() {
   elif command -v gtimeout >/dev/null 2>&1 && gtimeout --version >/dev/null 2>&1; then
     timeout_bin="gtimeout"
   fi
-  local timeout_secs="${AESOP_RECEIPT_TIMEOUT:-900}"
+  local timeout_secs="${AESOP_RECEIPT_TIMEOUT:-1080}"
 
   # --fail-on-red: exit 3 on a red required part (the hook blocks). The override
   # is only ever passed explicitly, so a default push cannot be red-allowed.
