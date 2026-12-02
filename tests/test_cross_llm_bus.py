@@ -56,3 +56,24 @@ class TestCrossLlmBus(unittest.TestCase):
         with open(outcomes, "a", encoding="utf-8") as fh: fh.write(rec("second")[20:] + "\n")
         self.assertEqual([e["body"] for e in bus.poll()], ["second"])
         self.assertEqual(bus.poll(), [])
+
+    def test_middle_skipped_when_file_grows_past_the_read_window_is_counted(self):
+        """Between polls the reader reads at most a 64 KiB window at the end of the file. When
+        the file grew by more than that, the skipped middle is counted on the bus (skipped_bytes)
+        and logged, never dropped silently. A normal append skips nothing."""
+        env = {"AESOP_HOME": str(self.root / "a4"), "AESOP_CLAUDE_HOME": str(self.root / "cl4"), "AESOP_CONDUCTOR_HOME": str(self.root / "co4")}
+        bus = CrossLlmBus(env=env)
+        feed = self.root / "feed.log"
+        feed.write_text("".join("early %02d\n" % i for i in range(5)), encoding="utf-8")
+        offsets = {}
+        self.assertEqual(len(bus._tail(feed, offsets)), 5)
+        before = feed.stat().st_size
+        with open(feed, "a", encoding="utf-8") as fh:
+            fh.write("".join("mid %06d xxxxxxxxxxxxxxxxxxxx\n" % i for i in range(8000)))
+        size = feed.stat().st_size
+        events = bus._tail(feed, offsets)
+        self.assertEqual(bus.skipped_bytes, (size - 65536) - before)
+        self.assertEqual(events[-1], "mid 007999 xxxxxxxxxxxxxxxxxxxx")
+        with open(feed, "a", encoding="utf-8") as fh: fh.write("small tail\n")
+        self.assertEqual(bus._tail(feed, offsets), ["small tail"])
+        self.assertEqual(bus.skipped_bytes, (size - 65536) - before, "a normal append must not add skips")
