@@ -28,7 +28,7 @@ The harness is organized into three layers:
 +======================================================================+
 ```
 
-1. **Thin model orchestrator.** Holds high-level intent, decomposes changes into single-domain briefs with explicit file-scope globs, routes each brief to a worker, and escalates only when a deterministic gate reports a terminal failure. Because enforcement lives outside the prompt, the orchestrator model is a swappable configuration lever on the orchestrator seat (see [Two swappable seats](./MICROKERNEL.md) and [../driver/wave_loop.py](../driver/wave_loop.py)).
+1. **Thin model orchestrator.** Holds high-level intent, decomposes changes into single-domain briefs with explicit file-scope globs, routes each brief to a worker, and escalates only when a deterministic gate reports a terminal failure. Because enforcement lives outside the prompt, the orchestrator model is a swappable configuration lever on the orchestrator seat (see [Two swappable seats](./archive/MICROKERNEL.md) and [../driver/wave_loop.py](../driver/wave_loop.py)).
 2. **Deterministic state-machine enforcement layer.** Runs before tool execution, at `git push`, and on background timers. Transitions are computed from exit codes, cryptographic signatures, and git tree hashes on disk.
 3. **Stateless isolated workers.** Execute inside fresh sibling git worktrees across Linux, macOS, and Windows (see [Crash-only operation](./concepts/crash-only.md) and [../LANE-CONTRACT.md](../LANE-CONTRACT.md)). Workers hold no durable memory in-process; a failed lane is terminated and replaced by a fresh dispatch rather than repaired in conversation.
 
@@ -36,7 +36,7 @@ The harness is organized into three layers:
 
 | Responsibility | Owner | Aesop mechanism |
 | :- | :- | :- |
-| Task decomposition and scope slicing | Model cognition | Orchestrator seat splits a goal into bounded briefs with owned path globs ([Two swappable seats](./MICROKERNEL.md)). |
+| Task decomposition and scope slicing | Model cognition | Orchestrator seat splits a goal into bounded briefs with owned path globs ([Two swappable seats](./archive/MICROKERNEL.md)). |
 | Routing and model tier selection | Model cognition + config | Seat configuration in [../driver/backend_config.py](../driver/backend_config.py) and policy enforcement in [../hooks/claude/force-model-policy.mjs](../hooks/claude/force-model-policy.mjs). |
 | Escalation and contract updates | Model cognition | Triggered only after a deterministic gate reports a terminal failure. |
 | Pre-tool policy denials | Deterministic code | Pre-tool hook guards such as [../hooks/claude/no-heredoc-file-authoring.mjs](../hooks/claude/no-heredoc-file-authoring.mjs) and [../hooks/claude/no-scrollback-as-record.mjs](../hooks/claude/no-scrollback-as-record.mjs). |
