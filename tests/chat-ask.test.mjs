@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import { strict as assert } from 'node:assert';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -86,6 +86,37 @@ test('--json prints one object {ok, provider, model, text, elapsed_ms}', async (
     assert.equal('error' in obj, false);
   });
 });
+
+// Finding f-c850a8af backstop, ruling 5: a window-full reply printed its text before the refusal, so the --json
+// object must say it is refused (refused: true) and carry the reason in error, next to the streamed text.
+function ndjsonWindowFull(req, body, res) {
+  res.writeHead(200, { 'content-type': 'application/x-ndjson' });
+  res.write(`${JSON.stringify({ message: { role: 'assistant', content: 'hel' }, done: false })}\n`);
+  res.write(`${JSON.stringify({ message: { role: 'assistant', content: 'lo' }, done: false })}\n`);
+  res.end(`${JSON.stringify({ message: { role: 'assistant', content: '' }, done: true, prompt_eval_count: 8192, eval_count: 2 })}\n`);
+}
+
+for (const backend of ['harness', 'driver']) {
+  test(`--json refusal after streamed text (${backend} backend): ok false, refused true, text kept, exit 4`, async () => {
+    const fake = await startFake(ndjsonWindowFull);
+    const dir = tmp();
+    try {
+      const config = writeConfig(dir, { ollama: { type: 'ollama', base_url: fake.url, models: 'any', is_local: true, timeout_ms: 5000 } }, { default: 'ollama/m1' });
+      const r = await ask(['--json', 'say hi'], { cwd: dir, config, env: { AESOP_ASK_BACKEND: backend } });
+      assert.equal(r.code, 4, r.stderr);
+      const obj = JSON.parse(r.stdout);
+      assert.deepEqual(Object.keys(obj).sort(), ['elapsed_ms', 'error', 'model', 'ok', 'provider', 'refused', 'text']);
+      assert.equal(obj.ok, false);
+      assert.equal(obj.refused, true);
+      assert.equal(obj.text, 'hello');
+      assert.match(obj.error, /^error: ollama: window: server reported a full window/);
+      assert.match(r.stderr, /^error: ollama: window: server reported a full window/m);
+    } finally {
+      await fake.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
 
 test('piped stdin is appended as context and --system is sent', async () => {
   await withFake((req, body, res) => sse(res, ['ok']), async ({ fake, dir, config }) => {
@@ -223,11 +254,13 @@ test('one-shot: no history file and no files written into cwd', async () => {
   });
 });
 
-// P0 wrong data (f-db2dd2fa): an oversized prompt on the native Ollama route must warn on stderr
-// (the harness notify hook), and the warning must not change the exit code.
-test('ollama oversized input: warning on stderr, exit 0, answer still on stdout', async () => {
+// P0 wrong data (f-c850a8af): an oversized prompt on the native Ollama route is refused on stderr with exit 4
+// and no answer; the model is never sent a cut view.
+test('ollama oversized input: refused on stderr, exit 4, no answer on stdout, no request sent', async () => {
   const frame = (o) => `${JSON.stringify(o)}\n`;
+  let hits = 0;
   const handler = (req, body, res) => {
+    hits += 1;
     res.writeHead(200, { 'content-type': 'application/x-ndjson' });
     res.write(frame({ message: { role: 'assistant', content: 'man' }, done: false }));
     res.write(frame({ message: { role: 'assistant', content: 'go' }, done: false }));
@@ -239,11 +272,78 @@ test('ollama oversized input: warning on stderr, exit 0, answer still on stdout'
     const provider = { type: 'ollama', base_url: `${fake.url}/v1`, models: 'any', is_local: true, timeout_ms: 5000, num_ctx_max: 8192 };
     const config = writeConfig(dir, { ollama: provider }, { default: 'ollama/m1' });
     const r = await ask(['summarize the input'], { cwd: dir, config, stdin: 'x'.repeat(70000) });
-    assert.equal(r.code, 0, r.stderr);
-    assert.equal(r.stdout, 'mango\n');
-    assert.match(r.stderr, /^warning: input ~\d+ tokens exceeds the model window 8192; the start will be cut$/m);
+    assert.equal(r.code, 4, r.stderr);
+    assert.equal(r.stdout, '');
+    assert.match(r.stderr, /^error: ollama: window: input ~\d+ tokens \(2 characters per token\) does not fit the model window 8192; /m);
+    assert.equal(hits, 0);
   } finally {
     await fake.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('claudemd-lint returns a capped lossless repair without calling a model', async () => {
+  await withFake((req, body, res) => sse(res, ['unexpected model call']), async ({ fake, dir, config }) => {
+    const first = 'é'.repeat(510) + '.';
+    const last = 'Done.';
+    const r = await ask(['--split-claudemd-line', '--json', 'repair'], {
+      cwd: dir, config, stdin: JSON.stringify({ data: { line: first + ' ' + last } }),
+    });
+    assert.equal(fake.posts().length, 0);
+    assert.equal(r.code, 0, r.stderr);
+    const result = JSON.parse(r.stdout);
+    assert.equal(result.model, null);
+    assert.deepEqual(JSON.parse(result.text), [first, last]);
+  });
+});
+
+test('claudemd-lint refuses unsplittable input without a provider fallback', async () => {
+  await withFake((req, body, res) => sse(res, ['unexpected model call']), async ({ fake, dir, config }) => {
+    const r = await ask(['--split-claudemd-line', '--json'], {
+      cwd: dir, config, stdin: JSON.stringify({ data: { line: 'x'.repeat(1025) } }),
+    });
+    assert.equal(r.code, 2);
+    const result = JSON.parse(r.stdout);
+    assert.equal(result.text, '');
+    assert.match(result.error, /no safe sentence split/);
+    assert.equal(fake.posts().length, 0);
+  });
+});
+
+test('change-summary serializes source facts even when the model invents a result', async () => {
+  const data = {
+    title: 'Fix "quoted" paths',
+    diff_headers: ['diff --git a/z b/z', 'diff --git "a/old name" "b/new name"',
+      'diff --git a/path b/sub b/path b/sub', 'diff --git "a/\\303\\251" "b/\\303\\251"'],
+    evidence: ['# fail 2', '# tests 2', '# pass 0', '# fail 2', '# pass 10 later', ' # fail 5'],
+    why_options: ['Keep renamed paths readable.'],
+  };
+  const expected = { title: data.title, paths: ['z', 'new name', 'path b/sub', 'é'], counts: ['# fail 2', '# pass 0', '# fail 2'] };
+  await withFake((_req, _body, res) => sse(res, ['CI is green.', '\n```']), async ({ dir, fake, config }) => {
+    const feed = join(dir, 'feed.jsonl');
+    for (const json of [false, true]) {
+      const args = ['--change-summary', ...(json ? ['--json'] : []), 'summarize'];
+      const r = await ask(args, { cwd: dir, config, stdin: JSON.stringify({ data }), env: { AESOP_ACTIVITY_FEED: feed } });
+      assert.equal(r.code, 0, r.stderr);
+      const answer = json ? JSON.parse(r.stdout).text : r.stdout.trimEnd();
+      assert.deepEqual(JSON.parse(answer), expected);
+      const events = readFileSync(feed, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+      assert.equal(events.filter(e => e.job === events.at(-1).job && e.type === 'chunk').map(e => e.text).join(''), answer);
+    }
+    assert.doesNotMatch(fake.posts()[0].body.messages.at(-1).content, /# fail 2|diff --git/);
+  });
+});
+
+test('change-summary accepts only a supplied purpose and rejects malformed sources before calling the provider', async () => {
+  const why = 'Keep renamed paths readable.';
+  const data = { title: 'Rename', evidence: [], diff_headers: [], why_options: [why] };
+  await withFake((_req, _body, res) => sse(res, [why]), async ({ dir, fake, config }) => {
+    const run = (packet) => ask(['--change-summary', 'summarize'], { cwd: dir, config, stdin: JSON.stringify(packet) });
+    assert.deepEqual(JSON.parse((await run({ data })).stdout), { title: 'Rename', paths: [], counts: [], why });
+    for (const invalid of [null, { data: { ...data, evidence: 'not lines' } },
+      { data: { ...data, diff_headers: ['diff --git a/src'] } }]) {
+      assert.equal((await run(invalid)).code, 2);
+    }
+    assert.equal(fake.posts().length, 1);
+  });
 });

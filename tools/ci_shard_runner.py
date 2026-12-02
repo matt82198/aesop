@@ -95,15 +95,19 @@ def load_timing_data(path):
     try:
         with open(path, encoding="utf-8") as f:
             raw = json.load(f)
-    except FileNotFoundError:
-        return None
-    except (json.JSONDecodeError, OSError):
+    except (ValueError, OSError):
         return None
 
     if not isinstance(raw, dict):
         return None
 
-    return {Path(k).stem: v for k, v in raw.items() if isinstance(v, (int, float))}
+    timing = {}
+    for path, seconds in raw.items():
+        if (not isinstance(seconds, (int, float)) or isinstance(seconds, bool)
+                or not 0 <= seconds <= sys.float_info.max):
+            continue  # Leave this test untimed; keep valid observations for the other tests.
+        timing[Path(path).stem] = seconds
+    return timing
 
 
 def build_pytest_args(shard_files, timeout=None):
@@ -353,6 +357,21 @@ def main():
     pytest_timeout = os.environ.get("PYTEST_TIMEOUT")
     if pytest_timeout is not None:
         timeout = int(pytest_timeout) if pytest_timeout else 0
+        # Report the expected count before delegating, so emit_receipt can judge a pytest
+        # run that passed fewer tests than this shard owns (the "Shard N: expected" line is
+        # the same contract the unittest path prints below).
+        expected = 0
+        count_loader = unittest.TestLoader()
+        for test_name in shard_files:
+            try:
+                module = __import__(f"tests.{test_name}", fromlist=[test_name])
+            except unittest.SkipTest:
+                continue
+            except Exception as e:
+                print(f"ERROR: Failed to import tests.{test_name}: {e}", file=sys.stderr)
+                sys.exit(1)
+            expected += count_loader.loadTestsFromModule(module).countTestCases()
+        print(f"Shard {shard_id}: expected {expected} test(s)", flush=True)
         cmd = build_pytest_args(shard_files, timeout=timeout or None)
         print(f"  pytest mode: {' '.join(cmd)}")
         proc = subprocess.run(cmd, stdin=subprocess.DEVNULL)

@@ -14,11 +14,30 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TOOLS = REPO_ROOT / "tools"
 sys.path.insert(0, str(TOOLS))
+
+# run_part judges a py-shard by PYTEST_TIMEOUT: set means pytest mode, unset means unittest
+# mode. Most tests here are unittest-mode fixtures and must not inherit CI's value (the
+# windows-shard job exports PYTEST_TIMEOUT=120). Pytest mode is pinned explicitly in
+# TestShardSilentExitFailClosed. The environment is restored in tearDownModule.
+_ENV_PATCH = None
+
+
+def setUpModule():
+    global _ENV_PATCH
+    _ENV_PATCH = unittest.mock.patch.dict(os.environ)
+    _ENV_PATCH.start()
+    os.environ.pop("PYTEST_TIMEOUT", None)
+
+
+def tearDownModule():
+    if _ENV_PATCH is not None:
+        _ENV_PATCH.stop()
 
 
 def _load(name):
@@ -401,6 +420,102 @@ class TestRedGateExitCodes(unittest.TestCase):
             code, env_json, _ = self._run(tmp, red=False, extra=["--fail-on-red", "--pushed-red"])
         self.assertEqual(code, 0)
         self.assertNotIn("pushed_red", env_json["receipt"])
+
+
+class TestUnpushedRedSpool(unittest.TestCase):
+    """A red receipt for a sha GitHub does not have yet must not be spooled when --fail-on-red blocks the push.
+
+    The only spooling path is check-run 403 then commit-comment 422 (commit not found). The push is
+    refused (exit 3), so nothing will ever publish a red spool for that sha. Green receipts and the
+    --pushed-red override (exit 4, the push goes ahead) keep spooling exactly as before.
+    """
+
+    OK = [sys.executable, "-c", "print('Ran 2 tests in 0.00s')"]
+    BAD = [sys.executable, "-c", "import sys; print('FAILED one'); sys.exit(1)"]
+
+    def _registry(self, red):
+        return {"py-shard-0": emit.PartSpec(lambda repo: self.OK),
+                "py-shard-1": emit.PartSpec(lambda repo: self.BAD if red else self.OK),
+                "browser-proofs": emit.PartSpec(None, "not runnable here: hosted browsers only")}
+
+    def _run_unpushed(self, tmp, red, extra):
+        spool = Path(tmp) / "spool"
+
+        def gh_commit_unknown(args):
+            # check-runs: 403 forces the commit-comment fallback; the comment POST 422s (sha not on GitHub).
+            if "check-runs" in args[1]:
+                return (1, "", "HTTP 403: Resource not accessible by personal access token")
+            return (1, "", "HTTP 422: No commit found for SHA")
+
+        repo = _mk_repo(tmp)
+        argv = ["--repo", str(repo), "--matrix", "py-shard-0,py-shard-1,browser-proofs", "--scheme", "hmac-sha256",
+                "--slug", "o/r", "--post"] + extra
+        environ = {"AESOP_RECEIPT_HMAC_SECRET": _hmac_secret(), rc.SPOOL_ENV: str(spool)}
+        code = emit.main(argv, registry=self._registry(red), gh_runner=gh_commit_unknown, environ=environ)
+        spooled = sorted(spool.glob("*.json")) if spool.is_dir() else []
+        return code, spooled
+
+    def test_red_blocked_by_fail_on_red_writes_no_spool_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code, spooled = self._run_unpushed(tmp, red=True, extra=["--fail-on-red"])
+        self.assertEqual(code, 3)
+        self.assertEqual(spooled, [])
+
+    def test_green_unpushed_still_spools(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code, spooled = self._run_unpushed(tmp, red=False, extra=["--fail-on-red"])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(spooled), 1)
+
+    def test_red_with_pushed_red_override_still_spools(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code, spooled = self._run_unpushed(tmp, red=True, extra=["--fail-on-red", "--pushed-red"])
+        self.assertEqual(code, 4)
+        self.assertEqual(len(spooled), 1)
+
+    def test_red_without_fail_on_red_still_spools(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code, spooled = self._run_unpushed(tmp, red=True, extra=[])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(spooled), 1)
+
+    def test_red_blocked_records_one_refused_line_beside_spool(self):
+        """The refused push leaves no spool, so the refusal itself is recorded locally: one JSON line in
+        refused-receipts.jsonl beside the spool dir (head sha, conclusion, timestamp, reason). Never posted."""
+        with tempfile.TemporaryDirectory() as tmp:
+            code, spooled = self._run_unpushed(tmp, red=True, extra=["--fail-on-red"])
+            head = emit._git(Path(tmp) / "repo", "rev-parse", "HEAD")
+            refused = Path(tmp) / "refused-receipts.jsonl"
+            lines = refused.read_text(encoding="utf-8").splitlines() if refused.is_file() else []
+        self.assertEqual(code, 3)
+        self.assertEqual(spooled, [])
+        self.assertEqual(len(lines), 1, "a refused red push must leave exactly one local refused record")
+        record = json.loads(lines[0])
+        self.assertEqual(record["head_sha"], head)
+        self.assertEqual(record["conclusion"], "failure")
+        self.assertEqual(record["reason"], "push refused, not spooled")
+        self.assertRegex(record["timestamp"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+
+    def test_unrecordable_refusal_still_blocks_the_push(self):
+        """If the refused record cannot be written the push is still blocked (exit 3), and the failure is named."""
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "refused-receipts.jsonl").mkdir()  # a directory where the log must go: the append fails
+            code, spooled = self._run_unpushed(tmp, red=True, extra=["--fail-on-red"])
+        self.assertEqual(code, 3)
+        self.assertEqual(spooled, [])
+
+    def test_green_and_pushed_red_write_no_refused_record(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            green_code, _ = self._run_unpushed(tmp, red=False, extra=["--fail-on-red"])
+            green_refused = (Path(tmp) / "refused-receipts.jsonl").exists()
+        with tempfile.TemporaryDirectory() as tmp:
+            override_code, override_spooled = self._run_unpushed(tmp, red=True, extra=["--fail-on-red", "--pushed-red"])
+            override_refused = (Path(tmp) / "refused-receipts.jsonl").exists()
+        self.assertEqual(green_code, 0)
+        self.assertFalse(green_refused, "a green receipt is not a refusal")
+        self.assertEqual(override_code, 4)
+        self.assertEqual(len(override_spooled), 1)
+        self.assertFalse(override_refused, "the pushed-red override goes ahead and spools, it is not refused")
 
 
 class TestShardEnvScrubsTripwireArmed(unittest.TestCase):
@@ -792,6 +907,49 @@ class TestShardSilentExitFailClosed(unittest.TestCase):
             part = emit.run_part(repo, "py-shard-1", spec, log_path=log_path)
             self.assertNotEqual(part["exit_code"], 0, f"short shard run must be RED: {part}")
             self.assertIn("test_alpha", log_path.read_text(encoding="utf-8"))
+
+    def test_pytest_mode_short_run_is_red(self):
+        # Windows CI runs shards in pytest mode (PYTEST_TIMEOUT set). A pytest pass count below
+        # the expected count the runner printed must be RED, not green on any summary.
+        script = (
+            "import sys\n"
+            "print('Shard 1: expected 10 test(s)')\n"
+            "print('3 passed in 0.01s', file=sys.stderr)\n"
+            "sys.exit(0)\n"
+        )
+        spec = emit.PartSpec(lambda repo: [sys.executable, "-c", script])
+        with unittest.mock.patch.dict(os.environ, {"PYTEST_TIMEOUT": "120"}):
+            with tempfile.TemporaryDirectory() as tmp:
+                repo = _mk_repo(tmp)
+                part = emit.run_part(repo, "py-shard-1", spec)
+        self.assertNotEqual(part["exit_code"], 0, f"pytest short run must be RED: {part}")
+
+    def test_pytest_mode_without_expected_line_is_red(self):
+        script = (
+            "import sys\n"
+            "print('3 passed in 0.01s', file=sys.stderr)\n"
+            "sys.exit(0)\n"
+        )
+        spec = emit.PartSpec(lambda repo: [sys.executable, "-c", script])
+        with unittest.mock.patch.dict(os.environ, {"PYTEST_TIMEOUT": "120"}):
+            with tempfile.TemporaryDirectory() as tmp:
+                repo = _mk_repo(tmp)
+                part = emit.run_part(repo, "py-shard-1", spec)
+        self.assertNotEqual(part["exit_code"], 0, f"pytest run with no expected count must be RED: {part}")
+
+    def test_pytest_mode_matching_run_is_green(self):
+        script = (
+            "import sys\n"
+            "print('Shard 0: expected 3 test(s)')\n"
+            "print('2 passed, 1 skipped in 0.01s', file=sys.stderr)\n"
+            "sys.exit(0)\n"
+        )
+        spec = emit.PartSpec(lambda repo: [sys.executable, "-c", script])
+        with unittest.mock.patch.dict(os.environ, {"PYTEST_TIMEOUT": "120"}):
+            with tempfile.TemporaryDirectory() as tmp:
+                repo = _mk_repo(tmp)
+                part = emit.run_part(repo, "py-shard-0", spec)
+        self.assertEqual(part["exit_code"], 0, f"pytest run covering all tests must be GREEN: {part}")
 
     def test_valid_shard_with_matching_summary_is_green(self):
         script = (

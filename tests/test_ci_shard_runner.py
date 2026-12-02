@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Tests for tools/ci_shard_runner.py."""
+import contextlib
+import io
 import json
 import os
 import sys
 import tempfile
+import types
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -186,6 +189,51 @@ class TestBuildPytestArgs(unittest.TestCase):
         args = build_pytest_args(["test_x"], timeout=None)
         for a in args:
             self.assertFalse(a.startswith("--timeout"))
+
+
+class TestPytestModeExpectedCount(unittest.TestCase):
+    """Pytest mode (PYTEST_TIMEOUT set) prints the expected count before delegating.
+
+    emit_receipt judges the pytest summary against this line; without it a short pytest run
+    cannot be told apart from a complete one.
+    """
+
+    def test_expected_count_printed_then_pytest_delegated(self):
+        import tools.ci_shard_runner as csr
+
+        class _Case(unittest.TestCase):
+            def test_a(self):
+                pass
+
+            def test_b(self):
+                pass
+
+        module = types.ModuleType("tests.test_a")
+        module.Case = _Case
+        ls_result = unittest.mock.Mock(returncode=0, stdout="tests/test_a.py\n")
+        pytest_result = unittest.mock.Mock(returncode=0)
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            return ls_result if cmd[:2] == ["git", "ls-files"] else pytest_result
+
+        out = io.StringIO()
+        with unittest.mock.patch.dict(os.environ, {"PYTEST_TIMEOUT": "120"}), \
+                unittest.mock.patch.object(sys, "argv", ["ci_shard_runner.py", "0", "1"]), \
+                unittest.mock.patch("tools.ci_shard_runner._arm_isolation_tripwire"), \
+                unittest.mock.patch("test_network_isolation.apply_test_isolation_env"), \
+                unittest.mock.patch("tools.ci_shard_runner.subprocess.run", side_effect=fake_run), \
+                unittest.mock.patch.dict(sys.modules, {"tests": types.ModuleType("tests"),
+                                                       "tests.test_a": module}), \
+                contextlib.redirect_stdout(out):
+            with self.assertRaises(SystemExit) as cm:
+                csr.main()
+        self.assertEqual(cm.exception.code, 0)
+        self.assertIn("Shard 0: expected 2 test(s)", out.getvalue())
+        pytest_cmds = [c for c in calls if c[:2] != ["git", "ls-files"]]
+        self.assertEqual(len(pytest_cmds), 1)
+        self.assertIn("tests/test_a.py", " ".join(pytest_cmds[0]))
 
 
 class TestPytestTimeoutEnv(unittest.TestCase):

@@ -28,6 +28,7 @@ for _p in (DRIVER_DIR, TESTS_DIR):
         sys.path.insert(0, str(_p))
 
 import turn_frames  # noqa: E402
+import turn_context  # noqa: E402
 import turn_stream  # noqa: E402
 from turn_fake_server import FakeServer, closed_port  # noqa: E402
 
@@ -419,6 +420,152 @@ class CancelTests(unittest.TestCase):
             self.assertEqual(lines, ["cancelled: fake request aborted"])
             self.assertTrue(result.cancelled)
             self.assertEqual(fake.requests, [])
+
+
+class OllamaWindowBackstopTests(unittest.TestCase):
+    """Finding f-c850a8af backstop: the server's own prompt count decides whether a reply was cut.
+
+    A native Ollama reply reports `prompt_eval_count` on its done frame. When that count fills the
+    window the request was sent with, truncation cannot be ruled out, so the turn is refused.
+    """
+
+    def ollama_entry(self, url):
+        return entry_for(url, provider_id="ollama", type="ollama", num_ctx_buckets=[8192])
+
+    def ndjson_reply(self, prompt_count):
+        def handler(reply, request, n):
+            reply.head(200, "application/x-ndjson")
+            reply.write(json.dumps({"message": {"content": "hel"}}) + "\n")
+            reply.write(json.dumps({"message": {"content": "lo"}}) + "\n")
+            done = {"done": True, "eval_count": 2}
+            if prompt_count is not None:
+                done["prompt_eval_count"] = prompt_count
+            reply.write(json.dumps(done))
+        return handler
+
+    def test_a_count_that_fills_the_sent_window_is_refused_after_the_text_was_printed(self):
+        with FakeServer(self.ndjson_reply(8192)) as fake:
+            result, deltas, lines = run_turn(self.ollama_entry(fake.url), sizer=turn_context.ContextSizer())
+            sent = fake.posts()[0]["body"]["options"]["num_ctx"]
+        self.assertEqual(sent, 8192)
+        self.assertEqual(deltas, ["hel", "lo"])
+        self.assertEqual(len(lines), 1, lines)
+        self.assertTrue(lines[0].startswith("error: ollama: window: "), lines[0])
+        self.assertIn("server reported a full window", lines[0])
+        self.assertEqual((result.ok, result.exit_code, result.refused), (False, 4, True))
+        self.assertEqual(result.text, "hello")
+
+    def test_a_count_comfortably_below_the_window_is_unchanged(self):
+        for count in (7, 8191):
+            with self.subTest(count=count):
+                with FakeServer(self.ndjson_reply(count)) as fake:
+                    result, deltas, lines = run_turn(self.ollama_entry(fake.url), sizer=turn_context.ContextSizer())
+                self.assertEqual((result.ok, result.exit_code, result.refused), (True, 0, False))
+                self.assertEqual(lines, [])
+                self.assertEqual(deltas, ["hel", "lo"])
+
+    def test_no_count_reported_keeps_the_current_behaviour(self):
+        with FakeServer(self.ndjson_reply(None)) as fake:
+            result, deltas, lines = run_turn(self.ollama_entry(fake.url), sizer=turn_context.ContextSizer())
+        self.assertEqual((result.ok, result.exit_code, result.refused), (True, 0, False))
+        self.assertEqual(lines, [])
+        self.assertEqual(result.text, "hello")
+
+    # Raw done frames: each string is one JSON line, so NaN and Infinity stay literal (Python's json accepts them).
+    def done_reply(self, *done_lines):
+        def handler(reply, request, n):
+            reply.head(200, "application/x-ndjson")
+            reply.write(json.dumps({"message": {"content": "hel"}}) + "\n")
+            reply.write(json.dumps({"message": {"content": "lo"}}) + "\n")
+            for line in done_lines:
+                reply.write(line + "\n")
+        return handler
+
+    def run_raw(self, *done_lines):
+        with FakeServer(self.done_reply(*done_lines)) as fake:
+            return run_turn(self.ollama_entry(fake.url), sizer=turn_context.ContextSizer())
+
+    @staticmethod
+    def done_line(count_literal):
+        return '{"done": true, "eval_count": 2, "prompt_eval_count": ' + count_literal + "}"
+
+    def test_positive_infinity_count_is_refused_with_the_window_line_and_nothing_raises(self):
+        result, deltas, lines = self.run_raw(self.done_line("Infinity"))
+        self.assertEqual((result.ok, result.exit_code, result.refused), (False, 4, True))
+        self.assertEqual(deltas, ["hel", "lo"])
+        self.assertEqual(len(lines), 1, lines)
+        self.assertTrue(lines[0].startswith("error: ollama: window: server reported a full window"), lines[0])
+
+    def test_nan_negative_infinity_and_negative_counts_mean_no_usable_count(self):
+        for literal in ("NaN", "-Infinity", "-5"):
+            with self.subTest(count=literal):
+                result, deltas, lines = self.run_raw(self.done_line(literal))
+                self.assertEqual((result.ok, result.exit_code, result.refused), (True, 0, False))
+                self.assertEqual(deltas, ["hel", "lo"])
+                self.assertEqual(lines, [])
+
+    def test_a_numeric_string_count_is_that_number(self):
+        for literal, refused in (('"8192"', True), ('"9000"', True), ('"8191"', False), ('" 8191 "', False)):
+            with self.subTest(count=literal):
+                result, _, lines = self.run_raw(self.done_line(literal))
+                self.assertEqual(result.refused, refused, lines)
+                self.assertEqual(result.ok, not refused, lines)
+
+    def test_a_string_that_is_not_a_non_negative_number_means_no_usable_count(self):
+        for literal in ('"abc"', '"NaN"', '"-Infinity"', '"-1e400"', '""'):
+            with self.subTest(count=literal):
+                result, _, lines = self.run_raw(self.done_line(literal))
+                self.assertEqual((result.ok, result.exit_code, result.refused), (True, 0, False))
+                self.assertEqual(lines, [])
+
+    def test_an_infinite_numeric_string_refuses_like_plus_infinity(self):
+        # PR 1512 round 3, ruling 3: "+Infinity", "Infinity", "inf" and an overflowing literal denote +infinity.
+        for literal in ('"+Infinity"', '"Infinity"', '"inf"', '"1e400"'):
+            with self.subTest(count=literal):
+                result, _, lines = self.run_raw(self.done_line(literal))
+                self.assertEqual((result.ok, result.exit_code, result.refused), (False, 4, True))
+                self.assertEqual(len(lines), 1, lines)
+                self.assertTrue(lines[0].startswith("error: ollama: window: server reported a full window (Infinity"), lines[0])
+
+    def test_booleans_lists_and_objects_mean_no_usable_count(self):
+        for literal in ("true", "false", "[8192]", '{"n": 8192}'):
+            with self.subTest(count=literal):
+                result, _, lines = self.run_raw(self.done_line(literal))
+                self.assertEqual((result.ok, result.exit_code, result.refused), (True, 0, False))
+                self.assertEqual(lines, [])
+
+    def test_any_done_frame_at_or_above_the_window_refuses_the_turn(self):
+        refused = self.run_raw(self.done_line("8192"), self.done_line("100"))[0]
+        self.assertEqual((refused.ok, refused.refused), (False, True))
+        refused = self.run_raw(self.done_line("100"), self.done_line("8192"))[0]
+        self.assertEqual((refused.ok, refused.refused), (False, True))
+        kept = self.run_raw(self.done_line("100"), self.done_line("200"))[0]
+        self.assertEqual((kept.ok, kept.refused), (True, False))
+
+
+class ReportedWindowRefusalUnitTests(unittest.TestCase):
+    """turn_context.reported_window_refusal on its own: the count rules for each kind of value."""
+
+    def test_only_a_finite_count_at_or_above_the_window_refuses(self):
+        refuse = turn_context.reported_window_refusal
+        self.assertIsNotNone(refuse(8192, 8192))
+        self.assertIsNotNone(refuse(8192.5, 8192))
+        self.assertIsNotNone(refuse(float("inf"), 8192))
+        self.assertIsNotNone(refuse("8192", 8192))
+        self.assertIsNone(refuse(8191, 8192))
+        self.assertIsNone(refuse(float("nan"), 8192))
+        self.assertIsNone(refuse(float("-inf"), 8192))
+        self.assertIsNone(refuse(-5, 8192))
+        self.assertIsNone(refuse("nan", 8192))
+        self.assertIsNone(refuse("-inf", 8192))
+        self.assertIsNone(refuse("-1e400", 8192))
+        self.assertIsNone(refuse(-float("inf"), 8192))
+        self.assertIsNotNone(refuse("inf", 8192))
+        self.assertIsNotNone(refuse("+Infinity", 8192))
+        self.assertIsNotNone(refuse("1e400", 8192))
+        self.assertIsNone(refuse(True, 8192))
+        self.assertIsNone(refuse([8192], 8192))
+        self.assertIsNone(refuse(None, 8192))
 
 
 if __name__ == "__main__":
