@@ -148,8 +148,9 @@ class MatrixLockTests(unittest.TestCase):
 
     def test_part_budget_is_unchanged(self):
         # The lock must not touch the per-part budget: the bound stays at its shipped default.
-        self.assertEqual(emit_receipt.PART_TIMEOUT_DEFAULT_S, 600.0)
-        self.assertEqual(emit_receipt.part_timeout_seconds({}), 600.0)
+        # Updated 600.0 -> 760.0 to match the deliberate change in #1525 (raise per-part budget 600s -> 760s).
+        self.assertEqual(emit_receipt.PART_TIMEOUT_DEFAULT_S, 760.0)
+        self.assertEqual(emit_receipt.part_timeout_seconds({}), 760.0)
 
 
 if __name__ == "__main__":
