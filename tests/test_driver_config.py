@@ -229,6 +229,9 @@ class TestBuildDriver(unittest.TestCase):
             "backend": "openai-compatible",
             "base_url": "http://localhost:11434/v1",
             "model": "neural-chat",
+            # Hosted-path json_schema guard: neural-chat is unverified, so the
+            # explicit opt-in (same as the branch's own fixtures) is required.
+            "allow_unverified_models": True,
         }
         driver = build_driver(config)
         # Should be an OpenAICompatibleDriver; import to verify.
@@ -373,6 +376,9 @@ class TestProbeCapabilities(unittest.TestCase):
             "base_url": "https://openrouter.ai/api/v1",
             "model": "openai/gpt-4",
             "is_local": False,
+            # Hosted-path json_schema guard: openai/gpt-4 is not in the verified
+            # list, so the explicit opt-in is required.
+            "allow_unverified_models": True,
         }
         driver = build_driver(config)
         caps = driver.probe_capabilities()
