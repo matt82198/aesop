@@ -450,10 +450,23 @@ def _ref_checkout_for(file_path: str, steps: List[Dict]) -> Optional[Tuple[str, 
 
 
 def _base_branch_name(repo_root: str) -> Optional[str]:
-    """The PR base branch: GITHUB_BASE_REF on a pull_request run, else origin's default branch."""
+    """The branch a `ref: ${{ github.base_ref }}` checkout reads, as this process can know it.
+
+    1. GITHUB_BASE_REF on a pull_request run: the PR's base branch.
+    2. On a push, github.base_ref is empty and actions/checkout falls back to the triggering ref, so
+       the branch named by GITHUB_REF (refs/heads/<name>) is what the step really checks out.
+    3. Otherwise origin's default branch from refs/remotes/origin/HEAD. actions/checkout does not
+       create that symref, so this is only known on a developer clone.
+    None when none of these can say; the caller fails closed. (`git ls-remote origin HEAD` was tried
+    and rejected: the test process rewrites github.com remotes to a local sink, so it cannot answer
+    there, and the real-workflow test would depend on the network.)
+    """
     env_base = os.environ.get("GITHUB_BASE_REF")
     if env_base:
         return env_base
+    env_ref = os.environ.get("GITHUB_REF", "")
+    if env_ref.startswith("refs/heads/") and len(env_ref) > len("refs/heads/"):
+        return env_ref[len("refs/heads/"):]
     try:
         result = subprocess.run(["git", "-C", repo_root, "symbolic-ref", "-q", "refs/remotes/origin/HEAD"],
                                 capture_output=True, text=True, encoding="utf-8", errors="replace")
@@ -489,13 +502,52 @@ def resolve_checkout_ref(ref_expr: str, repo_root: str) -> Optional[str]:
         sha = base.get("sha") if isinstance(base, dict) else None
         return sha or fallback
     if context == _BASE_REF_CONTEXT:
-        return _base_branch_name(repo_root) or fallback
+        if fallback is not None:
+            # With a literal fallback, GitHub evaluates `github.base_ref || 'x'` to 'x' on every run where
+            # base_ref is empty (every non-PR event, including a push, whose GITHUB_REF must not be used).
+            # The fallback therefore applies before GITHUB_REF is consulted; only the PR base name overrides it.
+            return os.environ.get("GITHUB_BASE_REF") or fallback
+        return _base_branch_name(repo_root)
     return None
 
 
+def _is_unknown_expression(ref_expr: str) -> bool:
+    """True for a `${{ ... }}` ref whose context this checker does not know how to evaluate."""
+    expr = ref_expr.strip()
+    if not expr.startswith("${{"):
+        return False
+    match = _CONTEXT_EXPR_RE.match(expr)
+    return match is None or match.group(1) not in (_BASE_REF_CONTEXT, _PR_BASE_SHA_CONTEXT)
+
+
+_FULL_SHA_RE = re.compile(r"[0-9a-f]{40}")
+_PLAIN_BRANCH_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]*")
+
+
+def _ref_candidates(ref: str) -> Optional[tuple]:
+    """The git names to try for a checkout ref, or None when the value is refused.
+
+    A full 40-hex sha is tried as an object only. A plain branch name is tried only as its qualified branch
+    refs, refs/heads/<name> then refs/remotes/origin/<name>. A bare name is never handed to git: a short hex
+    name (`abcd`) would be read as an abbreviated object and `HEAD` as the checked-out commit, so the answer
+    could come from something other than the named branch. Revision syntax (`main~1`, `main^`, `main@{1}`),
+    `..`, a doubled or trailing `/`, a trailing `.` or `.lock`, and option-shaped names are refused too.
+    """
+    if _FULL_SHA_RE.fullmatch(ref):
+        return (ref,)
+    if ref == "HEAD" or not _PLAIN_BRANCH_RE.fullmatch(ref) or ".." in ref or "//" in ref:
+        return None
+    if ref.endswith(("/", ".", ".lock")):
+        return None
+    return ("refs/heads/" + ref, "refs/remotes/origin/" + ref)
+
+
 def _ref_commit(repo_root: str, ref: str) -> Optional[str]:
-    """The commit `ref` names in the repo at repo_root, or None when it is not present locally."""
-    for candidate in (ref, "refs/remotes/origin/" + ref):
+    """The commit `ref` names in the repo at repo_root, or None when it is not present locally or is refused."""
+    candidates = _ref_candidates(ref)
+    if candidates is None:
+        return None
+    for candidate in candidates:
         try:
             result = subprocess.run(
                 ["git", "-C", repo_root, "rev-parse", "--verify", "-q", candidate + "^{commit}"],
@@ -555,6 +607,14 @@ def check_jobs(repo_root: str, workflow_path: str, jobs: Dict) -> List[str]:
                         findings.append(
                             f"{workflow_path}:{step['line']}: "
                             f"Step '{step_name}' references missing file: {file_path} (absent from ref '{ref}')"
+                        )
+                    elif status == "unresolved" and ref is None and _is_unknown_expression(ref_expr):
+                        findings.append(
+                            f"{workflow_path}:{step['line']}: "
+                            f"Step '{step_name}' references {file_path}, which must be checked in ref "
+                            f"{ref_expr.strip()}: a GitHub expression this checker cannot evaluate to a ref "
+                            f"(only github.base_ref, github.event.pull_request.base.sha, and the default "
+                            f"branch are known); failing closed"
                         )
                     elif status == "unresolved":
                         findings.append(
