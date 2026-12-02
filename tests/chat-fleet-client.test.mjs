@@ -67,3 +67,37 @@ test('fleet_client rejects a stalled poll after the injected timeout', async () 
   await assert.rejects(pending, /timed out/i);
   await client.close();
 });
+
+function stalledProbe() {
+  const stdout = new PassThrough(), stdin = new PassThrough();
+  const fakeProc = Object.assign(new EventEmitter(), { stdout, stdin, stderr: new PassThrough(), kill() { this.emit('exit', 1); this.emit('close', 1); } });
+  stdin.on('finish', () => fakeProc.emit('close', 0));
+  const timers = [];
+  const setTimer = (fn, ms) => { const handle = { fn, ms, cleared: false }; timers.push(handle); return handle; };
+  const clearTimer = (handle) => { if (handle) handle.cleared = true; };
+  return { fakeProc, stdout, timers, setTimer, clearTimer };
+}
+
+test('fleet_client rejects sibling pending polls when one poll times out', async () => {
+  const { fakeProc, timers, setTimer, clearTimer } = stalledProbe();
+  const client = createFleetClient({ spawn: () => fakeProc, setTimeout: setTimer, clearTimeout: clearTimer, pollTimeoutMs: 2500 });
+  const first = client.poll({ nowMs: 100 }).then(() => 'resolved', (e) => e.message);
+  const sibling = client.poll({ nowMs: 200 }).then(() => 'resolved', (e) => e.message);
+  assert.equal(timers.length, 2, 'each poll arms its own timer');
+  timers[0].fn();
+  assert.match(await first, /timed out/i);
+  assert.notEqual(await sibling, 'resolved', 'a sibling poll must not hang after a stall');
+  assert.match(await sibling, /restarted|timed out|exited|closed/i);
+  await client.close();
+});
+
+test('fleet_client clears the poll timer when the poll resolves', async () => {
+  const { fakeProc, stdout, timers, setTimer, clearTimer } = stalledProbe();
+  const client = createFleetClient({ spawn: () => fakeProc, setTimeout: setTimer, clearTimeout: clearTimer, pollTimeoutMs: 2500 });
+  const pending = client.poll({ nowMs: 100 });
+  assert.equal(timers.length, 1);
+  stdout.write(`AESOP-PIPE/1\n${controlFrame('{"type":"done","id":1,"workers":[],"bus":[]}')}`);
+  await pending;
+  assert.equal(timers[0].cleared, true, 'a resolved poll must clear its timer');
+  await client.close();
+});

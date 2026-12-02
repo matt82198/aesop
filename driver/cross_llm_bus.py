@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Read-only incremental Cross-LLM message bus sidecar (Wave 1 Slice P3)."""
-import hashlib, json, os, re
+import hashlib, json, logging, os, re
 from datetime import datetime
 from pathlib import Path
 
+_LOG = logging.getLogger(__name__)
 _SECRET_RE = re.compile(r"(?:gh[po]_[A-Za-z0-9_]{4,}|sk-[A-Za-z0-9_-]{4,})")
 _PR_RE = re.compile(r"(?<![A-Za-z0-9_./-])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?#\d+@[0-9a-fA-F]{7,40})")
 _INBOX_RE = re.compile(r"^-\s*\[([^\]]+)\]\s*([^:]+):\s*(.*)$")
@@ -57,6 +58,9 @@ def _is_dual_post(a: dict, b: dict) -> bool:
 class CrossLlmBus:
     def __init__(self, env=None):
         self.roots = resolve_roots(env); self.cursor_file = self.roots["aesop"] / "state/bus/tui-cursors.json"
+        # Cumulative bytes of a file's middle that _tail could not read because it grew by more than the
+        # between-polls window. Visible to callers; every skip is also logged. Never silently dropped.
+        self.skipped_bytes = 0
 
     def _tail(self, path: Path, offsets: dict, max_bytes: int = 32768) -> list:
         if not path.is_file(): return []
@@ -68,6 +72,10 @@ class CrossLlmBus:
         try:
             with open(path, "rb") as fh: fh.seek(off); raw = fh.read(size - off)
         except OSError: return []
+        if prev is not None and size >= prev and off > prev:  # counted only once the window was actually read
+            self.skipped_bytes += off - prev
+            _LOG.warning("cross_llm_bus: %s grew by %d bytes since the last poll; skipped %d unread bytes in its middle",
+                         key, size - prev, off - prev)
         nl = raw.rfind(b"\n")
         complete = raw[:nl + 1] if nl >= 0 else b""  # a trailing partial line stays unread until its newline lands
         offsets[key] = off + len(complete)
