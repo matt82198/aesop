@@ -353,7 +353,7 @@ test('render_2000_line_transcript_repaint_cost_is_bounded_in_wt_and_conhost_mode
     });
     const trace =
       i % 4 === 0
-        ? ` trace=${'C:/Users/Mattt/aesop/tools/ci_shard_runner.py:142:AssertionError:expected_zero_drift_'.repeat(16)}`
+        ? ` trace=${'tools/ci_shard_runner.py:142:AssertionError:expected_zero_drift_'.repeat(16)}`
         : '';
     transcript.push({
       role: 'assistant',
