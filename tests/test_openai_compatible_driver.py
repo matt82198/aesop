@@ -893,6 +893,44 @@ class TestJsonSchemaModelGuard(unittest.TestCase):
         )
         self.assertEqual(driver.resolve_model(ROLE_WORKER), "gpt-3.5-turbo")
 
+    def test_role_overrides_cannot_hide_configured_model(self):
+        with self.assertRaisesRegex(ValueError, "gpt-3.5-turbo.*json_schema"):
+            OpenAICompatibleDriver(
+                base_url=NON_OLLAMA, model="gpt-3.5-turbo",
+                model_map=dict.fromkeys(("worker", "setup", "verify"), "gpt-4o-mini"),
+                transport=FakeTransport(),
+            )
+
+    def test_positional_ollama_declaration_cannot_opt_in(self):
+        with self.assertRaisesRegex(ValueError, "gpt-3.5-turbo.*json_schema"):
+            OpenAICompatibleDriver(
+                NON_OLLAMA, "gpt-3.5-turbo", "TEST_KEY", False, None,
+                FakeTransport(), None, 200_000, 2, 120.0, True,
+            )
+
+    def test_request_model_checked_before_transport(self):
+        for model, opt_in, allowed in (
+            ("gpt-3.5-turbo", False, False),
+            ("gpt-4-turbo", False, True),
+            ("gpt-3.5-turbo", True, True),
+        ):
+            with self.subTest(model=model, opt_in=opt_in):
+                transport = CountingTransport(_reply())
+                driver = OpenAICompatibleDriver(
+                    base_url=NON_OLLAMA, model="gpt-4o-mini", transport=transport,
+                    allow_unverified_models=opt_in,
+                )
+                result = driver.dispatch_worker(WorkerRequest(
+                    prompt="test", owned_files=(), workdir=".", label="guard", model=model,
+                ))
+                self.assertEqual(result.ok, allowed)
+                if allowed:
+                    self.assertEqual([p["model"] for p in transport.payloads], [model])
+                else:
+                    self.assertIn("json_schema", result.error)
+                    self.assertFalse(transport.payloads)
+                    self.assertEqual(driver.worker_status(result.worker_id).state, WORKER_DONE)
+
     def test_verified_configured_model_still_constructs(self):
         """A model on the verified json_schema list constructs with no flag."""
         driver = OpenAICompatibleDriver(
@@ -950,6 +988,14 @@ class TestConfigAllowUnverifiedModels(unittest.TestCase):
         desc = describe_backend(dict(self._CONFIG))
         self.assertIn("invalid model config", desc)
 
+    def test_describe_and_build_reject_unverified_role_override(self):
+        from backend_config import build_driver, describe_backend
+
+        config = dict(self._CONFIG, model="gpt-4o-mini", model_map={"setup": "trial-model"})
+        with self.assertRaisesRegex(ValueError, "trial-model.*json_schema"):
+            build_driver(config)
+        self.assertIn("trial-model", describe_backend(config))
+
 
 class TestLiveEndToEnd(unittest.TestCase):
     """Live end-to-end test with real network (gated by env var)."""
@@ -978,6 +1024,7 @@ class TestLiveEndToEnd(unittest.TestCase):
                 base_url="https://openrouter.ai/api/v1",
                 model="openrouter/auto",
                 api_key_env="OPENAI_API_KEY",
+                allow_unverified_models=True,
             )
 
             request = WorkerRequest(

@@ -322,8 +322,9 @@ class OpenAICompatibleDriver(CodexDriver):
         max_owned_bytes: int = 200_000,
         max_retries: int = 2,
         timeout_s: float = 120.0,
-        allow_unverified_models: bool = False,
         ollama: Optional[bool] = None,
+        *,
+        allow_unverified_models: bool = False,
     ):
         """Initialize the OpenAI-compatible driver.
 
@@ -370,36 +371,17 @@ class OpenAICompatibleDriver(CodexDriver):
                 is_local=is_local,
             )
 
-        # If no model_map provided, use a simple single-model fallback.
-        # All roles use the same model.
-        if model_map is None:
-            model_map = {}
-
-        # json_schema guard (CodexDriver init-time check) must see the
-        # CONFIGURED model, not the role-default map this driver never uses.
-        # Hosted: every role maps to the configured model so the guard checks it.
-        # Local (is_local): status quo -- the guard is not applied to the
-        # configured model (contract for local back ends is unresolved; see
-        # lane report), so the local path is waived via allow_unverified_models.
-        if is_local:
-            guard_map = model_map
-            guard_allow = True
-        else:
-            guard_map = {role: model for role in ("worker", "setup", "verify")}
-            guard_map.update(model_map)
-            guard_allow = allow_unverified_models
-
-        # Initialize CodexDriver with the transport.
-        # CodexDriver's __init__ will merge model_map with defaults.
         super().__init__(
-            model_map=guard_map,
+            model_map=model_map,
             transport=transport,
             now=now,
             max_owned_bytes=max_owned_bytes,
             max_retries=max_retries,
             timeout_s=timeout_s,
-            allow_unverified_models=guard_allow,
+            allow_unverified_models=True if is_local else allow_unverified_models,
         )
+        # resolve_model uses the configured model even when every role is overridden.
+        self._validate_model(model, "default")
         # Fixed-window check for Ollama's /v1 route (ruling 1/2): lives here, the lowest shared point, so every
         # caller of this driver is covered. Non-Ollama base_urls get the transport back unchanged.
         self._transport = guard_ollama_v1(self._transport, base_url, ollama=ollama)
