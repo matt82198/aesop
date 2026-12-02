@@ -15,6 +15,7 @@ Behavior:
 """
 
 import argparse
+import ntpath
 import os
 import sys
 import subprocess
@@ -110,35 +111,164 @@ def find_terminal():
     )
 
 
-def find_bash_process_by_script(script_path):
-    r"""
-    Find bash.exe process running the given script using PowerShell.
-    Searches for the script path in the bash process CommandLine.
+def _is_wsl_launcher(path):
+    """True when path is the WSL bash launcher (System32\\bash.exe or WindowsApps alias).
+
+    WSL's bash reads the WSL distro's process table, never the Windows-side Git Bash
+    process the TUI launched, so the probe must not use it.
+    """
+    norm = path.replace("/", "\\").lower()
+    return norm.endswith("\\system32\\bash.exe") or "\\windowsapps\\" in norm
+
+
+def _resolve_bash_cli():
+    """Locate the Git Bash binary whose /proc is this box's process table.
+
+    A WSL launcher found on PATH is skipped and resolution falls through to the Git
+    Bash locations. Returns None (unknown) when no Git Bash is found; never a WSL binary.
+    """
+    which_bash = shutil.which("bash")
+    if which_bash and os.path.exists(which_bash) and not _is_wsl_launcher(which_bash):
+        return which_bash
+    win_git_bash = r"C:\Program Files\Git\bin\bash.exe"
+    if os.path.exists(win_git_bash):
+        return win_git_bash
+    which_git = shutil.which("git")
+    if which_git:
+        candidate = Path(which_git).parent.parent / "bin" / "bash.exe"
+        if candidate.exists():
+            return str(candidate)
+    return None
+
+
+def _script_match_patterns(script_path):
+    """Return candidate command-line substrings (native, forward-slash, MSYS POSIX)."""
+    # Bash processes may show the path in either Windows or POSIX format:
+    # Try both: <drive>:\<path> and /<drive-letter>/<path>
+    # A drive-qualified path is a Windows path whatever host runs this. On a
+    # POSIX host os.path.abspath would prefix the cwd and drop the drive letter,
+    # so the /c/ form could never be produced (CI shard 3/4 on ubuntu failed).
+    if ntpath.splitdrive(script_path)[0]:
+        script_abs = ntpath.normpath(script_path)
+    else:
+        script_abs = os.path.abspath(script_path)
+    patterns = [script_abs]
+    slash_form = script_abs.replace("\\", "/")
+    if slash_form not in patterns:
+        patterns.append(slash_form)
+    if len(script_abs) >= 3 and script_abs[1] == ":":
+        posix_form = "/" + script_abs[0].lower() + script_abs[2:].replace("\\", "/")
+        if posix_form not in patterns:
+            patterns.append(posix_form)
+    return patterns
+
+
+_BASH_ARGV0_NAMES = frozenset({"bash", "bash.exe", "-bash"})
+
+
+def _argv0_is_bash(argv0):
+    """True when the executable named by argv[0] is bash. Script arguments never count."""
+    base = argv0.replace("\\", "/").rsplit("/", 1)[-1].strip().lower()
+    return base in _BASH_ARGV0_NAMES
+
+
+def find_bash_process_by_script(script_path, proc_root="/proc"):
+    """
+    Find bash process running the given script via /proc, bash, or ps.
+    A process is bash only when argv[0] is bash; the script path must appear in
+    its arguments. This process is never reported (its own cmdline names the script).
     Returns PID if found, None otherwise.
     """
     try:
-        script_abs = os.path.abspath(script_path)
-        # Bash processes may show the path in either Windows or POSIX format
-        # Try both: C:\Users\... and /c/Users/...
+        patterns = _script_match_patterns(script_path)
+        self_pid = os.getpid()
 
-        # Use PowerShell to find bash process matching either path format
-        ps_cmd = (
-            f"$patterns = @('{script_abs}', '/{script_abs[0].lower()}{script_abs[2:].replace(chr(92), '/')}'); "
-            f"Get-CimInstance Win32_Process -Filter \"name='bash.exe'\" | "
-            f"Where-Object {{ $cmd = $_.CommandLine; $patterns | Where-Object {{ $cmd -like \"*$_*\" }} }} | "
-            f"Select-Object -First 1 -ExpandProperty ProcessId"
-        )
+        # 1. Direct /proc scan (Linux, WSL, Cygwin/MSYS Python)
+        if proc_root and os.path.isdir(proc_root):
+            for entry in os.listdir(proc_root):
+                if not entry.isdigit() or int(entry) == self_pid:
+                    continue
+                cmdline_file = os.path.join(proc_root, entry, "cmdline")
+                try:
+                    with open(cmdline_file, "rb") as fh:
+                        raw = fh.read()
+                except OSError:
+                    continue
+                if not raw:
+                    continue
+                argv0 = raw.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+                if not _argv0_is_bash(argv0):
+                    continue
+                cmd_text = raw.replace(b"\x00", b" ").decode("utf-8", errors="replace")
+                if any(pat in cmd_text for pat in patterns):
+                    winpid_file = os.path.join(proc_root, entry, "winpid")
+                    if os.path.isfile(winpid_file):
+                        try:
+                            with open(winpid_file, "r", encoding="utf-8") as wf:
+                                wp = wf.read().strip()
+                            if wp.isdigit():
+                                return int(wp)
+                        except OSError:
+                            pass
+                    return int(entry)
+
+        # 2. Windows: inspect Git Bash /proc via bash -c (positional args, no shell interpolation)
+        if os.name == "nt":
+            bash_bin = _resolve_bash_cli()
+            if bash_bin is None:
+                # Unknown: no Git Bash to inspect. Report no PID rather than guess.
+                return None
+            # argv[0] must be bash; the target must appear in an argument. The probe
+            # skips its own PID (its cmdline names the target) and forks nothing in the loop.
+            sh_probe = (
+                'self="$$"; '
+                'for d in /proc/[0-9]*; do '
+                'pid="${d#/proc/}"; [ "$pid" = "$self" ] && continue; '
+                '[ -r "$d/cmdline" ] || continue; '
+                'IFS= read -r -d "" argv0 < "$d/cmdline" || continue; '
+                'case "${argv0##*/}" in bash|bash.exe|-bash) ;; *) continue ;; esac; '
+                'hit=""; '
+                'while IFS= read -r -d "" arg; do '
+                'for pat in "$@"; do case "$arg" in *"$pat"*) hit=1 ;; esac; done; '
+                'done < "$d/cmdline"; '
+                '[ -n "$hit" ] || continue; '
+                'if [ -r "$d/winpid" ]; then cat "$d/winpid"; else printf "%s\\n" "$pid"; fi; '
+                'exit 0; '
+                'done'
+            )
+            result = subprocess.run(
+                [bash_bin, "-c", sh_probe, "find_bash", *patterns],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+            )
+            if result.returncode == 0 and result.stdout.strip():
+                pid_str = result.stdout.strip().splitlines()[0].strip()
+                if pid_str.isdigit():
+                    return int(pid_str)
+            return None
+
+        # 3. POSIX fallback (macOS / BSD without /proc): ps
         result = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", ps_cmd],
+            ["ps", "-eo", "pid=,args="],
             capture_output=True,
             text=True,
-            encoding='utf-8', errors='replace',
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
         )
-        if result.returncode == 0 and result.stdout.strip():
-            pid_str = result.stdout.strip()
-            if pid_str.isdigit():
-                return int(pid_str)
+        if result.returncode == 0:
+            for line in result.stdout.splitlines():
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                parts = stripped.split(None, 1)
+                if len(parts) < 2 or not parts[0].isdigit() or int(parts[0]) == self_pid:
+                    continue
+                if _argv0_is_bash(parts[1].split(None, 1)[0]) and any(pat in parts[1] for pat in patterns):
+                    return int(parts[0])
         return None
     except Exception:
         return None
@@ -150,15 +280,27 @@ def check_bash_running(script_path):
     Returns True if any bash/git-bash process is active.
     """
     try:
+        if find_bash_process_by_script(script_path) is not None:
+            return True
+        if os.name == "nt":
+            result = subprocess.run(
+                ["tasklist"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+            )
+            return "bash.exe" in result.stdout or "git-bash.exe" in result.stdout
         result = subprocess.run(
-            ["tasklist"],
+            ["ps", "-eo", "comm="],
             capture_output=True,
             text=True,
-            encoding='utf-8', errors='replace',
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
         )
-        # If bash or git-bash is running, assume script might be active
-        return "bash.exe" in result.stdout or "git-bash.exe" in result.stdout
+        return any("bash" in ln.lower() for ln in result.stdout.splitlines())
     except Exception:
         return False
 
