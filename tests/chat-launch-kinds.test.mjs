@@ -851,10 +851,15 @@ test('a visible worker writes a handle with its live Windows pid, readHandle rep
 
   const bash = spawn('bash', [spec.scriptPath], { env: { ...process.env, STUB_PID_FILE: pidFile }, stdio: 'ignore' });
   const exited = new Promise((resolveExit) => bash.on('exit', resolveExit));
+  // Diagnostic only: on timeout the error names the last readHandle result and whether the handle file existed,
+  // so a red run says what the reader saw. The deadline and the poll are unchanged.
+  let lastRead = null;
   const handle = await pollUntil(() => {
-    const h = readHandle(spec.handleFile);
-    return h.state === 'running' ? h : null;
-  }, 10000);
+    lastRead = readHandle(spec.handleFile);
+    return lastRead.state === 'running' ? lastRead : null;
+  }, 10000).catch((err) => {
+    throw new Error(`${err.message}; last readHandle=${JSON.stringify(lastRead)} handleFileExists=${existsSync(spec.handleFile)}`);
+  });
   const stubPid = await pollUntil(() => (existsSync(pidFile) ? Number(readFileSync(pidFile, 'utf8')) : null), 10000);
   assert.equal(handle.pid, stubPid, 'the handle pid must be the stub process pid');
   const raw = JSON.parse(readFileSync(spec.handleFile, 'utf8'));
