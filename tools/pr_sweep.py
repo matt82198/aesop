@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """PR sweep: session-independent nudger for armed-but-stuck PRs.
-INDEX: Session-independent PR sweep (closes STATE.md item 9 residual, PR #871 gap): per open non-draft PR, arms missing GitHub native auto-merge (`gh pr merge <N> --auto --squash`, never an admin-override merge), reports BEHIND branches capped at 2/run oldest-first (skips PRs touched in the last 20 min; never server-updated, lanes merge main locally), and signals stuck-red (required check failing, head older than 30 min) or DIRTY PRs as `pr.red`/`pr.dirty` events to the conductor signal-hub queue, deduped per (pr, head, type); retriggers CI (`gh workflow run ci.yml`) for armed PRs whose head has zero check runs 20+ min after push, and disarms + labels `needs-ci-trigger` if still zero 24 h later; `--dry-run` prints the plan only, `--json` adds a machine summary; exit 2 if `gh auth` is missing; never rebases, pushes code, or merges.
+INDEX: Session-independent PR sweep (closes STATE.md item 9 residual, PR #871 gap): per open non-draft PR, arms missing GitHub native auto-merge only on a CURRENT head with an APPROVED ACR verdict in the review ledger (`gh pr merge <N> --auto --squash --match-head-commit <head>`, never an admin-override merge), disarms an armed PR whose current head has no verdict, never arms a `hold`-labelled PR, reports BEHIND branches capped at 2/run oldest-first (skips PRs touched in the last 20 min; never server-updated, lanes merge main locally), and signals stuck-red (required check failing, head older than 30 min) or DIRTY PRs as `pr.red`/`pr.dirty` events to the conductor signal-hub queue, deduped per (pr, head, type); retriggers CI (`gh workflow run ci.yml`) for armed PRs whose head has zero check runs 20+ min after push, and disarms + labels `needs-ci-trigger` if still zero 24 h later; `--dry-run` prints the plan only, `--json` adds a machine summary; exit 2 if `gh auth` is missing; never rebases, pushes code, or merges.
 
 Gap this closes: a PR that goes RED (or falls BEHIND, or loses its auto-merge
 arming) after auto-merge is armed previously had no session-independent actor --
@@ -10,8 +10,20 @@ daemons/CLAUDE.md) rather than from an interactive session, exactly like
 tools/merge_queue.py is the scheduled actor for merging.
 
 What it does, per open non-draft PR of the target repo:
-  (a) autoMergeRequest is null  -> arm native auto-merge:
-      `gh pr merge <N> --auto --squash` (literal PR number, never an admin-override merge).
+  (a) review-verdict gate (arm-only-reviewed). Each open non-draft PR is first
+      read fresh (`gh pr view`: head, auto-merge, labels). Its CURRENT head must
+      have a recorded APPROVED ACR verdict in the review ledger
+      (<aesop root>/.aesop-review/ledger.jsonl, or $AESOP_REVIEW_LEDGER): the latest
+      `review_run` row for that repo, PR number and head sha decides.
+      - autoMergeRequest is null AND approved AND no `hold` label -> arm native
+        auto-merge, pinned: `gh pr merge <N> --auto --squash --match-head-commit <head>`.
+      - autoMergeRequest is null and not approved -> `HOLD #N (no review verdict for
+        head <sha12>)`, never armed. A `hold` label -> `HOLD #N (label hold: never
+        armed)`. A failed state read -> `HOLD #N (gh read failed: ...)`.
+      - auto-merge armed and the current head is NOT approved -> disarm:
+        `gh pr merge <N> --disable-auto`, logged `DISARM #N (armed on a head with no
+        review verdict)`. An unreadable or missing ledger counts as no verdict.
+      Arms use the literal PR number and never an admin-override merge.
   (b) mergeStateStatus == BEHIND -> REPORTED, never server-updated. A server-side
       branch update creates a merge head no box ran the gates on, so no receipt
       can exist for it; the lane merges origin/main locally instead. At most 2
@@ -108,6 +120,15 @@ RETRY_MARK = "<!-- pr-sweep:zero-check-retry sha=%s -->"
 DISARM_MARK = "<!-- pr-sweep:zero-check-disarm sha=%s -->"
 REBASE_MARK = "<!-- pr-sweep:needs-rebase sha=%s -->"
 LABEL_NEEDS_REBASE = "needs-rebase"
+# Review-verdict gate. The verdict source is the ACR outcome ledger that
+# `aesop-code-review pr-check` appends to (<repo>/.aesop-review/ledger.jsonl). It is the
+# only verdict record in this repo, and auto_merge.py decides mergeability from CI and
+# head state alone, so no second source is invented here.
+REVIEW_LEDGER_REL = Path(".aesop-review") / "ledger.jsonl"
+REVIEW_LEDGER_ENV = "AESOP_REVIEW_LEDGER"
+APPROVING_VERDICT = "APPROVED"
+HOLD_LABEL = "hold"
+PR_STATE_FIELDS = "state,isDraft,headRefOid,autoMergeRequest,labels"
 
 
 class GhError(Exception):
@@ -245,8 +266,89 @@ def get_required_checks(pr_number, repo=None):
     raise GhError("pr checks #%s returned unexpected output: %r" % (pr_number, result))
 
 
-def arm_auto_merge(pr_number, repo=None):
-    args = ["pr", "merge", str(pr_number), "--auto", "--squash"]
+def default_review_ledger_path():
+    """The ACR outcome ledger: $AESOP_REVIEW_LEDGER, else this checkout's
+    .aesop-review/ledger.jsonl. The file is untracked, so a checkout without it
+    holds every PR (fail closed)."""
+    env = os.environ.get(REVIEW_LEDGER_ENV)
+    if env:
+        return Path(env)
+    return Path(__file__).resolve().parent.parent / REVIEW_LEDGER_REL
+
+
+def load_review_rows(path):
+    """Parse the ACR ledger. Returns (rows, error). A missing, unreadable or
+    malformed file gives ([], reason): every head then has no verdict."""
+    if path is None:
+        return [], "no review ledger path configured"
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except OSError as exc:
+        return [], "review ledger unreadable (%s): %s" % (path, exc)
+    rows = []
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            return [], "review ledger line %d is not JSON" % lineno
+        if not isinstance(row, dict):
+            return [], "review ledger line %d is not an object" % lineno
+        rows.append(row)
+    return rows, None
+
+
+def head_has_approving_verdict(rows, repo, number, head):
+    """True only when the LATEST review_run row for this repo, PR number and head sha
+    says APPROVED. A missing repo or head never matches; a record for any other head
+    is not a verdict for this one."""
+    if not repo or not head:
+        return False
+    verdict = None
+    for row in rows:
+        payload = row.get("payload")
+        if row.get("kind") != "review_run" or not isinstance(payload, dict):
+            continue
+        if payload.get("repo_slug") != repo or payload.get("pr_number") != number:
+            continue
+        if payload.get("head_sha") != head:
+            continue
+        verdict = payload.get("verdict")
+    return verdict == APPROVING_VERDICT
+
+
+def read_pr_state(pr_number, repo=None):
+    """Fresh per-PR state read: head sha, auto-merge request and labels. Any gh
+    error, or a response missing one of those fields, raises GhError. The caller
+    then holds that PR, so an unreadable PR is never armed or treated as unlabelled."""
+    args = ["pr", "view", str(pr_number), "--json", PR_STATE_FIELDS]
+    if repo:
+        args += ["--repo", repo]
+    result = gh(*args)
+    if not isinstance(result, dict):
+        raise GhError("pr view #%s returned no JSON: %r" % (pr_number, result))
+    if "error" in result:
+        raise GhError("pr view #%s failed: %s" % (pr_number, result["error"]))
+    head = result.get("headRefOid")
+    if not isinstance(head, str) or not head:
+        raise GhError("pr view #%s has no headRefOid" % pr_number)
+    if "autoMergeRequest" not in result:
+        raise GhError("pr view #%s has no autoMergeRequest field" % pr_number)
+    if not isinstance(result.get("labels"), list):
+        raise GhError("pr view #%s has no labels list" % pr_number)
+    return result
+
+
+def has_hold_label(state):
+    return any(isinstance(label, dict) and str(label.get("name", "")).lower() == HOLD_LABEL
+               for label in state.get("labels") or [])
+
+
+def arm_auto_merge(pr_number, head, repo=None):
+    """Arm native squash auto-merge pinned to `head`: GitHub refuses the arm if the
+    PR head has moved since the sweep read it."""
+    args = ["pr", "merge", str(pr_number), "--auto", "--squash", "--match-head-commit", head]
     if repo:
         args += ["--repo", repo]
     result = gh(*args)
@@ -413,36 +515,63 @@ def append_signal_event(queue_path, event):
         f.write(json.dumps(event, sort_keys=False) + "\n")
 
 
-def build_plan(open_prs, repo, now, queue_path, behind_cap=DEFAULT_BEHIND_CAP):
-    """Pure(ish) planning pass: one gh call per PR for required checks, no
-    mutation. Returns a list of action dicts consumed by execute_plan().
+def build_plan(open_prs, repo, now, queue_path, behind_cap=DEFAULT_BEHIND_CAP,
+               review_ledger=None):
+    """Pure(ish) planning pass: gh reads only, no mutation. Returns a list of action
+    dicts consumed by execute_plan(). `review_ledger` is the ACR ledger path (None
+    means no verdict can be found, so nothing is armed).
     """
     actions = []
 
-    # (a) arm missing auto-merge -- ONLY for PRs based on the repo default
-    # branch. A stacked PR (base = another PR's branch) is left unarmed: GitHub
-    # would merge it into that parent, which has no protection and no CI, and
-    # `gh pr view` would then report MERGED for content that never reached the
-    # trunk. Reported as a "stacked" action, never armed.
+    # (a) review-verdict gate and arm/disarm. A stacked PR (base = another PR's
+    # branch) is never armed: GitHub would merge it into that parent, which has no
+    # protection and no CI, and `gh pr view` would then report MERGED for content
+    # that never reached the trunk. Reported as a "stacked" action.
     trunk = default_branch(repo)
     open_by_head = {p.get("headRefName"): p["number"] for p in open_prs
                     if p.get("headRefName")}
+    verdict_rows, verdict_error = load_review_rows(review_ledger)
+    if verdict_error:
+        print("WARN: %s; no head has a verdict, so nothing is armed" % verdict_error,
+              file=sys.stderr)
+    disarm_nums = set()
     for p in open_prs:
-        if p.get("autoMergeRequest"):
-            continue
+        num = p["number"]
         base = p.get("baseRefName")
-        if base == trunk:
-            actions.append({"kind": "arm", "pr": p["number"], "url": p.get("url", "")})
+        if not p.get("autoMergeRequest") and base != trunk:
+            parent = open_by_head.get(base)
+            if parent is not None:
+                reason = ("stacked on #%d; retarget to %s after #%d merges"
+                          % (parent, trunk, parent))
+            else:
+                reason = ("base %r is not the default branch %r; retarget to %s before arming"
+                          % (base, trunk, trunk))
+            actions.append({"kind": "stacked", "pr": num, "url": p.get("url", ""),
+                            "parent": parent, "reason": reason})
             continue
-        parent = open_by_head.get(base)
-        if parent is not None:
-            reason = ("stacked on #%d; retarget to %s after #%d merges"
-                      % (parent, trunk, parent))
+        try:
+            state = read_pr_state(num, repo)
+        except GhError as exc:
+            actions.append({"kind": "hold", "pr": num, "url": p.get("url", ""), "head": "",
+                            "reason": "gh read failed: %s" % exc})
+            continue
+        head = state["headRefOid"]
+        approved = head_has_approving_verdict(verdict_rows, repo, num, head)
+        if state.get("autoMergeRequest"):
+            if not approved:
+                disarm_nums.add(num)
+                actions.append({"kind": "disarm", "pr": num, "url": p.get("url", ""),
+                                "head": head})
+            continue
+        if has_hold_label(state):
+            actions.append({"kind": "hold", "pr": num, "url": p.get("url", ""), "head": head,
+                            "reason": "label %s: never armed" % HOLD_LABEL})
+            continue
+        if approved:
+            actions.append({"kind": "arm", "pr": num, "url": p.get("url", ""), "head": head})
         else:
-            reason = ("base %r is not the default branch %r; retarget to %s before arming"
-                      % (base, trunk, trunk))
-        actions.append({"kind": "stacked", "pr": p["number"], "url": p.get("url", ""),
-                        "parent": parent, "reason": reason})
+            actions.append({"kind": "hold", "pr": num, "url": p.get("url", ""), "head": head,
+                            "reason": "no review verdict for head %s" % head[:12]})
 
     # (b) BEHIND, cap behind_cap, oldest (by createdAt) first, 20-min throttle
     behind_eligible = []
@@ -482,8 +611,9 @@ def build_plan(open_prs, repo, now, queue_path, behind_cap=DEFAULT_BEHIND_CAP):
                          "url": p.get("url", ""), "checks": [c.get("name", "") for c in failing]})
 
     # (e) zero-check armed PRs: reads only here, writes happen in execute_plan.
+    # A PR being disarmed by the review gate is not also zero-check handled.
     for p in open_prs:
-        if not p.get("autoMergeRequest"):
+        if not p.get("autoMergeRequest") or p["number"] in disarm_nums:
             continue
         state = read_zero_check_state(p["number"], repo)
         decision = decide_zero_check(p, state, now)
@@ -511,17 +641,38 @@ def record_pr_failure(results, lines, log_path, pr_number, kind, reason, err):
 def execute_plan(actions, repo, dry_run, queue_path, log_path=None):
     lines = []
     results = {"armed": 0, "stacked_refused": 0, "behind_refused": 0, "signaled": 0,
-               "retriggered": 0, "disarmed": 0, "errors": []}
+               "retriggered": 0, "disarmed": 0, "held": 0, "errors": []}
     for a in actions:
         if a["kind"] == "arm":
             lines.append("ARM #%s (auto-merge missing) %s" % (a["pr"], a.get("url", "")))
             if not dry_run:
-                ok, err = arm_auto_merge(a["pr"], repo)
+                ok, err = arm_auto_merge(a["pr"], a["head"], repo)
                 if ok:
                     results["armed"] += 1
                 else:
                     record_pr_failure(results, lines, log_path, a["pr"], "arm",
                                       "auto-merge missing", err)
+        elif a["kind"] == "hold":
+            # No action taken: the line is the log. Holds are not appended to the sweep
+            # log, which records actions only, so a standing hold does not grow it per run.
+            lines.append("HOLD #%s (%s)" % (a["pr"], a["reason"]))
+            results["held"] += 1
+        elif a["kind"] == "disarm":
+            reason = "armed on a head with no review verdict"
+            lines.append("DISARM #%s (%s)" % (a["pr"], reason))
+            if not dry_run:
+                disarm_args = ["pr", "merge", str(a["pr"]), "--disable-auto"]
+                if repo:
+                    disarm_args += ["--repo", repo]
+                try:
+                    gh_write(*disarm_args)
+                except GhError as exc:
+                    record_pr_failure(results, lines, log_path, a["pr"], "disarm", reason, exc)
+                    continue
+                results["disarmed"] += 1
+                append_sweep_log(log_path, a["pr"], "disarm", reason,
+                                 "auto-merge disarmed; head %s had no review verdict"
+                                 % (a.get("head") or "")[:12])
         elif a["kind"] == "stacked":
             lines.append("STACKED #%s (not armed: %s) %s" % (a["pr"], a["reason"], a.get("url", "")))
             if not dry_run:
@@ -665,7 +816,8 @@ def main(argv=None):
     # All gh reads happen inside build_plan; a failed read stops here, before
     # any write (fail closed: exit 3, nothing acted on).
     try:
-        actions = build_plan(open_prs, repo, now, queue_path, behind_cap=args.behind_cap)
+        actions = build_plan(open_prs, repo, now, queue_path, behind_cap=args.behind_cap,
+                             review_ledger=default_review_ledger_path())
     except GhError as exc:
         print("ERROR: read failed, acted on nothing: %s" % exc, file=sys.stderr)
         return 3
