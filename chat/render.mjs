@@ -137,6 +137,17 @@ export function displayWidth(s) {
   return w;
 }
 
+// Fast path for the common line: pure single-unit characters, no leading space, and it already fits.
+// Its wrap is the line itself, so the grapheme segmentation below is skipped.
+function isNarrowSingleLine(para, width) {
+  if (para.length > width) return false;
+  if (para.length > 0 && para.charCodeAt(0) === 0x20) return false;
+  for (let i = 0; i < para.length; i += 1) {
+    if (para.charCodeAt(i) >= 0x300) return false;
+  }
+  return true;
+}
+
 /**
  * Wraps `text` to `width` display columns. Existing newlines are kept; words longer than
  * the width are hard-broken on grapheme cluster boundaries. Always returns at least one line.
@@ -147,34 +158,46 @@ export function displayWidth(s) {
 export function wrapText(text, width) {
   const out = [];
   for (const para of String(text).split('\n')) {
+    if (isNarrowSingleLine(para, width)) {
+      out.push(para);
+      continue;
+    }
     let cur = '';
     let curW = 0;
     for (let word of para.split(' ')) {
       let wordW = displayWidth(word);
-      while (wordW > width) {
+      if (wordW > width) {
         if (cur !== '') {
           out.push(cur);
           cur = '';
           curW = 0;
         }
+        // Segment once and walk the clusters forward, so a long unspaced word costs O(L), not O(L^2).
         const clusters = segmentGraphemes(word);
-        let piece = '';
-        let pieceW = 0;
-        let i = 0;
-        for (; i < clusters.length; i++) {
-          const cw = graphemeWidth(clusters[i]);
-          if (pieceW + cw > width) break;
-          piece += clusters[i];
-          pieceW += cw;
+        let idx = 0;
+        let remW = wordW;
+        while (remW > width) {
+          let piece = '';
+          let pieceW = 0;
+          let i = idx;
+          for (; i < clusters.length; i++) {
+            const cw = graphemeWidth(clusters[i]);
+            if (pieceW + cw > width) break;
+            piece += clusters[i];
+            pieceW += cw;
+          }
+          if (i === idx) {
+            // A single grapheme wider than the column: emit it whole rather than loop forever.
+            piece = clusters[idx];
+            pieceW = graphemeWidth(piece);
+            i = idx + 1;
+          }
+          out.push(piece);
+          remW -= pieceW;
+          idx = i;
         }
-        if (i === 0) {
-          // A single grapheme wider than the column: emit it whole rather than loop forever.
-          piece = clusters[0];
-          i = 1;
-        }
-        out.push(piece);
-        word = clusters.slice(i).join('');
-        wordW = displayWidth(word);
+        word = clusters.slice(idx).join('');
+        wordW = remW;
       }
       if (cur === '') {
         cur = word;
@@ -318,27 +341,56 @@ export function peerLines(msg, columns, color) {
   return out;
 }
 
-function transcriptLines(transcript, columns, color, unicode) {
-  const lines = [];
-  for (const msg of transcript) {
-    if (msg.role === 'user') {
-      lines.push(...block(USER_PREFIX, ' '.repeat(USER_PREFIX.length), msg.text, columns, painter('bold', color)));
-    } else if (msg.role === 'assistant') {
-      let text = msg.text ?? '';
-      if (msg.streaming) text = `${text}${text ? ' ' : ''}${msg.spinnerGlyph ?? ''}`;
-      lines.push(...block(ASSISTANT_PREFIX, ' '.repeat(ASSISTANT_PREFIX.length), text, columns, painter('green', color)));
-    } else if (msg.role === 'feed' && msg.kind === 'peer') {
-      lines.push(...peerLines(msg, columns, color));
-    } else if (msg.role === 'feed') {
-      lines.push(...feedLines(msg, columns, color, unicode));
-    } else if (msg.role === 'tool') {
-      const border = `    ${unicode ? '│' : '|'} `;
-      lines.push(...block(border, border, msg.text, columns, painter('yellow', color)));
+// Per-message line cache. A completed plain message renders the same bytes for a given
+// (columns, color, unicode), so its wrapped lines are memoized on the message object. Keyed on
+// the object (WeakMap) so a dropped message frees its lines; role and text are re-checked so an
+// edited message never serves stale lines. Streaming and feed/peer rows are never cached: they
+// change in place (spinner, status, body, elapsed) without changing role or text.
+const MSG_CACHE = new WeakMap();
+const MAX_STYLE_VARIANTS = 4;
+
+function renderMessageLines(msg, spinner, columns, color, unicode) {
+  const isCacheable = msg !== null && typeof msg === 'object' && !msg.streaming && msg.role !== 'feed';
+  const styleKey = `${columns}:${color ? 1 : 0}:${unicode ? 1 : 0}`;
+  let entry;
+  if (isCacheable) {
+    entry = MSG_CACHE.get(msg);
+    if (entry !== undefined && entry.role === msg.role && entry.text === msg.text) {
+      const cachedLines = entry.variants.get(styleKey);
+      if (cachedLines !== undefined) return cachedLines;
     } else {
-      // Errors stand out in red so a failed turn is never mistaken for normal output.
-      const style = /^(stream error:|error:)/.test(msg.text) ? 'red' : 'dim';
-      lines.push(...block(SYSTEM_PREFIX, ' '.repeat(SYSTEM_PREFIX.length), msg.text, columns, painter(style, color)));
+      entry = undefined;
     }
+  }
+
+  let lines;
+  if (msg.role === 'user') {
+    lines = block(USER_PREFIX, ' '.repeat(USER_PREFIX.length), msg.text, columns, painter('bold', color));
+  } else if (msg.role === 'assistant') {
+    let text = msg.text ?? '';
+    if (msg.streaming) text = `${text}${text ? ' ' : ''}${spinner ?? ''}`;
+    lines = block(ASSISTANT_PREFIX, ' '.repeat(ASSISTANT_PREFIX.length), text, columns, painter('green', color));
+  } else if (msg.role === 'feed' && msg.kind === 'peer') {
+    lines = peerLines(msg, columns, color);
+  } else if (msg.role === 'feed') {
+    lines = feedLines(msg, columns, color, unicode);
+  } else if (msg.role === 'tool') {
+    const border = `    ${unicode ? '│' : '|'} `;
+    lines = block(border, border, msg.text, columns, painter('yellow', color));
+  } else {
+    // Errors stand out in red so a failed turn is never mistaken for normal output.
+    const style = /^(stream error:|error:)/.test(msg.text) ? 'red' : 'dim';
+    lines = block(SYSTEM_PREFIX, ' '.repeat(SYSTEM_PREFIX.length), msg.text, columns, painter(style, color));
+  }
+
+  if (isCacheable) {
+    if (entry === undefined) {
+      entry = { role: msg.role, text: msg.text, variants: new Map() };
+      MSG_CACHE.set(msg, entry);
+    } else if (entry.variants.size >= MAX_STYLE_VARIANTS) {
+      entry.variants.delete(entry.variants.keys().next().value);
+    }
+    entry.variants.set(styleKey, lines);
   }
   return lines;
 }
@@ -365,10 +417,6 @@ export function renderFrame(state, opts = {}) {
   const banner = block('', '', `aesop ${VERSION} - chat (type /help for commands)`, columns, painter('bold', color));
 
   const spinner = spinnerGlyph(status.spinnerTick ?? 0);
-  const transcript = (state.transcript ?? []).map((msg) =>
-    msg.role === 'assistant' && msg.streaming ? { ...msg, spinnerGlyph: spinner } : msg,
-  );
-  const body = transcriptLines(transcript, columns, color, unicode);
 
   const footer = [];
   if (state.hint) footer.push(...block('  ', '  ', state.hint, columns, painter('dim', color)));
@@ -393,13 +441,35 @@ export function renderFrame(state, opts = {}) {
   const room = rows - header.length - footer.length;
   // Oldest transcript lines go first. With no room left for the transcript, the banner goes too,
   // so the frame never exceeds rows and the input line (the last footer line) always stays.
-  if (room > 0) {
-    if (body.length <= room) return [...header, ...body, ...footer].join('\n');
-    // One row of the room goes to the marker that says how much transcript is hidden above.
-    const kept = room - 1;
-    const hidden = body.length - kept;
-    const marker = painter('dim', color)(`(${hidden} earlier lines hidden)`.slice(0, columns));
-    return [...header, marker, ...body.slice(body.length - kept), ...footer].join('\n');
+  if (room <= 0) return [...header, ...footer].slice(-rows).join('\n');
+
+  // Walk newest-to-oldest so only the visible bottom window is assembled while cached line counts
+  // still yield the exact `(N earlier lines hidden)` header count.
+  const rawTranscript = state.transcript ?? [];
+  const tailChunks = [];
+  let collected = 0;
+  let totalLines = 0;
+  for (let i = rawTranscript.length - 1; i >= 0; i -= 1) {
+    const msgLines = renderMessageLines(rawTranscript[i], spinner, columns, color, unicode);
+    totalLines += msgLines.length;
+    if (collected < room && msgLines.length > 0) {
+      const need = room - collected;
+      const slice = msgLines.length <= need ? msgLines : msgLines.slice(msgLines.length - need);
+      tailChunks.push(slice);
+      collected += slice.length;
+    }
   }
-  return [...header, ...footer].slice(-rows).join('\n');
+
+  const tailLines = [];
+  for (let i = tailChunks.length - 1; i >= 0; i -= 1) {
+    tailLines.push(...tailChunks[i]);
+  }
+
+  if (totalLines <= room) return [...header, ...tailLines, ...footer].join('\n');
+  // One row of the room goes to the marker that says how much transcript is hidden above.
+  const kept = room - 1;
+  const hidden = totalLines - kept;
+  const marker = painter('dim', color)(`(${hidden} earlier lines hidden)`.slice(0, columns));
+  const keptLines = kept > 0 ? tailLines.slice(tailLines.length - kept) : [];
+  return [...header, marker, ...keptLines, ...footer].join('\n');
 }
