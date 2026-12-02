@@ -144,6 +144,11 @@ def pytest_addoption(parser):
 def pytest_collection_finish(session):
     expected = session.config.getoption("--aesop-shard-expected")
     collected = len(session.items)
+    if expected is not None and session.testsfailed:
+        # A collection that errored has no trustworthy item count; report the error itself.
+        import pytest
+        raise pytest.UsageError(f"pytest collection errored ({session.testsfailed} error(s)); "
+                                f"shard expected {expected}, collected {collected}")
     if expected is not None and (not collected or collected != expected):
         import pytest
         raise pytest.UsageError(f"pytest collected {collected} tests; shard expected {expected}")
