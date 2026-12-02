@@ -169,15 +169,15 @@ class TestVerify(VerifyBase):
         self.assertEqual(self.run_verify({"receipt": {"schema": 2}, "sig": {}})[0], 2)
 
     def test_receipt_with_schema_version_field(self):
-        """A receipt emitted now carries schema_version=1 inside the signed canonical payload."""
+        """A receipt emitted now carries schema_version=2 (runner parts bind command) inside the signed payload."""
         env = self.envelope()
-        # After implementation, emit_receipt.build_receipt should include schema_version=1
+        # emit_receipt.build_receipt includes schema_version=2 (command binding); 1 still verifies.
         receipt = env["receipt"]
         self.assertIn("schema_version", receipt, "receipt must include schema_version field")
-        self.assertEqual(receipt["schema_version"], 1, "schema_version must be 1")
+        self.assertEqual(receipt["schema_version"], 2, "schema_version must be 2")
         # Verify the signature is over the entire receipt including schema_version
         code, reasons = self.run_verify(env)
-        self.assertEqual((code, reasons), (0, []), f"receipt with schema_version=1 must verify (reasons: {reasons})")
+        self.assertEqual((code, reasons), (0, []), f"receipt with schema_version=2 must verify (reasons: {reasons})")
 
     def test_verify_rejects_invalid_schema_version_type(self):
         """A receipt with an unknown higher schema_version fails verification with a clear message."""
