@@ -42,6 +42,8 @@ const controlFrame = (payload) => `F control application/json ${Buffer.byteLengt
 test('fleet_client ignores a null or non-object control payload instead of throwing', async () => {
   const stdout = new PassThrough(), stdin = new PassThrough();
   const fakeProc = Object.assign(new EventEmitter(), { stdout, stdin, stderr: new PassThrough(), kill() { this.emit('exit', 1); this.emit('close', 1); } });
+  // A real probe exits when it receives the shutdown line on stdin; model that so close() can settle.
+  stdin.on('finish', () => fakeProc.emit('close', 0));
   const client = createFleetClient({ spawn: () => fakeProc, setTimeout: () => 0, clearTimeout: () => {} }), pending = client.poll({ nowMs: 100 });
   assert.doesNotThrow(() => stdout.write(`AESOP-PIPE/1\n${controlFrame('null')}`));
   assert.doesNotThrow(() => stdout.write(controlFrame('7')));
