@@ -329,7 +329,7 @@ class DeclaredProviderAndInfiniteCountTests(unittest.TestCase):
         ]
         for base, name, guarded in rows:
             with self.subTest(base=base, name=name):
-                cfg = {"backend": "openai-compatible", "base_url": base, "model": "m"}
+                cfg = {"backend": "openai-compatible", "base_url": base, "model": "m", "allow_unverified_models": True}
                 if name is not None:
                     cfg["provider"] = name
                 transport = CountingTransport()

@@ -49,6 +49,8 @@ def _google_seat() -> dict:
         "base_url": GOOGLE_BASE_URL,
         "model": GOOGLE_MODEL,
         "api_key_env": GOOGLE_KEY_ENV,
+        # Hosted trial model with no json_schema verification: opt in explicitly, as the guard documents.
+        "allow_unverified_models": True,
     }
 
 
@@ -219,6 +221,7 @@ class TrialRunnerTests(unittest.TestCase):
                 "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
                 "model": GOOGLE_MODEL,
                 "api_key_env": key_env,
+                "allow_unverified_models": True,
             }},
             "trial": {"tasks": [{
                 "slug": "item",

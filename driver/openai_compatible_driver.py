@@ -323,6 +323,8 @@ class OpenAICompatibleDriver(CodexDriver):
         max_retries: int = 2,
         timeout_s: float = 120.0,
         ollama: Optional[bool] = None,
+        *,
+        allow_unverified_models: bool = False,
     ):
         """Initialize the OpenAI-compatible driver.
 
@@ -369,13 +371,6 @@ class OpenAICompatibleDriver(CodexDriver):
                 is_local=is_local,
             )
 
-        # If no model_map provided, use a simple single-model fallback.
-        # All roles use the same model.
-        if model_map is None:
-            model_map = {}
-
-        # Initialize CodexDriver with the transport.
-        # CodexDriver's __init__ will merge model_map with defaults.
         super().__init__(
             model_map=model_map,
             transport=transport,
@@ -383,7 +378,10 @@ class OpenAICompatibleDriver(CodexDriver):
             max_owned_bytes=max_owned_bytes,
             max_retries=max_retries,
             timeout_s=timeout_s,
+            allow_unverified_models=True if is_local else allow_unverified_models,
         )
+        # resolve_model uses the configured model even when every role is overridden.
+        self._validate_model(model, "default")
         # Fixed-window check for Ollama's /v1 route (ruling 1/2): lives here, the lowest shared point, so every
         # caller of this driver is covered. Non-Ollama base_urls get the transport back unchanged.
         self._transport = guard_ollama_v1(self._transport, base_url, ollama=ollama)
