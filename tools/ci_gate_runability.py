@@ -502,7 +502,12 @@ def resolve_checkout_ref(ref_expr: str, repo_root: str) -> Optional[str]:
         sha = base.get("sha") if isinstance(base, dict) else None
         return sha or fallback
     if context == _BASE_REF_CONTEXT:
-        return _base_branch_name(repo_root) or fallback
+        if fallback is not None:
+            # With a literal fallback, GitHub evaluates `github.base_ref || 'x'` to 'x' on every run where
+            # base_ref is empty (every non-PR event, including a push, whose GITHUB_REF must not be used).
+            # The fallback therefore applies before GITHUB_REF is consulted; only the PR base name overrides it.
+            return os.environ.get("GITHUB_BASE_REF") or fallback
+        return _base_branch_name(repo_root)
     return None
 
 

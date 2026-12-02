@@ -1099,6 +1099,20 @@ class TestBaseRefExpressionResolution(unittest.TestCase):
         code, out = _run_gate_ci_env(root, ref='refs/heads/main')
         self.assertEqual(code, 0, out)
 
+    def test_fallback_expression_on_push_judges_the_fallback_branch_not_the_pushed_one(self):
+        """The ACR P1: on a push to `feature`, github.base_ref is empty, so `${{ github.base_ref || 'main' }}`
+        evaluates to the literal 'main' and Actions checks out main. The verifier exists only on feature, so
+        the gate must judge main and report the missing file, not pass on the pushed branch."""
+        head = dict(self._head())
+        head['.github/workflows/ci.yml'] = _EXPR_BASE_WORKFLOW.replace(
+            '${{ github.base_ref }}', "${{ github.base_ref || 'main' }}")
+        head[_VERIFIER] = '# verifier\n'
+        root = _clone_without_origin_head(self.tmp, {}, head)
+        _git(root, 'branch', 'feature')
+        code, out = _run_gate_ci_env(root, ref='refs/heads/feature')
+        self.assertEqual(code, 1, out)
+        self.assertIn('base/tools/verify_receipt.py', out)
+
     def test_base_ref_expression_with_no_branch_knowledge_fails_closed(self):
         """No GITHUB_REF, no GITHUB_BASE_REF, no origin/HEAD: the default branch cannot be known, so a
         finding that names the ref is the only honest answer."""
