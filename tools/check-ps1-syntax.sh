@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
-# INDEX: Local non-gating convenience port of check-ps1-syntax.ps1 (CI ps1-syntax-check stays on pwsh + check-ps1-syntax.ps1 AST parser): validates tracked *.ps1 files via PowerShell AST Parser when pwsh/powershell is present and a deterministic Python structural lexer on POSIX hosts without PowerShell; CLI: `bash tools/check-ps1-syntax.sh [REPO_ROOT]`; exit 0=valid, 1=syntax/parse error
+# INDEX: Local non-gating convenience port of check-ps1-syntax.ps1 (CI ps1-syntax-check stays on pwsh + check-ps1-syntax.ps1 AST parser): validates tracked *.ps1 files via PowerShell AST Parser when pwsh/powershell is present and a deterministic Python structural lexer on POSIX hosts without PowerShell; CLI: `bash tools/check-ps1-syntax.sh [REPO_ROOT]`; exit 0=valid (PowerShell parser ran), 1=syntax/parse error, missing tracked file, or deadline, 2=UNVERIFIED (POSIX structural lexer only, syntax not checked)
+# Fails closed: file names are read NUL-delimited (git ls-files -z) and never trimmed; a missing tracked file is an error; every external call has a deadline (CHECK_PS1_TIMEOUT, seconds, default 300).
 set -uo pipefail
+
+CHECK_TIMEOUT="${CHECK_PS1_TIMEOUT:-300}"
+
+if ! command -v timeout >/dev/null 2>&1; then
+  printf 'Error: timeout(1) not found; every external call must be bounded, so the check cannot run\n' >&2
+  exit 1
+fi
 
 repo_root="."
 while [ "$#" -gt 0 ]; do
@@ -16,16 +24,28 @@ while [ "$#" -gt 0 ]; do
   shift || true
 done
 
-if ! mapfile_out=$(git -C "$repo_root" ls-files '*.ps1' 2>&1); then
-  printf 'Error: Failed to list tracked PowerShell files: %s\n' "$mapfile_out" >&2
+list_file="$(mktemp "${TMPDIR:-/tmp}/check-ps1-list.XXXXXX")" || {
+  printf 'Error: mktemp failed; cannot list tracked PowerShell files\n' >&2
+  exit 1
+}
+trap 'rm -f "$list_file" "$list_file.err"' EXIT
+
+timeout "$CHECK_TIMEOUT" git -C "$repo_root" ls-files -z -- '*.ps1' > "$list_file" 2> "$list_file.err"
+list_rc=$?
+if [ "$list_rc" -ne 0 ]; then
+  if [ "$list_rc" -eq 124 ]; then
+    reason="timed out after ${CHECK_TIMEOUT}s"
+  else
+    reason="exit $list_rc"
+  fi
+  printf 'Error: Failed to list tracked PowerShell files (%s): %s\n' "$reason" "$(cat "$list_file.err")" >&2
   exit 1
 fi
 
 ps1_files=()
-while IFS= read -r line; do
-  line="${line%$'\r'}"
-  [ -n "$line" ] && ps1_files+=("$line")
-done <<< "$mapfile_out"
+while IFS= read -r -d '' name; do
+  ps1_files+=("$name")
+done < "$list_file"
 
 count="${#ps1_files[@]}"
 if [ "$count" -eq 0 ]; then
@@ -49,15 +69,20 @@ if [ -n "$ps_bin" ]; then
   if command -v cygpath >/dev/null 2>&1; then
     ps_root="$(cygpath -w "$repo_root")"
   fi
-  printf '%s\n' "${ps1_files[@]}" | CHECK_PS1_ROOT="$ps_root" "$ps_bin" -NoProfile -NonInteractive -Command '
+  printf '%s\0' "${ps1_files[@]}" | CHECK_PS1_ROOT="$ps_root" timeout "$CHECK_TIMEOUT" "$ps_bin" -NoProfile -NonInteractive -Command '
+    [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
     $ErrorActionPreference = "Stop"
     $Root = $env:CHECK_PS1_ROOT
-    $Files = @($input | ForEach-Object { [string]$_ } | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" })
+    $ms = New-Object System.IO.MemoryStream
+    [Console]::OpenStandardInput().CopyTo($ms)
+    $names = [System.Text.Encoding]::UTF8.GetString($ms.ToArray())
+    $Files = @($names.Split([char]0) | Where-Object { $_ -ne "" })
     $bad = 0
     foreach ($f in $Files) {
       $full = Join-Path $Root $f
       if (-not (Test-Path -LiteralPath $full)) {
-        Write-Warning "File not found (may be deleted): $full"
+        Write-Host "  FAIL: $f (tracked but missing from the working tree)"
+        $bad++
         continue
       }
       $content = Get-Content -LiteralPath $full -Raw -ErrorAction Stop
@@ -83,16 +108,22 @@ if [ -n "$ps_bin" ]; then
     Write-Host ("PowerShell syntax check PASSED: All {0} file(s) are valid" -f $Files.Count)
     exit 0
   '
-  exit $?
+  ps_rc=$?
+  if [ "$ps_rc" -eq 124 ]; then
+    printf 'Error: PowerShell syntax check timed out after %ss\n' "$CHECK_TIMEOUT" >&2
+    exit 1
+  fi
+  exit "$ps_rc"
 fi
 
 py_bin="python3"
 command -v python3 >/dev/null 2>&1 || py_bin="python"
 
-"$py_bin" - "$repo_root" "${ps1_files[@]}" <<'PYEOF'
+timeout "$CHECK_TIMEOUT" "$py_bin" - "$repo_root" "${ps1_files[@]}" <<'PYEOF'
 import pathlib
 import sys
 
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 root = pathlib.Path(sys.argv[1])
 files = sys.argv[2:]
 
@@ -173,10 +204,7 @@ def check_ps1_text(text: str):
                     return errors
                 continue
 
-        # Double-quoted string "..." (backtick escapes next character; single-line unless escaped/valid,
-        # wait: in PowerShell double-quoted strings CAN span multiple lines, so EOF without closing " is error,
-        # AND an unescaped " closes it). Wait: what about broken_quote.ps1 where a single string is never closed?
-        # EOF without closing " catches it!
+        # Double-quoted string "..." (backtick escapes next character; may span lines; EOF without a closing quote is an error)
         if ch == '"':
             start_line = line
             i += 1
@@ -256,7 +284,9 @@ bad = 0
 for rel in files:
     full = root / rel
     if not full.exists():
-        print(f"WARNING: File not found (may be deleted): {full}")
+        bad += 1
+        print(f"  FAIL: {rel}")
+        print("    Line 0: tracked but missing from the working tree")
         continue
     try:
         raw = full.read_bytes()
@@ -280,6 +310,13 @@ print("")
 if bad > 0:
     print(f"PowerShell syntax check FAILED: {bad} file(s) with errors")
     sys.exit(1)
-print(f"PowerShell syntax check PASSED: All {len(files)} file(s) are valid")
-sys.exit(0)
+# The structural lexer does not parse PowerShell: it cannot prove validity, so it never claims PASSED.
+print(f"PowerShell syntax check UNVERIFIED: no PowerShell parser on this host; structural lexer passed {len(files)} file(s), syntax NOT verified")
+sys.exit(2)
 PYEOF
+py_rc=$?
+if [ "$py_rc" -eq 124 ]; then
+  printf 'Error: structural check timed out after %ss\n' "$CHECK_TIMEOUT" >&2
+  exit 1
+fi
+exit "$py_rc"

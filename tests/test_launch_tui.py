@@ -8,11 +8,13 @@ from unittest import mock
 from pathlib import Path
 import sys
 import os
+import tempfile
 
 # Add parent directory to path so we can import launch_tui
 sys.path.insert(0, str(Path(__file__).parent.parent / "tools"))
 
-from launch_tui import (
+import launch_tui  # noqa: E402
+from launch_tui import (  # noqa: E402
     _script_match_patterns,
     find_bash_process_by_script,
     resolve_git_bash_path,
@@ -123,6 +125,46 @@ class TestFindBashProcessShellOnly(unittest.TestCase):
 
         patterns = _script_match_patterns("D:\\demo\\run.sh")
         self.assertTrue(any(p.startswith("/d/") for p in patterns))
+
+
+class TestBashIdentityIsArgv0NotArguments(unittest.TestCase):
+    """ACR P1: a non-bash process whose ARGUMENTS name the script is not bash; the probe never returns itself."""
+
+    def test_editor_with_script_in_arguments_is_not_bash(self):
+        """vim /tmp/bash-tools/start.sh must not be reported as the bash process running start.sh."""
+        with tempfile.TemporaryDirectory() as proc_dir:
+            script = str(Path(proc_dir) / "bash-tools" / "start.sh")
+            p1 = Path(proc_dir) / "5001"
+            p1.mkdir()
+            (p1 / "cmdline").write_bytes(b"vim\x00" + script.encode("utf-8") + b"\x00")
+            self.assertIsNone(find_bash_process_by_script(script, proc_root=proc_dir))
+
+    def test_proc_scan_never_returns_own_pid(self):
+        """The Python process itself is never the answer, even when its cmdline names bash and the script."""
+        with tempfile.TemporaryDirectory() as proc_dir:
+            script = str(Path(proc_dir) / "run.sh")
+            p1 = Path(proc_dir) / str(os.getpid())
+            p1.mkdir()
+            (p1 / "cmdline").write_bytes(f"bash\x00{script}\x00".encode("utf-8"))
+            self.assertIsNone(find_bash_process_by_script(script, proc_root=proc_dir))
+
+    def test_ps_fallback_matches_argv0_only(self):
+        """The ps fallback must not treat a non-bash argv[0] as bash because the arguments mention bash."""
+        script = str(Path(tempfile.gettempdir()) / "bash-tools" / "start.sh")
+        res = mock.Mock(returncode=0, stdout=f"4242 vim {script}\n")
+        with mock.patch("launch_tui.os.name", "posix"), mock.patch(
+            "launch_tui.subprocess.run", return_value=res
+        ):
+            self.assertIsNone(find_bash_process_by_script(script, proc_root=""))
+
+    def test_windows_probe_ignores_its_own_process(self):
+        """The bash probe's own cmdline names the target; it must not report its own PID."""
+        script = str(Path(tempfile.gettempdir()) / "aesop-probe-no-such-dir-7c1f" / "run.sh")
+        bash_bin = launch_tui._resolve_bash_cli()
+        with mock.patch("launch_tui.os.name", "nt"), mock.patch(
+            "launch_tui._resolve_bash_cli", return_value=bash_bin
+        ):
+            self.assertIsNone(find_bash_process_by_script(script, proc_root=""))
 
 
 if __name__ == "__main__":

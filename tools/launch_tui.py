@@ -149,19 +149,30 @@ def _script_match_patterns(script_path):
     return patterns
 
 
+_BASH_ARGV0_NAMES = frozenset({"bash", "bash.exe", "-bash"})
+
+
+def _argv0_is_bash(argv0):
+    """True when the executable named by argv[0] is bash. Script arguments never count."""
+    base = argv0.replace("\\", "/").rsplit("/", 1)[-1].strip().lower()
+    return base in _BASH_ARGV0_NAMES
+
+
 def find_bash_process_by_script(script_path, proc_root="/proc"):
     """
     Find bash process running the given script via /proc, bash, or ps.
-    Searches for the script path in the bash process command line.
+    A process is bash only when argv[0] is bash; the script path must appear in
+    its arguments. This process is never reported (its own cmdline names the script).
     Returns PID if found, None otherwise.
     """
     try:
         patterns = _script_match_patterns(script_path)
+        self_pid = os.getpid()
 
         # 1. Direct /proc scan (Linux, WSL, Cygwin/MSYS Python)
         if proc_root and os.path.isdir(proc_root):
             for entry in os.listdir(proc_root):
-                if not entry.isdigit():
+                if not entry.isdigit() or int(entry) == self_pid:
                     continue
                 cmdline_file = os.path.join(proc_root, entry, "cmdline")
                 try:
@@ -171,9 +182,10 @@ def find_bash_process_by_script(script_path, proc_root="/proc"):
                     continue
                 if not raw:
                     continue
-                cmd_text = raw.replace(b"\x00", b" ").decode("utf-8", errors="replace")
-                if "bash" not in cmd_text.lower():
+                argv0 = raw.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+                if not _argv0_is_bash(argv0):
                     continue
+                cmd_text = raw.replace(b"\x00", b" ").decode("utf-8", errors="replace")
                 if any(pat in cmd_text for pat in patterns):
                     winpid_file = os.path.join(proc_root, entry, "winpid")
                     if os.path.isfile(winpid_file):
@@ -189,16 +201,22 @@ def find_bash_process_by_script(script_path, proc_root="/proc"):
         # 2. Windows: inspect Git Bash /proc via bash -c (positional args, no shell interpolation)
         if os.name == "nt":
             bash_bin = _resolve_bash_cli()
+            # argv[0] must be bash; the target must appear in an argument. The probe
+            # skips its own PID (its cmdline names the target) and forks nothing in the loop.
             sh_probe = (
+                'self="$$"; '
                 'for d in /proc/[0-9]*; do '
+                'pid="${d#/proc/}"; [ "$pid" = "$self" ] && continue; '
                 '[ -r "$d/cmdline" ] || continue; '
-                'cmd=$(tr "\\0" " " < "$d/cmdline" 2>/dev/null); '
-                'case "$cmd" in *bash*|*BASH*) ;; *) continue ;; esac; '
-                'for pat in "$@"; do '
-                'case "$cmd" in *"$pat"*) '
-                'if [ -r "$d/winpid" ]; then cat "$d/winpid"; else basename "$d"; fi; '
-                'exit 0 ;; esac; '
-                'done; '
+                'IFS= read -r -d "" argv0 < "$d/cmdline" || continue; '
+                'case "${argv0##*/}" in bash|bash.exe|-bash) ;; *) continue ;; esac; '
+                'hit=""; '
+                'while IFS= read -r -d "" arg; do '
+                'for pat in "$@"; do case "$arg" in *"$pat"*) hit=1 ;; esac; done; '
+                'done < "$d/cmdline"; '
+                '[ -n "$hit" ] || continue; '
+                'if [ -r "$d/winpid" ]; then cat "$d/winpid"; else printf "%s\\n" "$pid"; fi; '
+                'exit 0; '
                 'done'
             )
             result = subprocess.run(
@@ -230,9 +248,9 @@ def find_bash_process_by_script(script_path, proc_root="/proc"):
                 if not stripped:
                     continue
                 parts = stripped.split(None, 1)
-                if len(parts) < 2 or not parts[0].isdigit():
+                if len(parts) < 2 or not parts[0].isdigit() or int(parts[0]) == self_pid:
                     continue
-                if "bash" in parts[1].lower() and any(pat in parts[1] for pat in patterns):
+                if _argv0_is_bash(parts[1].split(None, 1)[0]) and any(pat in parts[1] for pat in patterns):
                     return int(parts[0])
         return None
     except Exception:
