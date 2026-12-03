@@ -362,6 +362,70 @@ class BootStateTests(unittest.TestCase):
         self.assertRegex(r.stdout, r"\[GOAL truncated \d+ bytes\]")
         self.assertLess(r.stdout.index("[GOAL truncated"), r.stdout.index("## STATE.md"))
 
+    # --- AESOP_LIVE_STATE: the live STATE.md (and its sibling BUILDLOG.md) win ----
+    def _brief_live(self, live_value):
+        env = dict(os.environ)
+        env["AESOP_STATE_ROOT"] = str(self.state_dir)
+        env["AESOP_TASK_EVENTS_JSONL"] = str(self.jsonl)
+        env.pop("AESOP_LIVE_STATE", None)
+        if live_value is not None:
+            env["AESOP_LIVE_STATE"] = str(live_value)
+        return subprocess.run(
+            [sys.executable, str(TOOL), "--repo", str(self.repo), "--state-dir", str(self.state_dir),
+             "--jsonl", str(self.jsonl)],
+            capture_output=True, encoding="utf-8", errors="replace", env=env, timeout=60,
+        )
+
+    def _live_dir(self, state_text, buildlog_text=None):
+        live_dir = Path(self._tmp.name) / "live-checkout"
+        live_dir.mkdir(exist_ok=True)
+        live = live_dir / "STATE.md"
+        live.write_text(state_text, encoding="utf-8")
+        if buildlog_text is not None:
+            (live_dir / "BUILDLOG.md").write_text(buildlog_text, encoding="utf-8")
+        return live
+
+    def test_live_state_env_file_is_the_state_source(self):
+        self._seed_goal()
+        live = self._live_dir(STATE_MD.replace("active line alpha", "live active line omega"))
+        r = self._brief_live(live)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("live active line omega", r.stdout)
+        self.assertNotIn("active line alpha", r.stdout)
+
+    def test_live_state_unset_keeps_checkout_state(self):
+        self._seed_goal()
+        self._live_dir(STATE_MD.replace("active line alpha", "live active line omega"))
+        r = self._brief_live(None)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("active line alpha", r.stdout)
+        self.assertNotIn("live active line omega", r.stdout)
+
+    def test_live_state_sibling_buildlog_is_read(self):
+        self._seed_goal()
+        live = self._live_dir(STATE_MD, "# BUILDLOG\n### [2026-12-02 00:00] sibling buildlog entry LIVE\n")
+        r = self._brief_live(live)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("sibling buildlog entry LIVE", r.stdout)
+        self.assertNotIn("buildlog entry 39", r.stdout)
+
+    def test_live_state_without_sibling_buildlog_keeps_checkout_buildlog(self):
+        self._seed_goal()
+        live = self._live_dir(STATE_MD)  # no BUILDLOG.md beside it
+        r = self._brief_live(live)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("buildlog entry 39", r.stdout)
+
+    def test_missing_live_state_falls_back_and_says_so_on_one_line(self):
+        self._seed_goal()
+        missing = Path(self._tmp.name) / "no-such-dir" / "STATE.md"
+        r = self._brief_live(missing)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("active line alpha", r.stdout)
+        notes = [ln for ln in r.stdout.splitlines() if "AESOP_LIVE_STATE" in ln]
+        self.assertEqual(len(notes), 1, r.stdout)
+        self.assertIn("missing", notes[0])
+
     def _brief_at(self, state_dir):
         env = dict(os.environ)
         env["AESOP_TASK_EVENTS_JSONL"] = str(self.jsonl)

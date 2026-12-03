@@ -22,6 +22,7 @@ import importlib.util
 import json
 import os
 import shutil
+import socket
 import sys
 import tempfile
 import threading
@@ -48,6 +49,34 @@ def load_serve(fixture_root, port=None, extra_env=None):
     serve = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(serve)
     return serve
+
+
+def _raw_post_then_late_body(port, path, headers, body, pause_s=0.05):
+    """POST with the headers flushed as their own segment, a pause, then the body.
+
+    Returns (status_line, None) for a clean reply, or (None, error) when the
+    client read is aborted or reset or the reply has no status line.
+    """
+    sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        head = f"POST {path} HTTP/1.1\r\n" + "".join(f"{k}: {v}\r\n" for k, v in headers) + "\r\n"
+        sock.sendall(head.encode("ascii"))
+        time.sleep(pause_s)
+        sock.sendall(body)
+        data = b""
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+    except OSError as exc:
+        return None, f"{type(exc).__name__}: {exc}"
+    finally:
+        sock.close()
+    if not data.startswith(b"HTTP/"):
+        return None, f"no status line: {data[:60]!r}"
+    return data.split(b"\r\n", 1)[0].decode("ascii", "replace"), None
 
 
 class HostHeaderTestCase(unittest.TestCase):
@@ -291,6 +320,34 @@ class TestHostHeaderRejected(HostHeaderTestCase):
             host="evil.example")
         self.assertEqual(status, 403,
                         "POST /api/tracker with Host: evil.example should be rejected with 403")
+
+
+class TestHostHeaderRejectedLateBody(HostHeaderTestCase):
+    """Early 403 on a bad Host must not abort the client when the body arrives late.
+
+    Regression: do_POST replied 403 before reading the body and closed with the
+    late bytes unread, so Windows sent a reset and the client read aborted
+    (WinError 10053). Headers go out first, a pause, then the body.
+    """
+
+    ATTEMPTS = 50
+
+    def test_post_api_tracker_bad_host_reply_survives_late_body(self):
+        body = json.dumps({"title": "x" * 3000}).encode("utf-8")
+        headers = [("Content-Type", "application/json"),
+                   ("Content-Length", str(len(body))),
+                   ("X-Aesop-Token", self.token),
+                   ("Host", "evil.example")]
+        failures = []
+        for attempt in range(self.ATTEMPTS):
+            status_line, error = _raw_post_then_late_body(
+                self.actual_port, "/api/tracker", headers, body)
+            if error is not None:
+                failures.append(f"attempt {attempt}: {error}")
+            elif status_line.split(" ", 2)[1] != "403":
+                failures.append(f"attempt {attempt}: {status_line}")
+        self.assertEqual(failures, [],
+                         f"{len(failures)}/{self.ATTEMPTS} attempts failed; first: {failures[:3]}")
 
 
 if __name__ == "__main__":

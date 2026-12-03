@@ -5,6 +5,7 @@
       "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
       "model": "gemini-4-hydrogen",
       "api_key_env": "GOOGLE_API_KEY",
+      "allow_unverified_models": true,
       "timeout_s": 120
     }
   },
