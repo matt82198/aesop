@@ -325,6 +325,53 @@ def validate_stats_integrity(
     return errors
 
 
+def regression_guard(
+    prior: Optional[Dict[str, Any]], regenerated: Dict[str, Any]
+) -> List[str]:
+    """Refuse a regenerate that would publish a regressed value over the committed snapshot.
+
+    Fail-closed (f-4efb612f). A scheduled refresh without a GitHub token silently
+    fell back from the gh-api merged-PR count to the lower git-log count, and
+    without a configured human identity counted authors_human 1 -> 0. Either
+    would publish wrong public numbers, so the regenerate is refused and
+    stats.json is left as committed.
+
+    Rules (empty list == accepted):
+      1. merged_prs decreases AND the source weakens from 'gh-api' to 'git-log'.
+      2. authors_human decreases relative to the committed snapshot.
+
+    With no prior snapshot there is nothing to regress from, so the rules pass.
+    """
+    if not isinstance(prior, dict):
+        return []
+    prior_git = prior.get("git") if isinstance(prior.get("git"), dict) else {}
+    new_git = regenerated.get("git") if isinstance(regenerated.get("git"), dict) else {}
+    errors: List[str] = []
+
+    prior_prs = prior_git.get("merged_prs")
+    new_prs = new_git.get("merged_prs")
+    if (isinstance(prior_prs, int) and isinstance(new_prs, int)
+            and new_prs < prior_prs
+            and prior_git.get("merged_prs_source") == "gh-api"
+            and new_git.get("merged_prs_source") != "gh-api"):
+        errors.append(
+            f"merged_prs would drop {prior_prs} (gh-api) -> {new_prs} "
+            f"({new_git.get('merged_prs_source')!r}): the authoritative source was "
+            "unavailable in this refresh. Re-run with GH_TOKEN set so gh-api succeeds."
+        )
+
+    prior_humans = prior_git.get("authors_human")
+    new_humans = new_git.get("authors_human")
+    if (isinstance(prior_humans, int) and isinstance(new_humans, int)
+            and new_humans < prior_humans):
+        errors.append(
+            f"authors_human would drop {prior_humans} -> {new_humans}: no human identity "
+            "resolved for this refresh. Set AESOP_HUMAN_EMAILS (or git user.email) "
+            "before regenerating."
+        )
+    return errors
+
+
 class GitStats:
     """Compute statistics from git repository."""
 
@@ -417,9 +464,15 @@ class GitStats:
                     except (ValueError, TypeError):
                         # gh returned non-numeric output, fall through to git
                         pass
+                # Surface the fallback: a silent gh failure is how a lower
+                # git-log count reached a published snapshot (f-4efb612f).
+                sys.stderr.write(
+                    f"[self_stats] gh-api merged-PR count unavailable "
+                    f"(rc={result.returncode}); falling back to git-log\n"
+                )
             except (FileNotFoundError, subprocess.TimeoutExpired, Exception):
                 # gh not found, timeout, or other error — fall through to git
-                pass
+                sys.stderr.write("[self_stats] gh-api merged-PR count unavailable (gh error); falling back to git-log\n")
 
         # Git fallback: count distinct PR numbers from commit subjects
         try:
@@ -1310,7 +1363,18 @@ def main():
     if args.regenerate:
         # Resolve paths relative to repo root
         stats_file = Path(args.repo) / args.stats_file if not Path(args.stats_file).is_absolute() else args.stats_file
-        counter.save_stats(str(stats_file))
+        # Fail closed: never overwrite the committed snapshot with a regressed value.
+        prior = counter.load_stats(str(stats_file))
+        regenerated = counter.to_dict_with_metadata()
+        refusals = regression_guard(prior, regenerated)
+        if refusals:
+            for err in refusals:
+                sys.stderr.write(f"REFUSED: {err}\n")
+            sys.stderr.write(f"{stats_file} left unchanged (fail-closed).\n")
+            sys.stderr.flush()
+            return 1
+        with open(stats_file, "w", encoding="utf-8") as f:
+            json.dump(regenerated, f, indent=2)
         out.write(f"Regenerated {stats_file}\n")
         out.flush()
         return 0
