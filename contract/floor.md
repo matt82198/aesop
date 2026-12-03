@@ -226,6 +226,9 @@ looks like. Matching the gate's contract is also what makes reproduction and rev
   2. Every gate is cited with literal output (exact tool output, not "it passed").
   3. Anti-vacuity proofs are two blocks: BEFORE (failure with the fix removed) and AFTER (pass with fix restored).
   4. The PR number and MERGED state are confirmed via `gh pr view --json state`.
+  
+  **"Remaining work: ..." in a final report means the lane FAILED** — say so plainly and stop, do not
+  soften it into "mostly done".
 
 ## 6. Boundaries (all lanes)
 - Stay inside your declared files. If the chain leaves them, **STOP and hand off** — a clean hand-off

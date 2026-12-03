@@ -115,8 +115,6 @@ Five CI failures this week came from checks lanes could run locally. This ordere
 - **All four of these, or the lane FAILED — no partial credit:** the branch exists on origin; every
   gate is cited with literal output; the change is proven watched-to-fail (break it -> RED, restore -> GREEN,
   shown as literal output); the PR number and MERGED state are confirmed via `gh pr view --json state`.
-  **"Remaining work: ..." in a final report means the lane FAILED** — say so plainly and stop, do not
-  soften it into "mostly done".
 - **A hand-back without the required discovery-cost fields (section 8) is not DONE.** The lane is relaunched with the
   same brief.
 

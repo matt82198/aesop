@@ -169,5 +169,15 @@ class FailClosedTests(unittest.TestCase):
         self.assertEqual(sorted(os.listdir(self.root)), ["LANE-CONTRACT.md", "contract", "tools"])
 
 
+class FailRuleTests(unittest.TestCase):
+    def test_remaining_work_rule_sits_in_verification_section(self):
+        # Restored after PR 1423's split dropped it from section 5 on origin/main.
+        # Scoped to section 5 so a copy elsewhere cannot mask a silent drop here.
+        text = blc.build(REPO_ROOT)
+        start = text.index("## 5. Verification")
+        end = text.index("## 6. Boundaries", start)
+        self.assertIn("means the lane FAILED", text[start:end])
+
+
 if __name__ == "__main__":
     unittest.main()
