@@ -9,19 +9,28 @@ from turn_ptr_loop import POINTER_STICKY_CTX, execute_ptr_tool, get_cas  # noqa:
 from turn_stream import _default_connect  # noqa: E402
 
 DEFAULT_QWEN_MODEL, MODEL_UNAVAILABLE_LINE, ALLOWED_PREFIXES = "qwen3-coder:30b", "MODEL_UNAVAILABLE: Qwen digest omitted", ("SUMMARY:", "CHANGES:", "NEXT:")
-_HEX_RE, _NUM_RE = re.compile(r"(?<![0-9A-Za-z_])[0-9a-fA-F]{7,64}(?![0-9A-Za-z_])"), re.compile(r"(?<![0-9A-Za-z_])\d+(?=(?:[KMG]?B|ms|s)\b|(?![0-9A-Za-z_]))")
+_HEX_RE = re.compile(r"(?<![0-9A-Za-z_])[0-9a-fA-F]{7,64}(?![0-9A-Za-z_])")
+_QTY_RE = re.compile(r"(?<![0-9A-Za-z_])([+-]?)(\d+(?:\.\d+)?)\s?(KB|MB|GB|B|ms|s)?(?![0-9A-Za-z_])", re.IGNORECASE)  # sign, magnitude, unit
+_URL_RE, _STATUS_RE, _STATUS_CANON = re.compile(r"https?://\S+"), re.compile(r"\b(PASS|PASSED|FAIL|FAILED|ERROR|OK)\b"), {"PASSED": "PASS", "FAILED": "FAIL"}
 _PR_RE, _PATH_RE = re.compile(r"(?:(?:\bPR\s*#?)|(?<!\w)#)(\d+)\b", re.IGNORECASE), re.compile(r"(?<![0-9A-Za-z_:])(?:(?:\.{0,2}/|[A-Za-z]:/|[A-Za-z0-9_.-]+/)[A-Za-z0-9_./-]+|[A-Za-z0-9_.-]+\.(?:py|mjs|js|ts|json|md|yml|yaml|toml|sh|txt|log))(?![0-9A-Za-z_])")
 
 class DigestText(str):
     def __new__(cls, text: str, *, output_ptr: str, model=None, kept_lines=(), dropped_count=0, degraded=False):
         obj = super().__new__(cls, text); obj.output_ptr, obj.model, obj.kept_lines, obj.dropped_count, obj.degraded = output_ptr, model, tuple(kept_lines), dropped_count, degraded; return obj
 
+def _quantities(text: str) -> set:
+    """Signed magnitudes with their unit, normalised: "-1", "50ms", "20100"; a leading "+" is dropped."""
+    return {("-" if sign == "-" else "") + num + (unit or "").lower() for sign, num, unit in _QTY_RE.findall(text)}
+def _empty_corpus() -> dict:
+    return {"hex": set(), "paths": set(), "prs": set(), "numbers": set(), "urls": set(), "statuses": set()}
 def _scan_text(text: str, corpus: dict) -> None:
-    cleaned = re.sub(r"https?://\S+", " ", text)
+    corpus["urls"].update(u.rstrip(".,:;)]}'\"") for u in _URL_RE.findall(text))  # full URLs are checked as whole tokens, not ignored
+    cleaned = _URL_RE.sub(" ", text)
+    corpus["statuses"].update(_STATUS_CANON.get(s, s) for s in _STATUS_RE.findall(cleaned))
     corpus["hex"].update(h.lower() for h in _HEX_RE.findall(cleaned) if any(ch in "abcdefABCDEF" for ch in h))
     corpus["paths"].update(p.rstrip(".,:;)]}") for p in _PATH_RE.findall(cleaned))
     for pr in _PR_RE.findall(cleaned): corpus["prs"].add(f"#{pr}"); corpus["numbers"].add(pr)
-    corpus["numbers"].update(_NUM_RE.findall(cleaned))
+    corpus["numbers"].update(_quantities(cleaned))
 
 def _walk_facts(val, corpus: dict) -> None:
     if isinstance(val, str): _scan_text(val, corpus)
@@ -29,7 +38,7 @@ def _walk_facts(val, corpus: dict) -> None:
     elif isinstance(val, (dict, list, tuple, set)):
         for v in (val.values() if isinstance(val, dict) else val): _walk_facts(v, corpus)
 def build_allowed_corpus(input_text, output_envelope, read_slices) -> dict:
-    corpus = {"hex": set(), "paths": set(), "prs": set(), "numbers": set()}
+    corpus = _empty_corpus()
     if input_text: _scan_text(str(input_text), corpus)
     if isinstance(output_envelope, dict) and "facts_extract" in output_envelope: _walk_facts(output_envelope["facts_extract"], corpus)
     for sl in (read_slices or ()): _scan_text(sl.decode("utf-8", errors="replace") if isinstance(sl, bytes) else (sl.get("text", "") if isinstance(sl, dict) else str(sl)), corpus)
@@ -39,9 +48,10 @@ def filter_grounded_lines(lines, corpus: dict) -> tuple:
     for raw in (lines.splitlines() if isinstance(lines, str) else list(lines or ())):
         if not (line := str(raw).strip()): continue
         if line.startswith("#") or not line.startswith(ALLOWED_PREFIXES): dropped += 1; continue
-        found = {"hex": set(), "paths": set(), "prs": set(), "numbers": set()}; _scan_text(line.split(":", 1)[1], found)
+        found = _empty_corpus(); _scan_text(line.split(":", 1)[1], found)
         if not (found["hex"] <= corpus["hex"]): dropped += 1; continue
         if not (found["paths"] <= corpus["paths"] and found["prs"] <= corpus["prs"] and found["numbers"] <= corpus["numbers"]): dropped += 1; continue
+        if not (found["urls"] <= corpus["urls"] and found["statuses"] <= corpus["statuses"]): dropped += 1; continue  # unverified links and status claims that the source does not record
         kept.append(line)
     return kept, dropped
 

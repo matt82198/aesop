@@ -24,6 +24,27 @@ class FactGuardTests(unittest.TestCase):
         kept, dropped = fact_guard.filter_grounded_lines(["# Heading Forbidden", "SUMMARY: driver/turn.py verified at 20100 in #42 (cafe1234)", "CHANGES: cherry-picked deadbeef cleanly", "NEXT: inspect unread offset 9876543", "NEXT: touch driver/ghost.py"], corpus)
         self.assertEqual((kept, dropped), (["SUMMARY: driver/turn.py verified at 20100 in #42 (cafe1234)"], 4))
 
+    def test_unverified_url_in_summary_is_dropped_and_grounded_url_kept(self):
+        # Finding fact_guard.py:20 - URLs were stripped before the check, so an invented PR link survived.
+        cas = turn_ptr_loop.get_cas(env=self.env)
+        env_obj = cas.put("merged see https://example.test/pull/7 for detail\n", role="assistant")
+        corpus = fact_guard.build_allowed_corpus("", env_obj, [])
+        kept, dropped = fact_guard.filter_grounded_lines(["SUMMARY: see https://example.test/pull/42 for detail", "SUMMARY: see https://example.test/pull/7 for detail"], corpus)
+        self.assertEqual((kept, dropped), (["SUMMARY: see https://example.test/pull/7 for detail"], 1))
+    def test_signed_quantities_and_units_must_match_the_source(self):
+        # Finding fact_guard.py:24 - "50ms" vs "50s" and "-1" vs "1" compared equal because sign and unit were dropped.
+        cas = turn_ptr_loop.get_cas(env=self.env)
+        env_obj = cas.put("build took 50ms\ndelta -1 lines\n", role="assistant")
+        corpus = fact_guard.build_allowed_corpus("", env_obj, [])
+        kept, dropped = fact_guard.filter_grounded_lines(["SUMMARY: build took 50s", "CHANGES: delta 1 lines", "NEXT: took 50ms", "CHANGES: delta -1 lines"], corpus)
+        self.assertEqual((kept, dropped), (["NEXT: took 50ms", "CHANGES: delta -1 lines"], 2))
+    def test_status_claim_must_match_recorded_outcome(self):
+        # Finding fact_guard.py:45 - "SUMMARY: PASS" passed every set check when the recorded status was FAIL.
+        cas = turn_ptr_loop.get_cas(env=self.env)
+        env_obj = cas.put("build FAIL in driver/turn.py\n", role="assistant")
+        corpus = fact_guard.build_allowed_corpus("", env_obj, [])
+        kept, dropped = fact_guard.filter_grounded_lines(["SUMMARY: PASS build of driver/turn.py", "SUMMARY: FAIL build of driver/turn.py"], corpus)
+        self.assertEqual((kept, dropped), (["SUMMARY: FAIL build of driver/turn.py"], 1))
     def test_warm_ps_selection_and_offline_direct_fallbacks(self):
         cas = turn_ptr_loop.get_cas(env=self.env)
         env_obj = cas.put("BUILD_OK driver/turn.py\npassed 12 tests\n", role="assistant")
