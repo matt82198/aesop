@@ -20,20 +20,49 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def trusted_baseline(base):
+    """Return the Git revision the split must reproduce.
+
+    An explicit --base wins. Otherwise the baseline is the merge-base of HEAD and
+    origin/main. The manifest's base_commit is never used as the baseline: the split
+    controls that field, so trusting it would let a split vouch for itself. If
+    origin/main does not resolve, fail closed.
+    """
+    if base:
+        return base
+    try:
+        return subprocess.check_output(
+            ["git", "merge-base", "HEAD", "origin/main"],
+            cwd=REPO,
+            stderr=subprocess.DEVNULL,
+            encoding="utf-8",
+        ).strip()
+    except subprocess.CalledProcessError as exc:
+        raise ValueError(
+            "no trusted baseline: origin/main does not resolve to a merge-base with HEAD "
+            "and no --base was given (fetch origin/main or pass --base); refusing to "
+            "fall back to the manifest revision"
+        ) from exc
+
+
 def check(page_name, base):
     root = REPO / page_name
     folder = root.with_name(root.stem.lower() + ".d")
     manifest = json.loads((folder / "MANIFEST.json").read_bytes())
     if manifest["original_path"] != page_name:
         raise ValueError("manifest names a different page")
-    revision = base or manifest["base_commit"]
+    revision = trusted_baseline(base)
     original = subprocess.check_output(
         ["git", "show", f"{revision}:{page_name}"], cwd=REPO
     )
     original_lines = original.splitlines(keepends=True)
     expected = manifest["original_sha256"]
     if digest(original) != expected:
-        raise ValueError(f"manifest SHA-256 differs from {revision}:{page_name}")
+        raise ValueError(
+            f"split is stale against the baseline {revision}:{page_name}: manifest "
+            f"(base_commit {manifest['base_commit']}) SHA-256 differs from the baseline "
+            "blob; regenerate the split from the baseline"
+        )
 
     rebuilt = bytearray()
     next_line = 1
@@ -98,7 +127,10 @@ def check(page_name, base):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--base", help="verify against this Git revision (default: original commit)")
+    parser.add_argument(
+        "--base",
+        help="verify against this Git revision (default: merge-base of HEAD and origin/main)",
+    )
     args = parser.parse_args()
     for page in BATCH:
         try:
