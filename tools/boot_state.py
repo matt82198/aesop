@@ -7,6 +7,12 @@ Usage:
     python tools/boot_state.py [--repo DIR] [--state-dir DIR] [--jsonl PATH] [--max-bytes N]
                                [--buildlog-lines N] [--json]
 
+Document sources: STATE.md and BUILDLOG.md come from <repo> by default. When the environment
+variable AESOP_LIVE_STATE names an existing file, that file is the STATE source, so a clone's
+tracked (possibly stale) STATE.md is never read in its place. BUILDLOG.md then comes from the
+sibling of that file when one exists, else from <repo>. A missing AESOP_LIVE_STATE file falls
+back to <repo> and the STATE section says so on one line. Unset means <repo> only.
+
 Sections, in this order:
     GOAL         the latest goal_set projection (tools/goal_state.py). With no goal event:
                  the single line "GOAL: none recorded" and nothing else for that section.
@@ -52,8 +58,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -83,6 +91,8 @@ TRACKER_VIEW = "tracker"
 CLOSED_STATUSES = frozenset({
     "done", "closed", "closed-foreign", "resolved", "archived", "merged", "cancelled", "wontfix",
 })
+
+LIVE_STATE_ENV = "AESOP_LIVE_STATE"
 
 SECTION_KEYS = ("goal", "state_active", "buildlog_tail", "event_store", "git")
 GOAL, STATE, BUILD, EVENT, GIT = range(5)
@@ -179,8 +189,8 @@ def run_ingest(state_dir: Path, jsonl: Path | None, *, timeout_s: int = INGEST_T
         argv += ["--jsonl", str(jsonl)]
     try:
         proc = subprocess.run(
-            argv, capture_output=True, encoding="utf-8", errors="replace",
-            timeout=timeout_s, check=False,
+            argv, stdin=subprocess.DEVNULL, capture_output=True,
+            encoding="utf-8", errors="replace", timeout=timeout_s, check=False,
         )
     except subprocess.TimeoutExpired:
         return f"timed out after {timeout_s}s"
@@ -233,12 +243,35 @@ def _event_store_lines(store: dict, ingest_line: str) -> list[str]:
     return lines
 
 
-def gather(repo: Path, state_dir: Path, buildlog_lines: int, ingest_line: str) -> list[list[str]]:
+def resolve_sources(repo: Path, env: Mapping[str, str]) -> tuple[Path, Path, str | None]:
+    """Pick the STATE.md and BUILDLOG.md paths the brief reads.
+
+    Returns ``(state_path, buildlog_path, note)``. ``note`` is None unless AESOP_LIVE_STATE
+    names a missing file, in which case it is the one-line fallback notice.
+    """
+    default_state = repo / "STATE.md"
+    default_build = repo / "BUILDLOG.md"
+    raw = (env.get(LIVE_STATE_ENV) or "").strip()
+    if not raw:
+        return default_state, default_build, None
+    live = Path(raw).expanduser()
+    if not live.is_file():
+        note = (f"(AESOP_LIVE_STATE names a missing file: {live}; "
+                f"read {default_state} instead)")
+        return default_state, default_build, note
+    sibling_build = live.parent / "BUILDLOG.md"
+    build = sibling_build if sibling_build.is_file() else default_build
+    return live, build, None
+
+
+def gather(repo: Path, state_dir: Path, buildlog_lines: int, ingest_line: str,
+           env: Mapping[str, str] | None = None) -> list[list[str]]:
     """Build the five sections as line lists, in canonical order. Raises StoreUnreadable."""
     store = read_store(state_dir)
     goal_block = goal_state.render_goal_block(store["goal"]).rstrip("\n").splitlines()
 
-    state_text = _read_text(repo / "STATE.md")
+    state_path, build_path, note = resolve_sources(repo, os.environ if env is None else env)
+    state_text = _read_text(state_path)
     if state_text is None:
         state_lines = ["## STATE.md (ACTIVE block)", "(STATE.md missing)"]
     else:
@@ -247,8 +280,10 @@ def gather(repo: Path, state_dir: Path, buildlog_lines: int, ingest_line: str) -
             state_lines = ["## STATE.md (ACTIVE block)", "(no ## ACTIVE block in STATE.md)"]
         else:
             state_lines = ["## STATE.md (ACTIVE block)"] + block
+    if note is not None:
+        state_lines.insert(1, note)
 
-    build_text = _read_text(repo / "BUILDLOG.md")
+    build_text = _read_text(build_path)
     heading = f"## BUILDLOG.md (last {buildlog_lines} lines)"
     if build_text is None:
         build_lines = [heading, "(BUILDLOG.md missing)"]

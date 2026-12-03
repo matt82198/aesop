@@ -18,6 +18,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -31,6 +32,38 @@ SPOOL_ENV = "AESOP_RECEIPT_SPOOL"
 SCHEMES = ("ed25519", "hmac-sha256")
 DEFAULT_KEY_REL = ".aesop/receipt_key.pem"  # Relative to HOME or AESOP_HOME
 DEFAULT_SPOOL_REL = ".aesop/receipt-spool"  # Relative to git common dir or HOME
+
+
+SHARD_COUNT_PREFIX = "AESOP_SHARD_COUNT"
+_SHARD_COUNT_RE = re.compile(
+    r"AESOP_SHARD_COUNT mode=(unittest|pytest) expected=([0-9]+) ran=([0-9]+) skipped=([0-9]+)"
+)
+
+
+def read_shard_count_line(stdout_text):
+    """Read only the last nonempty stdout line emitted by the shard runner."""
+    line = (stdout_text or "").rstrip().rsplit("\n", 1)[-1]
+    match = _SHARD_COUNT_RE.fullmatch(line)
+    if match is None:
+        return None
+    try:
+        return match[1], int(match[2]), int(match[3]), int(match[4])
+    except ValueError:
+        return None
+
+
+def judge_shard_count(stdout_text, pytest_mode):
+    """Require a positive run and exact accounting in the requested mode."""
+    record = read_shard_count_line(stdout_text)
+    if record is None:
+        return 1, f"shard exited 0 without a final {SHARD_COUNT_PREFIX} line", None
+    mode, expected, ran, skipped = record
+    want = "pytest" if pytest_mode else "unittest"
+    if mode != want:
+        return 1, f"count line says mode={mode} but this run is {want} mode", record
+    if ran == 0 or ran + skipped != expected:
+        return 1, f"shard ran {ran} (+{skipped} skipped) of {expected} expected tests", record
+    return 0, None, record
 
 
 class ReceiptError(Exception):

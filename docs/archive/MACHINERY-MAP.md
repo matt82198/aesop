@@ -375,7 +375,7 @@ Status: **enforced** means a code path in the tree enforces the principle. **par
 | lane 3 F: MICROKERNEL.md names recovery_journal.ndjson | Refuted: the doc says "recovery journal" with no file name. |
 | lane 4 K1: symbol survival and emit-receipt run the pushed tree's tools | Refuted: both use `gate_base_dir` (hooks/pre-push-policy.sh `gate_base_dir` (was :991, now stale: line 991 is in check_conflict_markers, gate_base_dir is defined at line 222), `gate_base_dir` (was :1860, now stale: line 1860 is in check_linux_shape, gate_base_dir is defined at line 222)). |
 | lane 4 K2: gate tamper regex misses gen_* | Refuted: the regex in `check_gate_tamper` (hooks/pre-push-policy.sh `check_gate_tamper` (was :258, now stale: line 258 is in gate_base_dir, check_gate_tamper is defined at line 319)) matches `tools/gen_*` and `tools/generated_*`. |
-| lane 4 K3: AESOP_CI_SHARD_TRIPWIRE_ARMED not scrubbed | Refuted: tools/emit_receipt.py `parse_test_count` lists it in `SCRUBBED_ENV_VARS`. |
+| lane 4 K3: AESOP_CI_SHARD_TRIPWIRE_ARMED not scrubbed | Refuted: tools/emit_receipt.py `SCRUBBED_ENV_VARS` lists it (applied by `scrub_child_env`). |
 | lane 1 D1: LANE-CONTRACT "injected" by a hook | Phrase absent from root CLAUDE.md; the injector is outside the repo. |
 | lane 4 K4, K6, K7, K9, K10; the external conductor checkout watchdog and monitor copies | Refer to files outside the repo; not checkable here. |
 | Runtime measurements (event-store lag, usage-watchdog staleness, live task states, stray directory) | Runtime state, not in the tree; dropped. |

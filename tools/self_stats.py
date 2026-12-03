@@ -325,6 +325,110 @@ def validate_stats_integrity(
     return errors
 
 
+_VALID_MERGED_PR_SOURCES = ("gh-api", "git-log")
+_REQUIRED_INT_GIT_FIELDS = ("merged_prs", "authors_human")
+
+
+def _is_count(value: Any) -> bool:
+    """True for a JSON integer (bool is excluded even though Python treats it as int)."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def snapshot_defects(snapshot: Any, label: str) -> List[str]:
+    """Explain why a snapshot's `git` block is malformed. Empty list == well-formed.
+
+    Required: a `git` object holding integer `merged_prs` and `authors_human`
+    and a `merged_prs_source` of 'gh-api' or 'git-log'.
+    """
+    if not isinstance(snapshot, dict):
+        return [f"{label} is not a JSON object"]
+    git = snapshot.get("git")
+    if not isinstance(git, dict):
+        return [f"{label} has no git object"]
+    defects = [
+        f"{label} git.{field} is missing or not an integer"
+        for field in _REQUIRED_INT_GIT_FIELDS
+        if not _is_count(git.get(field))
+    ]
+    source = git.get("merged_prs_source")
+    if source not in _VALID_MERGED_PR_SOURCES:
+        defects.append(
+            f"{label} git.merged_prs_source is missing or invalid (got {source!r})"
+        )
+    return defects
+
+
+def regression_guard(
+    prior: Any, regenerated: Any, *, prior_present: bool = True
+) -> List[str]:
+    """Refuse a regenerate that would publish a regressed value over the committed snapshot.
+
+    Fail-closed (f-4efb612f). A scheduled refresh without a GitHub token silently
+    fell back from the gh-api merged-PR count to the lower git-log count, and
+    without a configured human identity counted authors_human 1 -> 0. Either
+    would publish wrong public numbers, so the regenerate is refused and
+    stats.json is left as committed.
+
+    Rules (empty list == accepted):
+      0. Malformed input refuses: a present prior snapshot, or the regenerated
+         object, must carry a well-formed `git` block (see snapshot_defects).
+         Only an absent prior file (prior_present=False) is the bootstrap path.
+      1. Any downgrade of merged_prs_source from 'gh-api' to a non-gh-api source
+         is refused, whatever the count (an equal count is not a free pass).
+      2. authors_human decreases relative to the committed snapshot.
+    """
+    if not prior_present:
+        return snapshot_defects(regenerated, "regenerated object")
+
+    defects = snapshot_defects(prior, "committed snapshot")
+    defects += snapshot_defects(regenerated, "regenerated object")
+    if defects:
+        return defects
+
+    prior_git = prior["git"]
+    new_git = regenerated["git"]
+    errors: List[str] = []
+
+    if (prior_git["merged_prs_source"] == "gh-api"
+            and new_git["merged_prs_source"] != "gh-api"):
+        errors.append(
+            f"merged_prs source would weaken {prior_git['merged_prs']} (gh-api) -> "
+            f"{new_git['merged_prs']} ({new_git['merged_prs_source']!r}): the "
+            "authoritative source was unavailable in this refresh. Re-run with "
+            "GH_TOKEN set so gh-api succeeds."
+        )
+
+    if new_git["authors_human"] < prior_git["authors_human"]:
+        errors.append(
+            f"authors_human would drop {prior_git['authors_human']} -> "
+            f"{new_git['authors_human']}: no human identity resolved for this refresh. "
+            "Set AESOP_HUMAN_EMAILS (or git user.email) before regenerating."
+        )
+    return errors
+
+
+def read_json_snapshot(path: str) -> Tuple[Any, Optional[str]]:
+    """Parse a present snapshot file. Returns (value, None) or (None, refusal reason)."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f), None
+    except (OSError, ValueError) as exc:
+        return None, (
+            f"committed snapshot {path} is unreadable or not valid JSON ({exc}). "
+            "Restore it from git rather than overwriting it."
+        )
+
+
+def write_stats_file(path: Any, data: Dict[str, Any]) -> None:
+    """The single stats.json writer: UTF-8, indent=2, LF newlines on every platform.
+
+    Explicit newline="\\n" stops Windows text mode from emitting CRLF, so the
+    bytes do not depend on the host OS.
+    """
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(data, f, indent=2)
+
+
 class GitStats:
     """Compute statistics from git repository."""
 
@@ -417,9 +521,15 @@ class GitStats:
                     except (ValueError, TypeError):
                         # gh returned non-numeric output, fall through to git
                         pass
+                # Surface the fallback: a silent gh failure is how a lower
+                # git-log count reached a published snapshot (f-4efb612f).
+                sys.stderr.write(
+                    f"[self_stats] gh-api merged-PR count unavailable "
+                    f"(rc={result.returncode}); falling back to git-log\n"
+                )
             except (FileNotFoundError, subprocess.TimeoutExpired, Exception):
                 # gh not found, timeout, or other error — fall through to git
-                pass
+                sys.stderr.write("[self_stats] gh-api merged-PR count unavailable (gh error); falling back to git-log\n")
 
         # Git fallback: count distinct PR numbers from commit subjects
         try:
@@ -1019,11 +1129,7 @@ class StatsCounter:
 
     def save_stats(self, output_file: str = "stats.json") -> None:
         """Regenerate stats.json from live git state."""
-        output_path = Path(output_file)
-        data = self.to_dict_with_metadata()
-
-        with open(output_path, 'w', encoding='utf-8') as f:
-            json.dump(data, f, indent=2)
+        write_stats_file(Path(output_file), self.to_dict_with_metadata())
 
     def load_stats(self, stats_file: str = "stats.json") -> Optional[Dict[str, Any]]:
         """Load previously saved stats from stats.json."""
@@ -1310,7 +1416,24 @@ def main():
     if args.regenerate:
         # Resolve paths relative to repo root
         stats_file = Path(args.repo) / args.stats_file if not Path(args.stats_file).is_absolute() else args.stats_file
-        counter.save_stats(str(stats_file))
+        # Fail closed: never overwrite the committed snapshot with a regressed or
+        # malformed value. Only a genuinely absent prior file is the bootstrap path.
+        prior_present = Path(stats_file).exists()
+        prior, prior_error = (None, None)
+        if prior_present:
+            prior, prior_error = read_json_snapshot(str(stats_file))
+        regenerated = counter.to_dict_with_metadata()
+        if prior_error is not None:
+            refusals = [prior_error]
+        else:
+            refusals = regression_guard(prior, regenerated, prior_present=prior_present)
+        if refusals:
+            for err in refusals:
+                sys.stderr.write(f"REFUSED: {err}\n")
+            sys.stderr.write(f"{stats_file} left unchanged (fail-closed).\n")
+            sys.stderr.flush()
+            return 1
+        write_stats_file(stats_file, regenerated)
         out.write(f"Regenerated {stats_file}\n")
         out.flush()
         return 0
