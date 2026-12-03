@@ -51,10 +51,13 @@ jobs:
         # unauthenticated, self_stats falls back to git-log, and the count drops
         # (f-4efb612f). AESOP_HUMAN_EMAILS supplies the human identity, since
         # checkout sets no user.email, so authors_human otherwise resolves to 0.
+        # --require-authoritative (f-d5d15b01) refuses the refresh outright unless
+        # the count is gh-api sourced with a human author, even when the committed
+        # snapshot is already degraded or absent.
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           AESOP_HUMAN_EMAILS: ${{ vars.AESOP_HUMAN_EMAILS }}
-        run: bash scripts/verify-stats.sh --regenerate
+        run: bash scripts/verify-stats.sh --regenerate --require-authoritative
 
       - name: Check for changes
         id: check
