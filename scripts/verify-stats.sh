@@ -41,6 +41,21 @@ export PYTHONIOENCODING=utf-8
 # Determine mode
 MODE="${1:-check}"
 
+# Optional --require-authoritative (f-d5d15b01), valid only with --regenerate:
+# refuse unless the refresh is gh-api sourced with a human author, even on bootstrap.
+REQUIRE_AUTH_FLAG=""
+if [ "$#" -gt 2 ] || { [ "$#" -eq 2 ] && [ "$2" != "--require-authoritative" ]; }; then
+  echo "Usage: bash scripts/verify-stats.sh [--check|--regenerate [--require-authoritative]]" >&2
+  exit 1
+fi
+if [ "$#" -eq 2 ]; then
+  REQUIRE_AUTH_FLAG="$2"
+fi
+if [ -n "$REQUIRE_AUTH_FLAG" ] && [ "$MODE" != "--regenerate" ] && [ "$MODE" != "regenerate" ]; then
+  echo "verify-stats: --require-authoritative is only valid with --regenerate" >&2
+  exit 1
+fi
+
 case "$MODE" in
   --check|check)
     # Exit 0 if README metrics match stats.json; exit 1 if drift detected
@@ -56,7 +71,8 @@ case "$MODE" in
     python "${REPO_ROOT}/tools/self_stats.py" \
       --regenerate \
       --repo "${REPO_ROOT}" \
-      --stats-file "${STATS_FILE}"
+      --stats-file "${STATS_FILE}" \
+      ${REQUIRE_AUTH_FLAG:+"$REQUIRE_AUTH_FLAG"}
     echo "[verify-stats] Stats regenerated. Run 'git diff stats.json' to review." >&2
     ;;
   *)

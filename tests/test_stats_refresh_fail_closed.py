@@ -101,7 +101,7 @@ class _RepoCase(unittest.TestCase):
         }
         self.stats_file.write_text(json.dumps(data), encoding="utf-8")
 
-    def regenerate(self):
+    def regenerate(self, require_authoritative=False):
         """Run `self_stats.py --regenerate` in-process; return (exit_code, stdout, stderr)."""
 
         def fake_run(args, *a, **kw):
@@ -122,6 +122,8 @@ class _RepoCase(unittest.TestCase):
             "--stats-file",
             str(self.stats_file),
         ]
+        if require_authoritative:
+            argv.append("--require-authoritative")
         out, err = io.StringIO(), io.StringIO()
         # The gh-api path needs a GitHub origin slug. The test process rewrites
         # github.com remotes to a local sink (tests/__init__.py isolation), so
@@ -200,6 +202,85 @@ class HumanAuthorsRefreshTest(_RepoCase):
         self.assertEqual(rc, 0)
         written = json.loads(self.snapshot_bytes().decode("utf-8"))
         self.assertEqual(written["git"]["authors_human"], 1)
+
+
+class RequireAuthoritativeTest(_RepoCase):
+    """(f-d5d15b01) `--require-authoritative` refuses any refresh that is not gh-api plus a human.
+
+    Unlike the comparison rules, this holds even when the committed snapshot is
+    already degraded (git-log, authors_human 0): the prior value cannot excuse it.
+    """
+
+    def test_flag_refuses_git_log_prior_when_gh_unavailable(self):
+        # Degraded prior (git-log, 0 humans); no gh-api, no human identity.
+        # Without the flag the refresh passes (no downgrade relative to prior).
+        self.commit("feat: first change (#1)")
+        self.commit("fix: second change (#2)")
+        self.write_snapshot(merged_prs=2, source="git-log", authors_human=0)
+        before = self.snapshot_bytes()
+        self.gh_rc, self.gh_stdout = 1, ""
+
+        rc, _out, err = self.regenerate(require_authoritative=True)
+
+        self.assertNotEqual(rc, 0, "degraded prior must not excuse a non-authoritative refresh")
+        self.assertIn("REFUSED", err)
+        self.assertEqual(self.snapshot_bytes(), before, "stats.json must be left unchanged")
+
+    def test_flag_refuses_gh_available_but_no_human_identity(self):
+        # gh-api succeeds, but no human identity resolves (authors_human 0).
+        self.commit("feat: first change (#1)")
+        self.commit("fix: second change (#2)")
+        self.write_snapshot(merged_prs=2, source="git-log", authors_human=0)
+        before = self.snapshot_bytes()
+        self.gh_rc, self.gh_stdout = 0, "3\n"
+
+        rc, _out, err = self.regenerate(require_authoritative=True)
+
+        self.assertNotEqual(rc, 0, "authors_human 0 must be refused under the flag")
+        self.assertIn("REFUSED", err)
+        self.assertEqual(self.snapshot_bytes(), before, "stats.json must be left unchanged")
+
+    def test_flag_refuses_absent_prior_when_gh_unavailable(self):
+        # Bootstrap is not an exemption under the flag.
+        self.commit("feat: first change (#1)")
+        self.assertFalse(self.stats_file.exists())
+        self.gh_rc, self.gh_stdout = 1, ""
+
+        rc, _out, err = self.regenerate(require_authoritative=True)
+
+        self.assertNotEqual(rc, 0, "bootstrap without gh-api or a human must be refused")
+        self.assertIn("REFUSED", err)
+        self.assertFalse(self.stats_file.exists(), "no stats.json may be created")
+
+    def test_flag_control_gh_and_human_identity_writes(self):
+        # Control: gh-api available and a human identity configured -> accepted.
+        self.commit("feat: first change (#1)")
+        self.commit("fix: second change (#2)")
+        self.write_snapshot(merged_prs=2, source="git-log", authors_human=0)
+        self.gh_rc, self.gh_stdout = 0, "3\n"
+        os.environ["AESOP_HUMAN_EMAILS"] = HUMAN_EMAIL
+
+        rc, _out, _err = self.regenerate(require_authoritative=True)
+
+        self.assertEqual(rc, 0)
+        written = json.loads(self.snapshot_bytes().decode("utf-8"))
+        self.assertEqual(written["git"]["merged_prs"], 3)
+        self.assertEqual(written["git"]["merged_prs_source"], "gh-api")
+        self.assertEqual(written["git"]["authors_human"], 1)
+
+    def test_without_flag_degraded_prior_still_accepted(self):
+        # Control: without the flag, today's behaviour is unchanged. A git-log /
+        # 0-human prior with no gh-api is not a downgrade, so it still writes.
+        self.commit("feat: first change (#1)")
+        self.commit("fix: second change (#2)")
+        self.write_snapshot(merged_prs=2, source="git-log", authors_human=0)
+        self.gh_rc, self.gh_stdout = 1, ""
+
+        rc, _out, _err = self.regenerate()
+
+        self.assertEqual(rc, 0)
+        written = json.loads(self.snapshot_bytes().decode("utf-8"))
+        self.assertEqual(written["git"]["merged_prs_source"], "git-log")
 
 
 def _fixed_regenerated():
@@ -475,6 +556,30 @@ class VerifyStatsExitCodeTest(unittest.TestCase):
 
         self.assertEqual(proc.returncode, 0, f"bootstrap must succeed; stderr={proc.stderr!r}")
         self.assertTrue(self.stats_file.exists())
+
+    def test_require_authoritative_refusal_propagates_through_wrapper(self):
+        # (f-d5d15b01) The wrapper must pass --require-authoritative through; a
+        # git-log refresh with no gh origin is refused and exits non-zero.
+        self.stats_file.write_text(json.dumps({
+            "generated_at": "2026-12-01T00:00:00+00:00",
+            "git": {"merged_prs": 1, "merged_prs_source": "git-log", "authors_human": 0},
+        }), encoding="utf-8")
+        before = self.stats_file.read_bytes()
+
+        proc = subprocess.run(
+            [_find_bash(), "scripts/verify-stats.sh", "--regenerate", "--require-authoritative"],
+            cwd=str(self.root),
+            env=self.env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
+        )
+
+        self.assertNotEqual(proc.returncode, 0, f"authoritative refusal must exit non-zero; stderr={proc.stderr!r}")
+        self.assertIn("REFUSED", proc.stderr)
+        self.assertEqual(self.stats_file.read_bytes(), before)
 
 
 if __name__ == "__main__":
