@@ -231,6 +231,9 @@ class TurnEngine:
             raise EngineError(f"route {task} has no target")
         fallback_on = (route or {}).get("fallbackOn") or "retryable"
         ordered = self._order(providers, candidates, (route or {}).get("strategy"))
+        if pointer_mode and preset is not None and (len(preset) != 1 or preset[0].get("role") != "user"):
+            # Pointer mode pins one user message; a system or multi-message shape would silently lose messages, so refuse it before any receipt.
+            raise EngineError("pointer mode takes exactly one user message; system and multi-message requests need stream mode")
         in_env = self.cas.put(preset[-1]["content"] if preset else line, role="user") if (pointer_mode and setattr(self, "cas", get_cas(self.cas, env=env)) is None) else None
         if in_env and on_receipt: on_receipt(in_env["ptr_id"])
 

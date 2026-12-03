@@ -51,7 +51,7 @@ from turn_backend import (  # noqa: E402
     TurnResult,
 )
 from turn_engine import EngineError, TurnEngine  # noqa: E402
-from fact_guard import summarize_return_lossless  # noqa: E402
+from fact_guard import DigestRefused, summarize_return_lossless  # noqa: E402
 from turn_frames import FrameWriter  # noqa: E402
 from turn_gate import parse_url, refusal_for  # noqa: E402
 from turn_ptr_loop import get_cas  # noqa: E402
@@ -427,7 +427,12 @@ def _serve(entry, default_model, stdin, stdout, *, pointer_mode=False, connect=N
 
     def run_digest(request):
         engine.cas = get_cas(engine.cas); raw = request["raw"]
-        digest = summarize_return_lossless(request["output_ptr"], engine.cas, ollama_url=entry["raw"].get("base_url"), model=raw.get("model"), direct=bool(raw.get("direct")), connect=connect)
+        try:
+            digest = summarize_return_lossless(request["output_ptr"], engine.cas, ollama_url=entry["raw"].get("base_url"), model=raw.get("model"), direct=bool(raw.get("direct")), connect=connect, gate=lambda model=None: refusal_for(entry, model))
+        except DigestRefused as exc:
+            line = f"error: {entry['id']}: refused: {exc.reason}"; notify_line = _event("notify", request["id"], text=line); writer.control(notify_line)
+            writer.control({"type": "done", "id": request["id"], "ok": False, "exit": EXIT_REFUSED, "output_ptr": request["output_ptr"], "refused": True, "error": line, "text": ""})
+            return
         writer.control({"type": "done", "id": request["id"], "ok": True, "exit": EXIT_OK, "output_ptr": request["output_ptr"], "model": getattr(digest, "model", None), "text": str(digest)})
 
     def run_one(request):

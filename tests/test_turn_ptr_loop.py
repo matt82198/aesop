@@ -190,4 +190,22 @@ class TurnPtrLoopTests(unittest.TestCase):
         sha = hashlib.sha256(b"payload2").hexdigest(); os.symlink(outside_dir, root / "blobs" / sha[:2])
         with self.assertRaises(ValueError): turn_ptr_loop._minimal_cas(root=root).put(b"payload2")
         self.assertEqual(list(outside_dir.iterdir()), [])
+    def _serve_control(self, srv, reqs) -> list:
+        out = io.BytesIO(); turn_cli.main(["--serve", "--base-url", srv.origin, "--model", "ollama/qwen3-coder:30b"], stdin=io.BytesIO("".join(json.dumps(r) + "\n" for r in reqs).encode("utf-8")), stdout=out, stderr=io.StringIO(), connect=srv.connect)
+        return [json.loads(f["payload"]) for f in turn_frames.decode_stream(out.getvalue()) if f["kind"] == "frame" and f["channel"] == "control"]
+    def test_digest_request_model_runs_the_turn_gate_before_connecting(self):
+        # Finding turn.py:430 - a digest request's model went to the summarizer without the gate normal turns apply.
+        cas = turn_ptr_loop.get_cas(env=self.env); ret = cas.put("BUILD_HEAD_OK\n", role="assistant")
+        with _LoopbackOllama(lambda b, n: [{"message": {"role": "assistant", "content": "x"}, "done": True}]) as srv:
+            ctrl = self._serve_control(srv, [{"op": "digest_return", "id": 3, "output_ptr": ret["ptr_id"], "model": "claude-3-opus"}, {"op": "shutdown"}])
+            done = next(c for c in ctrl if c["type"] == "done" and c["id"] == 3)
+            self.assertFalse(done["ok"]); self.assertTrue(done.get("refused")); self.assertIn("Claude", done["error"])
+            self.assertEqual(srv.posts, [])
+    def test_pointer_mode_refuses_system_plus_user_before_receipt(self):
+        # Finding turn_engine.py:234 - pointer mode pinned only the last preset message, so the system message never reached the model.
+        with _LoopbackOllama(lambda b, n: [{"message": {"role": "assistant", "content": "pong"}, "done": True}]) as srv:
+            ctrl = self._serve_control(srv, [{"op": "turn", "id": 1, "prompt": "ping", "system": "SYSTEM_RULE_FRENCH", "pointer_mode": True}, {"op": "shutdown"}])
+            self.assertFalse([c for c in ctrl if c["type"] == "receipt"])
+            done = next(c for c in ctrl if c["type"] == "done" and c["id"] == 1); self.assertFalse(done["ok"])
+            self.assertEqual(srv.posts, [])
 if __name__ == "__main__": unittest.main()

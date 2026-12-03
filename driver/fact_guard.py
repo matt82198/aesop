@@ -64,7 +64,12 @@ def _http_json(base: str, method: str, path: str, payload=None, timeout_s: float
     except Exception: return None
     finally: conn.close()
 
-def summarize_return_lossless(output_ptr, cas, *, ollama_url="http://127.0.0.1:11434", model=None, direct=False, connect=None) -> DigestText:
+class DigestRefused(Exception):
+    """The digest endpoint or model is refused by the turn gate; no digest connection is opened."""
+    def __init__(self, reason: str):
+        super().__init__(reason); self.reason = reason
+def summarize_return_lossless(output_ptr, cas, *, ollama_url="http://127.0.0.1:11434", model=None, direct=False, connect=None, gate=None) -> DigestText:
+    if gate is not None and (reason := gate(model)): raise DigestRefused(reason)  # endpoint and requested model pass the turn gate before any connection
     store = get_cas(cas); env_obj = store.get_envelope(output_ptr); pid, head_block = env_obj["ptr_id"], "\n".join(env_obj.get("head_lines") or ())
     header = f"RETURN_PTR: {pid} ({env_obj['byte_len']} B, {env_obj.get('line_count', 0)} lines)"
     fallback = lambda chosen=None: DigestText("\n".join(p for p in (header, head_block, MODEL_UNAVAILABLE_LINE) if p), output_ptr=pid, model=chosen, degraded=True)
@@ -73,6 +78,7 @@ def summarize_return_lossless(output_ptr, cas, *, ollama_url="http://127.0.0.1:1
     if not chosen:
         if (ps := _http_json(base, "GET", "/api/ps", connect=connect)) is None: return fallback(None)
         chosen = next((str(m.get("name") or m.get("model") or "") for m in (ps.get("models") or ()) if isinstance(m, dict) and "qwen" in str(m.get("name") or m.get("model") or "").lower()), DEFAULT_QWEN_MODEL)
+    if gate is not None and (reason := gate(chosen)): raise DigestRefused(reason)  # a model discovered on /api/ps is gated too
     sliced = execute_ptr_tool({"name": "ptr_slice", "arguments": {"ptr_id": pid, "start": 0, "end": 4096}}, store, [])
     reply = _http_json(base, "POST", "/api/chat", {"model": chosen, "stream": False, "options": {"num_ctx": POINTER_STICKY_CTX}, "messages": [{"role": "system", "content": "Summarize strictly using SUMMARY:, CHANGES:, NEXT: lines only. No # headings or unattested facts."}, {"role": "user", "content": sliced["text"]}]}, timeout_s=15.0, connect=connect)
     if not isinstance(reply, dict): return fallback(chosen)
