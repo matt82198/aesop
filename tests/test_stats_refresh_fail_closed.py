@@ -563,7 +563,7 @@ class VerifyStatsExitCodeTest(unittest.TestCase):
         self.stats_file.write_text(json.dumps({
             "generated_at": "2026-12-01T00:00:00+00:00",
             "git": {"merged_prs": 1, "merged_prs_source": "git-log", "authors_human": 0},
-        }), encoding="utf-8")
+        }), encoding="utf-8", errors="replace")
         before = self.stats_file.read_bytes()
 
         proc = subprocess.run(
