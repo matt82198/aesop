@@ -225,37 +225,67 @@ class MalformedSnapshotTest(_RepoCase):
     """
 
     def _prior_then_regenerate(self, text):
+        """Write `text` as the prior snapshot, regenerate, return (rc, stderr, before, after).
+
+        The helper keeps its own checks; each test body also asserts directly.
+        """
         self.commit("feat: first change (#1)")
         self.stats_file.write_text(text, encoding="utf-8")
         before = self.snapshot_bytes()
         self.gh_rc, self.gh_stdout = 1, ""
 
-        rc, _out, _err = self.regenerate()
+        rc, _out, err = self.regenerate()
+        after = self.snapshot_bytes()
 
         self.assertNotEqual(rc, 0, "malformed prior must fail closed (non-zero exit)")
-        self.assertEqual(self.snapshot_bytes(), before, "stats.json must be left unchanged")
+        self.assertEqual(after, before, "stats.json must be left unchanged")
+        return rc, err, before, after
 
     def test_prior_without_git_object_is_refused(self):
-        self._prior_then_regenerate(json.dumps({"generated_at": "2026-12-01T00:00:00+00:00"}))
+        rc, err, before, after = self._prior_then_regenerate(
+            json.dumps({"generated_at": "2026-12-01T00:00:00+00:00"})
+        )
+        self.assertNotEqual(rc, 0, "prior without a git object must exit non-zero")
+        self.assertIn("REFUSED", err)
+        self.assertEqual(after, before, "stats.json must be left unchanged")
 
     def test_prior_with_non_object_git_is_refused(self):
-        self._prior_then_regenerate(json.dumps({"git": "not-an-object"}))
+        rc, err, before, after = self._prior_then_regenerate(
+            json.dumps({"git": "not-an-object"})
+        )
+        self.assertNotEqual(rc, 0, "prior with non-object git must exit non-zero")
+        self.assertIn("REFUSED", err)
+        self.assertEqual(after, before, "stats.json must be left unchanged")
 
     def test_prior_missing_required_fields_is_refused(self):
-        self._prior_then_regenerate(json.dumps({"git": {"merged_prs": 1}}))
+        rc, err, before, after = self._prior_then_regenerate(
+            json.dumps({"git": {"merged_prs": 1}})
+        )
+        self.assertNotEqual(rc, 0, "prior missing required fields must exit non-zero")
+        self.assertIn("REFUSED", err)
+        self.assertEqual(after, before, "stats.json must be left unchanged")
 
     def test_prior_with_non_integer_count_is_refused(self):
-        self._prior_then_regenerate(json.dumps(
+        rc, err, before, after = self._prior_then_regenerate(json.dumps(
             {"git": {"merged_prs": "1", "merged_prs_source": "git-log", "authors_human": 0}}
         ))
+        self.assertNotEqual(rc, 0, "prior with a non-integer count must exit non-zero")
+        self.assertIn("REFUSED", err)
+        self.assertEqual(after, before, "stats.json must be left unchanged")
 
     def test_prior_with_invalid_source_is_refused(self):
-        self._prior_then_regenerate(json.dumps(
+        rc, err, before, after = self._prior_then_regenerate(json.dumps(
             {"git": {"merged_prs": 1, "merged_prs_source": "bogus", "authors_human": 0}}
         ))
+        self.assertNotEqual(rc, 0, "prior with an invalid source must exit non-zero")
+        self.assertIn("REFUSED", err)
+        self.assertEqual(after, before, "stats.json must be left unchanged")
 
     def test_corrupt_prior_json_is_refused(self):
-        self._prior_then_regenerate("{not valid json")
+        rc, err, before, after = self._prior_then_regenerate("{not valid json")
+        self.assertNotEqual(rc, 0, "corrupt prior JSON must exit non-zero")
+        self.assertIn("REFUSED", err)
+        self.assertEqual(after, before, "stats.json must be left unchanged")
 
     def test_regenerated_object_without_git_is_refused(self):
         self.commit("feat: first change (#1)")
