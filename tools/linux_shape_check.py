@@ -25,7 +25,8 @@ Exit contract:
 
 CLI:
   python tools/linux_shape_check.py [--range <base>..HEAD] [--require-wsl]
-    --range: commit range to check (default: origin/main..HEAD)
+    --range: commit range to check (default: origin/main...HEAD, the branch's own change
+             since its merge-base with origin/main)
     --require-wsl: fail closed if WSL unavailable (AESOP_REQUIRE_LINUX_SHAPE override)
 
 Usage in hook:
@@ -45,6 +46,10 @@ Design detail (moved here from the tools/CLAUDE.md entry):
     empty value, a newline-joined value, or an unevaluable range raises RangeError (exit 1,
     never an empty file list). An unevaluable range is usually an orphan branch with no
     history in common with origin/main; the message says to rebase it onto origin/main.
+  - The default range (no --range) is origin/main...HEAD (DEFAULT_RANGE): three dots, so only
+    the branch's own changes are listed. Main-only additions made after the fork are not in the
+    list; the WSL tree (a copy of HEAD) lacks them, so they must not count. An explicit
+    --range keeps its exact meaning (origin/main..HEAD stays two-dot when passed).
   - Receipt part `linux-shape` (requires_wsl) is skipped when WSL is absent or has no
     distro; a probe error fails closed.
   - WSL shell cap: SHELL_SUITE_WSL_TIMEOUT_S (300 s); a timeout names the hung test.
@@ -265,6 +270,12 @@ def compute_wsl_path(windows_path: Path) -> str:
 
 class RangeError(Exception):
     """A --range that cannot be evaluated. The gate must fail on it, never read it as no files."""
+
+
+# Three dots: the diff from the merge-base to HEAD, i.e. only what THIS branch changed. Two dots
+# (origin/main..HEAD) compares the two tips, so every commit main gained since the fork is listed
+# as changed and the WSL copy of HEAD, which lacks those files, fails the gate.
+DEFAULT_RANGE = "origin/main...HEAD"
 
 
 def get_changed_files(commit_range: str, repo_root: Path) -> List[str]:
@@ -499,7 +510,8 @@ def main():
     parser.add_argument(
         "--range",
         action="append",
-        help="Commit range to check; repeat the flag once per range (default: origin/main..HEAD)",
+        help="Commit range to check; repeat the flag once per range (default: origin/main...HEAD, "
+        "this branch's own change since its merge-base with origin/main)",
     )
     parser.add_argument(
         "--require-wsl",
@@ -507,7 +519,7 @@ def main():
         help="Fail closed if WSL unavailable (AESOP_REQUIRE_LINUX_SHAPE override)",
     )
     args = parser.parse_args()
-    ranges = args.range if args.range is not None else ["origin/main..HEAD"]
+    ranges = args.range if args.range is not None else [DEFAULT_RANGE]
 
     repo_root = get_repo_root()
     try:
