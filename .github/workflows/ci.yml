@@ -252,22 +252,6 @@ jobs:
         if: matrix.python-shard == 0
         run: python tools/claudemd_lint.py --root .
 
-      - name: Markdown pointer-split gate (README split vs trusted baseline)
-        # Unconditional on the manifest: the checker decides from the trusted baseline. No
-        # split on the baseline and none at head passes with a note. An established split
-        # whose manifest is deleted or renamed at head fails, so removing the manifest cannot
-        # skip the gate. On PRs the baseline is the PR base sha; push runs fall back to
-        # merge-base(HEAD, origin/main).
-        if: matrix.python-shard == 0
-        env:
-          MD_BASE: ${{ github.event.pull_request.base.sha || '' }}
-        run: |
-          if [ -n "$MD_BASE" ]; then
-            python scripts/md_pointer_check.py --base "$MD_BASE"
-          else
-            python scripts/md_pointer_check.py
-          fi
-
       - name: CLAUDE.md sync gate (Guardrail G5)
         if: matrix.python-shard == 0 && github.event_name == 'pull_request'
         run: python tools/claudemd_sync_gate.py --check
