@@ -26,6 +26,8 @@
 #   CONDUCTOR_ROOT    explicit value wins; otherwise resolved by daemons/conductor-root.sh.
 #                     Install refuses when nothing resolves (fail closed).
 #   AESOP_STATE_ROOT  written into the units / cron lines when set.
+#   PATH              the installing shell's PATH is written into the units and cron lines
+#                     (services and cron start with a minimal PATH). Refused if unsafe.
 #   XDG_CONFIG_HOME, HOME  choose the unit directory.
 #   AESOP_ROOT is never read: it is the checkout that contains this script.
 #
@@ -57,6 +59,14 @@ fail() {
 usage_error() {
   printf 'install-tasks.sh: %s\n' "$1" >&2
   exit 2
+}
+
+# fail_written MESSAGE: a systemctl step failed after the unit files were written. Say so
+# and name the removal path: nothing is rolled back automatically.
+fail_written() {
+  printf 'install-tasks.sh: %s; the unit files were written to %s and are still in place. To remove them run: sh %s/install-tasks.sh uninstall\n' \
+    "$1" "$unit_dir" "$script_dir" >&2
+  exit 1
 }
 
 usage() {
@@ -192,6 +202,10 @@ resolve_roots() {
   if [ -n "${AESOP_STATE_ROOT:-}" ]; then
     safe_path "$AESOP_STATE_ROOT" AESOP_STATE_ROOT
   fi
+  # The installing user's PATH is baked into the unit and the cron line: services and cron
+  # start with a minimal PATH that lacks ~/.local/bin, where flock/python3/gh may live.
+  safe_path "$PATH" PATH
+  install_path=$PATH
 }
 
 # resolve_bash: absolute bash for ExecStart (systemd requires an absolute executable).
@@ -210,6 +224,14 @@ need_systemctl() {
   fi
 }
 
+# need_user_bus: the systemd user manager must answer before any unit file is written.
+# A systemctl binary alone is not enough (WSL without systemd, SSH without a user session).
+need_user_bus() {
+  if ! systemctl --user show-environment >/dev/null 2>&1; then
+    fail "systemd user manager is not reachable (systemctl --user show-environment failed); nothing was written. Use 'install --cron' for crontab lines instead"
+  fi
+}
+
 # ---------------------------------------------------------------------------
 # Unit and cron renderers (each writes one file's content to stdout)
 # ---------------------------------------------------------------------------
@@ -224,6 +246,7 @@ render_service() {
   printf '%s\n' 'Type=oneshot'
   printf 'Environment="AESOP_ROOT=%s"\n' "$aesop_root"
   printf 'Environment="CONDUCTOR_ROOT=%s"\n' "$conductor_root"
+  printf 'Environment="PATH=%s"\n' "$install_path"
   if [ -n "${AESOP_STATE_ROOT:-}" ]; then
     printf 'Environment="AESOP_STATE_ROOT=%s"\n' "$AESOP_STATE_ROOT"
   fi
@@ -250,7 +273,7 @@ render_timer() {
 
 # cron_env: the environment prefix for a crontab line (single-quoted values).
 cron_env() {
-  ce_out="CONDUCTOR_ROOT='$conductor_root'"
+  ce_out="PATH='$install_path' CONDUCTOR_ROOT='$conductor_root'"
   if [ -n "${AESOP_STATE_ROOT:-}" ]; then
     ce_out="AESOP_STATE_ROOT='$AESOP_STATE_ROOT' $ce_out"
   fi
@@ -283,8 +306,13 @@ check_foreign() {
 }
 
 # write_unit PATH RENDERER NAME: render into a temp file, then move it into place.
+# The temp file is removed on EXIT, INT and TERM. INT and TERM exit explicitly so the
+# shell does not resume after the handler; the traps are cleared once the move succeeds.
 write_unit() {
   wu_tmp="$1.tmp.$$"
+  trap 'rm -f "$wu_tmp"' EXIT
+  trap 'rm -f "$wu_tmp"; exit 130' INT
+  trap 'rm -f "$wu_tmp"; exit 143' TERM
   if ! "$2" "$3" > "$wu_tmp"; then
     rm -f "$wu_tmp"
     fail "cannot render $1"
@@ -293,6 +321,7 @@ write_unit() {
     rm -f "$wu_tmp"
     fail "cannot move unit into place: $1"
   fi
+  trap - EXIT INT TERM
 }
 
 # show_unit PATH RENDERER NAME: dry-run output for one file.
@@ -331,16 +360,17 @@ do_install() {
     return 0
   fi
   need_systemctl
+  need_user_bus
   mkdir -p "$unit_dir" || fail "cannot create $unit_dir"
   for name in $TASKS; do
     write_unit "$unit_dir/$UNIT_PREFIX$name.service" render_service "$name"
     write_unit "$unit_dir/$UNIT_PREFIX$name.timer" render_timer "$name"
     printf 'wrote %s%s.service and .timer in %s\n' "$UNIT_PREFIX" "$name" "$unit_dir"
   done
-  systemctl --user daemon-reload || fail "systemctl --user daemon-reload failed"
+  systemctl --user daemon-reload || fail_written "systemctl --user daemon-reload failed"
   for name in $TASKS; do
     systemctl --user enable --now "$UNIT_PREFIX$name.timer" \
-      || fail "systemctl --user enable --now $UNIT_PREFIX$name.timer failed"
+      || fail_written "systemctl --user enable --now $UNIT_PREFIX$name.timer failed"
   done
 }
 
@@ -356,8 +386,23 @@ remove_owned() {
   fi
 }
 
-# do_uninstall: disable and remove every managed unit this script wrote.
+# any_managed_installed: true when at least one managed unit this script wrote is present.
+any_managed_installed() {
+  for name in $MANAGED_TASKS; do
+    if owned "$unit_dir/$UNIT_PREFIX$name.service" || owned "$unit_dir/$UNIT_PREFIX$name.timer"; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# do_uninstall: disable and remove every managed unit this script wrote. With nothing
+# installed (a cron-only host, say) it exits 0 without needing systemctl.
 do_uninstall() {
+  if ! any_managed_installed; then
+    printf 'nothing is installed; nothing to uninstall\n'
+    return 0
+  fi
   if [ "$dry_run" -eq 0 ]; then
     need_systemctl
   fi

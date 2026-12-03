@@ -41,12 +41,18 @@ export CONDUCTOR_ROOT
 SYSTEMCTL_LOG="$TMP_DIR/systemctl.log"
 export SYSTEMCTL_LOG
 
-# systemctl stub: records its argv, never touches a real user manager.
+# systemctl stub: records its argv, never touches a real user manager. SYSTEMCTL_FAIL_ON=PATTERN
+# makes every call whose argv contains PATTERN exit 1 (used to fail a chosen subcommand).
 STUB_DIR="$TMP_DIR/stubs"
 mkdir -p "$STUB_DIR"
 cat > "$STUB_DIR/systemctl" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$*" >> "$SYSTEMCTL_LOG"
+if [ -n "${SYSTEMCTL_FAIL_ON:-}" ]; then
+  case "$*" in
+    *"$SYSTEMCTL_FAIL_ON"*) exit 1 ;;
+  esac
+fi
 exit 0
 EOF
 chmod +x "$STUB_DIR/systemctl"
@@ -67,6 +73,20 @@ for tool in dirname basename mkdir cat rm grep sed tr mv cp printf wc ls; do
       ;;
   esac
 done
+
+# mv stub: signals the installer while it is writing a unit (MV_SIGNAL=INT or TERM) and
+# leaves the temp file behind, which is what an interrupt during write_unit looks like.
+# The sleep keeps the stub alive so the signal lands while the installer waits on it; on
+# some hosts (MSYS) delivery is asynchronous and would otherwise race the installer's exit.
+MV_STUB_DIR="$TMP_DIR/mv-stub"
+mkdir -p "$MV_STUB_DIR"
+cat > "$MV_STUB_DIR/mv" <<'EOF'
+#!/bin/sh
+kill -"$MV_SIGNAL" "$PPID"
+sleep 1
+exit 0
+EOF
+chmod +x "$MV_STUB_DIR/mv"
 
 UNIT_DIR="$XDG_CONFIG_HOME/systemd/user"
 WD_SVC="$UNIT_DIR/aesop-daemon-watchdog.service"
@@ -107,6 +127,26 @@ run_installer_nosys() {
   (
     PATH="$NOSYS_DIR"
     export PATH
+    exec "$SH_BIN" "$SCRIPT" "$@"
+  ) >"$OUT" 2>"$ERR" || rc=$?
+}
+
+# run_installer_failing SUBCMD ARGS...: systemctl stub fails every call matching SUBCMD.
+run_installer_failing() {
+  rc=0
+  (
+    SYSTEMCTL_FAIL_ON=$1
+    export SYSTEMCTL_FAIL_ON
+    shift
+    exec "$SH_BIN" "$SCRIPT" "$@"
+  ) >"$OUT" 2>"$ERR" || rc=$?
+}
+
+# run_installer_no_conductor ARGS...: CONDUCTOR_ROOT unset, so nothing can resolve it.
+run_installer_no_conductor() {
+  rc=0
+  (
+    unset CONDUCTOR_ROOT
     exec "$SH_BIN" "$SCRIPT" "$@"
   ) >"$OUT" 2>"$ERR" || rc=$?
 }
@@ -272,6 +312,151 @@ check "no verb is a usage error (exit 2)" [ "$rc" -eq 2 ]
 run_installer --cron uninstall
 check "--cron with uninstall is a usage error (exit 2)" [ "$rc" -eq 2 ]
 check "usage errors write nothing" [ ! -e "$UNIT_DIR" ]
+
+# ---------------------------------------------------------------------------
+# Section 10: user manager unreachable -> nothing is written (P1 write-before-bus-check)
+# ---------------------------------------------------------------------------
+reset_fixture
+run_installer_failing show-environment install
+check "unreachable user manager: install exits non-zero" [ "$rc" -ne 0 ]
+check "unreachable user manager: install probes the user manager first" \
+  grep -qF -- '--user show-environment' "$SYSTEMCTL_LOG"
+check "unreachable user manager: install writes no unit directory" [ ! -e "$UNIT_DIR" ]
+check "unreachable user manager: install reloads nothing" \
+  sh -c '[ ! -e "$1" ] || ! grep -qF daemon-reload "$1"' _ "$SYSTEMCTL_LOG"
+check "unreachable user manager: message names --cron as the alternative" \
+  grep -qF -- '--cron' "$ERR"
+
+# ---------------------------------------------------------------------------
+# Section 11: explicit PATH in the unit and the cron line (P1 no PATH)
+# ---------------------------------------------------------------------------
+reset_fixture
+run_installer install
+check "service carries an explicit Environment=PATH line" \
+  grep -qFx "Environment=\"PATH=$PATH\"" "$WD_SVC"
+reset_fixture
+run_installer --cron install
+check "cron line carries the installing user's PATH" grep -qF "PATH='$PATH'" "$OUT"
+reset_fixture
+bad_path="$TMP_DIR/q'path:$PATH"
+rc=0
+env "PATH=$bad_path" "$SH_BIN" "$SCRIPT" --cron install >"$OUT" 2>"$ERR" || rc=$?
+check "PATH containing a quote is refused (safe_path)" [ "$rc" -ne 0 ]
+check "PATH refusal writes no cron line" [ ! -s "$OUT" ]
+
+# ---------------------------------------------------------------------------
+# Section 12: systemctl failures after the unit files are written (P2)
+# ---------------------------------------------------------------------------
+reset_fixture
+run_installer_failing daemon-reload install
+check "daemon-reload failure exits non-zero" [ "$rc" -ne 0 ]
+check "daemon-reload failure says the unit files were written" grep -qF 'were written' "$ERR"
+check "daemon-reload failure names the uninstall removal path" grep -qF 'uninstall' "$ERR"
+check "daemon-reload failure leaves the written units in place" \
+  sh -c '[ -e "$1" ] && [ -e "$2" ]' _ "$WD_SVC" "$WD_TMR"
+
+reset_fixture
+run_installer_failing enable install
+check "enable --now failure exits non-zero" [ "$rc" -ne 0 ]
+check "enable --now failure says the unit files were written" grep -qF 'were written' "$ERR"
+check "enable --now failure names the uninstall removal path" grep -qF 'uninstall' "$ERR"
+
+# ---------------------------------------------------------------------------
+# Section 13: uninstall with nothing installed needs no systemctl (P2 cron-only host)
+# ---------------------------------------------------------------------------
+reset_fixture
+run_installer_nosys uninstall
+check "uninstall with nothing installed and no systemctl exits 0" [ "$rc" -eq 0 ]
+check "uninstall with nothing installed says nothing is installed" \
+  grep -qF 'nothing is installed' "$OUT"
+reset_fixture
+rm -f "$SYSTEMCTL_LOG"
+run_installer uninstall
+check "uninstall with nothing installed exits 0 with systemctl present" [ "$rc" -eq 0 ]
+check "uninstall with nothing installed runs no systemctl" [ ! -e "$SYSTEMCTL_LOG" ]
+
+# ---------------------------------------------------------------------------
+# Section 14: an interrupt during write_unit removes the temp file (P2)
+# ---------------------------------------------------------------------------
+for sig in INT TERM; do
+  reset_fixture
+  rc=0
+  (
+    PATH="$MV_STUB_DIR:$PATH"
+    export PATH
+    MV_SIGNAL=$sig
+    export MV_SIGNAL
+    exec "$SH_BIN" "$SCRIPT" install
+  ) >"$OUT" 2>"$ERR" || rc=$?
+  check "SIG$sig during unit write exits non-zero" [ "$rc" -ne 0 ]
+  check "SIG$sig during unit write leaves no temp file behind" \
+    sh -c '! ls -1A "$1" 2>/dev/null | grep -qF .tmp.' _ "$UNIT_DIR"
+done
+
+# ---------------------------------------------------------------------------
+# Section 15: second run is idempotent
+# ---------------------------------------------------------------------------
+reset_fixture
+run_installer install
+cp "$WD_SVC" "$TMP_DIR/first.service"
+cp "$WD_TMR" "$TMP_DIR/first.timer"
+run_installer install
+check "second install exits 0" [ "$rc" -eq 0 ]
+check "second install rewrites the service byte-identically" cmp -s "$WD_SVC" "$TMP_DIR/first.service"
+check "second install rewrites the timer byte-identically" cmp -s "$WD_TMR" "$TMP_DIR/first.timer"
+check "second install leaves exactly the watchdog pair" \
+  [ "$(ls -1A "$UNIT_DIR" | wc -l | tr -d ' ')" -eq 2 ]
+check "second install re-enables the timer" \
+  [ "$(grep -cF -- 'enable --now aesop-daemon-watchdog.timer' "$SYSTEMCTL_LOG")" -eq 2 ]
+
+# ---------------------------------------------------------------------------
+# Section 16: unresolved CONDUCTOR_ROOT refuses and writes nothing (fail closed)
+# ---------------------------------------------------------------------------
+reset_fixture
+run_installer_no_conductor install
+check "unresolved CONDUCTOR_ROOT: install exits non-zero" [ "$rc" -ne 0 ]
+check "unresolved CONDUCTOR_ROOT: message names the variable" grep -qF 'CONDUCTOR_ROOT' "$ERR"
+check "unresolved CONDUCTOR_ROOT: install writes no unit directory" [ ! -e "$UNIT_DIR" ]
+check "unresolved CONDUCTOR_ROOT: install runs no systemctl" [ ! -e "$SYSTEMCTL_LOG" ]
+run_installer_no_conductor --cron install
+check "unresolved CONDUCTOR_ROOT: --cron refuses too" [ "$rc" -ne 0 ]
+check "unresolved CONDUCTOR_ROOT: --cron prints no line" [ ! -s "$OUT" ]
+
+# ---------------------------------------------------------------------------
+# Section 17: install path containing a space
+# ---------------------------------------------------------------------------
+SPACE_CHECKOUT="$TMP_DIR/with space/checkout"
+mkdir -p "$SPACE_CHECKOUT"
+cp -R "$REPO_ROOT/daemons" "$SPACE_CHECKOUT/daemons"
+SPACE_SCRIPT="$SPACE_CHECKOUT/daemons/install-tasks.sh"
+reset_fixture
+rc=0
+sh "$SPACE_SCRIPT" install >"$OUT" 2>"$ERR" || rc=$?
+check "install from a path with a space exits 0" [ "$rc" -eq 0 ]
+check "spaced path: service ExecStart quotes the watchdog script path" \
+  grep -qF "\"$SPACE_CHECKOUT/daemons/run-watchdog.sh\" --once" "$WD_SVC"
+check "spaced path: service AESOP_ROOT Environment is quoted and intact" \
+  grep -qFx "Environment=\"AESOP_ROOT=$SPACE_CHECKOUT\"" "$WD_SVC"
+check "spaced path: service log path is intact" \
+  grep -qFx "StandardOutput=append:$SPACE_CHECKOUT/state/cron-watchdog.log" "$WD_SVC"
+rc=0
+sh "$SPACE_SCRIPT" --cron install >"$OUT" 2>"$ERR" || rc=$?
+check "spaced path: cron line single-quotes the watchdog script path" \
+  grep -qF "bash '$SPACE_CHECKOUT/daemons/run-watchdog.sh' --once" "$OUT"
+
+# ---------------------------------------------------------------------------
+# Section 18: safe_path refusals for a quote and a newline (AESOP_STATE_ROOT)
+# ---------------------------------------------------------------------------
+reset_fixture
+rc=0
+env "AESOP_STATE_ROOT=$TMP_DIR/state'quote" "$SH_BIN" "$SCRIPT" --cron install >"$OUT" 2>"$ERR" || rc=$?
+check "AESOP_STATE_ROOT with a quote is refused" [ "$rc" -ne 0 ]
+check "quote refusal prints no cron line" [ ! -s "$OUT" ]
+rc=0
+nl_state=$(printf 'state\nroot')
+env "AESOP_STATE_ROOT=$nl_state" "$SH_BIN" "$SCRIPT" --cron install >"$OUT" 2>"$ERR" || rc=$?
+check "AESOP_STATE_ROOT with a newline is refused" [ "$rc" -ne 0 ]
+check "newline refusal names the newline" grep -qF 'newline' "$ERR"
 
 printf '\n%d tests: %d passed, %d failed\n' "$test_count" "$pass_count" "$fail_count"
 [ "$fail_count" -eq 0 ]
