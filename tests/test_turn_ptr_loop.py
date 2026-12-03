@@ -7,7 +7,12 @@ REPO = Path(__file__).resolve().parent.parent
 for _p in (REPO, REPO / "driver", REPO / "tests"):
     if str(_p) not in sys.path: sys.path.insert(0, str(_p))
 import turn as turn_cli  # noqa: E402
-import turn_frames, turn_ptr_loop  # noqa: E402
+import turn_backend, turn_frames, turn_ptr_loop  # noqa: E402
+def _symlinks_supported() -> bool:
+    """True when this platform lets the test process create symlinks (Windows often does not)."""
+    with tempfile.TemporaryDirectory() as d:
+        try: os.symlink(d, os.path.join(d, "probe_link")); return True
+        except (OSError, NotImplementedError): return False
 class _LoopbackOllama:
     def __init__(self, post_fn, ps_models=()):
         self.posts, self._post_fn, self._ps, self.connect = [], post_fn, list(ps_models), None
@@ -79,4 +84,110 @@ class TurnPtrLoopTests(unittest.TestCase):
             self.assertEqual(next(c for c in ctrl if c["type"] == "receipt")["input_ptr"], next(c for c in ctrl if c["type"] == "done" and c["id"] == 1)["input_ptr"])
             self.assertEqual(cas.get_text(next(c for c in ctrl if c["type"] == "done" and c["id"] == 1)["output_ptr"]), "pong")
             self.assertIn("MODEL_UNAVAILABLE: Qwen digest omitted", next(c for c in ctrl if c["type"] == "done" and c["id"] == 2)["text"])
+    def _native_entry(self, srv):
+        return {"id": "ollama", "raw": {"type": "ollama", "base_url": srv.origin, "models": "any", "is_local": True}}
+    def _openai_entry(self, srv):
+        return {"id": "openai", "raw": {"type": "openai_compatible", "base_url": srv.origin + "/v1", "models": "any", "is_local": True}}
+    def test_openai_compatible_complete_tool_call_does_not_name_error(self):
+        # Finding turn_ptr_loop.py:129 - json.dumps(ao) read before assignment when native is false.
+        cas = turn_ptr_loop.get_cas(env=self.env); cur = cas.put("x" * 9000, role="user"); pid = cur["ptr_id"]
+        def steps(b, n):
+            if n == 1: return [{"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c1", "type": "function", "function": {"name": "ptr_inspect", "arguments": json.dumps({"ptr_id": pid})}}]}, "finish_reason": "tool_calls"}]}]
+            return [{"choices": [{"delta": {"content": "final answer"}, "finish_reason": "stop"}]}]
+        with _LoopbackOllama(steps) as srv:
+            res = turn_ptr_loop.run_pointer_turn(self._openai_entry(srv), "qwen3-coder", turn_ptr_loop.build_pointer_messages([], cur, env=self.env), cas=cas, env=self.env, connect=srv.connect)
+            self.assertTrue(res.ok, res.error); self.assertEqual(res.text, "final answer"); self.assertEqual(len(srv.posts), 2)
+            asst, tool = srv.posts[1]["body"]["messages"][-2], srv.posts[1]["body"]["messages"][-1]
+            self.assertIsInstance(asst["tool_calls"][0]["function"]["arguments"], str)
+            self.assertEqual(tool["role"], "tool"); self.assertEqual(json.loads(tool["content"])["ptr_id"], pid)
+    def test_stream_error_frame_is_a_failure_not_exit_ok(self):
+        # Finding turn_ptr_loop.py:128 - an HTTP 200 stream carrying an error object returned EXIT_OK.
+        cas = turn_ptr_loop.get_cas(env=self.env); cur = cas.put("hello", role="user")
+        with _LoopbackOllama(lambda b, n: [{"error": "model runner crashed"}]) as srv:
+            res = turn_ptr_loop.run_pointer_turn(self._native_entry(srv), "qwen3-coder:30b", turn_ptr_loop.build_pointer_messages([], cur, env=self.env), cas=cas, env=self.env, connect=srv.connect)
+            self.assertFalse(res.ok); self.assertNotEqual(res.exit_code, turn_backend.EXIT_OK); self.assertIn("model runner crashed", res.error)
+    def test_truncated_native_stream_without_done_is_a_failure(self):
+        # Finding turn_ptr_loop.py:128 - a stream that ends after a partial content frame returned that text as complete.
+        cas = turn_ptr_loop.get_cas(env=self.env); cur = cas.put("hello", role="user")
+        with _LoopbackOllama(lambda b, n: [{"message": {"role": "assistant", "content": "partial"}, "done": False}]) as srv:
+            res = turn_ptr_loop.run_pointer_turn(self._native_entry(srv), "qwen3-coder:30b", turn_ptr_loop.build_pointer_messages([], cur, env=self.env), cas=cas, env=self.env, connect=srv.connect)
+            self.assertFalse(res.ok); self.assertNotEqual(res.exit_code, turn_backend.EXIT_OK); self.assertNotEqual(res.text, "partial")
+    def test_truncated_openai_stream_without_finish_reason_is_a_failure(self):
+        # Finding turn_ptr_loop.py:128 - OpenAI-compatible stream with no finish_reason must not count as complete.
+        cas = turn_ptr_loop.get_cas(env=self.env); cur = cas.put("hello", role="user")
+        with _LoopbackOllama(lambda b, n: [{"choices": [{"delta": {"content": "partial"}, "finish_reason": None}]}]) as srv:
+            res = turn_ptr_loop.run_pointer_turn(self._openai_entry(srv), "qwen3-coder", turn_ptr_loop.build_pointer_messages([], cur, env=self.env), cas=cas, env=self.env, connect=srv.connect)
+            self.assertFalse(res.ok); self.assertNotEqual(res.exit_code, turn_backend.EXIT_OK)
+    def test_tool_request_at_round_limit_is_failure_not_final_answer(self):
+        # Finding turn_ptr_loop.py:126 - calls forced to [] on the last round, so an outstanding tool request returned EXIT_OK.
+        cas = turn_ptr_loop.get_cas(env=self.env); cur = cas.put("x" * 9000, role="user"); pid = cur["ptr_id"]
+        steps = lambda b, n: [{"message": {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "ptr_inspect", "arguments": {"ptr_id": pid}}}]}, "done": True}]
+        with _LoopbackOllama(steps) as srv:
+            res = turn_ptr_loop.run_pointer_turn(self._native_entry(srv), "qwen3-coder:30b", turn_ptr_loop.build_pointer_messages([], cur, env=self.env), cas=cas, env=self.env, connect=srv.connect)
+            self.assertFalse(res.ok); self.assertEqual(res.exit_code, turn_backend.EXIT_PROVIDER); self.assertEqual(res.error, "max tool rounds exceeded")
+            self.assertEqual(len(srv.posts), turn_ptr_loop.MAX_TOOL_ROUNDS + 1)
+    def test_unresolved_tool_pointer_returns_structured_tool_error(self):
+        # Finding turn_ptr_loop.py:132 - a valid-format digest with no stored blob raised out of run_pointer_turn.
+        cas = turn_ptr_loop.get_cas(env=self.env); cur = cas.put("x" * 9000, role="user"); missing = "a" * 64
+        def steps(b, n):
+            if n == 1: return [{"message": {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "ptr_slice", "arguments": {"ptr_id": missing, "field": "blob"}}}]}, "done": True}]
+            return [{"message": {"role": "assistant", "content": "recovered"}, "done": True}]
+        with _LoopbackOllama(steps) as srv:
+            res = turn_ptr_loop.run_pointer_turn(self._native_entry(srv), "qwen3-coder:30b", turn_ptr_loop.build_pointer_messages([], cur, env=self.env), cas=cas, env=self.env, connect=srv.connect)
+            self.assertTrue(res.ok, res.error); self.assertEqual(res.text, "recovered")
+            tool = srv.posts[1]["body"]["messages"][-1]; self.assertEqual(tool["role"], "tool"); self.assertFalse(json.loads(tool["content"])["ok"])
+    def test_fragmented_openai_tool_call_is_assembled_into_one_call(self):
+        # Finding turn_ptr_loop.py:118 - fragments sharing one index were kept as separate calls.
+        cas = turn_ptr_loop.get_cas(env=self.env); cur = cas.put("x" * 9000, role="user"); pid = cur["ptr_id"]
+        def steps(b, n):
+            if n == 1: return [
+                {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c1", "type": "function", "function": {"name": "ptr_inspect", "arguments": '{"ptr_id": '}}]}, "finish_reason": None}]},
+                {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": json.dumps(pid) + "}"}}]}, "finish_reason": "tool_calls"}]}]
+            return [{"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}]
+        with _LoopbackOllama(steps) as srv:
+            res = turn_ptr_loop.run_pointer_turn(self._openai_entry(srv), "qwen3-coder", turn_ptr_loop.build_pointer_messages([], cur, env=self.env), cas=cas, env=self.env, connect=srv.connect)
+            self.assertTrue(res.ok, res.error)
+            asst = srv.posts[1]["body"]["messages"][-2]; self.assertEqual(len(asst["tool_calls"]), 1)
+            self.assertEqual(asst["tool_calls"][0]["function"]["name"], "ptr_inspect"); self.assertEqual(json.loads(asst["tool_calls"][0]["function"]["arguments"]), {"ptr_id": pid})
+            tools = [m for m in srv.posts[1]["body"]["messages"] if m["role"] == "tool"]; self.assertEqual(len(tools), 1); self.assertTrue(json.loads(tools[0]["content"])["ok"])
+    def test_envelope_read_verifies_blob_and_rejects_stale_cache(self):
+        # Finding turn_ptr_loop.py:49 - _minimal_cas.get_envelope trusted the cached envelope without checking its blob.
+        store = turn_ptr_loop._minimal_cas(root=self.env["AESOP_CAS_ROOT"]); ptr = store.put("alpha\nbeta\n", role="user"); sha = ptr["sha256"]
+        cache = Path(self.env["AESOP_CAS_ROOT"]) / "envelopes" / sha[:2] / sha
+        cache.write_text(json.dumps({**ptr, "head_lines": ["STALE"]}), encoding="utf-8")
+        self.assertNotIn("STALE", json.dumps(store.get_envelope(ptr["ptr_id"])))
+        (Path(self.env["AESOP_CAS_ROOT"]) / "blobs" / sha[:2] / sha).unlink()
+        with self.assertRaises((OSError, ValueError)): store.get_envelope(ptr["ptr_id"])
+    def test_bare_sha_current_ptr_resolves_to_blob_not_literal_text(self):
+        # Finding turn_ptr_loop.py:57 - a bare 64-hex pointer id was stored as user text (the digest itself).
+        cas = turn_ptr_loop.get_cas(env=self.env); ptr = cas.put("the referenced input", role="user")
+        msgs = turn_ptr_loop.build_pointer_messages([], ptr["sha256"], env=self.env)
+        self.assertEqual(msgs[-1]["content"], "the referenced input")
+    def test_long_ledger_is_bounded_under_prompt_budget(self):
+        # Finding turn_ptr_loop.py:67 - all ledger lines lived in the first message and were never trimmed.
+        cas = turn_ptr_loop.get_cas(env=self.env); cur = cas.put("current", role="user")
+        ledger = [{"turn": i, "input_ptr": "sha256:" + f"{i:064x}", "output_ptr": "", "input_bytes": 5000, "output_bytes": 0} for i in range(2000)]
+        msgs = turn_ptr_loop.build_pointer_messages(ledger, cur, env=self.env)
+        self.assertLessEqual(sum(len(m["content"]) for m in msgs), turn_ptr_loop.PROMPT_CHAR_BUDGET); self.assertIn("T1999", msgs[0]["content"])
+    def test_ptr_search_caps_hits_and_serialized_size(self):
+        # Finding turn_ptr_loop.py:85 - a caller-supplied max_hits had no upper bound.
+        cas = turn_ptr_loop.get_cas(env=self.env); ptr = cas.put("a" * 10000, role="user")
+        res = turn_ptr_loop.execute_ptr_tool({"name": "ptr_search", "arguments": {"ptr_id": ptr["ptr_id"], "query": "a", "max_hits": 1000000}}, cas, [], env=self.env)
+        self.assertLessEqual(len(res["matches"]), 10); self.assertLessEqual(len(json.dumps(res)), turn_ptr_loop.MAX_SLICE_BYTES)
+    @unittest.skipUnless(_symlinks_supported(), "symlink creation needs privilege on this platform (runs on Ubuntu)")
+    def test_fallback_cas_put_refuses_symlinked_blob_destination(self):
+        # Finding turn_ptr_loop.py:32 - write_bytes followed a symlink and overwrote a file outside the CAS root.
+        import hashlib
+        root, outside = Path(self._tmp.name) / "fallback", Path(self._tmp.name) / "outside.txt"; outside.write_text("KEEP", encoding="utf-8")
+        sha = hashlib.sha256(b"payload").hexdigest(); (root / "blobs" / sha[:2]).mkdir(parents=True); os.symlink(outside, root / "blobs" / sha[:2] / sha)
+        with self.assertRaises(ValueError): turn_ptr_loop._minimal_cas(root=root).put(b"payload")
+        self.assertEqual(outside.read_text(encoding="utf-8"), "KEEP")
+    @unittest.skipUnless(_symlinks_supported(), "symlink creation needs privilege on this platform (runs on Ubuntu)")
+    def test_fallback_cas_put_refuses_symlinked_shard_directory(self):
+        # Finding turn_ptr_loop.py:32 - a symlinked shard directory redirects the blob write outside the root.
+        import hashlib
+        root, outside_dir = Path(self._tmp.name) / "fallback2", Path(self._tmp.name) / "outside_dir"; outside_dir.mkdir(); (root / "blobs").mkdir(parents=True)
+        sha = hashlib.sha256(b"payload2").hexdigest(); os.symlink(outside_dir, root / "blobs" / sha[:2])
+        with self.assertRaises(ValueError): turn_ptr_loop._minimal_cas(root=root).put(b"payload2")
+        self.assertEqual(list(outside_dir.iterdir()), [])
 if __name__ == "__main__": unittest.main()

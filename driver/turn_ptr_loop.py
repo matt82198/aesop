@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Sticky-16k CAS pointer turn loop and bounded deterministic tools for Qwen."""
-import codecs, hashlib, http.client, importlib, json, os, re, sys, time
+import codecs, hashlib, http.client, importlib, json, os, re, stat, sys, time
 from collections import namedtuple
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -12,8 +12,9 @@ from openai_compatible_driver import is_ollama_base_url  # noqa: E402
 from turn_backend import EXIT_OK, EXIT_PROVIDER  # noqa: E402
 from turn_context import is_ollama  # noqa: E402
 from turn_gate import refusal_for  # noqa: E402
-from turn_stream import DEFAULT_TIMEOUT_MS, EXIT_CANCELLED, CancelToken, _connect_failure, _default_connect, _is_timeout, _positive_number, _timeout_failure, exit_code_for, provider_message, status_failure  # noqa: E402
+from turn_stream import DEFAULT_TIMEOUT_MS, EXIT_CANCELLED, CancelToken, TurnFailure, _connect_failure, _default_connect, _is_timeout, _positive_number, _timeout_failure, exit_code_for, provider_message, status_failure  # noqa: E402
 POINTER_STICKY_CTX, PROMPT_CHAR_BUDGET, INLINE_SHORT_MAX, INLINE_INPUT_MAX, MAX_SLICE_BYTES, MAX_TOOL_ROUNDS = 16384, 36000, 2048, 4096, 4096, 6
+MAX_SEARCH_HITS, LEDGER_CHAR_BUDGET = 10, PROMPT_CHAR_BUDGET // 2  # fixed search result cap; ledger share of the prompt budget
 _SHA_RE, _SEC_RE = re.compile(r"[0-9a-fA-F]{64}"), re.compile(r"^(?:#{1,4}\s+.+|={3,}.*|-{3,}.*|diff --git .+)$")
 PTR_TOOLS = [{"type": "function", "function": {"name": n, "parameters": {"type": "object", "properties": p, "required": r}}} for n, p, r in (("ptr_inspect", {"ptr_id": {"type": "string"}}, ["ptr_id"]), ("ptr_slice", {"ptr_id": {"type": "string"}, "field": {"type": "string"}, "start": {"type": "integer"}, "end": {"type": "integer"}}, ["ptr_id"]), ("ptr_search", {"ptr_id": {"type": "string"}, "query": {"type": "string"}}, ["ptr_id", "query"]), ("dispatch_intent", {"target": {"type": "string"}, "input_ptr": {"type": "string"}}, ["target", "input_ptr"]))]
 PointerTurnResult = namedtuple("PointerTurnResult", ("ok", "text", "provider", "model", "exit_code", "elapsed_ms", "error", "cancelled", "usage", "dispatches"), defaults=(0, None, False, None, ()))
@@ -22,6 +23,42 @@ def _clean_sha(ptr_id) -> str:
     s = s[7:] if s.startswith("sha256:") else s
     if not _SHA_RE.fullmatch(s): raise ValueError(f"invalid ptr_id: {ptr_id!r}")
     return s.lower()
+def _pointer_sha(text: str):
+    """Return the lowercase digest when text is a supported pointer form (bare 64-hex or sha256:<hex>), else None."""
+    s = text.strip(); s = s[7:] if s.startswith("sha256:") else s
+    return s.lower() if _SHA_RE.fullmatch(s) else None
+def _refuse_symlinks(*paths) -> None:
+    """Fail closed when any path component is a symlink or Windows reparse point (mirrors cas_store._no_symlink)."""
+    for p in paths:
+        try: st = os.lstat(p)
+        except FileNotFoundError: continue
+        if stat.S_ISLNK(st.st_mode) or getattr(st, "st_reparse_tag", 0) or (getattr(st, "st_file_attributes", 0) & 0x400): raise ValueError(f"symlink refused: {p}")
+def _envelope_from_bytes(raw: bytes, sha: str, role="blob", facts_extract=None) -> dict:
+    """Derive the pointer envelope purely from verified bytes; no I/O."""
+    secs, pos = [], 0
+    for idx, line in enumerate(raw.splitlines(keepends=True)):
+        txt = line.decode("utf-8", errors="replace").rstrip("\r\n")
+        if _SEC_RE.match(txt) and len(secs) < 16: secs.append({"title": txt[:80], "line": idx + 1, "start": pos, "end": min(len(raw), pos + MAX_SLICE_BYTES)})
+        pos += len(line)
+    secs = secs or ([{"title": f"page_{i // MAX_SLICE_BYTES}", "start": i, "end": min(len(raw), i + MAX_SLICE_BYTES)} for i in range(0, min(len(raw), MAX_SLICE_BYTES * 16), MAX_SLICE_BYTES)] if len(raw) > INLINE_INPUT_MAX else [])
+    head = [ln[:240] for ln in raw[:INLINE_INPUT_MAX].decode("utf-8", errors="replace").splitlines()[:12]]
+    return {"ptr_id": f"sha256:{sha}", "sha256": sha, "role": role, "byte_len": len(raw), "line_count": raw.count(b"\n") + (1 if raw and not raw.endswith(b"\n") else 0), "head_lines": head, "sections": secs, "facts_extract": head if facts_extract is None else facts_extract}
+def _merge_tool_fragments(acc: dict, frags) -> None:
+    """Fold one stream frame's tool_calls deltas into acc, keyed by stream index so fragments join into one call."""
+    if not isinstance(frags, list): return
+    for f in frags:
+        if not isinstance(f, dict): continue
+        fn = f.get("function") if isinstance(f.get("function"), dict) else f
+        key = ("i", f["index"]) if isinstance(f.get("index"), int) else ("n", len(acc))
+        slot = acc.setdefault(key, {"id": None, "name": None, "arguments": None})
+        if f.get("id"): slot["id"] = f["id"]
+        if fn.get("name"): slot["name"] = fn["name"]
+        a = fn.get("arguments")
+        if isinstance(a, str): slot["arguments"] = (slot["arguments"] if isinstance(slot["arguments"], str) else "") + a
+        elif isinstance(a, dict): slot["arguments"] = a
+def _assembled_calls(acc: dict) -> list:
+    """Complete calls from merged fragments; empty or missing arguments become {} so the tool reports a structured error."""
+    return [{"id": s["id"], "type": "function", "function": {"name": s["name"] or "", "arguments": s["arguments"] if s["arguments"] not in (None, "") else {}}} for s in acc.values()]
 class _minimal_cas:
     def __init__(self, root=None, env=None):
         e = os.environ if env is None else env
@@ -29,15 +66,9 @@ class _minimal_cas:
     def put(self, data, *, role="blob", facts_extract=None) -> dict:
         raw = data.encode("utf-8") if isinstance(data, str) else bytes(data); sha = hashlib.sha256(raw).hexdigest()
         bp, ep = self.root / "blobs" / sha[:2] / sha, self.root / "envelopes" / sha[:2] / sha
+        _refuse_symlinks(self.root, self.root / "blobs", self.root / "envelopes", bp.parent, ep.parent, bp, ep)
         bp.parent.mkdir(parents=True, exist_ok=True); ep.parent.mkdir(parents=True, exist_ok=True); bp.write_bytes(raw)
-        secs, pos = [], 0
-        for idx, line in enumerate(raw.splitlines(keepends=True)):
-            txt = line.decode("utf-8", errors="replace").rstrip("\r\n")
-            if _SEC_RE.match(txt) and len(secs) < 16: secs.append({"title": txt[:80], "line": idx + 1, "start": pos, "end": min(len(raw), pos + MAX_SLICE_BYTES)})
-            pos += len(line)
-        secs = secs or ([{"title": f"page_{i // MAX_SLICE_BYTES}", "start": i, "end": min(len(raw), i + MAX_SLICE_BYTES)} for i in range(0, min(len(raw), MAX_SLICE_BYTES * 16), MAX_SLICE_BYTES)] if len(raw) > INLINE_INPUT_MAX else [])
-        head = [ln[:240] for ln in raw[:INLINE_INPUT_MAX].decode("utf-8", errors="replace").splitlines()[:12]]
-        env_obj = {"ptr_id": f"sha256:{sha}", "sha256": sha, "role": role, "byte_len": len(raw), "line_count": raw.count(b"\n") + (1 if raw and not raw.endswith(b"\n") else 0), "head_lines": head, "sections": secs, "facts_extract": head if facts_extract is None else facts_extract}
+        env_obj = _envelope_from_bytes(raw, sha, role, facts_extract)
         ep.write_text(json.dumps(env_obj, ensure_ascii=False), encoding="utf-8"); return env_obj
     def get_bytes(self, ptr_id) -> bytes:
         sha = _clean_sha(ptr_id); raw = (self.root / "blobs" / sha[:2] / sha).read_bytes()
@@ -45,8 +76,14 @@ class _minimal_cas:
         return raw
     def get_text(self, ptr_id) -> str: return self.get_bytes(ptr_id).decode("utf-8", errors="replace")
     def get_envelope(self, ptr_id) -> dict:
-        sha = _clean_sha(ptr_id); ep = self.root / "envelopes" / sha[:2] / sha
-        return json.loads(ep.read_text(encoding="utf-8")) if ep.is_file() else self.put(self.get_bytes(ptr_id))
+        # The blob is verified first; a cached envelope is returned only if it matches the envelope derived from those bytes.
+        sha = _clean_sha(ptr_id); raw = self.get_bytes(ptr_id); ep = self.root / "envelopes" / sha[:2] / sha
+        derived, cached = _envelope_from_bytes(raw, sha), None
+        if ep.is_file():
+            try: cached = json.loads(ep.read_text(encoding="utf-8"))
+            except ValueError: cached = None
+        same = lambda o: {k: v for k, v in o.items() if k not in ("role", "facts_extract")} == {k: v for k, v in derived.items() if k not in ("role", "facts_extract")}
+        return cached if isinstance(cached, dict) and same(cached) else derived
 def get_cas(cas=None, env=None):
     if cas is not None and all(hasattr(cas, m) for m in ("put", "get_bytes", "get_envelope")): return cas
     local, t = _minimal_cas(cas if isinstance(cas, (str, Path)) else None, env=env), (cas if (cas is not None and not isinstance(cas, (str, Path))) else _cas_mod)
@@ -54,9 +91,17 @@ def get_cas(cas=None, env=None):
     return t if (t is not None and all(hasattr(t, m) for m in ("put", "get_bytes", "get_envelope"))) else local
 def build_pointer_messages(ptr_ledger, current_ptr, env=None) -> list:
     cas = get_cas(env=env)
-    cur = current_ptr if isinstance(current_ptr, dict) and "ptr_id" in current_ptr else (cas.get_envelope(current_ptr) if isinstance(current_ptr, str) and current_ptr.startswith("sha256:") else cas.put(str(current_ptr), role="user"))
+    if isinstance(current_ptr, dict) and "ptr_id" in current_ptr: cur = current_ptr
+    elif isinstance(current_ptr, str) and (current_ptr.startswith("sha256:") or _pointer_sha(current_ptr)): cur = cas.get_envelope(current_ptr)
+    else: cur = cas.put(str(current_ptr), role="user")
     graph = [f"T{i}: in={t.get('input_ptr') or t.get('ptr_id')}({t.get('input_bytes') or t.get('byte_len', 0)}B) out={t.get('output_ptr', '')}({t.get('output_bytes', 0)}B)" for i, t in enumerate(ptr_ledger or ())]
-    msgs = [{"role": "system", "content": "Pointer mode (16k ctx). Page >4096B inputs via ptr_inspect/ptr_slice/ptr_search/dispatch_intent; cite only read slices.\nLedger:\n" + ("\n".join(graph) or "(none)")}]
+    kept, used = [], 0
+    for line in reversed(graph):  # newest turns survive; the ledger gets a bounded share of the prompt budget
+        if used + len(line) + 1 > LEDGER_CHAR_BUDGET: break
+        kept.append(line); used += len(line) + 1
+    kept.reverse(); omitted = len(graph) - len(kept)
+    ledger_txt = (f"({omitted} earlier turns omitted)\n" if omitted else "") + ("\n".join(kept) or "(none)")
+    msgs = [{"role": "system", "content": "Pointer mode (16k ctx). Page >4096B inputs via ptr_inspect/ptr_slice/ptr_search/dispatch_intent; cite only read slices.\nLedger:\n" + ledger_txt}]
     for t in list(ptr_ledger or ())[-4:]:
         ib, ob = int(t.get("input_bytes") or t.get("byte_len") or 0), int(t.get("output_bytes") or 0)
         if ib + ob <= INLINE_SHORT_MAX and (ut := t.get("user_text") or (cas.get_text(t["input_ptr"]) if t.get("input_ptr") and ib <= INLINE_SHORT_MAX else "")):
@@ -82,12 +127,25 @@ def execute_ptr_tool(call: dict, cas, read_provenance, env=None) -> dict:
         return {"ok": True, "ptr_id": pid, "field": field, "start": s, "end": e_pos, "byte_len": len(raw), "has_more": e_pos < len(raw), "text": raw[s:e_pos].decode("utf-8", errors="replace")}
     if name == "ptr_search":
         q, raw = str(args.get("query") or args.get("pattern") or ""), store.get_bytes(pid); qb, hits, pos = q.encode("utf-8"), [], 0
-        while qb and len(hits) < int(args.get("max_hits") or 10) and (at := raw.find(qb, pos)) >= 0:
-            hits.append({"start": at, "end": at + len(qb), "preview": raw[max(0, at - 32):min(len(raw), at + len(qb) + 64)].decode("utf-8", errors="replace")}); pos = at + max(1, len(qb))
+        cap, used = min(max(1, int(args.get("max_hits") or MAX_SEARCH_HITS)), MAX_SEARCH_HITS), len(qb)  # caller cannot raise the fixed cap
+        while qb and len(hits) < cap and (at := raw.find(qb, pos)) >= 0:
+            pv = raw[max(0, at - 32):min(len(raw), at + len(qb) + 64)].decode("utf-8", errors="replace")
+            if used + len(pv.encode("utf-8")) > MAX_SLICE_BYTES: break  # serialized result stays under one slice
+            used += len(pv.encode("utf-8")); hits.append({"start": at, "end": at + len(qb), "preview": pv}); pos = at + max(1, len(qb))
         return {"ok": True, "ptr_id": pid, "query": q, "matches": hits}
     if name == "dispatch_intent":
         store.get_bytes(pid); return {"intent": "dispatch", "target": str(args.get("target") or "worker"), "input_ptr": pid}
     return {"ok": False, "error": f"unknown tool: {name}"}
+def _call_args(av) -> dict:
+    """Tool arguments as a dict; malformed or non-object arguments become {} so the tool reports a structured error."""
+    if isinstance(av, str):
+        try: av = json.loads(av) if av.strip() else {}
+        except ValueError: return {}
+    return dict(av) if isinstance(av, dict) else {}
+def _run_tool(call: dict, store, prov, env) -> dict:
+    """Run one pointer tool; a failed lookup becomes a structured tool result the model sees, not an aborted turn."""
+    try: return execute_ptr_tool(call, store, prov, env=env)
+    except (OSError, ValueError, KeyError, TypeError) as exc: return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 def _extract_calls(tool_calls: list, content: str) -> list:
     if tool_calls: return tool_calls
     if not (txt := (re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", content.strip()).strip() if content.strip().startswith("```") else content.strip())).startswith("{"): return []
@@ -105,30 +163,42 @@ def run_pointer_turn(entry: dict, model: str, messages: list, *, cas=None, env=N
     convo, dispatches, last_usage, timeout_ms, parts = list(messages), [], None, (_positive_number(raw.get("timeout_ms")) or DEFAULT_TIMEOUT_MS), urlsplit(endpoint)
     for rnd in range(MAX_TOOL_ROUNDS + 1):
         payload = {"model": model, "stream": True, "messages": convo, **({"options": {"num_ctx": POINTER_STICKY_CTX}} if native else {}), **({"tools": PTR_TOOLS} if rnd < MAX_TOOL_ROUNDS else {})}
-        body, conn, failure, content, raw_calls = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), (connect or _default_connect)(parts.scheme, parts.hostname, parts.port, float(timeout_ms) / 1000.0), None, "", []
+        body, conn, failure, content, acc = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), (connect or _default_connect)(parts.scheme, parts.hostname, parts.port, float(timeout_ms) / 1000.0), None, "", {}
         try:
             conn.connect(); (cancel.bind(conn.sock) if getattr(conn, "sock", None) is not None else None); conn.putrequest("POST", parts.path or "/", skip_accept_encoding=True)
             for k, v in {**headers, "content-length": str(len(body))}.items(): conn.putheader(k, v)
             conn.endheaders(body); resp = conn.getresponse(); raw_resp = resp.read()
             if resp.status < 200 or resp.status >= 300: failure = status_failure(resp.status, "" if 300 <= resp.status < 400 else provider_message(raw_resp.decode("utf-8", errors="replace")))
             else:
+                stream_failure, completed = None, False
                 for ln in codecs.decode(raw_resp, "utf-8", errors="replace").splitlines():
                     if not (s := (ln.strip()[5:].strip() if ln.strip().startswith("data:") else ln.strip())).startswith("{"): continue
-                    obj = json.loads(s); msg = obj.get("message") or ((obj.get("choices") or [{}])[0].get("delta") or (obj.get("choices") or [{}])[0].get("message") or {})
-                    content += msg["content"] if isinstance(msg.get("content"), str) else ""; raw_calls.extend(msg["tool_calls"] if isinstance(msg.get("tool_calls"), list) else ())
+                    obj = json.loads(s)
+                    if obj.get("error") is not None: stream_failure = TurnFailure("provider", f"stream error: {str(obj['error'])[:240]}"); break
+                    msg = obj.get("message") or ((obj.get("choices") or [{}])[0].get("delta") or (obj.get("choices") or [{}])[0].get("message") or {})
+                    content += msg["content"] if isinstance(msg.get("content"), str) else ""; _merge_tool_fragments(acc, msg.get("tool_calls"))
                     last_usage = obj["usage"] if isinstance(obj.get("usage"), dict) else ({"prompt_tokens": obj["prompt_eval_count"], "completion_tokens": int(obj.get("eval_count") or 0)} if obj.get("done") is True and isinstance(obj.get("prompt_eval_count"), int) else last_usage)
+                    completed = completed or obj.get("done") is True or any(isinstance(ch, dict) and ch.get("finish_reason") for ch in (obj.get("choices") or []))
+                failure = stream_failure or (None if completed else TurnFailure("provider", "stream ended before a completion frame"))
         except (OSError, http.client.HTTPException, ValueError) as exc: failure = _timeout_failure(timeout_ms) if _is_timeout(exc) else _connect_failure(pid_name, base, exc)
         finally:
             cancel.unbind(); conn.close()
         if cancel.cancelled or failure is not None:
             line = f"cancelled: {pid_name} request aborted" if cancel.cancelled else f"error: {pid_name}: {failure.cls}: {failure.reason}"; notify(line)
             return PointerTurnResult(False, "", pid_name, model, EXIT_CANCELLED if cancel.cancelled else exit_code_for(failure.cls), int((time.monotonic() - started) * 1000), line, cancel.cancelled)
-        if not (calls := (_extract_calls(raw_calls, content) if rnd < MAX_TOOL_ROUNDS else [])):
+        raw_calls = _assembled_calls(acc)
+        if not (calls := _extract_calls(raw_calls, content)):
             if content and on_delta: on_delta(content)
             return PointerTurnResult(True, content, pid_name, model, EXIT_OK, int((time.monotonic() - started) * 1000), None, False, last_usage, tuple(dispatches))
-        norm = [{"id": c.get("id") or f"call_{rnd}_{i}", "type": "function", "function": {"name": (c.get("function") or c).get("name", "ptr_slice"), "arguments": (ao := (json.loads(av) if isinstance(av := (c.get("function") or c).get("arguments", {}), str) else dict(av or {}))) if native else json.dumps(ao)}} for i, c in enumerate(calls)]
+        if rnd >= MAX_TOOL_ROUNDS:  # the model still asked for a tool on the no-tools round: never report that as a final answer
+            return PointerTurnResult(False, "", pid_name, model, EXIT_PROVIDER, int((time.monotonic() - started) * 1000), "max tool rounds exceeded")
+        parsed = []
+        for i, c in enumerate(calls):
+            fn = c.get("function") if isinstance(c.get("function"), dict) else c
+            parsed.append((c.get("id") or f"call_{rnd}_{i}", str(fn.get("name") or "ptr_slice"), _call_args(fn.get("arguments", {}))))
+        norm = [{"id": cid, "type": "function", "function": {"name": name, "arguments": ao if native else json.dumps(ao, ensure_ascii=False)}} for cid, name, ao in parsed]
         convo.append({"role": "assistant", "content": content if raw_calls else "", "tool_calls": norm})
-        for c, nc in zip(calls, norm):
-            out = execute_ptr_tool(c, store, prov, env=env); (dispatches.append(out) if out.get("intent") == "dispatch" else None)
-            convo.append({"role": "tool", "name": nc["function"]["name"], "tool_call_id": nc["id"], "content": json.dumps(out, ensure_ascii=False)})
+        for cid, name, ao in parsed:
+            out = _run_tool({"function": {"name": name, "arguments": ao}}, store, prov, env); (dispatches.append(out) if out.get("intent") == "dispatch" else None)
+            convo.append({"role": "tool", "name": name, "tool_call_id": cid, "content": json.dumps(out, ensure_ascii=False)})
     return PointerTurnResult(False, "", pid_name, model, EXIT_PROVIDER, int((time.monotonic() - started) * 1000), "max tool rounds exceeded")
