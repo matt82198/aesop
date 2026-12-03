@@ -253,10 +253,12 @@ jobs:
         run: python tools/claudemd_lint.py --root .
 
       - name: Markdown pointer-split gate (README split vs trusted baseline)
-        # Runs only where the split exists, so PRs that predate the split are not failed.
-        # On PRs the baseline is the PR base sha, so a split that predates a base-branch
-        # README edit is rejected; push runs fall back to merge-base(HEAD, origin/main).
-        if: matrix.python-shard == 0 && hashFiles('examples/first-wave-baseline/readme.d/MANIFEST.json') != ''
+        # Unconditional on the manifest: the checker decides from the trusted baseline. No
+        # split on the baseline and none at head passes with a note. An established split
+        # whose manifest is deleted or renamed at head fails, so removing the manifest cannot
+        # skip the gate. On PRs the baseline is the PR base sha; push runs fall back to
+        # merge-base(HEAD, origin/main).
+        if: matrix.python-shard == 0
         env:
           MD_BASE: ${{ github.event.pull_request.base.sha || '' }}
         run: |

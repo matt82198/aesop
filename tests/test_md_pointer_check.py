@@ -168,6 +168,90 @@ class TestMdPointerCheck(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("stale against the baseline", result.stderr)
 
+    def establish_split(self, content, groups):
+        """Commit a split of `content` and point origin/main at it, so the split is on the baseline."""
+        write_split(self.repo, content, self.new_sha, groups)
+        split_sha = commit(self.repo, "establish README split on main")
+        git(self.repo, "update-ref", "refs/remotes/origin/main", split_sha)
+        return split_sha
+
+    def commit_unrelated(self):
+        """Commit a change that touches nothing under examples/."""
+        path = self.repo / "docs" / "unrelated.md"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("unrelated change\n", encoding="utf-8")
+        git(self.repo, "add", "--", "docs")
+        git(self.repo, "commit", "-q", "-m", "unrelated docs change")
+
+    def test_established_split_unrelated_change_passes(self):
+        # Finding A regression: once the split is on the baseline, the baseline README is
+        # the 30-line pointer page. The original's provenance must come from the baseline
+        # manifest, so an untouched example still passes on a later PR.
+        self.establish_split(NEW, NEW_GROUPS)
+        self.commit_unrelated()
+
+        result = self.run_checker()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("PASS", result.stdout)
+
+    def test_established_split_head_changing_original_sha256_fails(self):
+        self.establish_split(NEW, NEW_GROUPS)
+        manifest_path = self.repo / FOLDER / "MANIFEST.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["original_sha256"] = digest(OLD)
+        manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        commit(self.repo, "rewrite the original digest in the manifest")
+
+        result = self.run_checker()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("original_sha256 differs from the baseline manifest", result.stderr)
+        self.assertNotIn("PASS", result.stdout)
+
+    def test_established_split_manifest_deleted_fails(self):
+        self.establish_split(NEW, NEW_GROUPS)
+        (self.repo / FOLDER / "MANIFEST.json").unlink()
+        commit(self.repo, "delete the manifest and keep the pointer page")
+
+        result = self.run_checker()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("deleted or renamed", result.stderr)
+        self.assertNotIn("PASS", result.stdout)
+
+    def test_established_split_manifest_renamed_fails(self):
+        self.establish_split(NEW, NEW_GROUPS)
+        folder = self.repo / FOLDER
+        (folder / "MANIFEST.json").rename(folder / "MANIFEST.old.json")
+        commit(self.repo, "rename the manifest and keep the pointer page")
+
+        result = self.run_checker()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("deleted or renamed", result.stderr)
+        self.assertNotIn("PASS", result.stdout)
+
+    def test_established_split_leaf_edit_fails(self):
+        self.establish_split(NEW, NEW_GROUPS)
+        (self.repo / FOLDER / "overview.md").write_bytes(b"# Title\nedited\n")
+        commit(self.repo, "edit a leaf of the established split")
+
+        result = self.run_checker()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("rebuilt SHA-256 differs from original", result.stderr)
+        self.assertNotIn("PASS", result.stdout)
+
+    def test_no_split_on_baseline_or_head_passes_with_note(self):
+        # Plain README on the baseline and no manifest at head: nothing to check.
+        self.commit_unrelated()
+
+        result = self.run_checker()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("nothing to check", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

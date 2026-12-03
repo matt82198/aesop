@@ -45,45 +45,98 @@ def trusted_baseline(base):
         ) from exc
 
 
+def read_baseline_manifest(revision, folder):
+    """Return the manifest committed at the trusted baseline, or None if there is no split there.
+
+    The baseline manifest is the provenance of an established split: once the split is on
+    the baseline, the baseline page is the pointer page, not the original, so the original
+    can only be vouched for by the manifest the baseline already carries.
+    """
+    rel = folder.relative_to(REPO).as_posix() + "/MANIFEST.json"
+    probe = subprocess.run(
+        ["git", "cat-file", "-e", f"{revision}:{rel}"], cwd=REPO, capture_output=True
+    )
+    if probe.returncode != 0:
+        return None
+    return json.loads(subprocess.check_output(["git", "show", f"{revision}:{rel}"], cwd=REPO))
+
+
 def check(page_name, base):
     root = REPO / page_name
     folder = root.with_name(root.stem.lower() + ".d")
-    manifest = json.loads((folder / "MANIFEST.json").read_bytes())
+    revision = trusted_baseline(base)
+    base_manifest = read_baseline_manifest(revision, folder)
+    head_manifest = folder / "MANIFEST.json"
+    if not head_manifest.exists():
+        if base_manifest is None:
+            print(f"PASS {page_name}: no split on baseline {revision} and none at head; "
+                  "nothing to check")
+            return
+        raise ValueError(
+            f"established split deleted or renamed at head: baseline {revision} has "
+            f"{folder.relative_to(REPO).as_posix()}/MANIFEST.json and head does not; "
+            "restore the manifest (a split is removed only after the baseline no longer has it)"
+        )
+    manifest = json.loads(head_manifest.read_bytes())
     if manifest["original_path"] != page_name:
         raise ValueError("manifest names a different page")
-    revision = trusted_baseline(base)
-    original = subprocess.check_output(
-        ["git", "show", f"{revision}:{page_name}"], cwd=REPO
-    )
-    original_lines = original.splitlines(keepends=True)
-    expected = manifest["original_sha256"]
-    if digest(original) != expected:
-        raise ValueError(
-            f"split is stale against the baseline {revision}:{page_name}: manifest "
-            f"(base_commit {manifest['base_commit']}) SHA-256 differs from the baseline "
-            "blob; regenerate the split from the baseline"
-        )
 
-    rebuilt = bytearray()
+    # Pass 1: the leaves must be contiguous, unique, inside the folder and small; their
+    # concatenation is the candidate original.
     next_line = 1
     leaves = set()
-    largest = 0
+    entries = []
     for entry in manifest["leaves"]:
         leaf = (folder / entry["file"]).resolve()
         if leaf.parent != folder or leaf in leaves:
             raise ValueError(f"invalid or repeated leaf: {leaf}")
         start, end = entry["original_lines"]
-        if start != next_line or not start <= end <= len(original_lines):
+        if start != next_line or start > end:
             raise ValueError(f"invalid original range {start}..{end}: {leaf}")
         data = leaf.read_bytes()
-        if len(data) > 16384 or data != b"".join(original_lines[start - 1:end]):
+        if len(data) > 16384:
             raise ValueError(f"oversize or changed original lines: {leaf}")
         leaves.add(leaf)
-        rebuilt.extend(data)
-        largest = max(largest, len(data))
+        entries.append((leaf, start, end, data))
         next_line = end + 1
+    rebuilt = b"".join(data for _, _, _, data in entries)
+
+    # Pass 2: decide the original's provenance from the trusted baseline, never from the
+    # head manifest alone.
+    if base_manifest is None:
+        # The split is being introduced: the baseline blob is the original.
+        original = subprocess.check_output(
+            ["git", "show", f"{revision}:{page_name}"], cwd=REPO
+        )
+        expected = manifest["original_sha256"]
+        if digest(original) != expected:
+            raise ValueError(
+                f"split is stale against the baseline {revision}:{page_name}: manifest "
+                f"(base_commit {manifest['base_commit']}) SHA-256 differs from the baseline "
+                "blob; regenerate the split from the baseline"
+            )
+    else:
+        # The split is established: the baseline manifest fixes the original. The head
+        # manifest must name the same page and digest. This gate has no re-split path, so
+        # any change to original_sha256 or original_path fails outright.
+        for key in ("original_path", "original_sha256"):
+            if manifest[key] != base_manifest[key]:
+                raise ValueError(
+                    f"{key} differs from the baseline manifest at {revision}: an established "
+                    f"split's {key} is fixed at the baseline, and this gate has no re-split "
+                    f"path; {key} must equal the baseline value"
+                )
+        expected = base_manifest["original_sha256"]
+        original = rebuilt
+
     if not leaves or digest(rebuilt) != expected:
         raise ValueError("rebuilt SHA-256 differs from original")
+    original_lines = original.splitlines(keepends=True)
+    largest = 0
+    for leaf, start, end, data in entries:
+        if end > len(original_lines) or data != b"".join(original_lines[start - 1:end]):
+            raise ValueError(f"oversize or changed original lines: {leaf}")
+        largest = max(largest, len(data))
     if leaves != {p.resolve() for p in folder.rglob("*.md")}:
         raise ValueError("leaf inventory differs from manifest")
 
