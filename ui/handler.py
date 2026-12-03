@@ -3,6 +3,7 @@
 import http.server
 import json
 import queue
+import socket
 import sys
 import urllib.parse
 
@@ -247,6 +248,49 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         """Suppress default logging."""
 
+    # Early-reject replies (refused before the request body is consumed) drain at
+    # most this many declared body bytes, under a short timeout, then close.
+    EARLY_REJECT_DRAIN_CAP = 64 * 1024
+    EARLY_REJECT_DRAIN_TIMEOUT = 0.2
+
+    def _send_early_reject(self, status, payload=None):
+        """Refuse a request before its body is read, without a connection reset.
+
+        Closing with declared body bytes still unread makes the OS send a reset,
+        and a Windows client then aborts its read of the refusal (WinError 10053).
+        Steps: send the refusal with Connection: close (payload=None sends the
+        base-class error page, which already does), flush, shut down the write
+        side so the client sees EOF, then drain min(Content-Length,
+        EARLY_REJECT_DRAIN_CAP) body bytes so the close finds nothing unread.
+        The status code and message are the caller's, unchanged.
+        """
+        if payload is None:
+            self.send_error(status)
+        else:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(json.dumps(payload).encode('utf-8'))
+        self.wfile.flush()
+        self.close_connection = True
+        try:
+            self.connection.shutdown(socket.SHUT_WR)
+        except OSError:
+            return  # peer already gone: nothing left to drain for
+        try:
+            declared = max(int(self.headers.get('Content-Length', 0) or 0), 0)
+        except ValueError:
+            return
+        remaining = min(declared, self.EARLY_REJECT_DRAIN_CAP)
+        if remaining <= 0:
+            return
+        try:
+            self.connection.settimeout(self.EARLY_REJECT_DRAIN_TIMEOUT)
+            self.rfile.read(remaining)
+        except OSError:
+            pass  # timed out or reset while draining: close anyway, bounded
+
     def _route_get(self):
         """Route a GET request to its handler, or 404 if no match found."""
         # Check exact matches first
@@ -264,7 +308,7 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
                 return
 
         # No match found
-        self.send_error(404)
+        self._send_early_reject(404)
 
     def _route_post(self):
         """Route a POST request to its handler, or 404 if no match found."""
@@ -283,19 +327,14 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
                 return
 
         # No match found
-        self.send_error(404)
+        self._send_early_reject(404)
 
     def do_GET(self):
         """Handle GET requests."""
         # DNS-rebinding mitigation: validate Host header against allowlist
         host_header = self.headers.get("Host", "").strip()
         if not _is_valid_host_header(host_header, self.server.server_address[1]):
-            self.send_response(403)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.end_headers()
-            self.wfile.write(json.dumps(
-                {"error": "Forbidden: invalid Host header"}
-            ).encode('utf-8'))
+            self._send_early_reject(403, {"error": "Forbidden: invalid Host header"})
             return
 
         self._route_get()
@@ -305,12 +344,7 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
         # DNS-rebinding mitigation: validate Host header against allowlist
         host_header = self.headers.get("Host", "").strip()
         if not _is_valid_host_header(host_header, self.server.server_address[1]):
-            self.send_response(403)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.end_headers()
-            self.wfile.write(json.dumps(
-                {"error": "Forbidden: invalid Host header"}
-            ).encode('utf-8'))
+            self._send_early_reject(403, {"error": "Forbidden: invalid Host header"})
             return
 
         self._route_post()
@@ -372,13 +406,13 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
             assets_root = config.WEB_DIST / "assets"
             if not assets_root.is_dir():
                 # No built dist present (pre-cutover main) — nothing to serve.
-                self.send_error(404)
+                self._send_early_reject(404)
                 return
 
             raw_path = urllib.parse.urlparse(self.path).path
             rel = urllib.parse.unquote(raw_path[len("/assets/"):])
             if not rel or "\x00" in rel:
-                self.send_error(404)
+                self._send_early_reject(404)
                 return
 
             candidate = (assets_root / rel).resolve()
@@ -386,11 +420,11 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
             # Containment check: the resolved target must stay inside
             # WEB_DIST/assets. Uses _path_is_contained helper for clarity.
             if not _path_is_contained(candidate, assets_root):
-                self.send_error(403)
+                self._send_early_reject(403)
                 return
 
             if not candidate.is_file():
-                self.send_error(404)
+                self._send_early_reject(404)
                 return
 
             content = candidate.read_bytes()
@@ -486,12 +520,7 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
         """
         origin = self.headers.get("Origin", "").strip()
         if not _is_local_origin(origin, self.server.server_address[1]):
-            self.send_response(403)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.end_headers()
-            self.wfile.write(json.dumps(
-                {"error": "Forbidden: /api/session requires a local Origin header"}
-            ).encode('utf-8'))
+            self._send_early_reject(403, {"error": "Forbidden: /api/session requires a local Origin header"})
             return
 
         self.send_response(200)
@@ -882,10 +911,7 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
         try:
             is_valid, reason = validate_csrf_request(self.headers, self.server.server_address[1])
             if not is_valid:
-                self.send_response(403)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.end_headers()
-                self.wfile.write(json.dumps({"error": "CSRF protection: " + reason}).encode('utf-8'))
+                self._send_early_reject(403, {"error": "CSRF protection: " + reason})
                 return
 
             content_length = int(self.headers.get('Content-Length', 0))
@@ -915,10 +941,7 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
         try:
             is_valid, reason = validate_csrf_request(self.headers, self.server.server_address[1])
             if not is_valid:
-                self.send_response(403)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.end_headers()
-                self.wfile.write(json.dumps({"error": "CSRF protection: " + reason}).encode('utf-8'))
+                self._send_early_reject(403, {"error": "CSRF protection: " + reason})
                 return
 
             # Split path from query BEFORE extracting item_id: the UI sends
@@ -926,10 +949,7 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
             parsed_url = urllib.parse.urlparse(self.path)
             path_parts = parsed_url.path.strip("/").split("/")
             if len(path_parts) < 3:
-                self.send_response(404)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.end_headers()
-                self.wfile.write(json.dumps({"error": "Not found"}).encode('utf-8'))
+                self._send_early_reject(404, {"error": "Not found"})
                 return
 
             item_id = path_parts[2]
@@ -1307,22 +1327,14 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
             # CSRF validation: Check Origin/Referer + X-Aesop-Token
             is_valid, reason = validate_csrf_request(self.headers, self.server.server_address[1])
             if not is_valid:
-                self.send_response(403)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.end_headers()
-                self.wfile.write(json.dumps({
-                    "error": "CSRF protection: " + reason
-                }).encode('utf-8'))
+                self._send_early_reject(403, {"error": "CSRF protection: " + reason})
                 return
 
             content_length = int(self.headers.get('Content-Length', 0))
             if content_length <= 0 or content_length > 10000:  # 10KB limit, must be positive
-                self.send_response(400)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.end_headers()
-                self.wfile.write(json.dumps({
+                self._send_early_reject(400, {
                     "error": "Invalid Content-Length (must be 1-10000 bytes)"
-                }).encode('utf-8'))
+                })
                 return
 
             body_bytes = self.rfile.read(content_length)
