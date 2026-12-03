@@ -39,10 +39,8 @@ import receipt_common as rc  # noqa: E402  (sys.path adjusted above)
 
 ReceiptError = rc.ReceiptError
 
-_TEST_COUNT_RES = (
-    re.compile(r"^Ran (\d+) tests?\b", re.MULTILINE),          # unittest (ci_shard_runner default)
-    re.compile(r"\b(\d+) passed\b"),                            # pytest summary
-)
+read_shard_count_line = rc.read_shard_count_line
+judge_shard_count = rc.judge_shard_count
 
 
 class PartSpec:
@@ -209,19 +207,11 @@ def _build_parts_for_profile(profile, changed_files, owning_shards, registry):
 
 
 def _git(repo, *args):
-    res = subprocess.run(["git", "-C", str(repo)] + list(args), capture_output=True,
-                         encoding="utf-8", errors="replace", timeout=60)
+    res = subprocess.run(["git", "-C", str(repo)] + list(args), stdin=subprocess.DEVNULL,
+                         capture_output=True, encoding="utf-8", errors="replace", timeout=60)
     if res.returncode != 0:
         raise ReceiptError("git %s failed: %s" % (" ".join(args), (res.stderr or "").strip()))
     return res.stdout.strip()
-
-
-def parse_test_count(text):
-    for rx in _TEST_COUNT_RES:
-        m = rx.search(text or "")
-        if m:
-            return int(m.group(1))
-    return None
 
 
 # Variables that are inputs to the pre-push HOOK (push-time overrides and lane-control state),
@@ -461,7 +451,8 @@ def _posix_process_table():
             starts[int(entry.name)] = int(tail[19])
         return table, starts
     try:
-        out = subprocess.run(["ps", "-eo", "pid=,ppid="], capture_output=True, text=True,
+        out = subprocess.run(["ps", "-eo", "pid=,ppid="], stdin=subprocess.DEVNULL,
+                             capture_output=True, text=True,
                              encoding="utf-8", errors="replace", timeout=30, check=False).stdout
     except (OSError, subprocess.TimeoutExpired):
         return {}, {}
@@ -558,8 +549,8 @@ def _kill_process_tree(proc):
     _kill_descendants(proc.pid)
     if os.name == "nt":
         try:
-            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True,
-                           encoding="utf-8", errors="replace", timeout=30)
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], stdin=subprocess.DEVNULL,
+                           capture_output=True, encoding="utf-8", errors="replace", timeout=30)
         except subprocess.TimeoutExpired:
             pass  # fall through to the direct kill below
     else:
@@ -580,9 +571,9 @@ def run_part(repo, name, spec, throwaway_wt=None, log_path=None, environ=None):
 
     with tempfile.TemporaryDirectory(prefix="receipt-%s-" % name) as tmp:
         env["TMPDIR"] = tmp  # per-part temp dir, mirrors ci.yml's shard-specific TMPDIR
-        proc = subprocess.Popen(argv, cwd=str(throwaway_wt or repo), env=env, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, encoding="utf-8", errors="replace",
-                                start_new_session=(os.name != "nt"))
+        proc = subprocess.Popen(argv, cwd=str(throwaway_wt or repo), env=env, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8",
+                                errors="replace", start_new_session=(os.name != "nt"))
         try:
             out_text, err_text = proc.communicate(timeout=budget)
             returncode = proc.returncode
@@ -596,17 +587,29 @@ def run_part(repo, name, spec, throwaway_wt=None, log_path=None, environ=None):
             err_text = (err_text or "") + ("\nemit_receipt: part %s timed out after %ss; killed its process tree (FAILED)\n"
                                            % (name, "%g" % budget))
     res = subprocess.CompletedProcess(argv, returncode, out_text, err_text)
-    out = (res.stdout or "") + "\n" + (res.stderr or "")
+    if name in _PY_SHARDS and res.returncode == 0:
+        # Judged by the runner's final AESOP_SHARD_COUNT stdout line only (see judge_shard_count).
+        # Missing, malformed, mismatched or short -> RED. Never a regex over the combined output.
+        judged_rc, reason, _record = judge_shard_count(
+            res.stdout or "", pytest_mode=source.get("PYTEST_TIMEOUT") is not None)
+        if judged_rc != 0:
+            msg = "emit_receipt: part %s failed closed: %s" % (name, reason)
+            print(msg, file=sys.stderr, flush=True)
+            err_text = (err_text or "") + ("\n%s\n" % msg)
+            res = subprocess.CompletedProcess(argv, judged_rc, out_text, err_text)
     if log_path is not None:
+        # A failing part must be explainable: keep its output tail on disk (never in the envelope).
+        # Judged after the fail-closed check above, so a shard the judge failed is logged too.
         if res.returncode:
-            # A failing part must be explainable: keep its output tail on disk (never in the envelope).
             _write_part_log(Path(log_path), res)
         else:
             Path(log_path).unlink(missing_ok=True)
     # Only a digest of the command this part ran goes into the signed body (schema_version 2), never
     # the argv or the command text: a receipt is published, and a command line can carry secrets.
     ran_command = rc.canonical_command([str(a) for a in argv])
-    return {"name": name, "exit_code": int(res.returncode), "test_count": parse_test_count(out),
+    record = read_shard_count_line(res.stdout)  # test_count only ever comes from the count line
+    test_count = record[2] if record is not None else None
+    return {"name": name, "exit_code": int(res.returncode), "test_count": test_count,
             "duration_s": round(time.monotonic() - t0, 3),
             "command_sha256": rc.command_digest(ran_command)}
 
@@ -644,7 +647,7 @@ def _capture_caller_state(repo):
             "tree": _git(repo, "write-tree"),
             "porcelain": subprocess.run(
                 ["git", "-C", str(repo), "status", "--porcelain", "--", ".", ":(exclude)" + PART_LOG_DIR_REL],
-                capture_output=True, encoding="utf-8", errors="replace").stdout,
+                stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace").stdout,
         }
     except ReceiptError:
         return None  # Not a git repo; skip tripwire verification
@@ -672,9 +675,9 @@ def _remove_throwaway_worktree(repo, wt):
     """Remove a detached worktree and clean up."""
     try:
         subprocess.run(["git", "-C", str(repo), "worktree", "remove", "--force", str(wt)],
-                      capture_output=True, timeout=30)
+                       stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
         subprocess.run(["git", "-C", str(repo), "worktree", "prune"],
-                      capture_output=True, timeout=30)
+                       stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
     except Exception:
         pass  # Best effort cleanup
 
@@ -905,7 +908,8 @@ def run_matrix(repo, names, registry=None, jobs=1, wsl_status_fn=None):
 
         # Create detached worktree at HEAD
         res = subprocess.run(["git", "-C", str(repo), "worktree", "add", "--detach", "-q", str(wt), head_sha],
-                            capture_output=True, encoding="utf-8", errors="replace", timeout=300)
+                             stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace",
+                             timeout=300)
         if res.returncode != 0:
             raise ReceiptError("failed to create throwaway worktree: %s" % (res.stderr or "").strip())
 
@@ -1132,7 +1136,8 @@ def record_refused_receipt(spool_dir, head_sha, conclusion, now=None):
 
 
 def _default_gh_runner(args):
-    res = subprocess.run(["gh"] + list(args), capture_output=True, encoding="utf-8", errors="replace", timeout=60)
+    res = subprocess.run(["gh"] + list(args), stdin=subprocess.DEVNULL, capture_output=True,
+                         encoding="utf-8", errors="replace", timeout=60)
     return res.returncode, res.stdout or "", res.stderr or ""
 
 

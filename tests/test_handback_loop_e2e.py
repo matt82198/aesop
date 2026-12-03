@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -32,7 +33,7 @@ _GIT_IDENTITY_ENV = {
     "GIT_CONFIG_NOSYSTEM": "1",
 }
 
-_PART_OUTPUT = "Ran 3 tests in 0.001s\n\nOK\n"
+_PART_OUTPUT = "Ran 3 tests in 0.001s\n\nOK\nAESOP_SHARD_COUNT mode=unittest expected=3 ran=3 skipped=0\n"
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -54,7 +55,10 @@ def _git(repo: Path, *args: str) -> str:
 
 
 class _OneSmallRunnerPart:
-    """Spec for one runner part: prints a unittest-style count and exits 0."""
+    """Spec for one runner part: prints a unittest-style count and exits 0.
+
+    The part's count comes from its final AESOP_SHARD_COUNT line.
+    """
 
     def cmd(self, _worktree):
         return self.argv()
@@ -68,6 +72,12 @@ class HandbackLoopEndToEndTest(unittest.TestCase):
     """The shipped emitter's receipt must be attestable by the shipped gate."""
 
     def setUp(self):
+        # The fake part speaks unittest mode, so run_part must not inherit the outer runner's
+        # PYTEST_TIMEOUT (CI's windows shard exports it). Restored by addCleanup.
+        env_patch = unittest.mock.patch.dict(os.environ)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        os.environ.pop("PYTEST_TIMEOUT", None)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         root = Path(self.tmp.name)

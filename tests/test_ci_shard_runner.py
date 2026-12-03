@@ -194,6 +194,79 @@ class TestBuildPytestArgs(unittest.TestCase):
             self.assertFalse(a.startswith("--timeout"))
 
 
+class TestPytestModeExpectedCount(unittest.TestCase):
+    """Pytest mode (PYTEST_TIMEOUT set) prints the expected count before delegating.
+
+    emit_receipt judges the pytest summary against this line; without it a short pytest run
+    cannot be told apart from a complete one.
+    """
+
+    def test_expected_count_printed_then_pytest_delegated(self):
+        import tools.ci_shard_runner as csr
+
+        class _Case(unittest.TestCase):
+            def test_a(self):
+                pass
+
+            def test_b(self):
+                pass
+
+        module = types.ModuleType("tests.test_a")
+        module.Case = _Case
+        ls_result = unittest.mock.Mock(returncode=0, stdout="tests/test_a.py\n")
+        pytest_result = unittest.mock.Mock(returncode=0)
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            if cmd[:2] == ["git", "ls-files"]:
+                return ls_result
+            path = next(a.split("=", 1)[1] for a in cmd if a.startswith("--junitxml="))
+            Path(path).write_text('<testsuite tests="2" failures="0" errors="0" skipped="0"/>',
+                                  encoding="utf-8")
+            Path(path).with_suffix(".counts").write_text("0 0", encoding="ascii")
+            return pytest_result
+
+        out = io.StringIO()
+        with unittest.mock.patch.dict(os.environ, {"PYTEST_TIMEOUT": "120"}), \
+                unittest.mock.patch.object(sys, "argv", ["ci_shard_runner.py", "0", "1"]), \
+                unittest.mock.patch("tools.ci_shard_runner._arm_isolation_tripwire", return_value=""), \
+                unittest.mock.patch("test_network_isolation.apply_test_isolation_env"), \
+                unittest.mock.patch("tools.ci_shard_runner.subprocess.run", side_effect=fake_run), \
+                unittest.mock.patch.dict(sys.modules, {"tests": types.ModuleType("tests"),
+                                                       "tests.test_a": module}), \
+                contextlib.redirect_stdout(out):
+            with self.assertRaises(SystemExit) as cm:
+                csr.main()
+        self.assertEqual(cm.exception.code, 0)
+        self.assertIn("Shard 0: expected 2 test(s)", out.getvalue())
+        pytest_cmds = [c for c in calls if c[:2] != ["git", "ls-files"]]
+        self.assertEqual(len(pytest_cmds), 1)
+        self.assertIn("tests/test_a.py", " ".join(pytest_cmds[0]))
+
+    def test_pytest_checks_its_own_collection_against_preflight(self):
+        import tools.ci_shard_runner as csr
+
+        with tempfile.TemporaryDirectory(dir=csr._REPO_ROOT) as tmp:
+            path = Path(tmp, "test_sample.py")
+            path.write_text("import unittest\nclass T(unittest.TestCase):\n"
+                            "    def test_one(self):\n        with self.subTest(): pass\n"
+                            "    def test_two(self): pass\n", encoding="utf-8")
+            junit = Path(tmp, "suite.xml")
+            args = [*csr.build_pytest_args([], expected=2), f"--junitxml={junit}", str(path)]
+            env = dict(os.environ, PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
+            for extra, want in (([], 0), (["-k", "test_one"], 4)):
+                with self.subTest(extra=extra):
+                    result = subprocess.run([*args, *extra], cwd=csr._REPO_ROOT, env=env,
+                                            stdin=subprocess.DEVNULL, capture_output=True,
+                                            encoding="utf-8", errors="replace", timeout=60)
+                    self.assertEqual(result.returncode, want, result.stderr)
+                    if want:
+                        self.assertIn("collected 1", result.stderr)
+                    else:
+                        self.assertEqual(csr.read_junit_counts(junit), (2, 0))
+
+
 class TestPytestTimeoutEnv(unittest.TestCase):
     """Tests for PYTEST_TIMEOUT environment variable handling."""
 
@@ -210,6 +283,257 @@ class TestPytestTimeoutEnv(unittest.TestCase):
         with unittest.mock.patch.dict(os.environ, env, clear=True):
             val = os.environ.get("PYTEST_TIMEOUT")
             self.assertIsNone(val)
+
+
+class TestSilentExitFailClosed(unittest.TestCase):
+    """Shard runner must fail closed when output lacks 'Ran N tests' or ran fewer than expected."""
+
+    def test_exit_0_without_summary_fails_closed_naming_last_test(self):
+        from tools.ci_shard_runner import judge_shard_output
+
+        out = (
+            "Shard 1: expected 12 test(s)\n"
+            "test_first (tests.test_a.T.test_first) ... ok\n"
+            "test_imports_humanize_lint (tests.test_tools_importable.TestToolsImportable.test_imports_humanize_lint) ... "
+        )
+        rc, reason = judge_shard_output(out, exit_code=0)
+        self.assertNotEqual(rc, 0)
+        self.assertIsNotNone(reason)
+        self.assertIn("test_imports_humanize_lint", reason)
+
+    def test_exit_0_with_fewer_tests_than_expected_fails_closed(self):
+        from tools.ci_shard_runner import judge_shard_output
+
+        out = (
+            "Shard 1: expected 10 test(s)\n"
+            "test_alpha (tests.test_a.T.test_alpha) ... ok\n"
+            "Ran 3 tests in 0.05s\n"
+            "OK\n"
+            "AESOP_SHARD_COUNT mode=unittest expected=10 ran=3 skipped=0\n"
+        )
+        rc, reason = judge_shard_output(out, exit_code=0)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("test_alpha", reason)
+
+    def test_exit_0_with_complete_summary_passes(self):
+        from tools.ci_shard_runner import judge_shard_output
+
+        out = (
+            "Shard 1: expected 3 test(s)\n"
+            "test_alpha (tests.test_a.T.test_alpha) ... ok\n"
+            "Ran 3 tests in 0.05s\n"
+            "OK\n"
+            "AESOP_SHARD_COUNT mode=unittest expected=3 ran=3 skipped=0\n"
+        )
+        rc, reason = judge_shard_output(out, exit_code=0)
+        self.assertEqual(rc, 0)
+        self.assertIsNone(reason)
+
+    def test_exit_0_with_class_skipped_accounting_passes(self):
+        from tools.ci_shard_runner import judge_shard_output
+
+        out = (
+            "Shard 1: expected 5 test(s)\n"
+            "Shard 1: class_skipped=3\n"
+            "test_alpha (tests.test_a.T.test_alpha) ... ok\n"
+            "Ran 2 tests in 0.05s\n"
+            "OK (skipped=1)\n"
+            "AESOP_SHARD_COUNT mode=unittest expected=5 ran=2 skipped=3\n"
+        )
+        rc, reason = judge_shard_output(out, exit_code=0)
+        self.assertEqual(rc, 0)
+        self.assertIsNone(reason)
+
+    def test_missing_or_malformed_collection_record_fails(self):
+        from tools.ci_shard_runner import judge_shard_output
+
+        for record in ("", "AESOP_SHARD_COUNT mode=unittest expected=? ran=2 skipped=0"):
+            with self.subTest(record=record):
+                rc, _ = judge_shard_output("Ran 2 tests in 0.01s\n" + record, 0)
+                self.assertNotEqual(rc, 0)
+
+    def test_outer_record_decides_despite_nested_unittest_summary(self):
+        from tools.ci_shard_runner import judge_shard_output
+
+        out = ("Shard 1: expected 3 test(s)\nRan 1 test in 0.01s\nRan 3 tests in 0.03s\n"
+               "AESOP_SHARD_COUNT mode=unittest expected=3 ran=3 skipped=0\n")
+        self.assertEqual(judge_shard_output(out, 0), (0, None))
+
+    def test_tripwire_requires_own_completion_in_both_modes(self):
+        import tools.ci_shard_runner as csr
+
+        for mode in ("unittest", "pytest"):
+            with self.subTest(mode=mode), unittest.mock.patch.dict(os.environ, clear=False):
+                os.environ.pop(csr._ISOLATION_ARMED_ENV, None)
+                os.environ.pop("PYTEST_TIMEOUT", None)
+                if mode == "pytest":
+                    os.environ["PYTEST_TIMEOUT"] = "120"
+                nested = f"AESOP_SHARD_COUNT mode={mode} expected=2 ran=2 skipped=0\n"
+                child = unittest.mock.Mock(stdout=io.StringIO(nested),
+                                           stderr=io.StringIO("Ran 2 tests in 0.01s\n"))
+                child.wait.return_value = 0
+                with unittest.mock.patch.object(csr.subprocess, "Popen", return_value=child), \
+                        self.assertRaises(SystemExit) as stopped:
+                    csr._arm_isolation_tripwire(["ci_shard_runner.py", "0", "4"])
+                self.assertNotEqual(stopped.exception.code, 0)
+
+    def test_receipt_requires_exact_positive_collection_and_execution(self):
+        from tools.emit_receipt import judge_shard_count
+
+        for expected, ran, skipped in ((0, 1, 0), (2, 3, 0), (2, 0, 2)):
+            with self.subTest(expected=expected, ran=ran):
+                line = f"AESOP_SHARD_COUNT mode=pytest expected={expected} ran={ran} skipped={skipped}"
+                self.assertNotEqual(judge_shard_count(line, pytest_mode=True)[0], 0)
+
+
+class TestShardCountLine(unittest.TestCase):
+    """The runner's final stdout line is the machine count record emit_receipt judges by."""
+
+    @staticmethod
+    def _fake_module(*, bare_function=False):
+        import types
+
+        class _Case(unittest.TestCase):
+            def test_a(self):
+                pass
+
+            def test_b(self):
+                pass
+
+        module = types.ModuleType("tests.test_a")
+        module.Case = _Case
+        if bare_function:
+            def test_bare():  # pytest-native: invisible to unittest.TestLoader
+                pass
+            test_bare.__module__ = module.__name__  # defined in the shard module, as in real code
+            module.test_bare = test_bare
+        return module
+
+    def _run_main(self, *, pytest_mode, module, pytest_side_effect=None, timing=False):
+        import tools.ci_shard_runner as csr
+
+        ls_result = unittest.mock.Mock(returncode=0, stdout="tests/test_a.py\n")
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            if cmd[:2] == ["git", "ls-files"]:
+                return ls_result
+            if pytest_side_effect is not None:
+                pytest_side_effect(cmd)
+            return unittest.mock.Mock(returncode=0)
+
+        env = {k: v for k, v in os.environ.items() if k != "PYTEST_TIMEOUT"}
+        if pytest_mode:
+            env["PYTEST_TIMEOUT"] = "120"
+        out, err = io.StringIO(), io.StringIO()
+        with unittest.mock.patch.dict(os.environ, env, clear=True), \
+                unittest.mock.patch("tools.ci_shard_runner.faulthandler", unittest.mock.Mock()), \
+                unittest.mock.patch.object(sys, "argv", ["ci_shard_runner.py", "0", "1"]
+                                           + (["--emit-timing"] if timing else [])), \
+                unittest.mock.patch("tools.ci_shard_runner._arm_isolation_tripwire", return_value=""), \
+                unittest.mock.patch("test_network_isolation.apply_test_isolation_env"), \
+                unittest.mock.patch("tools.ci_shard_runner.subprocess.run", side_effect=fake_run), \
+                unittest.mock.patch.dict(sys.modules, {"tests": types.ModuleType("tests"),
+                                                       "tests.test_a": module}), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as cm:
+                csr.main()
+        return cm.exception.code, out.getvalue(), err.getvalue(), calls
+
+    def test_unittest_mode_final_stdout_line_is_count_record(self):
+        code, out, _err, _calls = self._run_main(pytest_mode=False, module=self._fake_module())
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip().splitlines()[-1],
+                         "AESOP_SHARD_COUNT mode=unittest expected=2 ran=2 skipped=0")
+
+    @staticmethod
+    def _method_skip_module(*, all_skipped):
+        import types
+
+        class _Case(unittest.TestCase):
+            @unittest.skip("method-level skip")
+            def test_a(self):
+                pass
+
+            if all_skipped:
+                @unittest.skip("method-level skip")
+                def test_b(self):
+                    pass
+            else:
+                def test_b(self):
+                    pass
+
+        module = types.ModuleType("tests.test_a")
+        module.Case = _Case
+        return module
+
+    def test_all_method_skipped_shard_fails_closed(self):
+        # Finding 1 (ci_shard_runner.py:629): unittest counts @skip methods in testsRun.
+        # A shard where nothing executed must not pass as ran=expected.
+        code, out, _err, _calls = self._run_main(
+            pytest_mode=False, module=self._method_skip_module(all_skipped=True))
+        self.assertNotEqual(code, 0, out)
+
+    def test_method_skips_are_reported_as_skipped_not_ran(self):
+        code, out, _err, _calls = self._run_main(
+            pytest_mode=False, module=self._method_skip_module(all_skipped=False))
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip().splitlines()[-1],
+                         "AESOP_SHARD_COUNT mode=unittest expected=2 ran=1 skipped=1")
+
+    def test_timing_run_preserves_test_failures(self):
+        module = self._fake_module()
+        module.Case.test_a = lambda case: case.fail("timed failure")
+        with unittest.mock.patch("builtins.open", unittest.mock.mock_open()):
+            code, out, err, _ = self._run_main(pytest_mode=False, module=module, timing=True)
+        self.assertIn("timed failure", err)
+        self.assertNotEqual(code, 0)
+        self.assertNotIn("AESOP_SHARD_COUNT", out)
+
+    def test_pytest_mode_final_stdout_line_reports_junit_counts(self):
+        import xml.etree.ElementTree as ET
+
+        def write_junit(cmd):
+            junit = [a for a in cmd if a.startswith("--junitxml=")]
+            self.assertEqual(len(junit), 1, f"runner must request a junit report: {cmd}")
+            path = junit[0][len("--junitxml="):]
+            root = ET.Element("testsuites")
+            ET.SubElement(root, "testsuite", tests="2", failures="0", errors="0", skipped="1")
+            ET.ElementTree(root).write(path, encoding="utf-8", xml_declaration=True)
+            Path(path).with_suffix(".counts").write_text("0 0", encoding="ascii")
+
+        code, out, _err, _calls = self._run_main(
+            pytest_mode=True, module=self._fake_module(), pytest_side_effect=write_junit)
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip().splitlines()[-1],
+                         "AESOP_SHARD_COUNT mode=pytest expected=2 ran=1 skipped=1")
+
+    def test_pytest_mode_refuses_pytest_native_tests_it_cannot_count(self):
+        code, out, err, calls = self._run_main(
+            pytest_mode=True, module=self._fake_module(bare_function=True))
+        self.assertNotEqual(code, 0, "pytest-native tests make the expected count unknowable: refuse")
+        self.assertIn("pytest-native", err)
+        self.assertFalse([c for c in calls if "pytest" in c], "must refuse before delegating to pytest")
+
+    def test_direct_pytest_requires_complete_report(self):
+        for attrs in (None, "tests='2'", "tests='two' failures='0' errors='0' skipped='0'",
+                      "tests='1' failures='0' errors='0' skipped='0'",
+                      "tests='3' failures='0' errors='0' skipped='0'",
+                      "tests='3' failures='1' errors='0' skipped='0'",
+                      "tests='2' failures='0' errors='0' skipped='-1'",
+                      "tests='2' failures='0' errors='0' skipped='2'"):
+            with self.subTest(attrs=attrs):
+                def report(cmd):
+                    if attrs is not None:
+                        path = next(a.split("=", 1)[1] for a in cmd if a.startswith("--junitxml="))
+                        Path(path).write_text(f"<testsuite {attrs}/>", encoding="utf-8")
+                        Path(path).with_suffix(".counts").write_text("0 0", encoding="ascii")
+
+                code, out, _, _ = self._run_main(pytest_mode=True, module=self._fake_module(),
+                                                 pytest_side_effect=report)
+                self.assertNotEqual(code, 0)
+                self.assertNotIn("AESOP_SHARD_COUNT", out)
 
 
 _FAKE_STEMS = [f"test_{c}" for c in "abcdefgh"]
@@ -273,9 +597,13 @@ def _run_main(argv, faulthandler_mock, runner_mock, timing_file=None):
     return code, out.getvalue(), err.getvalue()
 
 
-def _passing_runner():
+def _passing_runner(tests=2):
+    """Passing TextTestRunner stand-in whose run() reports `tests` executed, none skipped."""
     runner = unittest.mock.Mock()
     runner.run.return_value.wasSuccessful.return_value = True
+    runner.run.return_value.testsRun = tests
+    runner.run.return_value.class_skipped = 0
+    runner.run.return_value.method_skipped = 0
     return runner
 
 
@@ -355,7 +683,9 @@ class TestShardMembershipUnchanged(unittest.TestCase):
         runner = _passing_runner()
         code, out, _err = _run_main(["1", "4", "--hang-dump-seconds", "0"], fh, runner)
         self.assertEqual(code, 0)
-        self.assertEqual(out, "Shard 1: round-robin distribution\nShard 1: running 2 tests\n")
+        self.assertEqual(out, "Shard 1: round-robin distribution\nShard 1: running 2 tests\n"
+                              "Shard 1: expected 2 test(s)\n"
+                              "AESOP_SHARD_COUNT mode=unittest expected=2 ran=2 skipped=0\n")
         suite = runner.run.call_args.args[0]
         names = [type(t).__name__ for t in _leaf_tests(suite)]
         self.assertEqual(names, ["Case_test_b", "Case_test_f"])
@@ -368,11 +698,13 @@ class TestShardMembershipUnchanged(unittest.TestCase):
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(timing, f)
             fh = unittest.mock.Mock()
-            runner = _passing_runner()
+            runner = _passing_runner(tests=3)
             code, out, _err = _run_main(["0", "2", "--hang-dump-seconds", "0"], fh, runner,
                                         timing_file=path)
         self.assertEqual(code, 0)
-        self.assertEqual(out, "Shard 0: timing-aware distribution\nShard 0: running 3 tests\n")
+        self.assertEqual(out, "Shard 0: timing-aware distribution\nShard 0: running 3 tests\n"
+                              "Shard 0: expected 3 test(s)\n"
+                              "AESOP_SHARD_COUNT mode=unittest expected=3 ran=3 skipped=0\n")
         suite = runner.run.call_args.args[0]
         names = [type(t).__name__ for t in _leaf_tests(suite)]
         self.assertEqual(names, ["Case_test_a", "Case_test_d", "Case_test_e"])
