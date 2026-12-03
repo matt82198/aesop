@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -71,6 +72,12 @@ class HandbackLoopEndToEndTest(unittest.TestCase):
     """The shipped emitter's receipt must be attestable by the shipped gate."""
 
     def setUp(self):
+        # The fake part speaks unittest mode, so run_part must not inherit the outer runner's
+        # PYTEST_TIMEOUT (CI's windows shard exports it). Restored by addCleanup.
+        env_patch = unittest.mock.patch.dict(os.environ)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        os.environ.pop("PYTEST_TIMEOUT", None)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         root = Path(self.tmp.name)
