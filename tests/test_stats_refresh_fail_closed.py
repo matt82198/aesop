@@ -202,5 +202,250 @@ class HumanAuthorsRefreshTest(_RepoCase):
         self.assertEqual(written["git"]["authors_human"], 1)
 
 
+def _fixed_regenerated():
+    """A complete, valid regenerated object with a non-ASCII label (encoding probe)."""
+    return {
+        "generated_at": "2026-12-01T00:00:00+00:00",
+        "git": {
+            "merged_prs": 1,
+            "merged_prs_source": "git-log",
+            "authors_human": 0,
+            "total_commits": 1,
+        },
+        "label": "café → ok",
+        "z_key": 1,
+        "a_key": 2,
+    }
+
+
+class MalformedSnapshotTest(_RepoCase):
+    """(1) A present but malformed snapshot must refuse, never bypass the guard.
+
+    Only a genuinely absent prior file is the bootstrap path.
+    """
+
+    def _prior_then_regenerate(self, text):
+        self.commit("feat: first change (#1)")
+        self.stats_file.write_text(text, encoding="utf-8")
+        before = self.snapshot_bytes()
+        self.gh_rc, self.gh_stdout = 1, ""
+
+        rc, _out, _err = self.regenerate()
+
+        self.assertNotEqual(rc, 0, "malformed prior must fail closed (non-zero exit)")
+        self.assertEqual(self.snapshot_bytes(), before, "stats.json must be left unchanged")
+
+    def test_prior_without_git_object_is_refused(self):
+        self._prior_then_regenerate(json.dumps({"generated_at": "2026-12-01T00:00:00+00:00"}))
+
+    def test_prior_with_non_object_git_is_refused(self):
+        self._prior_then_regenerate(json.dumps({"git": "not-an-object"}))
+
+    def test_prior_missing_required_fields_is_refused(self):
+        self._prior_then_regenerate(json.dumps({"git": {"merged_prs": 1}}))
+
+    def test_prior_with_non_integer_count_is_refused(self):
+        self._prior_then_regenerate(json.dumps(
+            {"git": {"merged_prs": "1", "merged_prs_source": "git-log", "authors_human": 0}}
+        ))
+
+    def test_prior_with_invalid_source_is_refused(self):
+        self._prior_then_regenerate(json.dumps(
+            {"git": {"merged_prs": 1, "merged_prs_source": "bogus", "authors_human": 0}}
+        ))
+
+    def test_corrupt_prior_json_is_refused(self):
+        self._prior_then_regenerate("{not valid json")
+
+    def test_regenerated_object_without_git_is_refused(self):
+        self.commit("feat: first change (#1)")
+        self.write_snapshot(merged_prs=1, source="git-log", authors_human=0)
+        before = self.snapshot_bytes()
+        self.gh_rc, self.gh_stdout = 1, ""
+        malformed = {"generated_at": "2026-12-01T00:00:00+00:00"}
+
+        with mock.patch.object(self_stats.StatsCounter, "to_dict_with_metadata", return_value=malformed):
+            rc, _out, _err = self.regenerate()
+
+        self.assertNotEqual(rc, 0, "malformed regenerated object must fail closed")
+        self.assertEqual(self.snapshot_bytes(), before, "stats.json must be left unchanged")
+
+    def test_regenerated_git_missing_authors_human_is_refused(self):
+        self.commit("feat: first change (#1)")
+        self.write_snapshot(merged_prs=1, source="git-log", authors_human=0)
+        before = self.snapshot_bytes()
+        self.gh_rc, self.gh_stdout = 1, ""
+        malformed = {
+            "generated_at": "2026-12-01T00:00:00+00:00",
+            "git": {"merged_prs": 1, "merged_prs_source": "git-log"},
+        }
+
+        with mock.patch.object(self_stats.StatsCounter, "to_dict_with_metadata", return_value=malformed):
+            rc, _out, _err = self.regenerate()
+
+        self.assertNotEqual(rc, 0, "regenerated git without authors_human must fail closed")
+        self.assertEqual(self.snapshot_bytes(), before, "stats.json must be left unchanged")
+
+    def test_absent_prior_file_bootstraps(self):
+        # Control: a genuinely absent prior file is the only bootstrap path.
+        self.commit("feat: first change (#1)")
+        self.assertFalse(self.stats_file.exists())
+        self.gh_rc, self.gh_stdout = 1, ""
+
+        rc, _out, _err = self.regenerate()
+
+        self.assertEqual(rc, 0)
+        written = json.loads(self.snapshot_bytes().decode("utf-8"))
+        self.assertEqual(written["git"]["merged_prs"], 1)
+        self.assertEqual(written["git"]["merged_prs_source"], "git-log")
+
+
+class SourceDowngradeTest(_RepoCase):
+    """(2) Any gh-api -> non-gh-api source downgrade is refused, whatever the count."""
+
+    def test_equal_count_downgrade_is_refused(self):
+        # Prior gh-api 1, refresh falls back to git-log 1: equal count must still refuse.
+        self.commit("feat: first change (#1)")
+        self.write_snapshot(merged_prs=1, source="gh-api", authors_human=0)
+        before = self.snapshot_bytes()
+        self.gh_rc, self.gh_stdout = 1, ""
+
+        rc, _out, _err = self.regenerate()
+
+        self.assertNotEqual(rc, 0, "gh-api -> git-log downgrade must fail closed")
+        self.assertEqual(self.snapshot_bytes(), before, "stats.json must be left unchanged")
+
+    def test_guard_refuses_downgrade_at_equal_and_lower_counts(self):
+        prior = {"git": {"merged_prs": 100, "merged_prs_source": "gh-api", "authors_human": 0}}
+        for count in (100, 99, 1):
+            regenerated = {"git": {"merged_prs": count, "merged_prs_source": "git-log", "authors_human": 0}}
+            with self.subTest(count=count):
+                self.assertTrue(
+                    self_stats.regression_guard(prior, regenerated),
+                    f"gh-api 100 -> git-log {count} must be refused",
+                )
+
+    def test_guard_accepts_upgrade_to_gh_api(self):
+        # Control: moving from git-log to the authoritative gh-api source is not a regression.
+        prior = {"git": {"merged_prs": 100, "merged_prs_source": "git-log", "authors_human": 0}}
+        regenerated = {"git": {"merged_prs": 5, "merged_prs_source": "gh-api", "authors_human": 0}}
+        self.assertEqual(self_stats.regression_guard(prior, regenerated), [])
+
+
+class WritePathTest(_RepoCase):
+    """(4) The regenerate write must be byte-identical to save_stats for the same data."""
+
+    def test_regenerate_bytes_equal_save_stats_bytes(self):
+        self.commit("feat: first change (#1)")
+        self.gh_rc, self.gh_stdout = 1, ""
+        other = self.root / "saved.json"
+
+        with mock.patch.object(self_stats.StatsCounter, "to_dict_with_metadata", return_value=_fixed_regenerated()):
+            rc, _out, _err = self.regenerate()
+            regen_bytes = self.snapshot_bytes()
+            self_stats.StatsCounter(repo_root=str(self.repo)).save_stats(str(other))
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(regen_bytes, other.read_bytes())
+
+    def test_written_bytes_are_lf_and_utf8_on_every_platform(self):
+        self.commit("feat: first change (#1)")
+        self.gh_rc, self.gh_stdout = 1, ""
+
+        with mock.patch.object(self_stats.StatsCounter, "to_dict_with_metadata", return_value=_fixed_regenerated()):
+            rc, _out, _err = self.regenerate()
+
+        self.assertEqual(rc, 0)
+        data = self.snapshot_bytes()
+        self.assertNotIn(b"\r", data, "snapshot must not depend on the platform newline mode")
+        self.assertEqual(json.loads(data.decode("utf-8"))["label"], "café → ok")
+
+
+def _find_bash():
+    """Return a bash that runs the repo's POSIX wrapper against Windows paths.
+
+    On Windows, C:\\Windows\\System32\\bash.exe is WSL, which cannot reliably see
+    the test's Windows temp tree, so only Git for Windows bash is used there.
+    """
+    if os.name == "nt":
+        candidate = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Git" / "bin" / "bash.exe"
+        return str(candidate) if candidate.exists() else None
+    return shutil.which("bash")
+
+
+@unittest.skipUnless(_find_bash(), "a POSIX bash is required to run scripts/verify-stats.sh")
+class VerifyStatsExitCodeTest(unittest.TestCase):
+    """(3) scripts/verify-stats.sh --regenerate must propagate a refusal as a process exit."""
+
+    REPO_ROOT = Path(__file__).resolve().parent.parent
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="aesop-verify-stats-"))
+        self.addCleanup(shutil.rmtree, str(self.root), True)
+        (self.root / "scripts").mkdir()
+        (self.root / "tools").mkdir()
+        shutil.copy(str(self.REPO_ROOT / "scripts" / "verify-stats.sh"), str(self.root / "scripts" / "verify-stats.sh"))
+        shutil.copy(str(self.REPO_ROOT / "tools" / "self_stats.py"), str(self.root / "tools" / "self_stats.py"))
+        empty_cfg = self.root / "empty.gitconfig"
+        empty_cfg.write_text("", encoding="utf-8")
+        self.env = dict(
+            os.environ,
+            GIT_CONFIG_GLOBAL=str(empty_cfg),
+            GIT_CONFIG_NOSYSTEM="1",
+            HOME=str(self.root),
+        )
+        for name in ("AESOP_HUMAN_EMAILS", "GH_TOKEN"):
+            self.env.pop(name, None)
+        self.stats_file = self.root / "stats.json"
+        # No origin remote: the gh-api path is skipped, so the refresh uses git-log.
+        subprocess.run(["git", "init", "-q"], cwd=str(self.root), env=self.env, check=True)
+        (self.root / "f.txt").write_text("first\n", encoding="utf-8")
+        commit_env = dict(
+            self.env,
+            GIT_AUTHOR_NAME="Human Dev",
+            GIT_AUTHOR_EMAIL=HUMAN_EMAIL,
+            GIT_COMMITTER_NAME="Human Dev",
+            GIT_COMMITTER_EMAIL=HUMAN_EMAIL,
+        )
+        subprocess.run(["git", "add", "-A"], cwd=str(self.root), env=self.env, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "feat: first change (#1)"],
+                       cwd=str(self.root), env=commit_env, check=True)
+
+    def _run_regenerate(self):
+        return subprocess.run(
+            [_find_bash(), "scripts/verify-stats.sh", "--regenerate"],
+            cwd=str(self.root),
+            env=self.env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
+        )
+
+    def test_refusal_propagates_nonzero_process_exit(self):
+        # Prior gh-api snapshot; this refresh has no gh source, so it is a downgrade.
+        self.stats_file.write_text(json.dumps({
+            "generated_at": "2026-12-01T00:00:00+00:00",
+            "git": {"merged_prs": 1, "merged_prs_source": "gh-api", "authors_human": 0},
+        }), encoding="utf-8")
+        before = self.stats_file.read_bytes()
+
+        proc = self._run_regenerate()
+
+        self.assertNotEqual(proc.returncode, 0, f"refusal must exit non-zero; stderr={proc.stderr!r}")
+        self.assertIn("REFUSED", proc.stderr)
+        self.assertEqual(self.stats_file.read_bytes(), before)
+
+    def test_bootstrap_exits_zero_and_writes(self):
+        # Control: no prior file is the bootstrap path and must succeed.
+        self.assertFalse(self.stats_file.exists())
+
+        proc = self._run_regenerate()
+
+        self.assertEqual(proc.returncode, 0, f"bootstrap must succeed; stderr={proc.stderr!r}")
+        self.assertTrue(self.stats_file.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
