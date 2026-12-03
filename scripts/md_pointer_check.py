@@ -80,9 +80,18 @@ def check(page_name, base):
     manifest = json.loads(head_manifest.read_bytes())
     if manifest["original_path"] != page_name:
         raise ValueError("manifest names a different page")
+    if base_manifest is not None and manifest["original_path"] != base_manifest["original_path"]:
+        raise ValueError(
+            f"original_path differs from the baseline manifest at {revision}: an established "
+            "split's original_path is fixed at the baseline"
+        )
 
-    # Pass 1: the leaves must be contiguous, unique, inside the folder and small; their
-    # concatenation is the candidate original.
+    # Pass 1: the leaves must be unique, inside the folder and small. Introduction also
+    # requires the original ranges to be contiguous; their concatenation is the candidate
+    # original and must rebuild to the baseline digest.
+    base_ranges = {}
+    if base_manifest is not None:
+        base_ranges = {entry["file"]: entry["original_lines"] for entry in base_manifest["leaves"]}
     next_line = 1
     leaves = set()
     entries = []
@@ -90,21 +99,49 @@ def check(page_name, base):
         leaf = (folder / entry["file"]).resolve()
         if leaf.parent != folder or leaf in leaves:
             raise ValueError(f"invalid or repeated leaf: {leaf}")
-        start, end = entry["original_lines"]
-        if start != next_line or start > end:
-            raise ValueError(f"invalid original range {start}..{end}: {leaf}")
         data = leaf.read_bytes()
         if len(data) > 16384:
             raise ValueError(f"oversize or changed original lines: {leaf}")
+        if base_manifest is None:
+            start, end = entry["original_lines"]
+            if start != next_line or start > end:
+                raise ValueError(f"invalid original range {start}..{end}: {leaf}")
+            next_line = end + 1
+        else:
+            # Established split. The leaves are the source of truth: each leaf must carry the
+            # sha256 of its current bytes, and original_lines is provenance frozen at the
+            # baseline (null for a leaf the baseline never had).
+            if entry["file"] in base_ranges:
+                expected_range = base_ranges[entry["file"]]
+            else:
+                expected_range = None
+            if entry.get("original_lines") != expected_range:
+                raise ValueError(
+                    f"original_lines differ from the baseline manifest at {revision} for "
+                    f"{entry['file']}: an established split's provenance is fixed at the "
+                    "baseline; a new leaf must have null original_lines"
+                )
+            if entry.get("sha256") is None:
+                raise ValueError(
+                    f"leaf {entry['file']} has no sha256 in manifest; an established split "
+                    "records each leaf's sha256"
+                )
+            if entry["sha256"] != digest(data):
+                raise ValueError(
+                    f"leaf {entry['file']} sha256 in manifest differs from the leaf bytes; "
+                    "when editing a leaf, update its manifest entry and its pointer row together"
+                )
         leaves.add(leaf)
-        entries.append((leaf, start, end, data))
-        next_line = end + 1
-    rebuilt = b"".join(data for _, _, _, data in entries)
+        entries.append((leaf, entry, data))
+    if not leaves:
+        raise ValueError("manifest lists no leaves")
+    rebuilt = b"".join(data for _, _, data in entries)
+    largest = max(len(data) for _, _, data in entries)
 
-    # Pass 2: decide the original's provenance from the trusted baseline, never from the
-    # head manifest alone.
+    # Pass 2: the introduction proof. The baseline blob is the original, and the leaves must
+    # rebuild to its digest and cover it line for line. This runs once, when the split is
+    # introduced. An established split has no such check: its original is not reconstructed.
     if base_manifest is None:
-        # The split is being introduced: the baseline blob is the original.
         original = subprocess.check_output(
             ["git", "show", f"{revision}:{page_name}"], cwd=REPO
         )
@@ -115,28 +152,13 @@ def check(page_name, base):
                 f"(base_commit {manifest['base_commit']}) SHA-256 differs from the baseline "
                 "blob; regenerate the split from the baseline"
             )
-    else:
-        # The split is established: the baseline manifest fixes the original. The head
-        # manifest must name the same page and digest. This gate has no re-split path, so
-        # any change to original_sha256 or original_path fails outright.
-        for key in ("original_path", "original_sha256"):
-            if manifest[key] != base_manifest[key]:
-                raise ValueError(
-                    f"{key} differs from the baseline manifest at {revision}: an established "
-                    f"split's {key} is fixed at the baseline, and this gate has no re-split "
-                    f"path; {key} must equal the baseline value"
-                )
-        expected = base_manifest["original_sha256"]
-        original = rebuilt
-
-    if not leaves or digest(rebuilt) != expected:
-        raise ValueError("rebuilt SHA-256 differs from original")
-    original_lines = original.splitlines(keepends=True)
-    largest = 0
-    for leaf, start, end, data in entries:
-        if end > len(original_lines) or data != b"".join(original_lines[start - 1:end]):
-            raise ValueError(f"oversize or changed original lines: {leaf}")
-        largest = max(largest, len(data))
+        if digest(rebuilt) != expected:
+            raise ValueError("rebuilt SHA-256 differs from original")
+        original_lines = original.splitlines(keepends=True)
+        for leaf, entry, data in entries:
+            start, end = entry["original_lines"]
+            if end > len(original_lines) or data != b"".join(original_lines[start - 1:end]):
+                raise ValueError(f"oversize or changed original lines: {leaf}")
     if leaves != {p.resolve() for p in folder.rglob("*.md")}:
         raise ValueError("leaf inventory differs from manifest")
 
@@ -149,11 +171,23 @@ def check(page_name, base):
     if positions != sorted(set(positions)) or source_lines != sorted(set(source_lines)):
         raise ValueError("duplicate-line mapping is repeated or out of order")
     page_lines = page.splitlines(keepends=True)
-    for position, source in zip(positions, source_lines):
-        if not (1 <= position <= len(page_lines) and 1 <= source <= len(original_lines)):
-            raise ValueError("duplicate line number is out of bounds")
-        if page_lines[position - 1] != original_lines[source - 1]:
-            raise ValueError(f"root line {position} differs from original line {source}")
+    if base_manifest is None:
+        for position, source in zip(positions, source_lines):
+            if not (1 <= position <= len(page_lines) and 1 <= source <= len(original_lines)):
+                raise ValueError("duplicate line number is out of bounds")
+            if page_lines[position - 1] != original_lines[source - 1]:
+                raise ValueError(f"root line {position} differs from original line {source}")
+    else:
+        # No original exists at head to compare root lines against, so the mapping is
+        # provenance frozen at the baseline and only bounds are checked against the root.
+        if duplicates != base_manifest["root_duplicates"]:
+            raise ValueError(
+                f"root_duplicates differ from the baseline manifest at {revision}: an "
+                "established split's duplicate-line mapping is fixed at the baseline"
+            )
+        for position in positions:
+            if not 1 <= position <= len(page_lines):
+                raise ValueError("duplicate line number is out of bounds")
 
     targets = set()
     for number, line in enumerate(page_lines, start=1):
@@ -173,9 +207,14 @@ def check(page_name, base):
     references = {(root.parent / name).resolve() for name in manifest["references"]}
     if targets != leaves | references or len(targets) > 30:
         raise ValueError("unreachable or unexpected target, or root exceeds 30 pointers")
-    print(f"PASS {page_name}: {len(rebuilt)} B, {len(original_lines)} original lines, "
-          f"sha256={expected}, {len(page)} B root, {len(targets)} pointers, "
-          f"{len(leaves)} leaves, largest {largest} B")
+    if base_manifest is None:
+        print(f"PASS {page_name}: {len(rebuilt)} B, {len(original_lines)} original lines, "
+              f"sha256={expected}, {len(page)} B root, {len(targets)} pointers, "
+              f"{len(leaves)} leaves, largest {largest} B")
+    else:
+        print(f"PASS {page_name}: established split (baseline {revision}), "
+              f"{len(rebuilt)} B of leaves, {len(page)} B root, {len(targets)} pointers, "
+              f"{len(leaves)} leaves, largest {largest} B")
 
 
 def main():

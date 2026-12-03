@@ -82,6 +82,37 @@ def write_split(repo, content, base_commit, groups):
     (folder / "MANIFEST.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
 
+def set_pointer_row(repo, name, data):
+    """Rewrite the root pointer row for leaf `name` so it describes `data`."""
+    root = repo / PAGE
+    rows = []
+    for line in root.read_bytes().splitlines(keepends=True):
+        if line.startswith(f"- Section {name} -> ".encode("utf-8")):
+            line = (
+                f"- Section {name} -> readme.d/{name} | {len(data)} B | "
+                f"{len(data.splitlines())} lines | {digest(data)[:8]} | Section {name}\n"
+            ).encode("utf-8")
+        rows.append(line)
+    root.write_bytes(b"".join(rows))
+
+
+def update_manifest(repo, mutate):
+    """Load the head manifest, let `mutate` edit it in place, and write it back."""
+    manifest_path = repo / FOLDER / "MANIFEST.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    mutate(manifest)
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+
+def set_leaf_sha(repo, name, data):
+    """Record `data` as the sha256 of leaf `name` in the head manifest."""
+    def mutate(manifest):
+        for entry in manifest["leaves"]:
+            if entry["file"] == name:
+                entry["sha256"] = digest(data)
+    update_manifest(repo, mutate)
+
+
 class TestMdPointerCheck(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -171,6 +202,8 @@ class TestMdPointerCheck(unittest.TestCase):
     def establish_split(self, content, groups):
         """Commit a split of `content` and point origin/main at it, so the split is on the baseline."""
         write_split(self.repo, content, self.new_sha, groups)
+        for name, _, _ in groups:
+            set_leaf_sha(self.repo, name, (self.repo / FOLDER / name).read_bytes())
         split_sha = commit(self.repo, "establish README split on main")
         git(self.repo, "update-ref", "refs/remotes/origin/main", split_sha)
         return split_sha
@@ -195,19 +228,17 @@ class TestMdPointerCheck(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("PASS", result.stdout)
 
-    def test_established_split_head_changing_original_sha256_fails(self):
+    def test_established_split_head_original_sha256_not_compared(self):
+        # Ruling: on an established split original_sha256 is not compared to the baseline
+        # and the rebuild-to-original check does not apply, so a head edit to it passes.
         self.establish_split(NEW, NEW_GROUPS)
-        manifest_path = self.repo / FOLDER / "MANIFEST.json"
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        manifest["original_sha256"] = digest(OLD)
-        manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        update_manifest(self.repo, lambda m: m.__setitem__("original_sha256", digest(OLD)))
         commit(self.repo, "rewrite the original digest in the manifest")
 
         result = self.run_checker()
 
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("original_sha256 differs from the baseline manifest", result.stderr)
-        self.assertNotIn("PASS", result.stdout)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("PASS", result.stdout)
 
     def test_established_split_manifest_deleted_fails(self):
         self.establish_split(NEW, NEW_GROUPS)
@@ -240,7 +271,129 @@ class TestMdPointerCheck(unittest.TestCase):
         result = self.run_checker()
 
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("rebuilt SHA-256 differs from original", result.stderr)
+        self.assertIn("sha256 in manifest differs from the leaf bytes", result.stderr)
+        self.assertNotIn("PASS", result.stdout)
+
+    def test_established_split_leaf_edit_with_pointer_and_manifest_passes(self):
+        self.establish_split(NEW, NEW_GROUPS)
+        new_overview = b"# Title\nedited overview\n"
+        (self.repo / FOLDER / "overview.md").write_bytes(new_overview)
+        set_pointer_row(self.repo, "overview.md", new_overview)
+        set_leaf_sha(self.repo, "overview.md", new_overview)
+        commit(self.repo, "edit a leaf and update its pointer row and manifest entry")
+
+        result = self.run_checker()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("PASS", result.stdout)
+
+    def test_established_split_leaf_edit_without_pointer_row_fails(self):
+        self.establish_split(NEW, NEW_GROUPS)
+        new_overview = b"# Title\nedited overview\n"
+        (self.repo / FOLDER / "overview.md").write_bytes(new_overview)
+        set_leaf_sha(self.repo, "overview.md", new_overview)
+        commit(self.repo, "edit a leaf and its manifest entry but not its pointer row")
+
+        result = self.run_checker()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("pointer metadata differs", result.stderr)
+        self.assertNotIn("PASS", result.stdout)
+
+    def test_established_split_added_leaf_not_in_manifest_fails(self):
+        self.establish_split(NEW, NEW_GROUPS)
+        extra = b"# Extra\nnew section\n"
+        (self.repo / FOLDER / "extra.md").write_bytes(extra)
+        commit(self.repo, "add a leaf the manifest does not list")
+
+        result = self.run_checker()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("leaf inventory differs from manifest", result.stderr)
+        self.assertNotIn("PASS", result.stdout)
+
+    def test_established_split_leaf_missing_sha256_fails(self):
+        self.establish_split(NEW, NEW_GROUPS)
+        update_manifest(self.repo, lambda m: m["leaves"][0].pop("sha256"))
+        commit(self.repo, "drop a leaf sha256 from the manifest")
+
+        result = self.run_checker()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("has no sha256 in manifest", result.stderr)
+        self.assertNotIn("PASS", result.stdout)
+
+    def test_established_split_new_leaf_claiming_original_lines_fails(self):
+        # A leaf the baseline never had cannot claim original lines it was not split from.
+        self.establish_split(NEW, NEW_GROUPS)
+        extra = b"# Extra\nnew section\n"
+        (self.repo / FOLDER / "extra.md").write_bytes(extra)
+        row = (
+            f"- Section extra.md -> readme.d/extra.md | {len(extra)} B | "
+            f"{len(extra.splitlines())} lines | {digest(extra)[:8]} | Section extra.md\n"
+        )
+        with (self.repo / PAGE).open("a", encoding="utf-8", newline="\n") as root:
+            root.write(row)
+
+        def add_leaf(manifest):
+            manifest["leaves"].append(
+                {"file": "extra.md", "original_lines": [7, 7], "sha256": digest(extra)}
+            )
+        update_manifest(self.repo, add_leaf)
+        commit(self.repo, "add a leaf that claims original lines")
+
+        result = self.run_checker()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("original_lines differ from the baseline manifest", result.stderr)
+        self.assertNotIn("PASS", result.stdout)
+
+    def test_established_split_original_lines_changed_fails(self):
+        self.establish_split(NEW, NEW_GROUPS)
+        update_manifest(self.repo, lambda m: m["leaves"][0].__setitem__("original_lines", [1, 1]))
+        commit(self.repo, "rewrite the original line range of a leaf")
+
+        result = self.run_checker()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("original_lines differ from the baseline manifest", result.stderr)
+        self.assertNotIn("PASS", result.stdout)
+
+    def test_established_split_root_duplicates_changed_fails(self):
+        self.establish_split(NEW, NEW_GROUPS)
+        update_manifest(
+            self.repo,
+            lambda m: m.__setitem__("root_duplicates", [{"original_line": 1, "root_line": 1}]),
+        )
+        commit(self.repo, "add a root duplicate mapping to the established split")
+
+        result = self.run_checker()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("root_duplicates differ from the baseline manifest", result.stderr)
+        self.assertNotIn("PASS", result.stdout)
+
+    def test_established_split_oversize_root_fails(self):
+        self.establish_split(NEW, NEW_GROUPS)
+        root = self.repo / PAGE
+        root.write_bytes(root.read_bytes() + b"\n" * 5000)
+        commit(self.repo, "pad the root past the size limit")
+
+        result = self.run_checker()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("root is", result.stderr)
+        self.assertNotIn("PASS", result.stdout)
+
+    def test_established_split_oversize_leaf_fails(self):
+        self.establish_split(NEW, NEW_GROUPS)
+        (self.repo / FOLDER / "overview.md").write_bytes(b"x" * 17000 + b"\n")
+        commit(self.repo, "grow a leaf past the size limit")
+
+        result = self.run_checker()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("oversize", result.stderr)
         self.assertNotIn("PASS", result.stdout)
 
     def test_no_split_on_baseline_or_head_passes_with_note(self):
