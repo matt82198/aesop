@@ -47,6 +47,13 @@ jobs:
           python-version: '3.11'
 
       - name: Regenerate stats
+        # gh-api merged-PR count needs a token: without GH_TOKEN, `gh api` is
+        # unauthenticated, self_stats falls back to git-log, and the count drops
+        # (f-4efb612f). AESOP_HUMAN_EMAILS supplies the human identity, since
+        # checkout sets no user.email, so authors_human otherwise resolves to 0.
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AESOP_HUMAN_EMAILS: ${{ vars.AESOP_HUMAN_EMAILS }}
         run: bash scripts/verify-stats.sh --regenerate
 
       - name: Check for changes
