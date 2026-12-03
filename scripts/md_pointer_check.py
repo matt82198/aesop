@@ -69,11 +69,11 @@ def check(page_name, base):
     head_manifest = folder / "MANIFEST.json"
     if not head_manifest.exists():
         if base_manifest is None:
-            print(f"PASS {page_name}: no split on baseline {revision} and none at head; "
+            print(f"PASS {page_name}: no split on the baseline and none at head; "
                   "nothing to check")
             return
         raise ValueError(
-            f"established split deleted or renamed at head: baseline {revision} has "
+            f"established split deleted or renamed at head: the baseline has "
             f"{folder.relative_to(REPO).as_posix()}/MANIFEST.json and head does not; "
             "restore the manifest (a split is removed only after the baseline no longer has it)"
         )
@@ -82,7 +82,7 @@ def check(page_name, base):
         raise ValueError("manifest names a different page")
     if base_manifest is not None and manifest["original_path"] != base_manifest["original_path"]:
         raise ValueError(
-            f"original_path differs from the baseline manifest at {revision}: an established "
+            f"original_path differs from the baseline manifest: an established "
             "split's original_path is fixed at the baseline"
         )
 
@@ -117,7 +117,7 @@ def check(page_name, base):
                 expected_range = None
             if entry.get("original_lines") != expected_range:
                 raise ValueError(
-                    f"original_lines differ from the baseline manifest at {revision} for "
+                    f"original_lines differ from the baseline manifest for "
                     f"{entry['file']}: an established split's provenance is fixed at the "
                     "baseline; a new leaf must have null original_lines"
                 )
@@ -148,7 +148,7 @@ def check(page_name, base):
         expected = manifest["original_sha256"]
         if digest(original) != expected:
             raise ValueError(
-                f"split is stale against the baseline {revision}:{page_name}: manifest "
+                f"split is stale against the baseline: {page_name}: manifest "
                 f"(base_commit {manifest['base_commit']}) SHA-256 differs from the baseline "
                 "blob; regenerate the split from the baseline"
             )
@@ -182,7 +182,7 @@ def check(page_name, base):
         # provenance frozen at the baseline and only bounds are checked against the root.
         if duplicates != base_manifest["root_duplicates"]:
             raise ValueError(
-                f"root_duplicates differ from the baseline manifest at {revision}: an "
+                f"root_duplicates differ from the baseline manifest: an "
                 "established split's duplicate-line mapping is fixed at the baseline"
             )
         for position in positions:
@@ -212,7 +212,7 @@ def check(page_name, base):
               f"sha256={expected}, {len(page)} B root, {len(targets)} pointers, "
               f"{len(leaves)} leaves, largest {largest} B")
     else:
-        print(f"PASS {page_name}: established split (baseline {revision}), "
+        print(f"PASS {page_name}: established split (checked against the baseline), "
               f"{len(rebuilt)} B of leaves, {len(page)} B root, {len(targets)} pointers, "
               f"{len(leaves)} leaves, largest {largest} B")
 
