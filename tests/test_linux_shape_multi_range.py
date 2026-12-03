@@ -125,5 +125,103 @@ class TestMainWithRanges(_TwoBranchRepo):
         self.assertIn("ERROR", out)
 
 
+class _MainMovedRepo(unittest.TestCase):
+    """feat forks from main, then main GAINS tests/new.test.mjs (the landing during a push).
+
+    origin/main is pinned to main's tip, as a fetched remote-tracking ref would be. feat adds
+    hooks/a.sh. The branch's own change is therefore exactly hooks/a.sh.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.repo = Path(self._tmp.name)
+        self._git("init", "-q", "-b", "main")
+        self._commit("base.txt", "base\n", "base")
+        self._git("checkout", "-q", "-b", "feat")
+        self._commit("hooks/a.sh", "echo a\n", "add a")
+        self._git("checkout", "-q", "main")
+        self._commit("tests/new.test.mjs", "export {};\n", "main gains a file after the fork")
+        self._git("update-ref", "refs/remotes/origin/main", "main")
+        self._git("checkout", "-q", "feat")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _git(self, *args):
+        return subprocess.run(
+            ["git", *GIT_USER, *args],
+            cwd=self.repo,
+            check=True,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+        ).stdout
+
+    def _commit(self, path, text, message):
+        target = self.repo / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+        self._git("add", "-A")
+        self._git("commit", "-q", "-m", message)
+
+
+def _run_main_spy(argv, repo):
+    """Run main() and record (ranges, changed files) of each changed_files_for_ranges call."""
+    seen = []
+    real = lsc.changed_files_for_ranges
+
+    def spy(ranges, root):
+        files = real(ranges, root)
+        seen.append((list(ranges), files))
+        return files
+
+    with mock.patch("linux_shape_check.changed_files_for_ranges", side_effect=spy):
+        rc, out = _run_main(argv, repo)
+    return rc, out, seen
+
+
+class TestDefaultRangeIsMergeBase(_MainMovedRepo):
+    def test_default_lists_only_the_branch_change(self):
+        # Old default origin/main..HEAD also lists tests/new.test.mjs (main's own addition).
+        rc, out, seen = _run_main_spy([], self.repo)
+        self.assertEqual(seen[0][1], ["hooks/a.sh"])
+        self.assertEqual(seen[0][0], ["origin/main...HEAD"])
+        self.assertEqual(rc, 0)
+        self.assertIn("TRIGGER: 1 changed file(s)", out)
+
+    def test_branch_that_merged_main_gets_the_same_list(self):
+        self._git("merge", "-q", "--no-edit", "origin/main")
+        self.assertEqual(lsc.get_changed_files("origin/main..HEAD", self.repo), ["hooks/a.sh"])
+        rc, out, seen = _run_main_spy([], self.repo)
+        self.assertEqual(seen[0][1], ["hooks/a.sh"])
+        self.assertEqual(rc, 0)
+
+    def test_branch_deletion_and_rename_sides_still_count(self):
+        # --no-renames: a rename lists both the deleted old path and the new path.
+        self._git("mv", "base.txt", "hooks/base.sh")
+        self._git("commit", "-q", "-m", "rename base into hooks")
+        _, _, seen = _run_main_spy([], self.repo)
+        self.assertIn("base.txt", seen[0][1])
+        self.assertIn("hooks/base.sh", seen[0][1])
+
+    def test_orphan_branch_fails_closed(self):
+        self._git("checkout", "-q", "--orphan", "orph")
+        self._commit("orphan.txt", "orphan\n", "orphan root")
+        rc, out, seen = _run_main_spy([], self.repo)
+        self.assertEqual(rc, 1)
+        self.assertIn("ERROR", out)
+
+    def test_missing_origin_main_fails_closed(self):
+        self._git("update-ref", "-d", "refs/remotes/origin/main")
+        rc, out, seen = _run_main_spy([], self.repo)
+        self.assertEqual(rc, 1)
+        self.assertIn("ERROR", out)
+
+    def test_explicit_two_dot_range_keeps_its_meaning(self):
+        rc, out, seen = _run_main_spy(["--range", "origin/main..HEAD"], self.repo)
+        self.assertEqual(seen[0][1], ["hooks/a.sh", "tests/new.test.mjs"])
+        self.assertEqual(rc, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
