@@ -12,9 +12,11 @@ import http.client
 import importlib.util
 import os
 import shutil
+import socket
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -34,6 +36,34 @@ def load_serve(fixture_root, extra_env=None):
     serve = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(serve)
     return serve
+
+
+def _raw_post_then_late_body(port, path, headers, body, pause_s=0.05):
+    """POST with the headers flushed as their own segment, a pause, then the body.
+
+    Returns (status_line, None) for a clean reply, or (None, error) when the
+    client read is aborted or reset or the reply has no status line.
+    """
+    sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        head = f"POST {path} HTTP/1.1\r\n" + "".join(f"{k}: {v}\r\n" for k, v in headers) + "\r\n"
+        sock.sendall(head.encode("ascii"))
+        time.sleep(pause_s)
+        sock.sendall(body)
+        data = b""
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+    except OSError as exc:
+        return None, f"{type(exc).__name__}: {exc}"
+    finally:
+        sock.close()
+    if not data.startswith(b"HTTP/"):
+        return None, f"no status line: {data[:60]!r}"
+    return data.split(b"\r\n", 1)[0].decode("ascii", "replace"), None
 
 
 class Wave8BaseTestCase(unittest.TestCase):
@@ -171,6 +201,33 @@ class TestContentLengthValidation(Wave8BaseTestCase):
         )
         # Should reject as 400 (Bad Request)
         self.assertEqual(status, 400, f"Expected 400 for oversized Content-Length, got {status}")
+
+
+class TestOversizedContentLengthLateBody(Wave8BaseTestCase):
+    """Early 400 on /submit must not abort the client when the body arrives late.
+
+    Regression: the handler replied 400 without reading the body and closed with
+    the late bytes unread, so Windows sent a reset and the client read aborted
+    (WinError 10053). Headers go out first, a pause, then the body.
+    """
+
+    ATTEMPTS = 50
+
+    def test_oversized_content_length_reply_survives_late_body(self):
+        body = b"x" * 10001
+        headers = [("Host", f"127.0.0.1:{self.port}"),
+                   ("Content-Type", "application/json"),
+                   ("Content-Length", str(len(body))),
+                   ("X-Aesop-Token", self.token)]
+        failures = []
+        for attempt in range(self.ATTEMPTS):
+            status_line, error = _raw_post_then_late_body(self.port, "/submit", headers, body)
+            if error is not None:
+                failures.append(f"attempt {attempt}: {error}")
+            elif status_line.split(" ", 2)[1] != "400":
+                failures.append(f"attempt {attempt}: {status_line}")
+        self.assertEqual(failures, [],
+                         f"{len(failures)}/{self.ATTEMPTS} attempts failed; first: {failures[:3]}")
 
 
 class TestInboxSymlinkProtection(Wave8BaseTestCase):
