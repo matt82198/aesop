@@ -840,11 +840,17 @@ test('a handle path that already exists is refused with SCRIPT_EXISTS before any
 
 test('a visible worker writes a handle with its live Windows pid, readHandle reports it, the EXIT trap removes it', async () => {
   const pidFile = join(root, 'handle-stub.pid');
+  const releaseFile = join(root, 'handle-stub.release');
   const handleStub = join(root, 'handle-stub.mjs');
+  // The stub stays alive until the test has observed the live handle and creates the release file. The safety
+  // timer ends it if the test never releases it, so a failed run cannot leave a worker running.
   writeFileSync(handleStub, [
-    "import { writeFileSync } from 'node:fs';",
+    "import { writeFileSync, existsSync } from 'node:fs';",
     'writeFileSync(process.env.STUB_PID_FILE, String(process.pid));',
-    'setTimeout(() => {}, 4000);',
+    'const safety = setTimeout(() => process.exit(3), 60000);',
+    'const poll = setInterval(() => {',
+    '  if (existsSync(process.env.STUB_RELEASE_FILE)) { clearInterval(poll); clearTimeout(safety); }',
+    '}, 20);',
     '',
   ].join('\n'));
   const hostileTitle = 'hostile "title" \' ; $(x) `y`';
@@ -854,7 +860,7 @@ test('a visible worker writes a handle with its live Windows pid, readHandle rep
   assert.equal(job.tracked, false);
   assert.equal(readHandle(spec.handleFile).state, 'pending');
 
-  const bash = spawn('bash', [spec.scriptPath], { env: { ...process.env, STUB_PID_FILE: pidFile }, stdio: 'ignore' });
+  const bash = spawn('bash', [spec.scriptPath], { env: { ...process.env, STUB_PID_FILE: pidFile, STUB_RELEASE_FILE: releaseFile }, stdio: 'ignore' });
   const exited = new Promise((resolveExit) => bash.on('exit', resolveExit));
   // Diagnostic only: on timeout the error names the last readHandle result and whether the handle file existed,
   // so a red run says what the reader saw. The deadline and the poll are unchanged.
@@ -874,6 +880,8 @@ test('a visible worker writes a handle with its live Windows pid, readHandle rep
   assert.equal(handle.kind, 'codex-interactive');
   assert.equal(isAlive(handle.pid), true, 'the handle pid is a live process while the worker runs');
 
+  // Only now let the worker finish: the live handle has been observed, so the removal is what is tested.
+  writeFileSync(releaseFile, '');
   await exited;
   assert.equal(isAlive(stubPid), false, 'the handle pid is gone after the worker exits');
   assert.equal(readHandle(spec.handleFile).state, 'ended');
