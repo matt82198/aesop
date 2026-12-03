@@ -56,3 +56,19 @@ class TestCasStore(unittest.TestCase):
         p_out = json.loads(run("pin", inp="cli-body\n").stdout)["ptr_id"]
         self.assertEqual((json.loads(run("inspect", p_out[:10]).stdout)["ptr_id"], json.loads(run("slice", p_out, "--limit", "4").stdout)["data"], run("raw", p_out).stdout), (p_out, "cli-", "cli-body\n"))
         self.assertEqual((len(json.loads(run("search", p_out, "cli-body").stdout)["matches"]), run("slice", p_out, "--limit", "9999").returncode), (1, 2))
+    def test_verified_digest_wins_over_embedded_ptr_id(self):
+        # Finding cas_store.py:93 - {"ptr_id": full, **obj} let an envelope's own ptr_id replace the verified digest.
+        from driver.cas_store import SCHEMA, _put_cas
+        other = pin_envelope(FIXTURES[0]["input"], cas_root=self.root)["ptr_id"]
+        forged = _put_cas(self.root, "envelopes", "json", json.dumps({"schema": SCHEMA, "ptr_id": other, "fields": {}, "sections": []}, sort_keys=True).encode("utf-8"))
+        self.assertNotEqual(forged, other); self.assertEqual(inspect_ptr(forged, cas_root=self.root)["ptr_id"], forged)
+    def test_chunk_length_must_match_its_position(self):
+        # Finding cas_store.py:115 - a short, digest-valid chunk silently shifted bytes while next_offset advanced by the full range.
+        from driver.cas_store import _put_cas
+        payload = (b"0123456789abcdef" * 18750) + b"TAIL"; big = pin_envelope({"body": payload, "created_utc": "2026-11-30T00:00:00Z"}, cas_root=self.root)
+        env_path = self.root / "envelopes" / big["ptr_id"][:2] / f"{big['ptr_id']}.json"; forged_env = json.loads(env_path.read_text(encoding="utf-8"))
+        short_sha = _put_cas(self.root, "chunks", "blk", b"short")
+        forged_env["fields"]["body"]["chunks"][2] = short_sha
+        forged = _put_cas(self.root, "envelopes", "json", json.dumps(forged_env, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+        with self.assertRaises(CasIntegrityError): slice_ptr(forged, offset=131072, limit=4096, cas_root=self.root)
+        self.assertEqual(slice_ptr(big["ptr_id"], offset=131072, limit=4096, cas_root=self.root)["bytes"], 4096)

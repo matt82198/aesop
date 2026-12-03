@@ -90,7 +90,7 @@ def inspect_ptr(ptr_id: str, *, cas_root=None, env=None) -> dict:
     root = _root_of(cas_root, env); full = resolve_short_ptr(ptr_id, cas_root=root); shard = root / "envelopes" / full[:2]; _no_symlink(root, root / "envelopes", shard)
     obj = json.loads(_verify_file(shard / f"{full}.json", full).decode("utf-8"))
     if not isinstance(obj, dict) or obj.get("schema") != SCHEMA: raise CasIntegrityError(f"invalid envelope schema for {full}")
-    return {"ptr_id": full, **obj}
+    return {**obj, "ptr_id": full}  # the verified digest is assigned last; embedded metadata cannot replace it
 def raw_bytes(ptr_id: str, field: str = "body", *, cas_root=None, env=None) -> bytes:
     root = _root_of(cas_root, env); fmeta = inspect_ptr(ptr_id, cas_root=root)["fields"].get(field)
     if not fmeta: raise KeyError(f"unknown field: {field!r}")
@@ -112,7 +112,9 @@ def slice_ptr(ptr_id: str, field: str = "body", offset: int = 0, limit: int = MA
         for idx in range(c0, c1 + 1):
             csha = str(chunks[idx])
             if not _HEX64_RE.match(csha): raise CasIntegrityError("invalid chunk sha")
-            cshard = root / "chunks" / csha[:2]; _no_symlink(root / "chunks", cshard); blks.append(_verify_file(cshard / f"{csha}.blk", csha))
+            cshard = root / "chunks" / csha[:2]; _no_symlink(root / "chunks", cshard); blk = _verify_file(cshard / f"{csha}.blk", csha)
+            if len(blk) != min(CHUNK_BYTES, total - idx * CHUNK_BYTES): raise CasIntegrityError(f"chunk {idx} byte_len {len(blk)} does not match its position")  # digest-valid but misplaced
+            blks.append(blk)
         part = b"" if offset == end else b"".join(blks)[offset - c0 * CHUNK_BYTES : end - c0 * CHUNK_BYTES]
     else: part = raw_bytes(env_obj["ptr_id"], field=field, cas_root=root)[offset:end]
     try: data, encoding = part.decode("utf-8", errors="strict"), "utf-8"
