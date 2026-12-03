@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <title>Peer approvals · Aesop</title>
+  <style>
+    :root { color-scheme:light; font-family:"Instrument Sans",system-ui,sans-serif; color:#202a25; background:#f5f6f2; }
+    * { box-sizing:border-box; } body { margin:0; } main { max-width:48rem; margin:auto; padding:2rem 1.2rem 4rem; }
+    header { display:flex; justify-content:space-between; align-items:baseline; gap:.8rem; border-bottom:1px solid #cdd5ca; padding-bottom:1rem; }
+    header strong { font:1.5rem Georgia,serif; } code { font: .85rem ui-monospace,monospace; overflow-wrap:anywhere; }
+    h1 { font:normal clamp(2.5rem,6vw,4rem)/1.05 Georgia,serif; letter-spacing:-.04em; margin:2.4rem 0 .65rem; }
+    h2,summary { font-size:1.2rem; font-weight:650; } h2 { margin:0 0 1rem; } p { line-height:1.5; margin:.5rem 0 1.2rem; }
+    section,details { background:#fff; border:1px solid #d3dad0; border-radius:.65rem; padding:1.3rem; margin-top:1rem; }
+    label { display:block; font-weight:600; font-size:.94rem; margin:1rem 0 .35rem; }
+    input { font:inherit; width:100%; max-width:100%; border:1px solid #a7b3a7; border-radius:.3rem; padding:.6rem; background:#fafbf8; }
+    input::file-selector-button { cursor:pointer; font:inherit; margin-right:.65rem; }
+    button { cursor:pointer; color:white; background:#275538; border:0; border-radius:.35rem; font:600 .94rem system-ui,sans-serif; padding:.7rem 1rem; margin:1rem .3rem 0 0; }
+    button.secondary { background:#e7eee6; color:#203c28; } button:disabled { opacity:.5; cursor:default; }
+    :focus-visible { outline:3px solid #997127; outline-offset:3px; } summary { cursor:pointer; }
+    dl { display:grid; grid-template-columns:minmax(5rem,7rem) minmax(0,1fr); margin:0; } dt,dd { border-bottom:1px solid #e3e8df; padding:.6rem 0; }
+    dt { font-weight:600; font-size:.86rem; } dd { margin:0; overflow-wrap:anywhere; white-space:pre-wrap; }
+    #status { font-weight:600; color:#70411e; } #status:empty { margin:0; } [hidden] { display:none!important; }
+    @media(max-width:32rem) { main { padding:1rem .85rem 2rem; } section,details { padding:1rem; } header { flex-wrap:wrap; } }
+  </style>
+</head>
+<body><main>
+  <header><strong>Aesop</strong><code id="site"></code></header>
+  <h1>Peer approvals</h1>
+  <p>Review the requested action before approving it with your passkey.</p>
+  <section aria-labelledby="request-heading">
+    <h2 id="request-heading">Open a request</h2>
+    <p id="pin-status">Choose your reviewed public pin to identify the operator.</p>
+    <label for="pin">Load or change public pin</label><input id="pin" type="file" accept=".json,application/json">
+    <button id="remember" class="secondary" disabled>Remember pin on this site</button><button id="forget" class="secondary" hidden>Forget saved pin</button>
+    <p id="link-status" hidden></p>
+    <label for="request">Choose request file</label><input id="request" type="file" accept=".json,application/json">
+    <button id="preview" disabled>Review request</button>
+  </section>
+  <section id="review" aria-labelledby="review-heading" hidden>
+    <h2 id="review-heading">Request details</h2><dl id="scope"></dl>
+    <button id="approve">Approve this request</button>
+  </section>
+  <section id="output" aria-labelledby="output-label" aria-live="polite" hidden>
+    <h2 id="output-label"></h2>
+    <button id="download">Download JSON</button><button id="copy" class="secondary">Copy JSON</button>
+  </section>
+  <p id="status" role="status" aria-live="polite"></p>
+  <details><summary>Enroll an operator passkey</summary>
+    <p>Enroll once on this site. Give your public pin to the person configuring the terminals through a trusted channel.</p>
+    <label for="principal">Operator ID</label><input id="principal" type="text" maxlength="128" autocomplete="off" spellcheck="false">
+    <button id="enroll" disabled>Create passkey</button>
+  </details>
+  <noscript><p>Enable JavaScript to review requests and use your passkey.</p></noscript>
+  <script type="module" src="./operator.mjs"></script>
+</main></body></html>

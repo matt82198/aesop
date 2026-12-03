@@ -147,6 +147,82 @@ def pr_merge_state(pr_num):
     return data.get('state') or 'UNKNOWN', data.get('mergedAt')
 
 
+_ARM_FIELDS = 'state,isDraft,headRefOid,mergeStateStatus,autoMergeRequest,statusCheckRollup'
+_FULL_SHA = re.compile(r'[0-9a-fA-F]{40}')
+
+
+def _arm_view(pr, repo_args, fields):
+    result = gh(['pr', 'view', pr, '--json', fields] + repo_args, check=False)
+    if result.returncode:
+        raise ValueError(result.stderr.strip() or 'gh pr view failed')
+    data = json_output(result)
+    if not isinstance(data, dict):
+        raise ValueError('unreadable PR state')
+    return data
+
+
+def _is_armed(data):
+    """Validate the open PR and its check rollup before accepting or enabling squash."""
+    if data.get('state') != 'OPEN':
+        raise ValueError(f"PR is not OPEN (state={data.get('state')})")
+    if data.get('isDraft') is not False:
+        raise ValueError('draft or unknown draft status')
+    checks = data.get('statusCheckRollup')
+    if not isinstance(checks, list):
+        raise ValueError('unreadable check rollup')
+    for check in checks:
+        if not isinstance(check, dict):
+            raise ValueError('unreadable check')
+        # CheckRun has a conclusion when finished. StatusContext uses state.
+        outcome = check.get('conclusion') or check.get('state') or check.get('status')
+        if outcome not in ('SUCCESS', 'NEUTRAL', 'SKIPPED', 'EXPECTED', 'REQUESTED',
+                           'QUEUED', 'PENDING', 'WAITING', 'IN_PROGRESS'):
+            name = check.get('name') or check.get('context') or 'check'
+            raise ValueError(f'{name}: {outcome or "unknown status"}')
+    if 'autoMergeRequest' not in data:
+        raise ValueError('missing auto-merge status')
+    request = data['autoMergeRequest']
+    if request is None:
+        return False
+    if not isinstance(request, dict) or request.get('mergeMethod') != 'SQUASH':
+        raise ValueError('existing auto-merge request does not confirm squash')
+    return True
+
+
+def arm_pr(number, head, repo):
+    pr = str(number)
+    repo_args = ['--repo', repo]
+    try:
+        before = _arm_view(pr, repo_args, _ARM_FIELDS)
+        if before.get('headRefOid') != head:
+            raise ValueError('PR head differs from --head')
+        if not _is_armed(before):
+            if refuse_if_halted():
+                return 1
+            result = gh(['pr', 'merge', pr, '--auto', '--squash', '--match-head-commit', head]
+                        + repo_args, check=False)
+            if result.returncode:
+                raise ValueError(result.stderr.strip() or 'gh pr merge failed')
+            after = _arm_view(pr, repo_args, _ARM_FIELDS + ',mergeCommit')
+            if after.get('headRefOid') != head:
+                raise ValueError('PR head changed while arming')
+            if after.get('state') == 'MERGED':
+                commit = after.get('mergeCommit')
+                oid = commit.get('oid') if isinstance(commit, dict) else None
+                if not isinstance(oid, str) or not _FULL_SHA.fullmatch(oid):
+                    raise ValueError('missing or invalid merge commit')
+                print(f'MERGED {pr} {oid[:8]}')
+                return 0
+            if not _is_armed(after):
+                raise ValueError('GitHub did not confirm auto-merge')
+    except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+        reason = ' '.join(str(exc).splitlines())
+        print(f'auto_merge.py: #{pr}: {reason}', file=sys.stderr)
+        return 1
+    print(f'ARMED {pr} {head[:8]} squash')
+    return 0
+
+
 def scoped_verdict(pr_numbers):
     """Return [(n, state)] for every requested PR not verified MERGED via GitHub."""
     unverified = []
@@ -253,6 +329,26 @@ def fix_branch(branch):
 
 
 def main():
+    if '--arm' in sys.argv[1:]:
+        parser = argparse.ArgumentParser(description=(
+            'Arm native squash auto-merge for one PR, including while checks are pending. '
+            'Verify the current head before reporting ARMED or an immediate MERGED result. '
+            '--repo selects the repository for every arm-mode call. No local git operations.'))
+        parser.add_argument('pr_number', type=int)
+        parser.add_argument('--arm', action='store_true', required=True)
+        parser.add_argument('--head', required=True, help='Full 40-digit PR head SHA')
+        parser.add_argument('--repo', required=True, metavar='OWNER/NAME')
+        args = parser.parse_args()
+        if not re.fullmatch(r'[^/\s]+/[^/\s]+', args.repo):
+            parser.error('--repo requires OWNER/NAME')
+        if not _FULL_SHA.fullmatch(args.head):
+            parser.error('--head requires the full 40-digit hexadecimal commit SHA')
+        if args.pr_number < 1:
+            parser.error('--arm requires a positive PR number')
+        if refuse_if_halted():
+            return 1
+        return arm_pr(args.pr_number, args.head.lower(), args.repo)
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('pr_numbers', nargs='*', type=int,
                         help='PR number(s) to merge (required unless --all is given)')
@@ -301,6 +397,7 @@ def main():
         round_results = []
         merged = 0
         fixed = 0
+        waiting = 0
 
         for pr in target_prs:
             num, title, branch = pr['number'], pr['title'], pr['headRefName']
@@ -333,6 +430,9 @@ def main():
                         fixed += 1
 
             else:
+                # A pending check (in_progress) is not a verdict: it is re-read after the loop's wait.
+                if status == 'pending':
+                    waiting += 1
                 round_results.append((num, 'SKIP', detail, title))
 
         if not args.json:
@@ -352,7 +452,8 @@ def main():
                 print('\nAll targeted PRs merged!')
             break
 
-        if args.loop and round_num < max_rounds and fixed > 0:
+        # Wait whenever this round acted on something CI must re-run for (a fix) or is still running (pending).
+        if args.loop and round_num < max_rounds and (fixed > 0 or waiting > 0):
             if not args.json:
                 print(f'\nWaiting {args.wait}s for CI to re-run...')
             time.sleep(args.wait)

@@ -206,7 +206,7 @@ Bar segments include `<title>` elements for tooltips. Tests verify presence and 
 - Prefix precedence: exact matches before patterns; within patterns, list order matters (first match wins).
 - 404/405 fallthrough unchanged.
 - Security checks (Host-header DNS-rebinding mitigation, path-traversal containment on `/assets/*`, CSRF gating on mutations) untouched.
-- Hard 500 on missing `ui/web/dist` is intentional fail-closed behaviour (preserved).
+- Hard 500 on missing `ui/web/dist` is intentional fail-closed behaviour (preserved). Every early refusal (Host 403, CSRF 403, `/submit` 400, unknown-route 404) goes through `_send_early_reject()`: `Connection: close`, shut the write side, drain at most 64 KB of declared body; unread body bytes make Windows clients abort (WinError 10053).
 
 **Testing:** 24 unit tests PASS (Host header validation, DNS-rebinding defence, route resolution). No regression.
 ## CostSummaryDrawer component

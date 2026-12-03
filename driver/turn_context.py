@@ -43,6 +43,19 @@ OLLAMA_NUM_CTX_MAX = 32768
 OLLAMA_NUM_CTX_BUCKETS = (8192, 16384, 32768)
 
 
+class WindowRefusal(RuntimeError):
+    """A turn refused because a fixed window would cut its input (finding f-c850a8af). Final, never a retry.
+
+    The message always starts `ollama: window:`. It is raised by the fixed-window guard and by the usage backstop
+    of the OpenAI-compatible /v1 route. Every retry or fallback loop re-raises it at once: codex_driver's transport
+    retry loop does not retry it, and turn_engine never sends the turn on to another provider after it.
+    """
+
+    def __init__(self, reason: str):
+        super().__init__(f"ollama: window: {reason}")
+        self.reason = reason
+
+
 @dataclass(frozen=True)
 class SizedContext:
     """The window chosen for one request."""
@@ -65,9 +78,25 @@ class ContextPlan:
     refusal: Optional[str] = None
 
 
+def declared_ollama(value) -> Optional[bool]:
+    """The one normalisation of a declared provider name (PR 1512 round 3), used by every caller.
+
+    The text is stripped of surrounding whitespace and case-folded. "ollama", "Ollama" and " OLLAMA " are Ollama
+    (True). An empty or whitespace-only string, or no value at all, is NOT a declaration (None): the host and port
+    rules decide, as when the field is absent. Any other non-empty string is a declared other provider (False), the
+    intended opt-out from the fixed /v1 window guard.
+    """
+    if not isinstance(value, str):
+        return None
+    text = value.strip().casefold()
+    if text == "":
+        return None
+    return text == "ollama"
+
+
 def is_ollama(entry: dict) -> bool:
-    """True for the Ollama provider (id or type `ollama`), which uses the native /api/chat route."""
-    return entry.get("id") == "ollama" or (entry.get("raw") or {}).get("type") == "ollama"
+    """True for the Ollama provider (id or type `ollama`, declared per declared_ollama), which uses the native /api/chat route."""
+    return declared_ollama(entry.get("id")) is True or declared_ollama((entry.get("raw") or {}).get("type")) is True
 
 
 def js_length(value) -> int:
@@ -154,27 +183,27 @@ def refusal_reason(estimate: int, window: int) -> str:
 
 
 _NUMERIC_TEXT_RE = re.compile(r"[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+_INFINITY_TEXT_RE = re.compile(r"\+?inf(?:inity)?", re.IGNORECASE)
 
 
 def reported_count(value):
-    """The server-reported prompt count as a number, or None when it is no usable count.
+    """The server-reported prompt count as a number, or None when it is no usable count (PR 1512 round 3).
 
-    A JSON number is that number, +Infinity included (it refuses); NaN is no usable count. A string is that
-    number when it reads as a finite decimal number, and no usable count otherwise. Booleans, lists, objects
-    and null are no usable count. Nothing here raises.
+    Accept nonnegative numbers, including +Infinity. Reject NaN and values with a negative sign, including -0.0.
+    ASCII strings can contain a decimal literal or a spelling of positive infinity. Positive overflow is +Infinity.
+    Booleans, lists, objects, null and all other strings are no usable count.
     """
-    if value is None or isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float):
-        return None if math.isnan(value) else value
-    if isinstance(value, str):
-        text = value.strip()
-        if not _NUMERIC_TEXT_RE.fullmatch(text):
+    if isinstance(value, str) and value.isascii():
+        text = value.strip(" \t\r\n\f\v")
+        if _INFINITY_TEXT_RE.fullmatch(text):
+            return math.inf
+        if text.startswith("-") or not _NUMERIC_TEXT_RE.fullmatch(text):
             return None
-        number = float(text)
-        return number if math.isfinite(number) else None
+        value = float(text)
+    if isinstance(value, float):
+        return None if math.isnan(value) or math.copysign(1, value) < 0 else value
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
     return None
 
 

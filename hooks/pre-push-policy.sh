@@ -836,6 +836,15 @@ get_commit_range() {
 
   local saw_delete=0
   while IFS=' ' read -r local_ref local_sha remote_ref remote_sha || [ -n "$local_ref" ]; do
+    # Windows git may end each stdin line with CR LF: the CR would otherwise stay
+    # glued to the last field (remote_sha), so the all-zero new-branch test misses
+    # and the range becomes "<sha>\r..<sha>". Strip one trailing CR per field
+    # BEFORE validation, so a CRLF blank line is skipped and a CRLF short tuple
+    # still fails closed (rc 1).
+    local_ref=${local_ref%$'\r'}
+    local_sha=${local_sha%$'\r'}
+    remote_ref=${remote_ref%$'\r'}
+    remote_sha=${remote_sha%$'\r'}
     # Skip truly empty lines (no fields at all)
     # A line with any content (even if malformed) will have at least one non-empty field
     if [ -z "$local_ref" ] && [ -z "$local_sha" ] && [ -z "$remote_ref" ] && [ -z "$remote_sha" ]; then
@@ -2303,19 +2312,53 @@ check_linux_shape() {
     return 1
   fi
 
-  # Get commit range from pre-push stdin (same as secret_scan, import_resolution)
+  # Get commit range from pre-push stdin (same contract as secret_scan, import_resolution).
+  # rc 2 = delete-only push (the only skip); rc 1 = malformed; rc 3 = no tuples at all;
+  # rc 0 with an empty range is treated as malformed, as the other range gates do. Every
+  # non-skip case blocks (fail closed).
   local commit_ranges
   commit_ranges=$(get_commit_range)
   local range_exit_code=$?
-  if [ $range_exit_code -ne 0 ] || [ -z "$commit_ranges" ]; then
-    # Delete-only / empty push: no content to check
-    log_event "linux_shape_skipped_delete_only"
-    return 0
+  case "$range_exit_code" in
+    0) ;;
+    2)
+      log_event "linux_shape_skipped_delete_only"
+      return 0
+      ;;
+    3)
+      printf 'BLOCKED: the linux-shape gate received no push tuples on stdin (a wiring error: a real push always carries ref tuples); push blocked (fail closed).\n' >&2
+      log_block "linux_shape_no_push_tuples"
+      return 1
+      ;;
+    *)
+      printf 'BLOCKED: could not parse pre-push stdin for the linux-shape check (rc %s); push blocked (fail closed).\n' "$range_exit_code" >&2
+      log_block "linux_shape_stdin_parse_failed"
+      return 1
+      ;;
+  esac
+  if [ -z "$commit_ranges" ]; then
+    printf 'BLOCKED: empty commit range for pre-push stdin (linux-shape check); push blocked (fail closed).\n' >&2
+    log_block "linux_shape_stdin_parse_failed"
+    return 1
   fi
 
   # Run the linux shape checker against the commit range
   local shape_output
-  shape_output=$("$py_bin" "$shape_script" --range "$commit_ranges" 2>&1)
+  # One --range per pushed ref: a newline-joined value would reach git as a single
+  # (unevaluable) range and fail the checker closed on every multi-ref push.
+  # Portable read loop: macOS ships bash 3.2, which lacks the bash-4 array-read builtin.
+  # Blocks if no range was read.
+  local shape_ranges=() shape_range_args=() one_range
+  while IFS= read -r one_range; do
+    shape_ranges+=("$one_range")
+    shape_range_args+=(--range "$one_range")
+  done <<< "$commit_ranges"
+  if [ "${#shape_ranges[@]}" -eq 0 ]; then
+    printf 'BLOCKED: no commit range could be read for the linux-shape check; push blocked (fail closed).\n' >&2
+    log_block "linux_shape_stdin_parse_failed"
+    return 1
+  fi
+  shape_output=$("$py_bin" "$shape_script" "${shape_range_args[@]}" 2>&1)
   local shape_exit_code=$?
 
   if [ $shape_exit_code -ne 0 ]; then
@@ -2329,7 +2372,7 @@ check_linux_shape() {
   # Windows host. Covered paths BLOCK; any other push keeps the NOTICE and proceeds.
   if printf '%s' "$shape_output" | grep -q 'NOTICE: WSL unavailable'; then
     local covered_rc=0
-    linux_shape_range_covered "$py_bin" "$gate_dir" "$aesop_root" "$commit_ranges" || covered_rc=$?
+    linux_shape_range_covered "$py_bin" "$gate_dir" "$aesop_root" "${shape_ranges[@]}" || covered_rc=$?
     case "$covered_rc" in
       0)
         printf '%s\n' "$shape_output" >&2
@@ -2352,22 +2395,27 @@ check_linux_shape() {
   return 0
 }
 
-# linux_shape_range_covered <py_bin> <gate_dir> <aesop_root> <commit_range>
+# linux_shape_range_covered <py_bin> <gate_dir> <aesop_root> <commit_range>...
 # Asks the gate's own coverage rule (tools/linux_shape_check.py should_check_linux_shape,
-# read from the BASE copy in <gate_dir>) whether the range's changed files are covered.
-# Exit 0 = covered, 1 = not covered, 3 = probe error (callers block on anything else).
+# read from the BASE copy in <gate_dir>) whether the changed files of ANY of the ranges are
+# covered (union over every pushed ref). Exit 0 = covered, 1 = not covered, 3 = probe error
+# (callers block on anything else).
 linux_shape_range_covered() {
-  "$1" -c 'import subprocess, sys
+  local py_bin="$1" gate_dir="$2" aesop_root="$3"
+  shift 3
+  "$py_bin" -c 'import sys
+from pathlib import Path
 try:
     sys.path.insert(0, sys.argv[1])
     import linux_shape_check as gate
-    # Own git call (not get_changed_files, which swallows git errors as "no files"):
-    # an unreadable range must be a probe error, never a silent "not covered".
-    listing = subprocess.run(["git", "diff", "--name-only", sys.argv[2]], cwd=sys.argv[3],
-                             capture_output=True, timeout=30, stdin=subprocess.DEVNULL)
-    if listing.returncode != 0:
+    ranges = sys.argv[3:]
+    if not ranges:
         sys.exit(3)
-    changed = [f.strip() for f in listing.stdout.decode("utf-8", errors="replace").splitlines() if f.strip()]
+    changed = []
+    for commit_range in ranges:
+        # The listing of the checker module itself (NUL-split, no renames), so the probe and the gate cannot
+        # disagree. RangeError raises into the handler below and becomes exit 3 (probe error).
+        changed += gate.get_changed_files(commit_range, Path(sys.argv[2]))
     covered = bool(gate.should_check_linux_shape(changed))
 except SystemExit:
     raise
@@ -2375,7 +2423,7 @@ except BaseException:
     # Any error (import, git, rule) is exit 3: the caller blocks. An uncaught
     # traceback would exit 1 and read as "not covered" -- a fail-open.
     sys.exit(3)
-sys.exit(0 if covered else 1)' "$2/tools" "$4" "$3" </dev/null
+sys.exit(0 if covered else 1)' "$gate_dir/tools" "$aesop_root" "$@" </dev/null
 }
 
 check_generated_paths() {
@@ -2575,13 +2623,14 @@ check_emit_receipt() {
   # matrix never ran, so there is no conclusion to gate on (see hooks/CLAUDE.md).
   # Return value: 0 = allowed, 1 = blocked. main() exits 1 on 1.
   #
-  # BOUNDED, not just fail-open: the default matrix re-runs all 4 python
-  # shards (the whole repo's test suite), which measured ~500s for the
-  # slowest shard alone on this box -- a git hook must never be able to hang
-  # a push indefinitely. Wrapped in `timeout`; AESOP_RECEIPT_TIMEOUT overrides
-  # the default 900s bound. A timeout WARNs and fails open exactly like every
-  # other branch here -- it is not a verification failure, just a slow run
-  # that ran out of patience.
+  # BOUNDED: the default matrix re-runs all 4 python shards (the whole repo's
+  # test suite), and a git hook must never be able to hang a push indefinitely.
+  # Wrapped in `timeout`; AESOP_RECEIPT_TIMEOUT overrides the default 1080s bound.
+  # 1080s = tools/emit_receipt.py OUTER_RECEIPT_TIMEOUT_S (PART_BUDGET_CEILING_S 900
+  # + OUTER_TIMEOUT_ALLOWANCE_S 180): the outer bound must never fire before a
+  # healthy shard's own derived budget (see emit_receipt.py part_budget_seconds).
+  # A timeout is FAIL CLOSED (exit 124 blocks the push below): the matrix never
+  # reported a conclusion, so nothing is allowed on it.
   #
   # AESOP_RECEIPT_EMIT=0 is INERT. No orchestrator-only mechanism for it exists
   # (none in hooks/CLAUDE.md or STATE.md), so a lane cannot skip emission by
@@ -2662,7 +2711,7 @@ check_emit_receipt() {
   elif command -v gtimeout >/dev/null 2>&1 && gtimeout --version >/dev/null 2>&1; then
     timeout_bin="gtimeout"
   fi
-  local timeout_secs="${AESOP_RECEIPT_TIMEOUT:-900}"
+  local timeout_secs="${AESOP_RECEIPT_TIMEOUT:-1080}"
 
   # --fail-on-red: exit 3 on a red required part (the hook blocks). The override
   # is only ever passed explicitly, so a default push cannot be red-allowed.
@@ -4251,11 +4300,17 @@ main() {
   fi
   _stage_ok generated_regen
 
-  _stage_begin linux_shape
-  if ! check_linux_shape; then
-    _stage_blocked linux_shape "Linux shape check failed. Push blocked." linux_shape_check_failure
+  # An up-to-date push sends no ref tuples at all (the #289 path, exited 0 below): nothing is
+  # pushed, so there is nothing to prove. Only a real push reaches the gate. Same captured stdin
+  # as the range gates above: a bare call reads the already-drained pipe (EOF), which
+  # get_commit_range reports as rc 3, and that skipped the gate on every real push.
+  if [ -n "$(printf '%s' "$prepush_stdin" | tr -d '[:space:]')" ]; then
+    _stage_begin linux_shape
+    if ! check_linux_shape <<< "$prepush_stdin"; then
+      _stage_blocked linux_shape "Linux shape check failed. Push blocked." linux_shape_check_failure
+    fi
+    _stage_ok linux_shape
   fi
-  _stage_ok linux_shape
 
   # Empty ref list on stdin (up-to-date push: nothing to push) is not a push. No ref
   # reaches origin, so there is no pushed head to receipt; exit 0 before any receipt

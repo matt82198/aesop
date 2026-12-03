@@ -25,11 +25,39 @@ Exit contract:
 
 CLI:
   python tools/linux_shape_check.py [--range <base>..HEAD] [--require-wsl]
-    --range: commit range to check (default: origin/main..HEAD)
+    --range: commit range to check (default: origin/main...HEAD, the branch's own change
+             since its merge-base with origin/main)
     --require-wsl: fail closed if WSL unavailable (AESOP_REQUIRE_LINUX_SHAPE override)
 
 Usage in hook:
   python tools/linux_shape_check.py --range <commit-range>
+
+Design detail (moved here from the tools/CLAUDE.md entry):
+  - Detection: commits touching shell/workflow/Node files. Native leg
+    (run_native_leg) on a non-Windows host, where WSL is never probed; WSL leg on Windows
+    (wsl_status tri-state; NOTICE skip when absent or no distro; probe error exits 1).
+    Catches Windows-only CI reds (isolated-home USERPROFILE, Ubuntu shell failures).
+  - Changed files: `git -c core.quotePath=false diff --name-only --no-renames -z`, split on NUL.
+    --no-renames lists BOTH sides of a rename (a deleted covered path still counts); -z keeps
+    non-ASCII, space and newline names intact. The pre-push coverage probe in
+    hooks/pre-push-policy.sh (linux_shape_range_covered) calls get_changed_files, so the
+    probe and the gate share one listing.
+  - --range is repeatable: each range is evaluated; the changed-file union is checked. An
+    empty value, a newline-joined value, or an unevaluable range raises RangeError (exit 1,
+    never an empty file list). An unevaluable range is usually an orphan branch with no
+    history in common with origin/main; the message says to rebase it onto origin/main.
+  - The default range (no --range) is origin/main...HEAD (DEFAULT_RANGE): three dots, so only
+    the branch's own changes are listed. Main-only additions made after the fork are not in the
+    list; the WSL tree (a copy of HEAD) lacks them, so they must not count. An explicit
+    --range keeps its exact meaning (origin/main..HEAD stays two-dot when passed).
+  - Receipt part `linux-shape` (requires_wsl) is skipped when WSL is absent or has no
+    distro; a probe error fails closed.
+  - WSL shell cap: SHELL_SUITE_WSL_TIMEOUT_S (300 s); a timeout names the hung test.
+  - Both legs build their suite through one shared builder (tripwired_argv), so Node and
+    Shell suites run through test_isolation_tripwire.py as package.json test:node and
+    test:sh do; a tripwire profile-drift finding fails the leg.
+  - Tests: tests/test_linux_shape_check.py, tests/test_linux_shape_multi_range.py,
+    tests/test_linux_shape_native_leg.py, tests/test_pre_push_linux_shape_main.sh.
 """
 
 import argparse
@@ -154,6 +182,7 @@ def run_shell_tests_native(repo_root: Path, timeout: int = 120) -> Tuple[int, st
         result = subprocess.run(
             tripwired_argv(shell_suite_argv(), sys.executable),
             cwd=str(repo_root),
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=timeout,
         )
@@ -172,6 +201,7 @@ def run_node_tests_native(repo_root: Path, test_files: List[str], timeout: int =
             tripwired_argv(node_suite_argv(test_files), sys.executable),
             cwd=str(repo_root),
             env=env,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=timeout,
         )
@@ -240,21 +270,64 @@ def compute_wsl_path(windows_path: Path) -> str:
     return normalized
 
 
+class RangeError(Exception):
+    """A --range that cannot be evaluated. The gate must fail on it, never read it as no files."""
+
+
+# Three dots: the diff from the merge-base to HEAD, i.e. only what THIS branch changed. Two dots
+# (origin/main..HEAD) compares the two tips, so every commit main gained since the fork is listed
+# as changed and the WSL copy of HEAD, which lacks those files, fails the gate.
+DEFAULT_RANGE = "origin/main...HEAD"
+
+
 def get_changed_files(commit_range: str, repo_root: Path) -> List[str]:
-    """Get list of changed files in commit range."""
+    """Changed files in ONE commit range.
+
+    Raises RangeError when the value is empty, holds more than one range (one range per
+    --range flag), or git cannot evaluate it. An unevaluable range must never come back as an
+    empty list: an empty list reads as "nothing to check" and skips the gate silently.
+    """
+    if not commit_range or not commit_range.strip():
+        raise RangeError("empty --range value (the caller passed no commit range)")
+    if "\n" in commit_range:
+        raise RangeError(
+            f"--range takes one range per flag, got a newline-joined value: {commit_range!r}"
+        )
+    # -z: NUL-terminated, unquoted names (a newline, quote or non-ASCII byte in a path is
+    # otherwise C-quoted or split, and the coverage rule then misses it). --no-renames: a rename
+    # lists BOTH sides (the deleted covered path counts), not only the new name.
     try:
         result = subprocess.run(
-            ["git", "diff", "--name-only", commit_range],
+            ["git", "-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", "-z", commit_range],
             cwd=repo_root,
             capture_output=True,
             timeout=10,
         )
-        if result.returncode == 0:
-            output = result.stdout.decode('utf-8', errors='replace')
-            return [f.strip() for f in output.strip().split("\n") if f.strip()]
-    except Exception:
-        pass
-    return []
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RangeError(f"git could not evaluate range {commit_range!r}: {exc}") from exc
+    if result.returncode != 0:
+        detail = result.stderr.decode("utf-8", errors="replace").strip() or f"exit {result.returncode}"
+        raise RangeError(
+            f"git could not evaluate range {commit_range!r}: {detail}. If this push is an orphan "
+            "branch (no history in common with origin/main), the gate cannot diff it: rebase the "
+            "branch onto origin/main (or re-create it from origin/main and re-apply the commits), "
+            "then push again."
+        )
+    # surrogateescape keeps any non-UTF-8 name byte-exact instead of replacing it.
+    output = result.stdout.decode("utf-8", errors="surrogateescape")
+    return [path for path in output.split("\0") if path]
+
+
+def changed_files_for_ranges(commit_ranges: List[str], repo_root: Path) -> List[str]:
+    """Union of changed files over EVERY range (one --range per pushed ref), order kept."""
+    union: List[str] = []
+    seen = set()
+    for commit_range in commit_ranges:
+        for path in get_changed_files(commit_range, repo_root):
+            if path not in seen:
+                seen.add(path)
+                union.append(path)
+    return union
 
 
 def should_check_linux_shape(changed_files: List[str]) -> bool:
@@ -418,6 +491,7 @@ def run_node_tests_wsl(repo_root: Path, wsl_path: str, test_files: List[str], ti
     try:
         result = subprocess.run(
             ["wsl.exe", "bash", "-lc", cmd],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=timeout,
         )
@@ -438,8 +512,9 @@ def main():
     )
     parser.add_argument(
         "--range",
-        default="origin/main..HEAD",
-        help="Commit range to check (default: origin/main..HEAD)",
+        action="append",
+        help="Commit range to check; repeat the flag once per range (default: origin/main...HEAD, "
+        "this branch's own change since its merge-base with origin/main)",
     )
     parser.add_argument(
         "--require-wsl",
@@ -447,9 +522,14 @@ def main():
         help="Fail closed if WSL unavailable (AESOP_REQUIRE_LINUX_SHAPE override)",
     )
     args = parser.parse_args()
+    ranges = args.range if args.range is not None else [DEFAULT_RANGE]
 
     repo_root = get_repo_root()
-    changed_files = get_changed_files(args.range, repo_root)
+    try:
+        changed_files = changed_files_for_ranges(ranges, repo_root)
+    except RangeError as exc:
+        print(f"ERROR: {exc} (fail closed)")
+        return 1
 
     # Check if any files trigger Linux shape check
     if not should_check_linux_shape(changed_files):

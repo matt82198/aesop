@@ -398,9 +398,15 @@ export const OLLAMA_NUM_CTX_BUCKETS = [8192, 16384, 32768];
 /** Last num_ctx sent per (provider, base_url, model) in this process; it only grows so Ollama stops reloading. */
 const lastNumCtx = new Map();
 
-/** True for the Ollama provider (id or type `ollama`), which is sent to the native /api/chat. */
+/** True for the Ollama provider (id or type `ollama`), which is sent to the native /api/chat. The declared name is
+ * case-folded and stripped, as driver/turn_context.py declared_ollama does (PR 1512 round 3): "Ollama" is Ollama too. */
 function isOllama(entry) {
-  return entry.id === 'ollama' || entry.raw.type === 'ollama';
+  return declaredOllamaName(entry.id) || declaredOllamaName(entry.raw.type);
+}
+
+/** True when a declared provider name is "ollama" after strip and case-fold; any other value is not Ollama. */
+function declaredOllamaName(value) {
+  return typeof value === 'string' && value.trim().toLowerCase() === 'ollama';
 }
 
 /**
@@ -610,6 +616,8 @@ export function harnessSource(registry, getSelection, env = process.env, options
       const estimate = conservativeTokens(messages);
       const fitting = buckets.find((n) => n >= estimate + OLLAMA_REPLY_RESERVE);
       if (fitting === undefined) {
+        // Round 3 (PR 1512): a window refusal is final, as on the Python path, so the turn never falls back to another provider.
+        outcome.refused = true;
         outcome.failure = new TurnFailure('window', refusalReason(estimate, buckets[buckets.length - 1]));
         return outcome;
       }
@@ -816,24 +824,25 @@ export function harnessSource(registry, getSelection, env = process.env, options
 
 /** A decimal number as text: the same pattern as driver/turn_context.py _NUMERIC_TEXT_RE. */
 const NUMERIC_TEXT = /^[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/;
+/** The spellings of +infinity: the same pattern as driver/turn_context.py _INFINITY_TEXT_RE (case-insensitive). */
+const INFINITY_TEXT = /^\+?inf(?:inity)?$/i;
 
 /**
  * The server-reported prompt count as a number, or null when it is no usable count (mirrors
- * driver/turn_context.py reported_count). A number is that number, +Infinity included (it refuses); a string is
- * that number when it reads as a finite decimal number; booleans, lists, objects, null and anything else are
- * no usable count. Nothing here throws.
+ * driver/turn_context.py reported_count). Accept nonnegative numbers, including +Infinity.
+ * ASCII strings can contain a decimal literal or a spelling of positive infinity. Positive overflow is +Infinity.
+ * NaN and values with a negative sign (including -0) are no usable count.
  * @param {unknown} value
  * @returns {number|null}
  */
 export function reportedCount(value) {
-  if (typeof value === 'number') return Number.isNaN(value) ? null : value;
-  if (typeof value === 'string') {
+  if (typeof value === 'string' && !/[^\x00-\x7f]/.test(value)) {
     const text = value.trim();
-    if (!NUMERIC_TEXT.test(text)) return null;
-    const n = Number(text);
-    return Number.isFinite(n) ? n : null;
+    if (INFINITY_TEXT.test(text)) return Infinity;
+    if (text.startsWith('-') || !NUMERIC_TEXT.test(text)) return null;
+    value = Number(text);
   }
-  return null;
+  return typeof value === 'number' && value >= 0 && !Object.is(value, -0) ? value : null;
 }
 
 /**

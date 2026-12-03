@@ -12,9 +12,14 @@ Offline only (fake server on 127.0.0.1). stdlib-only (unittest), ASCII-only.
 
 import io
 import json
+import math
+import os
+import shutil
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 DRIVER_DIR = REPO / "driver"
@@ -23,9 +28,13 @@ for _p in (DRIVER_DIR, TESTS_DIR):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+import backend_config  # noqa: E402
+import openai_compatible_driver  # noqa: E402
 import turn as turn_cli  # noqa: E402
+import turn_backend  # noqa: E402
 import turn_context  # noqa: E402
 import turn_stream  # noqa: E402
+from agent_driver import WorkerRequest  # noqa: E402
 from turn_fake_server import FakeServer  # noqa: E402
 
 FIXTURE = json.loads((TESTS_DIR / "fixtures" / "num-ctx-cases.json").read_text(encoding="utf-8"))
@@ -257,6 +266,126 @@ class FindingDb2dd2faTests(unittest.TestCase):
         self.assertEqual(len(done), 1)
         self.assertIs(done[0]["refused"], True)
         self.assertEqual(done[0]["text"], "hello")
+
+
+CLEAN_REPLY = {"choices": [{"message": {"role": "assistant", "content": '{"files": [], "summary": "ok", "done": true}'}}]}
+
+
+class CountingTransport:
+    """An injected /v1 transport: counts the requests it is sent and always answers with a clean reply."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def __call__(self, payload):
+        self.calls += 1
+        return CLEAN_REPLY
+
+
+class DeclaredProviderAndInfiniteCountTests(unittest.TestCase):
+    """PR 1512 round 3. The declared provider is case-folded once (blank is no declaration), and numeric
+    strings that denote +infinity refuse like the number they denote."""
+
+    # (base_url, provider name or None when absent, guarded?) rows shared by the turn path and the driver path.
+    MATRIX = (
+        ("http://127.0.0.1:11434/v1", "Ollama", True),
+        ("http://127.0.0.1:11434/v1", " OLLAMA ", True),
+        ("http://127.0.0.1:11434/v1", "ollama", True),
+        ("http://127.0.0.1:11434/v1", "", True),
+        ("http://127.0.0.1:11434/v1", "   ", True),
+        ("http://127.0.0.1:11434/v1", "other", False),
+        ("http://127.0.0.1:11434/v1", "Other Thing", False),
+        ("http://relay.example.com/v1", "ollama", True),
+        ("http://relay.example.com/v1", "Ollama", True),
+        ("http://relay.example.com/v1", "", False),
+        ("http://relay.example.com/v1", "unknown-string", False),
+        ("http://ollama-proxy.example.com/v1", "", True),
+    )
+
+    def setUp(self):
+        feed_dir = tempfile.mkdtemp(prefix="round3-feed-")
+        self.addCleanup(shutil.rmtree, feed_dir, True)
+        patcher = mock.patch.dict(os.environ, {"AESOP_ACTIVITY_FEED": str(Path(feed_dir) / "feed.jsonl")})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_turn_backend_declaration_is_case_folded_and_blank_is_no_declaration(self):
+        long_prompt = [{"role": "user", "content": "x" * 22220}]
+        for base, name, guarded in self.MATRIX:
+            with self.subTest(base=base, name=name):
+                transport = CountingTransport()
+                result = turn_backend.run_turn(turn_backend.TurnProvider(name, base, "m"), long_prompt, transport=transport)
+                if guarded:
+                    self.assertEqual((transport.calls, result.exit_code), (0, 4))
+                    self.assertTrue(result.error.startswith("ollama: window: "), result.error)
+                else:
+                    self.assertEqual((transport.calls, result.ok), (1, True))
+
+    def test_build_driver_declaration_is_case_folded_and_blank_is_no_declaration(self):
+        rows = list(self.MATRIX) + [
+            ("http://127.0.0.1:11434/v1", None, True),
+            ("http://ollama-proxy.example.com/v1", None, True),
+            ("http://relay.example.com/v1", None, False),
+        ]
+        for base, name, guarded in rows:
+            with self.subTest(base=base, name=name):
+                cfg = {"backend": "openai-compatible", "base_url": base, "model": "m", "allow_unverified_models": True}
+                if name is not None:
+                    cfg["provider"] = name
+                transport = CountingTransport()
+                with mock.patch.object(openai_compatible_driver, "make_openai_compatible_transport", return_value=transport):
+                    driver = backend_config.build_driver(cfg)
+                with tempfile.TemporaryDirectory() as tmp:
+                    res = driver.dispatch_worker(WorkerRequest(prompt="x" * 22220, owned_files=(), workdir=tmp, label="w"))
+                if guarded:
+                    self.assertEqual(transport.calls, 0)
+                    self.assertFalse(res.ok)
+                    self.assertTrue((res.error or "").startswith("ollama: window: "), res.error)
+                else:
+                    self.assertEqual(transport.calls, 1)
+                    self.assertTrue(res.ok, res.error)
+
+    def test_declared_provider_names_normalise_once(self):
+        for text in ("ollama", "Ollama", " OLLAMA ", "\tollama\n"):
+            with self.subTest(text=text):
+                self.assertIs(turn_context.declared_ollama(text), True)
+        self.assertIs(turn_context.declared_ollama("other"), False)
+        self.assertIs(turn_context.declared_ollama("unknown-string"), False)
+        for text in ("", "   ", None):
+            with self.subTest(text=text):
+                self.assertIsNone(turn_context.declared_ollama(text))
+        self.assertTrue(turn_context.is_ollama({"id": "Ollama", "raw": {}}))
+        self.assertTrue(turn_context.is_ollama({"id": "box", "raw": {"type": " OLLAMA "}}))
+        self.assertFalse(turn_context.is_ollama({"id": "", "raw": {}}))
+
+    def test_only_ascii_text_denotes_a_count(self):
+        for value in ("\u0131nf", "+\u0130nFiNiTy", "\u00a0inf", "4096\u2003"):
+            with self.subTest(value=value):
+                self.assertIsNone(turn_context.reported_count(value))
+        self.assertEqual(turn_context.reported_count(" \t+InFiNiTy "), math.inf)
+
+    def test_infinite_numeric_strings_are_the_number_they_denote(self):
+        for text in ("+Infinity", "Infinity", "inf", "+inf", "1e400", " 1e400 "):
+            with self.subTest(text=text):
+                self.assertEqual(turn_context.reported_count(text), math.inf)
+                refusal = turn_context.reported_window_refusal(text, 4096)
+                self.assertIsNotNone(refusal)
+                self.assertTrue(refusal.startswith("server reported a full window (Infinity prompt tokens"), refusal)
+
+    def test_negative_zero_is_no_usable_count(self):
+        for value in (-0.0, "-0", " -0.0 ", "-1e-400"):
+            with self.subTest(value=value):
+                self.assertIsNone(turn_context.reported_count(value))
+        for value in (0.0, "+0", "1e-400"):
+            self.assertEqual(turn_context.reported_count(value), 0)
+
+    def test_negative_nan_and_non_numeric_values_are_no_usable_count(self):
+        for value in ("-Infinity", "-inf", "-1e400", "NaN", "abc", "", "1e", -5, -0.5, float("-inf"), float("nan")):
+            with self.subTest(value=value):
+                self.assertIsNone(turn_context.reported_count(value))
+                self.assertIsNone(turn_context.reported_window_refusal(value, 4096))
+        self.assertEqual(turn_context.reported_count("4096"), 4096)
+        self.assertEqual(turn_context.reported_count(0), 0)
 
 
 if __name__ == "__main__":

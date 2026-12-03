@@ -324,14 +324,14 @@ Status: **enforced** means a code path in the tree enforces the principle. **par
 | 6 | Orchestrator isolation, bounded reads | docs/CARDINAL-RULES.md `4. Orchestrator isolation: lean context` | enforced | driver/context_pack.py `ContextPackViolation`, raised `_order_sources_by_priority` |
 | 7 | Lanes never merge | LANE-CONTRACT.md section 6 (`5. Verification`) | partial | tools/dispatch_lint.py `FORBIDDEN_PATTERNS`; out-of-repo hook (section 6) |
 | 8 | Merge verified against the platform | LANE-CONTRACT.md section 6 | enforced | tools/auto_merge.py `merge_pr` (`state != 'MERGED'`); tools/merge_queue.py `merge_and_verify` |
-| 9 | Zombie resurrection fail-closed | docs/RECEIPTS.md `Fixes Applied` | enforced | tools/tracker_guard.py `cmd_check`, `cmd_enforce`; hooks/pre-push-policy.sh `check_secret_scan` |
+| 9 | Zombie resurrection fail-closed | docs/archive/RECEIPTS.md `Fixes Applied` | enforced | tools/tracker_guard.py `cmd_check`, `cmd_enforce`; hooks/pre-push-policy.sh `check_secret_scan` |
 | 10 | Ratchet baselines, shrink-only | LANE-CONTRACT.md `2. Tests` | enforced (the `--update-baseline` ban is prose) | tools/encoding_lint.py `ascii_findings`; tools/pyflakes_gate.py `check_ratchet` |
 | 11 | Heartbeat and lease liveness | docs/GOVERNANCE.md `Heartbeat protocol` | enforced | daemons/run-watchdog.sh `acquire_lock`; state_store/lease_claims.py `claim` (`BEGIN IMMEDIATE`); state_store/instance_projection.py `detect_stale_instances` |
 | 12 | Fencing, single primary | state_store/CLAUDE.md `Multibox Increment 5 (2026-10-05) - failover: stale detectio` | partial (no production caller) | state_store/failover.py `FencingToken`, `assert_fenced`, `elect_primary` |
 | 13 | Signed receipts | docs/archive/RECEIPT-GATE.md `Trust boundary — what a valid receipt proves, and what it do` | partial (verify-receipt is not required) | tools/receipt_common.py `sign`; tools/verify_receipt.py `verify` |
 | 14 | Content-addressed tree binding | docs/archive/RECEIPT-GATE.md | enforced | tools/verify_receipt.py `effective_required` (tree hash recomputed and compared) |
 | 15 | Incident-to-trap | docs/paper/aesop-arxiv.tex | partial (fake-green only) | tests/test_traps.py `TestFakeGreenTrap`; tools/incident_report.py (ci.yml `pr-symbol-survival`) |
-| 16 | Idempotent dispatch via journal | docs/MICROKERNEL.md | enforced | driver/wave_loop.py `_write_journal_entry`; driver/wave_loop.py `_should_skip_from_journal` |
+| 16 | Idempotent dispatch via journal | docs/archive/MICROKERNEL.md | enforced | driver/wave_loop.py `_write_journal_entry`; driver/wave_loop.py `_should_skip_from_journal` |
 | 17 | Fake green and watched-to-fail | LANE-CONTRACT.md section 5 | partial (watched-to-fail is prose) | tests/test_traps.py `TestFakeGreenTrap` |
 | 18 | Never fit green | LANE-CONTRACT.md section 3 | partial (assertion relaxation not enforced) | tools/verify_test_suite_count.py (shard coverage) |
 | 19 | Pride bar, never ship known-broken | docs/CARDINAL-RULES.md `3. Reliability core: inputs always produce outputs` | prose | none |
@@ -375,7 +375,7 @@ Status: **enforced** means a code path in the tree enforces the principle. **par
 | lane 3 F: MICROKERNEL.md names recovery_journal.ndjson | Refuted: the doc says "recovery journal" with no file name. |
 | lane 4 K1: symbol survival and emit-receipt run the pushed tree's tools | Refuted: both use `gate_base_dir` (hooks/pre-push-policy.sh `gate_base_dir` (was :991, now stale: line 991 is in check_conflict_markers, gate_base_dir is defined at line 222), `gate_base_dir` (was :1860, now stale: line 1860 is in check_linux_shape, gate_base_dir is defined at line 222)). |
 | lane 4 K2: gate tamper regex misses gen_* | Refuted: the regex in `check_gate_tamper` (hooks/pre-push-policy.sh `check_gate_tamper` (was :258, now stale: line 258 is in gate_base_dir, check_gate_tamper is defined at line 319)) matches `tools/gen_*` and `tools/generated_*`. |
-| lane 4 K3: AESOP_CI_SHARD_TRIPWIRE_ARMED not scrubbed | Refuted: tools/emit_receipt.py `parse_test_count` lists it in `SCRUBBED_ENV_VARS`. |
+| lane 4 K3: AESOP_CI_SHARD_TRIPWIRE_ARMED not scrubbed | Refuted: tools/emit_receipt.py `SCRUBBED_ENV_VARS` lists it (applied by `scrub_child_env`). |
 | lane 1 D1: LANE-CONTRACT "injected" by a hook | Phrase absent from root CLAUDE.md; the injector is outside the repo. |
 | lane 4 K4, K6, K7, K9, K10; the external conductor checkout watchdog and monitor copies | Refer to files outside the repo; not checkable here. |
 | Runtime measurements (event-store lag, usage-watchdog staleness, live task states, stray directory) | Runtime state, not in the tree; dropped. |

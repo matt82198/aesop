@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Dict, Optional
 
 from proc_util import run_shell_bounded
+from turn_context import WindowRefusal
 
 from agent_driver import (
     AgentDriver,
@@ -163,6 +164,10 @@ def _validate_patch_schema(obj: dict, schema: dict = None) -> bool:
     return True
 
 
+class UnverifiedModelError(ValueError):
+    """The selected model has no verified json_schema support."""
+
+
 class CodexDriver(AgentDriver):
     """AgentDriver for OpenAI Chat Completions HTTP API (Tier-2 backend)."""
 
@@ -203,14 +208,11 @@ class CodexDriver(AgentDriver):
             self._model_map.update(model_map)
 
         # Validate that all mapped models support json_schema response_format.
-        if not allow_unverified_models:
-            for role, model in self._model_map.items():
-                if model not in JSON_SCHEMA_CAPABLE:
-                    raise ValueError(
-                        f"Model '{model}' mapped to role '{role}' does not support "
-                        f"response_format json_schema. Known capable models: {sorted(JSON_SCHEMA_CAPABLE)}. "
-                        f"Pass allow_unverified_models=True to override (for experimental backends)."
-                    )
+        if not isinstance(allow_unverified_models, bool):
+            raise ValueError("allow_unverified_models must be a boolean")
+        self._allow_unverified_models = allow_unverified_models
+        for role, model in self._model_map.items():
+            self._validate_model(model, role)
 
         self._now = now or time.time
         self._max_owned_bytes = max_owned_bytes
@@ -298,6 +300,7 @@ class CodexDriver(AgentDriver):
         try:
             # 1. Resolve model (fallback to role).
             model = request.model or self.resolve_model(request.role)
+            self._validate_model(model, request.role)
 
             # 2. Assemble context: read owned files and build JSON-wrapped payloads.
             # Reject absolute/escape paths; compute total bytes of POST-ESCAPE payload.
@@ -451,6 +454,10 @@ class CodexDriver(AgentDriver):
                 # without appending nudge messages, and label honestly.
                 try:
                     response = self._transport(payload)
+                except WindowRefusal:
+                    # Finding f-c850a8af: a window refusal is final. Re-raise at once: no retry with the same
+                    # payload, and the "ollama: window:" label is kept (dispatch_worker returns it).
+                    raise
                 except Exception as exc:
                     last_error = f"transport error: {exc}"
                     last_failure_was_transport = True
@@ -617,6 +624,16 @@ class CodexDriver(AgentDriver):
             self._worker_registry[worker_id]["result"] = result
             return result
 
+        except (WindowRefusal, UnverifiedModelError) as exc:
+            # Record policy refusals as completed dispatches with the original reason.
+            result = WorkerResult(
+                worker_id=worker_id,
+                status=WORKER_FAILED,
+                ok=False,
+                error=str(exc),
+            )
+            self._worker_registry[worker_id]["result"] = result
+            return result
         except Exception as exc:
             # Catch-all for unexpected errors.
             return WorkerResult(
@@ -698,6 +715,16 @@ class CodexDriver(AgentDriver):
         )
 
     # -- Operation 5: model selection (concrete) -------------------------
+    def _validate_model(self, model: str, role: str) -> None:
+        if not self._allow_unverified_models and (
+            not isinstance(model, str) or model not in JSON_SCHEMA_CAPABLE
+        ):
+            raise UnverifiedModelError(
+                f"Model '{model}' mapped to role '{role}' does not support "
+                f"response_format json_schema. Known capable models: {sorted(JSON_SCHEMA_CAPABLE)}. "
+                f"Pass allow_unverified_models=True to override (for experimental backends)."
+            )
+
     def resolve_model(self, role: str) -> str:
         """Map an abstract role to an OpenAI model id.
 

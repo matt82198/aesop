@@ -13,7 +13,10 @@ The config schema for the backend block:
     "base_url": "..."(optional),              # required for openai-compatible
     "api_key_env": "..."(optional),           # optional; env var for API key
     "tier": N(optional),                      # deprecated; ignored if present
-    "is_local": bool(optional)                # optional for openai-compatible
+    "is_local": bool(optional),               # optional for openai-compatible
+    "allow_unverified_models": true(optional) # omit to enforce the json_schema guard
+    "provider": "ollama"(optional)            # declares an Ollama server: the fixed /v1 window applies even on a
+                                              # URL not recognised as Ollama (openai_compatible_driver.is_ollama_base_url)
   }
 
 HS-1 unified two-seat schema (0.4.0): ONE namespaced block selects BOTH seats:
@@ -62,6 +65,15 @@ from urllib.parse import urlparse
 import turn_gate as _turn_gate
 from agent_driver import AgentDriver, ROLE_WORKER
 from claude_code_driver import ClaudeCodeDriver
+from turn_context import declared_ollama
+
+
+def _allow_unverified_models(config: dict) -> bool:
+    if "allow_unverified_models" not in config:
+        return False
+    if config["allow_unverified_models"] is not True:
+        raise ValueError("'allow_unverified_models' must be JSON true or omitted")
+    return True
 
 
 def _codex_model_map(config: dict) -> dict:
@@ -396,6 +408,7 @@ def _validate_worker_seat(block: dict) -> None:
             f"Unknown backend '{backend_name}'. "
             f"Valid choices: {', '.join(_VALID_WORKER_BACKENDS)}"
         )
+    _allow_unverified_models(block)
     if backend_name in _HEADLESS_WORKER_BACKENDS:
         # Headless CLI seats: provider/model/env_passthrough/timeout_s are
         # validated here so a bad seat fails at load time, not mid-wave.
@@ -600,6 +613,7 @@ def load_backend_config(path: Optional[str] = None) -> dict:
         )
 
     # Validate required fields per backend.
+    _allow_unverified_models(backend_block)
     if backend_name == "codex":
         if "model" not in backend_block:
             raise ValueError("backend 'codex' requires 'model' field")
@@ -664,6 +678,7 @@ def build_driver(config: Optional[dict] = None) -> AgentDriver:
         config = dict(worker_seat)
 
     backend_name = config.get("backend", "claude")
+    allow_unverified_models = _allow_unverified_models(config)
 
     if backend_name == "claude":
         # Optional model_map override for Claude.
@@ -687,9 +702,7 @@ def build_driver(config: Optional[dict] = None) -> AgentDriver:
             max_owned_bytes=config.get("max_owned_bytes", 200_000),
             max_retries=config.get("max_retries", 2),
             timeout_s=config.get("timeout_s", 120.0),
-            allow_unverified_models=bool(
-                config.get("allow_unverified_models", False)
-            ),
+            allow_unverified_models=allow_unverified_models,
         )
 
     if backend_name == "openai-compatible":
@@ -734,6 +747,12 @@ def build_driver(config: Optional[dict] = None) -> AgentDriver:
         if not isinstance(model_map, dict):
             model_map = {}
 
+        # Optional declaration: provider "ollama" marks the endpoint as Ollama for the fixed /v1 window,
+        # whatever its URL (the URL rule alone does not cover every Ollama address).
+        provider = config.get("provider")
+        if provider is not None and not isinstance(provider, str):
+            raise ValueError("'provider' must be a string")
+
         return OpenAICompatibleDriver(
             base_url=base_url,
             model=model,
@@ -744,6 +763,10 @@ def build_driver(config: Optional[dict] = None) -> AgentDriver:
             max_owned_bytes=config.get("max_owned_bytes", 200_000),
             max_retries=config.get("max_retries", 2),
             timeout_s=config.get("timeout_s", 120.0),
+            allow_unverified_models=allow_unverified_models,
+            # Ruling 3: a declared provider decides (True for "ollama" in any case, False for any other declared provider);
+            # None (no provider declared, or a blank declaration) leaves the host and port rules in place (declared_ollama).
+            ollama=declared_ollama(provider),
         )
 
     if backend_name == "anthropic":
@@ -879,41 +902,24 @@ def describe_backend(config: Optional[dict] = None) -> str:
     if config is None:
         config = {"backend": "claude"}
 
+    seats = config.get("seats")
+    if isinstance(seats, dict) and isinstance(seats.get("worker"), dict):
+        config = seats["worker"]
     backend_name = config.get("backend", "claude")
 
     if backend_name == "claude":
         driver = ClaudeCodeDriver()
         return driver.describe()
 
-    if backend_name == "codex":
+    if backend_name in ("codex", "openai-compatible"):
         try:
-            from codex_driver import CodexDriver
-        except ImportError:
-            return "codex (import failed)"
-        try:
-            driver = CodexDriver(
-                model_map=_codex_model_map(config),
-                allow_unverified_models=bool(
-                    config.get("allow_unverified_models", False)
-                ),
-            )
+            driver = build_driver(config)
+        except RuntimeError as exc:
+            if isinstance(exc.__cause__, ImportError):
+                return f"{backend_name} (import failed)"
+            raise
         except ValueError as exc:
-            # Describe must not crash on a config the driver would reject;
-            # surface the rejection instead.
-            return f"codex (invalid model config: {exc})"
-        return driver.describe()
-
-    if backend_name == "openai-compatible":
-        try:
-            from openai_compatible_driver import OpenAICompatibleDriver
-        except ImportError:
-            return "openai-compatible (import failed)"
-        driver = OpenAICompatibleDriver(
-            base_url=config["base_url"],
-            model=config["model"],
-            api_key_env=config.get("api_key_env", "OPENAI_API_KEY"),
-            is_local=config.get("is_local", False),
-        )
+            return f"{backend_name} (invalid model config: {exc})"
         return driver.describe()
 
     return f"unknown backend '{backend_name}'"

@@ -14,11 +14,30 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TOOLS = REPO_ROOT / "tools"
 sys.path.insert(0, str(TOOLS))
+
+# run_part judges a py-shard by PYTEST_TIMEOUT: set means pytest mode, unset means unittest
+# mode. Most tests here are unittest-mode fixtures and must not inherit CI's value (the
+# windows-shard job exports PYTEST_TIMEOUT=120). Pytest mode is pinned explicitly in
+# TestShardSilentExitFailClosed. The environment is restored in tearDownModule.
+_ENV_PATCH = None
+
+
+def setUpModule():
+    global _ENV_PATCH
+    _ENV_PATCH = unittest.mock.patch.dict(os.environ)
+    _ENV_PATCH.start()
+    os.environ.pop("PYTEST_TIMEOUT", None)
+
+
+def tearDownModule():
+    if _ENV_PATCH is not None:
+        _ENV_PATCH.stop()
 
 
 def _load(name):
@@ -69,6 +88,17 @@ def _mk_repo(tmp):
 def _hmac_secret():
     # Runtime-assembled dummy secret (never a literal credential shape).
     return "unit" + "-" + "test" + "-" + "receipt" + "-" + "value" + "-" + "0" * 16
+
+
+class _IsolatedMatrixLock:
+    """Mixin: each test gets its own matrix lock dir. main() takes the box-wide lock, so a test that
+    runs inside a matrix already holding the real lock would wait on it and fail closed."""
+
+    def setUp(self):
+        super().setUp()
+        lock_tmp = tempfile.TemporaryDirectory(prefix="receipt-lock-")
+        self.addCleanup(lock_tmp.cleanup)
+        self.lock_env = {emit.MATRIX_LOCK_DIR_ENV: str(Path(lock_tmp.name) / "receipt-matrix.lock")}
 
 
 class TestCanonicalJson(unittest.TestCase):
@@ -166,7 +196,8 @@ class TestBuildReceipt(unittest.TestCase):
 
 class TestRunMatrix(unittest.TestCase):
     def test_runs_runnable_parts_and_records_skips(self):
-        ok = [sys.executable, "-c", "import sys; print('Ran 7 tests in 0.01s'); sys.exit(0)"]
+        ok = [sys.executable, "-c", "import sys; print('Ran 7 tests in 0.01s'); "
+              "print('AESOP_SHARD_COUNT mode=unittest expected=7 ran=7 skipped=0'); sys.exit(0)"]
         bad = [sys.executable, "-c", "import sys; sys.exit(3)"]
         registry = {
             "good": emit.PartSpec(lambda repo: ok),
@@ -257,9 +288,9 @@ class TestWslRequiredPart(unittest.TestCase):
         self.assertIn("--require-wsl", spec.cmd(TOOLS.parent))
 
 
-class TestCliDryRunAndPost(unittest.TestCase):
+class TestCliDryRunAndPost(_IsolatedMatrixLock, unittest.TestCase):
     def _registry(self):
-        ok = [sys.executable, "-c", "print('Ran 2 tests in 0.00s')"]
+        ok = [sys.executable, "-c", "print('Ran 2 tests in 0.00s'); print('AESOP_SHARD_COUNT mode=unittest expected=2 ran=2 skipped=0')"]
         return {"py-shard-0": emit.PartSpec(lambda repo: ok), "browser-proofs": emit.PartSpec(None, "hosted only")}
 
     def test_dry_run_prints_envelope_and_never_calls_gh(self):
@@ -272,7 +303,7 @@ class TestCliDryRunAndPost(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo = _mk_repo(tmp)
             out = Path(tmp) / "r.json"
-            env = {"AESOP_RECEIPT_HMAC_SECRET": _hmac_secret()}
+            env = {**self.lock_env, "AESOP_RECEIPT_HMAC_SECRET": _hmac_secret()}
             code = emit.main(["--repo", str(repo), "--matrix", "py-shard-0,browser-proofs", "--scheme", "hmac-sha256",
                               "--slug", "o/r", "--dry-run", "--post", "--out", str(out)],
                              registry=self._registry(), gh_runner=tripwire, environ=env)
@@ -295,7 +326,7 @@ class TestCliDryRunAndPost(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             repo = _mk_repo(tmp)
-            env = {"AESOP_RECEIPT_HMAC_SECRET": _hmac_secret()}
+            env = {**self.lock_env, "AESOP_RECEIPT_HMAC_SECRET": _hmac_secret()}
             code = emit.main(["--repo", str(repo), "--matrix", "py-shard-0", "--scheme", "hmac-sha256",
                               "--slug", "o/r", "--post"], registry=self._registry(), gh_runner=gh_403_then_ok, environ=env)
             self.assertEqual(code, 0)
@@ -310,7 +341,7 @@ class TestCliDryRunAndPost(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             repo = _mk_repo(tmp)
-            env = {"AESOP_RECEIPT_HMAC_SECRET": _hmac_secret()}
+            env = {**self.lock_env, "AESOP_RECEIPT_HMAC_SECRET": _hmac_secret()}
             code = emit.main(["--repo", str(repo), "--matrix", "py-shard-0", "--scheme", "hmac-sha256",
                               "--slug", "o/r", "--post"], registry=self._registry(), gh_runner=gh_fail, environ=env)
             self.assertEqual(code, 2)
@@ -319,11 +350,11 @@ class TestCliDryRunAndPost(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo = _mk_repo(tmp)
             code = emit.main(["--repo", str(repo), "--matrix", "py-shard-0", "--scheme", "hmac-sha256",
-                              "--slug", "o/r", "--dry-run"], registry=self._registry(), gh_runner=None, environ={})
+                              "--slug", "o/r", "--dry-run"], registry=self._registry(), gh_runner=None, environ=dict(self.lock_env))
             self.assertEqual(code, 2)
 
 
-class TestRedGateExitCodes(unittest.TestCase):
+class TestRedGateExitCodes(_IsolatedMatrixLock, unittest.TestCase):
     """--fail-on-red / --pushed-red: the exit code the pre-push hook reads (docs/archive/RECEIPT-GATE.md).
 
     0 = green (or red without --fail-on-red: legacy contract), 3 = red and blocked,
@@ -331,7 +362,7 @@ class TestRedGateExitCodes(unittest.TestCase):
     skipped parts (reason printed, never in `parts`) never make a receipt red.
     """
 
-    OK = [sys.executable, "-c", "print('Ran 2 tests in 0.00s')"]
+    OK = [sys.executable, "-c", "print('Ran 2 tests in 0.00s'); print('AESOP_SHARD_COUNT mode=unittest expected=2 ran=2 skipped=0')"]
     BAD = [sys.executable, "-c", "import sys; print('FAILED one'); sys.exit(1)"]
 
     def _registry(self, red):
@@ -353,7 +384,7 @@ class TestRedGateExitCodes(unittest.TestCase):
         argv = ["--repo", str(repo), "--matrix", "py-shard-0,py-shard-1,browser-proofs", "--scheme", "hmac-sha256",
                 "--slug", "o/r", "--post", "--out", str(out)] + extra
         code = emit.main(argv, registry=self._registry(red), gh_runner=gh,
-                         environ={"AESOP_RECEIPT_HMAC_SECRET": _hmac_secret()})
+                         environ={**self.lock_env, "AESOP_RECEIPT_HMAC_SECRET": _hmac_secret()})
         return code, json.loads(out.read_text(encoding="utf-8")), posted
 
     def test_red_required_part_blocks_with_exit_3_and_still_posts_failure_receipt(self):
@@ -403,7 +434,7 @@ class TestRedGateExitCodes(unittest.TestCase):
         self.assertNotIn("pushed_red", env_json["receipt"])
 
 
-class TestUnpushedRedSpool(unittest.TestCase):
+class TestUnpushedRedSpool(_IsolatedMatrixLock, unittest.TestCase):
     """A red receipt for a sha GitHub does not have yet must not be spooled when --fail-on-red blocks the push.
 
     The only spooling path is check-run 403 then commit-comment 422 (commit not found). The push is
@@ -411,7 +442,7 @@ class TestUnpushedRedSpool(unittest.TestCase):
     --pushed-red override (exit 4, the push goes ahead) keep spooling exactly as before.
     """
 
-    OK = [sys.executable, "-c", "print('Ran 2 tests in 0.00s')"]
+    OK = [sys.executable, "-c", "print('Ran 2 tests in 0.00s'); print('AESOP_SHARD_COUNT mode=unittest expected=2 ran=2 skipped=0')"]
     BAD = [sys.executable, "-c", "import sys; print('FAILED one'); sys.exit(1)"]
 
     def _registry(self, red):
@@ -431,7 +462,7 @@ class TestUnpushedRedSpool(unittest.TestCase):
         repo = _mk_repo(tmp)
         argv = ["--repo", str(repo), "--matrix", "py-shard-0,py-shard-1,browser-proofs", "--scheme", "hmac-sha256",
                 "--slug", "o/r", "--post"] + extra
-        environ = {"AESOP_RECEIPT_HMAC_SECRET": _hmac_secret(), rc.SPOOL_ENV: str(spool)}
+        environ = {**self.lock_env, "AESOP_RECEIPT_HMAC_SECRET": _hmac_secret(), rc.SPOOL_ENV: str(spool)}
         code = emit.main(argv, registry=self._registry(red), gh_runner=gh_commit_unknown, environ=environ)
         spooled = sorted(spool.glob("*.json")) if spool.is_dir() else []
         return code, spooled
@@ -510,7 +541,11 @@ class TestShardEnvScrubsTripwireArmed(unittest.TestCase):
 
     VAR = "AESOP_CI_SHARD_TRIPWIRE_ARMED"
     CHECK = [sys.executable, "-c",
-             "import os, sys; sys.exit(1 if 'AESOP_CI_SHARD_TRIPWIRE_ARMED' in os.environ else 0)"]
+             "import os, sys\n"
+             "if 'AESOP_CI_SHARD_TRIPWIRE_ARMED' in os.environ: sys.exit(1)\n"
+             "print('Ran 1 test in 0.00s')\n"
+             "print('AESOP_SHARD_COUNT mode=unittest expected=1 ran=1 skipped=0')\n"
+             "sys.exit(0)"]
 
     def test_part_env_does_not_inherit_tripwire_armed(self):
         spec = emit.PartSpec(lambda repo: self.CHECK)
@@ -546,13 +581,13 @@ def _mk_trunk_repo(tmp, remote_refs):
     return repo
 
 
-class TestTrunkResolution(unittest.TestCase):
+class TestTrunkResolution(_IsolatedMatrixLock, unittest.TestCase):
     """The emitter resolves the trunk the way hooks/pre-push-policy.sh gate_trunk_ref does."""
 
     def _emit(self, repo, tmp, *extra):
         out = Path(tmp) / "r.json"
-        env = {"AESOP_RECEIPT_HMAC_SECRET": _hmac_secret()}
-        registry = {"py-shard-0": emit.PartSpec(lambda r: [sys.executable, "-c", "print('Ran 1 tests in 0.00s')"])}
+        env = {**self.lock_env, "AESOP_RECEIPT_HMAC_SECRET": _hmac_secret()}
+        registry = {"py-shard-0": emit.PartSpec(lambda r: [sys.executable, "-c", "print('Ran 1 tests in 0.00s'); print('AESOP_SHARD_COUNT mode=unittest expected=1 ran=1 skipped=0')"])}
         code = emit.main(["--repo", str(repo), "--matrix", "py-shard-0", "--scheme", "hmac-sha256",
                           "--dry-run", "--out", str(out)] + list(extra),
                          registry=registry, gh_runner=lambda args: None, environ=env)
@@ -594,11 +629,11 @@ class TestTrunkResolution(unittest.TestCase):
             self.assertEqual(r["base_sha"], _git(repo, "merge-base", "HEAD", "origin/master"))
 
 
-class TestNonGithubRemotePost(unittest.TestCase):
+class TestNonGithubRemotePost(_IsolatedMatrixLock, unittest.TestCase):
     """A check-run only exists on github.com. Non-GitHub origins skip the POST; GitHub errors still block."""
 
     def _registry(self):
-        ok = [sys.executable, "-c", "print('Ran 1 tests in 0.00s')"]
+        ok = [sys.executable, "-c", "print('Ran 1 tests in 0.00s'); print('AESOP_SHARD_COUNT mode=unittest expected=1 ran=1 skipped=0')"]
         return {"py-shard-0": emit.PartSpec(lambda repo: ok)}
 
     def _bare_origin(self, tmp):
@@ -617,7 +652,7 @@ class TestNonGithubRemotePost(unittest.TestCase):
             repo = _mk_repo(tmp)
             _git(repo, "remote", "add", "origin", str(self._bare_origin(tmp)))
             out = Path(tmp) / "r.json"
-            env = {"AESOP_RECEIPT_HMAC_SECRET": _hmac_secret()}
+            env = {**self.lock_env, "AESOP_RECEIPT_HMAC_SECRET": _hmac_secret()}
             code = emit.main(["--repo", str(repo), "--matrix", "py-shard-0", "--scheme", "hmac-sha256",
                               "--post", "--out", str(out)],
                              registry=self._registry(), gh_runner=tripwire, environ=env)
@@ -638,7 +673,7 @@ class TestNonGithubRemotePost(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo = _mk_repo(tmp)
             _git(repo, "remote", "add", "origin", "https://github.com/o/r.git")
-            env = {"AESOP_RECEIPT_HMAC_SECRET": _hmac_secret()}
+            env = {**self.lock_env, "AESOP_RECEIPT_HMAC_SECRET": _hmac_secret()}
             code = emit.main(["--repo", str(repo), "--matrix", "py-shard-0", "--scheme", "hmac-sha256",
                               "--post"], registry=self._registry(), gh_runner=gh_404, environ=env)
             self.assertEqual(code, 2)
@@ -803,6 +838,255 @@ class TestFindOwningShardsDocsOnly(unittest.TestCase):
         owning_mixed = emit._find_owning_shards(
             ["tools/CLAUDE.md", "tools/emit_receipt.py"], shard_map)
         self.assertEqual(owning_mixed, {"py-shard-1"})
+
+
+class TestRunPartStdinIsolation(unittest.TestCase):
+    """run_part() must pass stdin=subprocess.DEVNULL so children never hang on an open parent stdin."""
+
+    def test_child_reading_stdin_returns_within_5s_with_open_parent_pipe(self):
+        parent_code = (
+            "import importlib.util, json, os, sys\n"
+            "from pathlib import Path\n"
+            "spec = importlib.util.spec_from_file_location('er', sys.argv[1])\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(mod)\n"
+            "child_spec = mod.PartSpec(lambda r: [sys.executable, '-c', "
+            "\"import sys; data = sys.stdin.read(); sys.exit(0 if data == '' else 2)\"])\n"
+            "env = dict(os.environ, AESOP_RECEIPT_PART_TIMEOUT='3')\n"
+            "res = mod.run_part(Path(sys.argv[2]), 'stdin-probe', child_spec, environ=env)\n"
+            "print(json.dumps(res))\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = subprocess.Popen(
+                [sys.executable, "-c", parent_code, str(TOOLS / "emit_receipt.py"), tmp],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                encoding="utf-8",
+                errors="replace",
+            )
+            try:
+                rc_code = proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+                self.fail("run_part hung >5s when parent stdin was an open pipe")
+            finally:
+                if proc.stdin:
+                    proc.stdin.close()
+            stdout = proc.stdout.read() if proc.stdout else ""
+            stderr = proc.stderr.read() if proc.stderr else ""
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+            self.assertEqual(rc_code, 0, stderr)
+            part = json.loads(stdout.strip().splitlines()[-1])
+            self.assertEqual(part["exit_code"], 0, f"child timed out or failed on open stdin: {part} {stderr}")
+
+
+class TestShardSilentExitFailClosed(unittest.TestCase):
+    """A py-shard-* part exiting 0 without a valid Ran N tests summary must be judged RED."""
+
+    def test_fake_shard_exiting_0_without_summary_is_red(self):
+        script = (
+            "import sys\n"
+            "print('test_cost_per_loc_with_empty_ledger (tests.test_cost_econ.T) ... ok', file=sys.stderr)\n"
+            "sys.exit(0)\n"
+        )
+        spec = emit.PartSpec(lambda repo: [sys.executable, "-c", script])
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _mk_repo(tmp)
+            log_path = Path(tmp) / "part.log"
+            part = emit.run_part(repo, "py-shard-1", spec, log_path=log_path)
+            self.assertNotEqual(part["exit_code"], 0, f"silent exit 0 must be RED: {part}")
+            self.assertEqual(emit.conclusion_for([part]), "failure")
+            self.assertTrue(log_path.is_file())
+            log_text = log_path.read_text(encoding="utf-8")
+            self.assertIn("test_cost_per_loc_with_empty_ledger", log_text)
+
+    def test_fake_shard_with_fewer_tests_than_expected_is_red(self):
+        script = (
+            "import sys\n"
+            "print('Shard 1: expected 10 test(s)')\n"
+            "print('test_alpha (tests.test_a.T) ... ok', file=sys.stderr)\n"
+            "print('Ran 3 tests in 0.01s', file=sys.stderr)\n"
+            "sys.exit(0)\n"
+        )
+        spec = emit.PartSpec(lambda repo: [sys.executable, "-c", script])
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _mk_repo(tmp)
+            log_path = Path(tmp) / "part.log"
+            part = emit.run_part(repo, "py-shard-1", spec, log_path=log_path)
+            self.assertNotEqual(part["exit_code"], 0, f"short shard run must be RED: {part}")
+            self.assertIn("test_alpha", log_path.read_text(encoding="utf-8"))
+
+    def test_pytest_mode_short_run_is_red(self):
+        # Windows CI runs shards in pytest mode (PYTEST_TIMEOUT set). A pytest pass count below
+        # the expected count the runner printed must be RED, not green on any summary.
+        script = (
+            "import sys\n"
+            "print('Shard 1: expected 10 test(s)')\n"
+            "print('3 passed in 0.01s', file=sys.stderr)\n"
+            "sys.exit(0)\n"
+        )
+        spec = emit.PartSpec(lambda repo: [sys.executable, "-c", script])
+        with unittest.mock.patch.dict(os.environ, {"PYTEST_TIMEOUT": "120"}):
+            with tempfile.TemporaryDirectory() as tmp:
+                repo = _mk_repo(tmp)
+                part = emit.run_part(repo, "py-shard-1", spec)
+        self.assertNotEqual(part["exit_code"], 0, f"pytest short run must be RED: {part}")
+
+    def test_pytest_mode_without_expected_line_is_red(self):
+        script = (
+            "import sys\n"
+            "print('3 passed in 0.01s', file=sys.stderr)\n"
+            "sys.exit(0)\n"
+        )
+        spec = emit.PartSpec(lambda repo: [sys.executable, "-c", script])
+        with unittest.mock.patch.dict(os.environ, {"PYTEST_TIMEOUT": "120"}):
+            with tempfile.TemporaryDirectory() as tmp:
+                repo = _mk_repo(tmp)
+                part = emit.run_part(repo, "py-shard-1", spec)
+        self.assertNotEqual(part["exit_code"], 0, f"pytest run with no expected count must be RED: {part}")
+
+    def test_pytest_mode_matching_run_is_green(self):
+        script = (
+            "import sys\n"
+            "print('Shard 0: expected 3 test(s)')\n"
+            "print('2 passed, 1 skipped in 0.01s', file=sys.stderr)\n"
+            "print('AESOP_SHARD_COUNT mode=pytest expected=3 ran=2 skipped=1')\n"
+            "sys.exit(0)\n"
+        )
+        spec = emit.PartSpec(lambda repo: [sys.executable, "-c", script])
+        with unittest.mock.patch.dict(os.environ, {"PYTEST_TIMEOUT": "120"}):
+            with tempfile.TemporaryDirectory() as tmp:
+                repo = _mk_repo(tmp)
+                part = emit.run_part(repo, "py-shard-0", spec)
+        self.assertEqual(part["exit_code"], 0, f"pytest run covering all tests must be GREEN: {part}")
+
+    def test_valid_shard_with_matching_summary_is_green(self):
+        script = (
+            "import sys\n"
+            "print('Shard 0: expected 2 test(s)')\n"
+            "print('Ran 2 tests in 0.01s', file=sys.stderr)\n"
+            "print('AESOP_SHARD_COUNT mode=unittest expected=2 ran=2 skipped=0')\n"
+            "sys.exit(0)\n"
+        )
+        spec = emit.PartSpec(lambda repo: [sys.executable, "-c", script])
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _mk_repo(tmp)
+            part = emit.run_part(repo, "py-shard-0", spec)
+            self.assertEqual(part["exit_code"], 0)
+            self.assertEqual(part["test_count"], 2)
+
+
+class TestShardCountLineOnly(unittest.TestCase):
+    """run_part judges a py-shard ONLY by the runner's final AESOP_SHARD_COUNT stdout line.
+
+    Generic regexes over the combined output (nested unittest summaries, '3 passed' in
+    unrelated output, a missing expected count, a silent exit 0) must never set the verdict.
+    """
+
+    def _run(self, script, pytest_mode):
+        spec = emit.PartSpec(lambda repo: [sys.executable, "-c", script])
+        env = {"PYTEST_TIMEOUT": "120"} if pytest_mode else {}
+        with unittest.mock.patch.dict(os.environ, env, clear=False):
+            if not pytest_mode:
+                os.environ.pop("PYTEST_TIMEOUT", None)
+            with tempfile.TemporaryDirectory() as tmp:
+                return emit.run_part(_mk_repo(tmp), "py-shard-1", spec)
+
+    def test_nested_unittest_summary_cannot_set_verdict(self):
+        # An inner suite's 'Ran 10 tests' must not satisfy an outer expected count of 3.
+        script = (
+            "import sys\n"
+            "print('Shard 1: expected 3 test(s)')\n"
+            "print('Ran 10 tests in 0.01s', file=sys.stderr)\n"
+            "sys.exit(0)\n"
+        )
+        part = self._run(script, pytest_mode=False)
+        self.assertNotEqual(part["exit_code"], 0, f"nested summary set the verdict: {part}")
+
+    def test_unrelated_pass_count_in_pytest_mode_cannot_set_verdict(self):
+        script = (
+            "import sys\n"
+            "print('Shard 1: expected 3 test(s)')\n"
+            "print('5 passed in 0.01s', file=sys.stderr)\n"
+            "sys.exit(0)\n"
+        )
+        part = self._run(script, pytest_mode=True)
+        self.assertNotEqual(part["exit_code"], 0, f"unrelated '5 passed' set the verdict: {part}")
+
+    def test_exit_zero_without_count_line_is_red_in_pytest_mode(self):
+        script = (
+            "import sys\n"
+            "print('Shard 1: expected 2 test(s)')\n"
+            "print('2 passed in 0.01s', file=sys.stderr)\n"
+            "sys.exit(0)\n"
+        )
+        part = self._run(script, pytest_mode=True)
+        self.assertNotEqual(part["exit_code"], 0, f"no count line must be RED: {part}")
+
+    def test_missing_or_malformed_expected_count_is_red(self):
+        script = (
+            "import sys\n"
+            "print('AESOP_SHARD_COUNT mode=unittest expected=? ran=2 skipped=0')\n"
+            "print('Ran 2 tests in 0.01s', file=sys.stderr)\n"
+            "sys.exit(0)\n"
+        )
+        part = self._run(script, pytest_mode=False)
+        self.assertNotEqual(part["exit_code"], 0, f"unparseable expected count must be RED: {part}")
+
+    def test_short_run_is_red_from_count_line_alone(self):
+        script = (
+            "import sys\n"
+            "print('AESOP_SHARD_COUNT mode=unittest expected=5 ran=2 skipped=0')\n"
+            "print('Ran 2 tests in 0.01s', file=sys.stderr)\n"
+            "sys.exit(0)\n"
+        )
+        part = self._run(script, pytest_mode=False)
+        self.assertNotEqual(part["exit_code"], 0, f"2 of 5 must be RED: {part}")
+
+    def test_count_line_must_be_the_final_stdout_line(self):
+        script = (
+            "import sys\n"
+            "print('AESOP_SHARD_COUNT mode=unittest expected=2 ran=2 skipped=0')\n"
+            "print('Ran 9 tests in 0.01s')\n"
+            "sys.exit(0)\n"
+        )
+        part = self._run(script, pytest_mode=False)
+        self.assertNotEqual(part["exit_code"], 0, f"count line not final must be RED: {part}")
+
+    def test_count_line_mode_must_match_the_run_mode(self):
+        script = (
+            "import sys\n"
+            "print('Shard 1: expected 2 test(s)')\n"
+            "print('2 passed in 0.01s', file=sys.stderr)\n"
+            "print('AESOP_SHARD_COUNT mode=unittest expected=2 ran=2 skipped=0')\n"
+            "sys.exit(0)\n"
+        )
+        part = self._run(script, pytest_mode=True)
+        self.assertNotEqual(part["exit_code"], 0, f"unittest line in pytest run must be RED: {part}")
+
+    def test_zero_tests_run_is_red_even_with_count_line(self):
+        script = (
+            "import sys\n"
+            "print('AESOP_SHARD_COUNT mode=unittest expected=0 ran=0 skipped=0')\n"
+            "sys.exit(0)\n"
+        )
+        part = self._run(script, pytest_mode=False)
+        self.assertNotEqual(part["exit_code"], 0)
+
+    def test_valid_pytest_count_line_with_skips_is_green(self):
+        script = (
+            "import sys\n"
+            "print('AESOP_SHARD_COUNT mode=pytest expected=3 ran=2 skipped=1')\n"
+            "sys.exit(0)\n"
+        )
+        part = self._run(script, pytest_mode=True)
+        self.assertEqual(part["exit_code"], 0, part)
+        self.assertEqual(part["test_count"], 2)
 
 
 if __name__ == "__main__":

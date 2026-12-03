@@ -4,6 +4,7 @@ TDD: Scoped receipt profile tests.
 Tests the new AESOP_RECEIPT_PROFILE="scoped" default that runs only changed-file-owning shards.
 """
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -16,6 +17,23 @@ _TOOLS_DIR = Path(__file__).resolve().parent.parent / "tools"
 sys.path.insert(0, str(_TOOLS_DIR))
 
 import emit_receipt
+
+# run_part judges a py-shard by PYTEST_TIMEOUT (set = pytest mode, unset = unittest mode), and
+# the windows-shard job exports PYTEST_TIMEOUT=120. The fake shards here print mode=unittest, so
+# this module pins the environment to unittest mode (same isolation as test_emit_receipt.py).
+_ENV_PATCH = None
+
+
+def setUpModule():
+    global _ENV_PATCH
+    _ENV_PATCH = mock.patch.dict(os.environ)
+    _ENV_PATCH.start()
+    os.environ.pop("PYTEST_TIMEOUT", None)
+
+
+def tearDownModule():
+    if _ENV_PATCH is not None:
+        _ENV_PATCH.stop()
 
 
 class TestScopedProfileSelection(unittest.TestCase):
@@ -264,11 +282,22 @@ class TestShardMapMatchesCIRunner(unittest.TestCase):
         self.assertEqual(owning, {self.SHARDS[ci_shard]})
 
 
+class _IsolatedMatrixLock:
+    """Mixin: each test gets its own matrix lock dir. main() takes the box-wide lock, so a test that
+    runs inside a matrix already holding the real lock would wait on it and fail closed."""
+
+    def setUp(self):
+        super().setUp()
+        lock_tmp = tempfile.TemporaryDirectory(prefix="receipt-lock-")
+        self.addCleanup(lock_tmp.cleanup)
+        self.lock_env = {emit_receipt.MATRIX_LOCK_DIR_ENV: str(Path(lock_tmp.name) / "receipt-matrix.lock")}
+
+
 class _MatrixCaptured(Exception):
     """Raised by the fake run_matrix to stop main() right after the matrix is chosen."""
 
 
-class TestScopedFallbackUsesInjectedRegistry(unittest.TestCase):
+class TestScopedFallbackUsesInjectedRegistry(_IsolatedMatrixLock, unittest.TestCase):
     """Both fail-closed fallbacks in main()'s shard selection must run the parts of the
     registry actually injected into main(), never DEFAULT_MATRIX."""
 
@@ -300,7 +329,7 @@ class TestScopedFallbackUsesInjectedRegistry(unittest.TestCase):
                 emit_receipt.main(
                     ["--repo", str(self.REPO), "--scheme", "hmac-sha256"],
                     registry=self.REGISTRY,
-                    environ={emit_receipt.rc.HMAC_ENV: "test-secret"},
+                    environ={**self.lock_env, emit_receipt.rc.HMAC_ENV: "test-secret"},
                 )
         return captured["names"]
 
@@ -328,12 +357,14 @@ def _zero_shard_secret():
     return "unit" + "-" + "zero" + "-" + "shard" + "-" + "value" + "-" + "0" * 16
 
 
-class TestZeroShardConclusionIsNotSuccess(unittest.TestCase):
+class TestZeroShardConclusionIsNotSuccess(_IsolatedMatrixLock, unittest.TestCase):
     """A scoped push that selects ZERO python shards ran no tests of the changed code. Its
     check-run conclusion must not read "success": the receipt is posted, not blocking, but the
     conclusion is distinct from a real pass."""
 
     OK = [sys.executable, "-c", "import sys; sys.exit(0)"]
+    OK_SHARD = [sys.executable, "-c", "import sys; print('Ran 1 test in 0.00s'); "
+                "print('AESOP_SHARD_COUNT mode=unittest expected=1 ran=1 skipped=0'); sys.exit(0)"]
 
     def _git(self, cwd, *args):
         subprocess.run(["git", "-C", str(cwd), "-c", "user.name=t", "-c", "user.email=t@t", *args],
@@ -360,7 +391,7 @@ class TestZeroShardConclusionIsNotSuccess(unittest.TestCase):
     def _registry(self):
         registry = {"secret-scan": emit_receipt.PartSpec(lambda repo: self.OK)}
         for i in range(4):
-            registry["py-shard-%d" % i] = emit_receipt.PartSpec(lambda repo: self.OK)
+            registry["py-shard-%d" % i] = emit_receipt.PartSpec(lambda repo: self.OK_SHARD)
         return registry
 
     def _run(self, profile, extra):
@@ -378,7 +409,7 @@ class TestZeroShardConclusionIsNotSuccess(unittest.TestCase):
             argv = ["--repo", str(repo), "--scheme", "hmac-sha256", "--slug", "o/r", "--main-ref",
                     "origin/main", "--post", "--out", str(out)] + extra
             code = emit_receipt.main(argv, registry=self._registry(), gh_runner=gh,
-                                     environ={"AESOP_RECEIPT_PROFILE": profile,
+                                     environ={**self.lock_env, "AESOP_RECEIPT_PROFILE": profile,
                                               "AESOP_RECEIPT_HMAC_SECRET": _zero_shard_secret()})
             envelope = json.loads(out.read_text(encoding="utf-8"))
         return code, envelope, posted

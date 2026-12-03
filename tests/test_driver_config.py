@@ -199,6 +199,28 @@ class TestLoadBackendConfig(unittest.TestCase):
 class TestBuildDriver(unittest.TestCase):
     """Test driver instantiation from config."""
 
+    def test_unverified_model_opt_in_must_be_literal_true_when_present(self):
+        for backend in ("codex", "openai-compatible"):
+            for value in ("false", "true", False, None, 0, 1, [], {}):
+                block = {"backend": backend, "base_url": "http://localhost:8080/v1",
+                         "model": "gpt-4o-mini", "allow_unverified_models": value}
+                for config in (block, {"seats": {"worker": block}}):
+                    with self.subTest(backend=backend, value=value, config=config):
+                        with self.assertRaisesRegex(ValueError, "allow_unverified_models"):
+                            build_driver(config)
+                        self.assertIn("allow_unverified_models", describe_backend(config))
+
+    def test_invalid_unverified_model_opt_in_refuses_file_load(self):
+        block = {"backend": "openai-compatible", "base_url": "http://localhost:8080/v1",
+                 "model": "gpt-4o-mini", "allow_unverified_models": "false"}
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "aesop.config.json"
+            for config in (block, {"backend": block}, {"seats": {"worker": block}}):
+                with self.subTest(config=config):
+                    path.write_text(json.dumps(config), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "allow_unverified_models"):
+                        load_backend_config(path)
+
     def test_default_no_config(self):
         """No config -> ClaudeCodeDriver."""
         driver = build_driver(None)
@@ -229,6 +251,9 @@ class TestBuildDriver(unittest.TestCase):
             "backend": "openai-compatible",
             "base_url": "http://localhost:11434/v1",
             "model": "neural-chat",
+            # Hosted-path json_schema guard: neural-chat is unverified, so the
+            # explicit opt-in (same as the branch's own fixtures) is required.
+            "allow_unverified_models": True,
         }
         driver = build_driver(config)
         # Should be an OpenAICompatibleDriver; import to verify.
@@ -373,6 +398,9 @@ class TestProbeCapabilities(unittest.TestCase):
             "base_url": "https://openrouter.ai/api/v1",
             "model": "openai/gpt-4",
             "is_local": False,
+            # Hosted-path json_schema guard: openai/gpt-4 is not in the verified
+            # list, so the explicit opt-in is required.
+            "allow_unverified_models": True,
         }
         driver = build_driver(config)
         caps = driver.probe_capabilities()
