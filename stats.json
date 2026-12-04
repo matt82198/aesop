@@ -1,12 +1,12 @@
 {
   "git": {
-    "merged_prs": 1392,
+    "merged_prs": 1430,
     "merged_prs_source": "gh-api",
-    "total_commits": 2928,
-    "project_age_days": 143,
+    "total_commits": 2966,
+    "project_age_days": 145,
     "wave_count": 31,
-    "insertions_deletions": 577648,
-    "files_tracked": 1682,
+    "insertions_deletions": 600152,
+    "files_tracked": 1763,
     "distinct_coauthors": 23,
     "authors_human": 1,
     "model_tiers": 10,
@@ -32,14 +32,14 @@
     "cumulative_tokens": null,
     "total_coding_hours": null
   },
-  "generated_at": "2026-12-02T00:55:53.506012+00:00",
-  "loc": 486717,
-  "head_sha": "d65f17ad0a551dfa5d4b7c3484df97ddfbdcb249",
+  "generated_at": "2026-12-04T05:51:26.017951+00:00",
+  "loc": 506851,
+  "head_sha": "bda8293838585c01e56dfa35695ff82f4d0df038",
   "economics": {
     "token_ledger_available": false,
-    "merged_prs": 1392,
+    "merged_prs": 1430,
     "merged_prs_source": "gh-api",
-    "lines_of_code": 486717,
+    "lines_of_code": 506851,
     "wave_count": 31
   },
   "economics_caveats": {
