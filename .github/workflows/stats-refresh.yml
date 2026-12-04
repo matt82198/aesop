@@ -35,6 +35,21 @@ jobs:
       actions: write
     runs-on: ubuntu-latest
     steps:
+      - name: Require STATS_REFRESH_PR_TOKEN
+        # The refresh PR is opened and edited with this secret, not GITHUB_TOKEN.
+        # A PR opened by the Actions token is authored by github-actions[bot], and
+        # GitHub holds its pull_request runs in action_required with zero jobs, so
+        # the PR never gets required checks (PR #1560). Fail here, before anything
+        # is pushed, rather than falling back to GITHUB_TOKEN quietly.
+        env:
+          STATS_REFRESH_PR_TOKEN: ${{ secrets.STATS_REFRESH_PR_TOKEN }}
+        run: |
+          set -eu
+          if [ -z "$STATS_REFRESH_PR_TOKEN" ]; then
+            echo '::error::STATS_REFRESH_PR_TOKEN secret is unset. Create a fine-grained PAT scoped to matt82198/aesop only, with Contents: read and write and Pull requests: read and write, then run gh secret set STATS_REFRESH_PR_TOKEN --repo matt82198/aesop' >&2
+            exit 1
+          fi
+
       - name: Checkout main branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -113,7 +128,9 @@ jobs:
       - name: Create or update pull request
         if: steps.check.outputs.changed == 'true'
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Refresh PR is authored by the PAT owner so its pull_request runs
+          # start without approval. GITHUB_TOKEN here reproduces PR #1560.
+          GH_TOKEN: ${{ secrets.STATS_REFRESH_PR_TOKEN }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -eu
@@ -156,7 +173,7 @@ jobs:
       - name: Enable auto-merge on PR
         if: steps.check.outputs.changed == 'true'
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.STATS_REFRESH_PR_TOKEN }}
         run: |
           set -eu
           PR_URL=$(gh pr list --state open --head "${STATS_BRANCH}" --json url -q '.[0].url' || true)
