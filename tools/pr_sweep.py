@@ -316,6 +316,25 @@ def default_review_ledger_path(checkout_root=None):
     return local
 
 
+def default_review_ledger_paths(checkout_root=None, home_dir=None):
+    """Ordered ACR outcome ledgers: explicit $AESOP_REVIEW_LEDGER (isolated; no fallback),
+    else [primary/checkout ledger, ~/.aesop-review/ledger.jsonl] (deduplicated)."""
+    env = os.environ.get(REVIEW_LEDGER_ENV)
+    if env:
+        return [Path(env)]
+    primary = default_review_ledger_path(checkout_root=checkout_root)
+    home_base = Path(home_dir).resolve() if home_dir is not None else Path.home().resolve()
+    home_ledger = home_base / REVIEW_LEDGER_REL
+    paths = [primary]
+    try:
+        same_target = home_ledger.resolve() == primary.resolve()
+    except OSError:
+        same_target = str(home_ledger) == str(primary)
+    if not same_target:
+        paths.append(home_ledger)
+    return paths
+
+
 def load_review_rows(path):
     """Parse the ACR ledger. Returns (rows, error). A missing, unreadable, non-UTF-8
     or malformed file gives ([], reason): every head then has no verdict, exactly as
@@ -342,12 +361,51 @@ def load_review_rows(path):
     return rows, None
 
 
-def head_has_approving_verdict(rows, repo, number, head):
-    """True only when the LATEST review_run row for this repo, PR number and head sha
-    says APPROVED. A missing repo or head never matches; a record for any other head
-    is not a verdict for this one."""
-    if not repo or not head:
+def _path_exists_or_symlink(path):
+    if path is None:
         return False
+    p = Path(path)
+    try:
+        return p.exists() or p.is_symlink()
+    except OSError:
+        return True
+
+
+def load_review_ledgers(review_ledger):
+    """Load one ledger path or an ordered sequence of paths.
+
+    Missing ledgers do not block reading later fallback ledgers, EXCEPT when no ledger
+    at all is readable (fail closed). Any existing ledger that is corrupt or unreadable
+    fails closed immediately across all ledgers so a damaged primary ledger can never
+    hide a revocation. Returns (ledger_row_lists, error).
+    """
+    if review_ledger is None:
+        return [], "no review ledger path configured"
+    paths = (list(review_ledger)
+             if isinstance(review_ledger, (list, tuple))
+             else [review_ledger])
+    if not paths:
+        return [], "no review ledger path configured"
+    loaded_lists = []
+    missing_errors = []
+    for path in paths:
+        rows, err = load_review_rows(path)
+        if err is None:
+            loaded_lists.append(rows)
+        elif _path_exists_or_symlink(path):
+            return [], err
+        else:
+            missing_errors.append(err)
+    if not loaded_lists:
+        return [], missing_errors[0]
+    return loaded_lists, None
+
+
+def _latest_verdict_for_head(rows, repo, number, head):
+    """Return (found, latest_verdict) for exact (repo, number, head) in `rows`."""
+    if not repo or not head:
+        return False, None
+    found = False
     verdict = None
     for row in rows:
         payload = row.get("payload")
@@ -357,8 +415,27 @@ def head_has_approving_verdict(rows, repo, number, head):
             continue
         if payload.get("head_sha") != head:
             continue
+        found = True
         verdict = payload.get("verdict")
-    return verdict == APPROVING_VERDICT
+    return found, verdict
+
+
+def head_has_approving_verdict(rows, repo, number, head):
+    """True only when the LATEST review_run row for this repo, PR number and head sha
+    says APPROVED. A missing repo or head never matches; a record for any other head
+    is not a verdict for this one."""
+    found, verdict = _latest_verdict_for_head(rows, repo, number, head)
+    return found and verdict == APPROVING_VERDICT
+
+
+def head_has_approving_verdict_in_ledgers(ledger_row_lists, repo, number, head):
+    """Evaluate ordered ledgers: the first ledger holding any matching review_run row
+    for exact (repo, number, head) decides, preserving revocation precedence."""
+    for rows in ledger_row_lists:
+        found, verdict = _latest_verdict_for_head(rows, repo, number, head)
+        if found:
+            return verdict == APPROVING_VERDICT
+    return False
 
 
 def read_pr_state(pr_number, repo=None):
@@ -431,10 +508,10 @@ def recheck_before_arm(pr_number, planned_head, *, repo, trunk, ledger_path):
         changes.append("base is %r, not %r" % (state["baseRefName"], trunk))
     if state.get("autoMergeRequest"):
         changes.append("auto-merge already armed")
-    rows, ledger_error = load_review_rows(ledger_path)
+    ledger_row_lists, ledger_error = load_review_ledgers(ledger_path)
     if ledger_error:
         changes.append("review ledger unreadable: %s" % ledger_error)
-    elif not head_has_approving_verdict(rows, repo, pr_number, head):
+    elif not head_has_approving_verdict_in_ledgers(ledger_row_lists, repo, pr_number, head):
         changes.append("no APPROVED verdict for head %s in the ledger" % head[:12])
     if changes:
         return False, head, "; ".join(changes)
@@ -641,9 +718,13 @@ def build_plan(open_prs, repo, now, queue_path, behind_cap=DEFAULT_BEHIND_CAP,
     trunk = default_branch(repo)
     open_by_head = {p.get("headRefName"): p["number"] for p in open_prs
                     if p.get("headRefName")}
-    verdict_rows, verdict_error = load_review_rows(review_ledger)
+    ledger_row_lists, verdict_error = load_review_ledgers(review_ledger)
     if verdict_error:
-        ledger_text = " ".join(str(review_ledger or "(no path configured)").split())
+        if isinstance(review_ledger, (list, tuple)):
+            ledger_text = (", ".join(" ".join(str(p).split()) for p in review_ledger)
+                           or "(no path configured)")
+        else:
+            ledger_text = " ".join(str(review_ledger or "(no path configured)").split())
         print("WARN: review ledger missing or unreadable at %s (%s); set %s to a readable "
               "ledger path. No head has a verdict: nothing is armed and armed PRs are "
               "disarmed." % (ledger_text, " ".join(verdict_error.split()),
@@ -658,7 +739,7 @@ def build_plan(open_prs, repo, now, queue_path, behind_cap=DEFAULT_BEHIND_CAP,
                             "reason": "gh read failed: %s" % exc})
             continue
         head = state["headRefOid"]
-        approved = head_has_approving_verdict(verdict_rows, repo, num, head)
+        approved = head_has_approving_verdict_in_ledgers(ledger_row_lists, repo, num, head)
         if state.get("autoMergeRequest"):
             if not approved:
                 disarm_nums.add(num)
@@ -937,7 +1018,7 @@ def main(argv=None):
 
     # All gh reads happen inside build_plan; a failed read stops here, before
     # any write (fail closed: exit 3, nothing acted on).
-    ledger_path = default_review_ledger_path()
+    ledger_path = default_review_ledger_paths()
     try:
         actions = build_plan(open_prs, repo, now, queue_path, behind_cap=args.behind_cap,
                              review_ledger=ledger_path)
