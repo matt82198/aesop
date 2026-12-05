@@ -62,6 +62,7 @@ Local-only Python (stdlib only, no external deps), bash (POSIX, CRLF-safe). Ship
 - Gate wiring, generated artifacts and adding a gate: tools/gate_wiring/CLAUDE.md
 - Lint and scan gates (secret scan, encoding, pyflakes, lint evasion, dispatch lint): tools/lint_scan/CLAUDE.md
 - Merge actors (merge_train, merge_queue, auto_merge, pr_sweep, halt): tools/merge_actors/CLAUDE.md
+  - `record_acr_verdict.py`: fail-closed whole-PR verdict recorder reading `--verdict-file` JSONs from `aesop-review` (never comment text), verifying `APPROVED` across all chunks + `(repo_slug, pr_number, head_sha)` + `diff_sha256`, and appending one hash-chained `review_run` row (linked-worktree primary ledger fallback with scrubbed `GIT_*` env). Tests: `tests/test_record_acr_verdict.py`.
 - State tracker, event stores and ingest: tools/state_tracker/CLAUDE.md
 - CI isolation, CI modes and workflow lint: tools/ci_isolation/CLAUDE.md
 - `peer_push_sweep.py` (2026-11-21): called once per watchdog cycle by `run_peer_push_sweep` (daemons/run-watchdog.sh). Pushes ONE committed codex/* or agy/* worktree branch per cycle via a detached locked worker; never main, master, detached HEAD, --force or --no-verify; `--dry-run` writes nothing. Tests: `tests/test-peer-push-sweep.sh`.
