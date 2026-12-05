@@ -1,0 +1,128 @@
+"""Machine-readable facts for wave integration, repair routing, and Git reports."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+TOOLS = Path(__file__).resolve().parents[1] / "tools"
+sys.path.insert(0, str(TOOLS))
+from receipt_common import judge_shard_count
+
+# Only recognize a direct runner invocation. Shell pipelines and wrappers have
+# their own exit semantics and require an explicit shardMode on the item.
+SHARD_COMMAND = re.compile(
+    r"(?:python(?:3(?:\.\d+)?)?|py(?: -3)?)\s+(?:\./)?tools/ci_shard_runner\.py"
+    r"\s+\d+\s+\d+(?:\s+[A-Za-z0-9_./=-]+)*"
+)
+OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+
+
+def shard_facts(stdout, exit_code, mode, expected=None):
+    if mode not in ("unittest", "pytest"):
+        raise ValueError("unknown shard mode")
+    code, reason, record = judge_shard_count(stdout, mode == "pytest")
+    if expected is not None and record and record[1] != expected:
+        reason = "completion record disagrees with collection count"
+        code = 1
+    green = exit_code == 0 and code == 0
+    return {"green": green, "passed": record[2] if green else None,
+            "skipped": record[3] if green else None, "failed": 0 if green else None,
+            "exitCode": exit_code, "reason": (f"process exited {exit_code}" if exit_code else reason)}
+
+
+def run_item_gate(driver, item, cwd):
+    command = item["testCmd"]
+    result = driver.run_command(command, cwd=cwd)
+    if "shardMode" not in item and not SHARD_COMMAND.fullmatch(command.strip()):
+        return result, None
+    mode = item.get("shardMode", "pytest" if "PYTEST_TIMEOUT" in os.environ else "unittest")
+    facts = shard_facts(result.stdout, result.exit_code, mode, item.get("expectedTests"))
+    return result, facts
+
+
+def owner_paths(log, items):
+    owners = {}
+    for item in items:
+        for path in item.get("ownsFiles", []):
+            owners.setdefault(path.replace("\\", "/"), set()).add(item["slug"])
+    # Bound attribution to one failing node, the scope proved by the replay.
+    nodes = re.findall(r"^FAILED ([^\r\n]+?\.py)::([^\s]+)", log, re.M)
+    if len(set(nodes)) != 1:
+        return []
+    paths = [nodes[0][0], *re.findall(r"^([A-Za-z0-9_./\\-]+\.py):\d+:", log, re.M)]
+    hits = [owners.get(path.replace("\\", "/"), set()) for path in paths]
+    unique = set().union(*(hit for hit in hits if len(hit) == 1))
+    return sorted(unique) if len(unique) == 1 else []
+
+
+def git_output(repo, *args):
+    return subprocess.run(["git", "-C", str(repo), *args], check=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20).stdout
+
+
+def repo_head(repo):
+    try:
+        value = git_output(repo, "rev-parse", "--verify", "HEAD^{commit}").decode("ascii").strip()
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return None
+    return value if OID.fullmatch(value) else None
+
+
+def git_facts(repo, base, head):
+    if not OID.fullmatch(head or "") or (base is not None and not OID.fullmatch(base)):
+        raise ValueError("expected full commit object ID")
+    if git_output(repo, "cat-file", "-t", head).strip() != b"commit":
+        raise ValueError("head must identify a commit")
+    headers = git_output(repo, "cat-file", "-p", head).partition(b"\n\n")[0]
+    parents = re.findall(rb"^parent ([0-9a-f]+)$", headers, re.M)
+    if parents:
+        names = git_output(repo, "diff", "--name-only", "-z", parents[0].decode("ascii"), head)
+    else:
+        names = git_output(repo, "ls-tree", "-r", "--name-only", "-z", head)
+    count = None
+    if base is not None:
+        git_output(repo, "merge-base", "--is-ancestor", base, head)
+        count = int(git_output(repo, "rev-list", "--count", f"{base}..{head}"))
+    return {"base": base, "sha": head, "fileCount": names.count(b"\0"),
+            "newCommitCount": count, "oneCommit": count == 1 if count is not None else None}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    shard = sub.add_parser("shard")
+    shard.add_argument("--log", required=True, type=Path)
+    shard.add_argument("--exit-code", required=True, type=int)
+    shard.add_argument("--mode", choices=["unittest", "pytest"],
+                       default="pytest" if "PYTEST_TIMEOUT" in os.environ else "unittest")
+    shard.add_argument("--expected", type=int)
+    git = sub.add_parser("git")
+    git.add_argument("--repo", default=".")
+    git.add_argument("--base")
+    git.add_argument("--head", required=True)
+    owners = sub.add_parser("owners")
+    owners.add_argument("--log", required=True, type=Path)
+    owners.add_argument("--manifest", required=True, type=Path)
+    args = parser.parse_args()
+    try:
+        if args.command == "git":
+            value = git_facts(args.repo, args.base, args.head)
+        elif args.command == "owners":
+            manifest = (json.load(sys.stdin) if str(args.manifest) == "-" else
+                        json.loads(args.manifest.read_text(encoding="utf-8")))
+            value = {"failingItems": owner_paths(args.log.read_text(encoding="utf-8", errors="replace"), manifest["items"])}
+        else:
+            value = shard_facts(args.log.read_text(encoding="utf-8", errors="replace"),
+                                args.exit_code, args.mode, args.expected)
+    except (ValueError, KeyError, OSError, subprocess.SubprocessError) as exc:
+        print(f"wave check failed: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(value))
+    return 1 if value.get("green") is False else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

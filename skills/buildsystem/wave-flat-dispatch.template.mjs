@@ -176,18 +176,37 @@ const SETUP = {
 const VERIFY = {
   type: 'object', additionalProperties: false,
   properties: {
-    passed: { type: 'number' }, failed: { type: 'number' }, green: { type: 'boolean' },
+    passed: { type: ['number', 'null'] }, failed: { type: ['number', 'null'] }, green: { type: 'boolean' },
     failingItems: { type: 'array', items: { type: 'string' } }, detail: { type: 'string' },
   },
   required: ['passed', 'failed', 'green', 'failingItems', 'detail'],
 }
+const SHARD_RECEIPT = {
+  type: 'object', additionalProperties: false,
+  properties: {
+    receipt: { type: 'string' }, failingItems: VERIFY.properties.failingItems, detail: { type: 'string' },
+  },
+  required: ['receipt', 'failingItems', 'detail'],
+}
+
+function unpackShard(result) {
+  let facts
+  try { facts = JSON.parse(result?.receipt) } catch { facts = null }
+  const green = facts?.green === true && facts.exitCode === 0 && facts.failed === 0 &&
+    Number.isSafeInteger(facts.passed) && facts.passed > 0 &&
+    Number.isSafeInteger(facts.skipped) && facts.skipped >= 0
+  return { green, passed: green ? facts.passed : null, skipped: green ? facts.skipped : null,
+    failed: green ? 0 : null, failingItems: result?.failingItems || [],
+    detail: result?.detail || facts?.reason || 'missing shard receipt' }
+}
+
 const SHIP = {
   type: 'object', additionalProperties: false,
   properties: {
     committed: { type: 'boolean' }, pushed: { type: 'boolean' }, sha: { type: 'string' },
-    fileCount: { type: 'number' }, oneCommit: { type: 'boolean' }, note: { type: 'string' },
+    receipt: { type: 'string' }, note: { type: 'string' },
   },
-  required: ['committed', 'pushed', 'sha', 'fileCount', 'oneCommit', 'note'],
+  required: ['committed', 'pushed', 'sha', 'receipt', 'note'],
 }
 
 // ---------------- Preflight ----------------
@@ -404,34 +423,37 @@ function nextLabel(prefix) { return `${prefix}:${++_labelCounter}` }
 
 // ---------------- Integrate + bounded Repair ----------------
 function verify(tag, ph, testCommands) {
-  // If testCommands array provided, run each as a separate agent and merge verdicts.
+  const manifest = JSON.stringify({ items: ITEMS.map(({ slug, ownsFiles }) => ({ slug, ownsFiles })) })
+  function run(cmd, label) {
+    const shard = /^(?:python(?:3(?:\.\d+)?)?|py(?: -3)?)\s+(?:\.\/)?tools\/ci_shard_runner\.py\s+\d+\s+\d+(?:\s+[A-Za-z0-9_./=-]+)*$/.test(cmd.trim())
+    const report = shard
+      ? 'Run aesop wave check shard --log <stdout-log> --exit-code <actual-code> in the same environment. Copy its exact JSON stdout into receipt. If unavailable, return an empty receipt.'
+      : 'Derive pass/fail from the actual EXIT CODE and the runner summary. Include exact passed/failed counts when available.'
+    const prompt = `Working dir: ${WORK}. Run once: ${cmd}. Save stdout and stderr separately. Capture the EXIT CODE (set -o pipefail if piping). ${report}\n` +
+      `On failure, pass the full pytest diagnostic log to aesop wave check owners --log <log> --manifest - with this literal JSON on stdin: ${manifest}. Copy failingItems from its output. If ownership is unresolved return [] and retain the diagnostic in detail. Do not guess owners. Use tail -n 40 only for display, never as the grader input. Do not modify repo files.`
+    if (shard) return agent(prompt, { label, phase: ph, model: 'haiku', schema: SHARD_RECEIPT }).then(unpackShard)
+    return agent(prompt, { label, phase: ph, model: 'haiku', schema: VERIFY })
+  }
   if (testCommands && Array.isArray(testCommands) && testCommands.length > 0) {
     return parallel(testCommands.map((cmd) => () =>
-      agent(
-        `Working dir: ${WORK}. Run: ${cmd}  (PowerShell or Git Bash). Output: tail -n 40 to keep context bounded.\n` +
-        `Derive pass/fail from EXIT CODE (use bash set -o pipefail if piping). Report exact passed/failed counts, green=(failed===0), and for each failing test map it to the responsible item slug from this set: ${ITEMS.map(i => i.slug).join(', ')} (infer from the file/module in the traceback; a file is owned by exactly one item). Do not modify files.`,
-        { label: nextLabel(`verify:${tag}`), phase: ph, model: 'haiku', schema: VERIFY }
-      )
+      run(cmd, nextLabel(`verify:${tag}`))
     )).then((results) => {
       // Merge verdicts: green only if all are green.
       if (!Array.isArray(results) || results.length === 0) return { passed: 0, failed: 0, green: false, failingItems: [], detail: 'no results' }
+      const total = key => results.every(r => r && Number.isInteger(r[key]))
+        ? results.reduce((sum, r) => sum + r[key], 0) : null
       const merged = {
-        passed: results.reduce((sum, r) => sum + (r && r.passed ? r.passed : 0), 0),
-        failed: results.reduce((sum, r) => sum + (r && r.failed ? r.failed : 0), 0),
+        passed: total('passed'),
+        failed: total('failed'),
+        ...(results.some(r => r && 'skipped' in r) ? { skipped: total('skipped') } : {}),
         green: results.every(r => r && r.green),
-        failingItems: Array.from(new Set(results.flatMap(r => r.failingItems || []))),
+        failingItems: Array.from(new Set(results.flatMap(r => r?.failingItems || []))),
         detail: results.map((r, i) => `[${i+1}] ${r && r.detail ? r.detail : 'no detail'}`).join(' | '),
       }
       return merged
     })
-  } else {
-    // Single test command (backward compatible).
-    return agent(
-      `Working dir: ${WORK}. Run: ${TEST}  (PowerShell or Git Bash). Output: tail -n 40 to keep context bounded.\n` +
-      `Derive pass/fail from EXIT CODE (use bash set -o pipefail if piping). Report exact passed/failed counts, green=(failed===0), and for each failing test map it to the responsible item slug from this set: ${ITEMS.map(i => i.slug).join(', ')} (infer from the file/module in the traceback; a file is owned by exactly one item). Do not modify files.`,
-      { label: `verify:${tag}`, phase: ph, model: 'haiku', schema: VERIFY }
-    )
   }
+  return run(TEST, `verify:${tag}`)
 }
 phase('Integrate')
 const testCmds = A.testCmds && Array.isArray(A.testCmds) && A.testCmds.length > 0 ? A.testCmds : null
@@ -461,7 +483,7 @@ while (v && !v.green && round < CAP) {
       return {
         preflight: { items: ITEMS.length, ownedFiles: Object.keys(owner).length, sandbox: setupInfo },
         build: (built || []).filter(Boolean).map(b => ({ slug: b.slug, wrote: b.wrote, files: b.filesWritten })),
-        integration: v ? { green: v.green, passed: v.passed, failed: v.failed } : { green: false, passed: null, failed: null },
+        integration: v ? { green: v.green, passed: v.passed, failed: v.failed, ...('skipped' in v ? { skipped: v.skipped } : {}) } : { green: false, passed: null, failed: null },
         repairsUsed,
         contractFindings: null,
         tokens: { buildOut, verifyOut, repairOut, adversarialReviewOut, totalOut, model: 'all-haiku (weight 1)' },
@@ -494,7 +516,7 @@ while (v && !v.green && round < CAP) {
       return {
         preflight: { items: ITEMS.length, ownedFiles: Object.keys(owner).length, sandbox: setupInfo },
         build: (built || []).filter(Boolean).map(b => ({ slug: b.slug, wrote: b.wrote, files: b.filesWritten })),
-        integration: v ? { green: v.green, passed: v.passed, failed: v.failed } : { green: false, passed: null, failed: null },
+        integration: v ? { green: v.green, passed: v.passed, failed: v.failed, ...('skipped' in v ? { skipped: v.skipped } : {}) } : { green: false, passed: null, failed: null },
         repairsUsed,
         contractFindings: null,
         tokens: { buildOut, verifyOut, repairOut, adversarialReviewOut, totalOut, model: 'all-haiku (weight 1)' },
@@ -553,7 +575,7 @@ while (v && !v.green && round < CAP) {
   }))
   const rEnd = budget.spent()
   repairOut += rEnd - rStart
-  v = await verify(`repair-${round}`, 'Repair')
+  v = await verify(`repair-${round}`, 'Repair', testCmds)
   verifyOut += budget.spent() - rEnd
 }
 
@@ -627,7 +649,7 @@ if (ADVERSARIAL_REVIEW && ADVERSARIAL_REVIEW_MODE === 'concurrent-note' && v && 
     return {
       preflight: { items: ITEMS.length, ownedFiles: Object.keys(owner).length, sandbox: setupInfo },
       build: (built || []).filter(Boolean).map(b => ({ slug: b.slug, wrote: b.wrote, files: b.filesWritten })),
-      integration: v ? { green: v.green, passed: v.passed, failed: v.failed } : { green: false, passed: null, failed: null },
+      integration: v ? { green: v.green, passed: v.passed, failed: v.failed, ...('skipped' in v ? { skipped: v.skipped } : {}) } : { green: false, passed: null, failed: null },
       repairsUsed,
       contractFindings: contractFindings.length > 0 ? contractFindings : null,
       tokens: { buildOut, verifyOut, repairOut, adversarialReviewOut, totalOut, model: 'all-haiku (weight 1)' },
@@ -663,13 +685,15 @@ if (A.git && v && v.green) {
       return {
         preflight: { items: ITEMS.length, ownedFiles: Object.keys(owner).length, sandbox: setupInfo },
         build: (built || []).filter(Boolean).map(b => ({ slug: b.slug, wrote: b.wrote, files: b.filesWritten })),
-        integration: v ? { green: v.green, passed: v.passed, failed: v.failed } : { green: false, passed: null, failed: null },
+        integration: v ? { green: v.green, passed: v.passed, failed: v.failed, ...('skipped' in v ? { skipped: v.skipped } : {}) } : { green: false, passed: null, failed: null },
         repairsUsed, mergeReady: v && v.green, ship: null,
         aborted: true, reason: 'bad_expectTopLevel', badValue: expectTop,
       }
     }
   }
   const scanLine = g.secretScan ? ` Then gate on secrets: \`python ${g.secretScan} --staged\` (must print CLEAN / exit 0; if it blocks, STOP and report committed=false).` : ''
+  // baseSha is captured by the caller before Build; a missing base leaves the range unknown.
+  const baseArg = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(g.baseSha || '') ? ` --base ${g.baseSha}` : ''
   ship = await agent(
     `BATCHED GIT BOUNDARY — make ONE commit + ONE push for the WHOLE integrated wave (${ITEMS.length} items), NOT one per item, to amortize CI over the batch. Working tree: ${repoDir}. Use Git Bash.\n` +
     `*** SAFETY GUARD — DO THIS FIRST, before ANY git write: *** run \`git -C ${repoDir} rev-parse --show-toplevel\`.\n` +
@@ -678,9 +702,20 @@ if (A.git && v && v.green) {
       : `  - REAL-REPO MODE: the result MUST equal exactly ${expectTop}. If it does NOT, ABORT: do NOT add/commit/push; return committed=false, note="ABORT: toplevel <toplevel> != expected ${expectTop}". (This prevents ever committing into an unintended repo.)\n`) +
     `STAGE THE REAL BUILD — do NOT create any placeholder/dummy files: \`git -C ${repoDir} checkout -B ${g.branch}\` ; \`git -C ${repoDir} add -A\` (stages the files the build workers already wrote — the actual package/modules, specs, tests). Before committing, \`git -C ${repoDir} status --short\` and CONFIRM the staged set is the real source (NOT invented item*.txt).${scanLine} \`git -C ${repoDir} commit -q -m "${g.message || 'wave: batched one-turn build'}"\` ; ` +
     (g.push === false ? `do NOT push (report pushed=false).` : `\`git -C ${repoDir} push -q -u ${origin} ${g.branch}\`.`) +
-    `\nVERIFY + REPORT: \`git -C ${repoDir} show --stat HEAD\` — report the sha, fileCount (files in that ONE commit), and oneCommit=true ONLY if exactly ONE new commit holds the whole integrated wave. Confirm NO per-item commits and NO invented placeholder files.`,
+    `\nVERIFY + REPORT: in the verified repository run aesop wave check git --head <full committed SHA>${baseArg}. Copy the exact JSON stdout into receipt. If unavailable, return an empty receipt. Confirm the staged paths match the actual build.`,
     { label: 'ship:batched', phase: 'Ship', model: 'haiku', schema: SHIP }
   )
+  if (ship) {
+    const { receipt, ...action } = ship
+    let facts
+    try { facts = JSON.parse(receipt) } catch { facts = null }
+    const valid = action.committed && facts && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(action.sha) &&
+      facts.sha === action.sha && facts.base === (baseArg ? g.baseSha : null) &&
+      Number.isSafeInteger(facts.fileCount) && facts.fileCount >= 0
+    ship = { ...action, fileCount: valid ? facts.fileCount : null,
+      oneCommit: valid && baseArg && Number.isSafeInteger(facts.newCommitCount) && facts.newCommitCount >= 0
+        ? facts.newCommitCount === 1 : null }
+  }
   log(`Ship: committed=${ship && ship.committed} pushed=${ship && ship.pushed} files=${ship && ship.fileCount} oneCommit=${ship && ship.oneCommit}`)
 }
 
@@ -691,7 +726,7 @@ const result = {
   preflight: { items: ITEMS.length, ownedFiles: Object.keys(owner).length, sandbox: setupInfo },
   build: (built || []).filter(Boolean).map(b => ({ slug: b.slug, wrote: b.wrote, files: b.filesWritten })),
   selfCheck: selfCheckResults && Object.keys(selfCheckResults).length > 0 ? selfCheckResults : null,
-  integration: v ? { green: v.green, passed: v.passed, failed: v.failed } : { green: false, passed: null, failed: null },
+  integration: v ? { green: v.green, passed: v.passed, failed: v.failed, ...('skipped' in v ? { skipped: v.skipped } : {}) } : { green: false, passed: null, failed: null },
   repairsUsed,
   contractFindings: contractFindings.length > 0 ? contractFindings : null,
   adversarialReviewMode: ADVERSARIAL_REVIEW ? ADVERSARIAL_REVIEW_MODE : null,

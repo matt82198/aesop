@@ -413,3 +413,42 @@ test('Standing default flip: explicit false disables adversarial review', () => 
   const constant = "const ADVERSARIAL_REVIEW = typeof A.requireAdversarialReview === 'boolean' ? A.requireAdversarialReview : true";
   assert.ok(src.includes(constant), 'ternary must evaluate A.requireAdversarialReview if boolean (including false)');
 });
+
+test('wave integration grades the CLI receipt and ignores an agent verdict', async t => {
+  const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { spawnSync } = await import('node:child_process');
+  const work = mkdtempSync(join(tmpdir(), 'wave-receipt-'));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const cli = join(dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'cli.js');
+  const logfile = join(work, 'stdout.txt');
+  const Workflow = Object.getPrototypeOf(async () => {}).constructor;
+  const run = new Workflow('args', 'agent', 'parallel', 'phase', 'log', 'budget',
+    src.replace('export const meta', 'const meta'));
+  const cmd = 'python tools/ci_shard_runner.py 0 4';
+  const args = { workDir: work, testCmd: cmd, items: [{ slug: 'a', prompt: 'write a note', ownsFiles: ['a.txt'] }],
+    repairCap: 0, requireAdversarialReview: false };
+  for (const [line, expected] of [
+    ['AESOP_SHARD_COUNT mode=unittest expected=3 ran=2 skipped=1', true],
+    ['AESOP_SHARD_COUNT mode=unittest expected=3 ran=1 skipped=1', false],
+  ]) {
+    writeFileSync(logfile, line + '\n');
+    const calls = [];
+    const agent = async (prompt, opts) => {
+      calls.push(opts.phase);
+      if (opts.phase === 'Build') return { slug: 'a', filesWritten: ['a.txt'], wrote: true };
+      assert.equal(opts.phase, 'Integrate');
+      assert.match(prompt, /aesop wave check shard/);
+      assert.deepEqual(opts.schema.required, ['receipt', 'failingItems', 'detail']);
+      const r = spawnSync(process.execPath, [cli, 'wave', 'check', 'shard', '--log', logfile,
+        '--exit-code', '0', '--mode', 'unittest'], { encoding: 'utf8' });
+      assert.equal(r.status, expected ? 0 : 1, r.stderr);
+      return { receipt: r.stdout, green: !expected, passed: 999, detail: 'fixture receipt', failingItems: [] };
+    };
+    const report = await run(args, agent, jobs => Promise.all(jobs.map(j => j())), () => {}, () => {}, { spent: () => 0 });
+    assert.deepEqual(calls, ['Build', 'Integrate']);
+    assert.deepEqual(report.integration, { green: expected, passed: expected ? 2 : null,
+      failed: expected ? 0 : null, skipped: expected ? 1 : null });
+    assert.equal(report.mergeReady, expected);
+  }
+});

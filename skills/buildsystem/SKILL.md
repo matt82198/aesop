@@ -78,6 +78,17 @@ The orchestrator monitors:
 
 ### Phase 3: Code Review & Integration (10–30 min)
 
+For a direct Aesop Python shard, the wave reports passed and skipped tests from the final
+completion record. Unavailable counts are null. Native wave items that wrap a shard command
+can set `shardMode` to `unittest` or `pytest` and optionally supply the independently
+collected `expectedTests`. The runner still requires a successful process exit.
+For a Git-enabled flat Workflow supply `git.baseSha` from `git rev-parse HEAD` before Build.
+The local driver captures this baseline per repository automatically. Ship reports count the
+paths in the tip commit against its first parent and count new commits from the baseline.
+A missing baseline leaves the one-commit verdict unknown. Traceback ownership uses exact
+manifest paths and leaves ambiguous failures for repair triage.
+
+
 Pull requests are created automatically as agents push. The orchestrator:
 - Collects all PRs from this wave
 - Routes them through review (linters, unit tests, integration tests)
