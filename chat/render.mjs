@@ -429,7 +429,8 @@ export function renderApprovalLines(pendingApprovals, columns, color, unicode) {
   const out = [...block('', '', headerText, columns, painter('yellow', color))];
   for (let i = 0; i < pendingApprovals.length; i += 1) {
     const req = pendingApprovals[i] ?? {};
-    const num = `[${i + 1}] `;
+    const rowNum = Number.isInteger(req.rowNum) && req.rowNum > 0 ? req.rowNum : i + 1;
+    const num = `[${rowNum}] `;
     const session = shortSessionLabel(req.session);
     const dir = cleanApprovalText(req.cwd || '?');
     const cmd = cleanApprovalText(req.request || req.tool || '?');
@@ -454,8 +455,8 @@ export function renderFrame(state, opts = {}) {
   const rows = Math.max(1, Math.trunc(opts.rows ?? 24));
   const color = opts.color === true;
   const unicode = opts.unicode === true;
-  // renderClaudeAgyFrame in chat/chrome.mjs renders state.pendingApprovals via renderApprovalLines.
-  if (state.chrome === 'claude-agy') return renderClaudeAgyFrame(state, { columns, rows, color, unicode, version: VERSION });
+  const approvals = renderApprovalLines(state.pendingApprovals, columns, color, unicode);
+  if (state.chrome === 'claude-agy') return renderClaudeAgyFrame(state, { columns, rows, color, unicode, version: VERSION, approvalRows: approvals });
   const status = state.status ?? {};
   const divider = (unicode ? '─' : '-').repeat(columns);
 
@@ -482,7 +483,6 @@ export function renderFrame(state, opts = {}) {
     footer.push(...block(idx === 0 ? INPUT_PREFIX : '  ', '  ', seg, columns, (s) => s));
   });
 
-  const approvals = renderApprovalLines(state.pendingApprovals, columns, color, unicode);
   const header = [...banner, ...approvals];
   const room = rows - header.length - footer.length;
   // Oldest transcript lines go first. With no room left for the transcript, the banner goes too,

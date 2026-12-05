@@ -139,7 +139,7 @@ function popupBox(state, columns, color, g) {
   ];
 }
 
-export function renderClaudeAgyFrame(state, { columns = 80, rows = 24, color = false, unicode = true, version = '0.0.0' } = {}) {
+export function renderClaudeAgyFrame(state, { columns = 80, rows = 24, color = false, unicode = true, version = '0.0.0', approvalRows } = {}) {
   const g = glyphs(unicode), filter = state.filter || 'all', status = state.status ?? {}, workers = Array.isArray(state.workers) ? state.workers : [];
   const liveCount = typeof state.liveCount === 'number' ? state.liveCount : workers.filter((w) => RANK[normState(w.state ?? w.status)] >= 1).length;
   const ptrIds = new Set([...(state.ptrs ?? []).map((p) => p.id), ...(state.transcript ?? []).map((m) => m.ptr?.id), ...(state.busThreads ?? []).map((b) => b.ptr?.id)].filter(Boolean));
@@ -173,8 +173,8 @@ export function renderClaudeAgyFrame(state, { columns = 80, rows = 24, color = f
     }
     topExtra.push(paint(color, PAL.dim, `  pool: ${workers.length} workers ${g.dot} ${liveCount} live`), ruleLine, insp1, insp2);
   }
-  const approvalRows = renderApprovalLines(state.pendingApprovals, columns, color, unicode);
-  const bodyRoom = Math.max(0, rows - ribbon.length - topExtra.length - approvalRows.length - hintRows.length - popup.length - composer.length);
+  const renderedApprovalRows = Array.isArray(approvalRows) ? approvalRows : renderApprovalLines(state.pendingApprovals, columns, color, unicode);
+  const bodyRoom = Math.max(0, rows - ribbon.length - topExtra.length - renderedApprovalRows.length - hintRows.length - popup.length - composer.length);
   let middle = [];
   if (drawerOpen && columns >= 110 && bodyRoom > 0) {
     const left = [paint(color, PAL.bold, `${g.exp} Swarm Roster`)];
@@ -190,5 +190,5 @@ export function renderClaudeAgyFrame(state, { columns = 80, rows = 24, color = f
       middle.push(`${sliceCols(left[i] ?? '', 54, 54, color)}${paint(color, PAL.dim, g.rail)}${right[i] ? ` ${sliceCols(right[i], rightW, 0, color)}` : ''}`);
     }
   } else if (bodyRoom > 0) middle = windowLines(streamLines(state, columns, color, g, filter), bodyRoom, state.scrollOffset, columns, color);
-  return [...ribbon, ...topExtra, ...middle, ...approvalRows, ...hintRows, ...popup, ...composer].map((l) => sliceCols(l, columns, 0, color)).slice(-rows).join('\n');
+  return [...ribbon, ...topExtra, ...middle, ...renderedApprovalRows, ...hintRows, ...popup, ...composer].map((l) => sliceCols(l, columns, 0, color)).slice(-rows).join('\n');
 }

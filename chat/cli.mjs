@@ -307,8 +307,38 @@ function runInteractive({ argv, stdin, stdout, env, source }) {
     if (!selection) session.state.transcript.push({ role: 'system', text: 'no provider configured (see /help)' });
   }
 
+  const approvalRowById = new Map();
+  let nextApprovalRow = 1;
+  let currentApprovalRowMap = {};
+  const syncApprovals = (list) => {
+    if (!Array.isArray(list) || list.length === 0) {
+      approvalRowById.clear();
+      nextApprovalRow = 1;
+      currentApprovalRowMap = {};
+      session.state.pendingApprovals = [];
+      return [];
+    }
+    const activeIds = new Set(list.map((r) => r.id));
+    for (const knownId of approvalRowById.keys()) {
+      if (!activeIds.has(knownId)) approvalRowById.delete(knownId);
+    }
+    const rowMap = {};
+    const items = list.map((r) => {
+      let rowNum = approvalRowById.get(r.id);
+      if (!rowNum) {
+        rowNum = nextApprovalRow;
+        nextApprovalRow += 1;
+        approvalRowById.set(r.id, rowNum);
+      }
+      rowMap[rowNum] = r.id;
+      return { ...r, rowNum };
+    });
+    currentApprovalRowMap = rowMap;
+    session.state.pendingApprovals = items;
+    return items;
+  };
   const initialPendingApprovals = listPendingApprovals({ env });
-  session.state.pendingApprovals = initialPendingApprovals;
+  syncApprovals(initialPendingApprovals);
 
   return new Promise((resolve) => {
     let input = { ...createInputState(), history, historyIndex: history.length };
@@ -344,32 +374,24 @@ function runInteractive({ argv, stdin, stdout, env, source }) {
     let feedTail = tailFeed({ file: feedFile, onEvent: feedEvent });
     const stopFeed = () => { stopPeerTick(); if (feedTail) { feedTail.stop(); feedTail = null; } };
     // Cross-session agy PreToolUse approvals (chat/agy_approvals.mjs): live updates without restarting the TUI.
-    let displayedApprovalIds = initialPendingApprovals.map((r) => r.id);
-    let pinnedByApprovalsList = false;
     let approvalWatcher = watchPendingApprovals({
       env,
       initial: initialPendingApprovals,
       onChange: (list) => {
-        if (!restored) {
-          session.setPendingApprovals(list);
-          if (!pinnedByApprovalsList) displayedApprovalIds = list.map((r) => r.id);
-        }
+        if (!restored) session.setPendingApprovals(syncApprovals(list));
       },
     });
     const stopApprovals = () => { if (approvalWatcher) { approvalWatcher.stop(); approvalWatcher = null; } };
     const approvalCommand = (slash) => {
       const sys = (text) => session.state.transcript.push({ role: 'system', text });
       if (slash.command === 'approvals') {
-        const list = listPendingApprovals({ env });
-        session.state.pendingApprovals = list;
-        displayedApprovalIds = list.map((r) => r.id);
-        pinnedByApprovalsList = list.length > 0;
-        if (list.length === 0) {
+        const items = syncApprovals(listPendingApprovals({ env }));
+        if (items.length === 0) {
           sys(`approvals: no pending agy requests (queue: ${approvalDir(env)}, log: ${approvalLogPath(env)})`);
         } else {
-          sys(`approvals: ${list.length} pending agy request${list.length === 1 ? '' : 's'} (log: ${approvalLogPath(env)})`);
-          list.forEach((r, idx) => {
-            sys(`  [${idx + 1}] id=${r.id} session=${r.session} dir=${r.cwd} | ${r.request}`);
+          sys(`approvals: ${items.length} pending agy request${items.length === 1 ? '' : 's'} (log: ${approvalLogPath(env)})`);
+          items.forEach((r) => {
+            sys(`  [${r.rowNum}] id=${r.id} session=${r.session} dir=${r.cwd} | ${r.request}`);
           });
         }
         session.emit();
@@ -380,11 +402,8 @@ function runInteractive({ argv, stdin, stdout, env, source }) {
       const idOrIndex = sp === -1 ? rawArg : rawArg.slice(0, sp);
       const reason = sp === -1 ? '' : rawArg.slice(sp + 1).trim();
       const decision = slash.command === 'approve' ? 'allow' : 'deny';
-      const res = resolveApprovalRequest({ idOrIndex, decision, reason, displayedIds: displayedApprovalIds, env });
-      const nextPending = listPendingApprovals({ env });
-      session.state.pendingApprovals = nextPending;
-      displayedApprovalIds = nextPending.map((r) => r.id);
-      pinnedByApprovalsList = false;
+      const res = resolveApprovalRequest({ idOrIndex, decision, reason, displayedRowMap: currentApprovalRowMap, env });
+      syncApprovals(listPendingApprovals({ env }));
       if (!res.ok) {
         sys(res.error);
       } else {

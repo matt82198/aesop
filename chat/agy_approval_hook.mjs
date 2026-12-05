@@ -182,6 +182,7 @@ export async function runApprovalHook({
   parentCommandLine,
   detectParentCommandLine = defaultDetectParentCommandLine,
 } = {}) {
+  const entryNowMs = now();
   const deny = (reason, meta = {}) => {
     const clean = sanitizeApprovalText(reason || 'denied (default deny)', 512);
     if (meta.log !== false) {
@@ -224,6 +225,22 @@ export async function runApprovalHook({
   if (!scope.queue) {
     return {};
   }
+
+  const timeoutParsed = parsePositiveMs(env.AESOP_AGY_APPROVAL_TIMEOUT_MS, DEFAULT_APPROVAL_TIMEOUT_MS);
+  if (!timeoutParsed.ok) {
+    return deny('aesop agy approval hook: invalid AESOP_AGY_APPROVAL_TIMEOUT_MS (default deny)', { source: 'error' });
+  }
+  const deadlineMs = entryNowMs + timeoutParsed.value;
+  const pollParsed = parsePositiveMs(env.AESOP_AGY_APPROVAL_POLL_MS, 100);
+  const pollMs = pollParsed.ok ? pollParsed.value : 100;
+
+  let req;
+  try {
+    req = normalizeHookPayload(payload, { nowMs: entryNowMs, timeoutMs: timeoutParsed.value, pid });
+  } catch (err) {
+    return deny(`aesop agy approval hook: ${err && err.message ? err.message : 'invalid payload'} (default deny)`, { source: 'error' });
+  }
+
   if (parentCommandLine === undefined && !env.AESOP_AGY_PARENT_CMDLINE) {
     const ancestorCmds = detectParentCommandLine();
     if (ancestorCmds && isHeadlessAgyCommandLine(ancestorCmds)) {
@@ -231,18 +248,10 @@ export async function runApprovalHook({
     }
   }
 
-  const timeoutParsed = parsePositiveMs(env.AESOP_AGY_APPROVAL_TIMEOUT_MS, DEFAULT_APPROVAL_TIMEOUT_MS);
-  if (!timeoutParsed.ok) {
-    return deny('aesop agy approval hook: invalid AESOP_AGY_APPROVAL_TIMEOUT_MS (default deny)', { source: 'error' });
-  }
-  const pollParsed = parsePositiveMs(env.AESOP_AGY_APPROVAL_POLL_MS, 100);
-  const pollMs = pollParsed.ok ? pollParsed.value : 100;
-
-  let req;
-  try {
-    req = normalizeHookPayload(payload, { nowMs: now(), timeoutMs: timeoutParsed.value, pid });
-  } catch (err) {
-    return deny(`aesop agy approval hook: ${err && err.message ? err.message : 'invalid payload'} (default deny)`, { source: 'error' });
+  if (deadlineMs - now() <= 0) {
+    return deny(`aesop agy approval hook: timed out after ${timeoutParsed.value}ms waiting for TUI approval (default deny)`, {
+      id: req.id, session: req.session, cwd: req.cwd, tool: req.tool, request: req.request, source: 'timeout',
+    });
   }
 
   const root = approvalDir(env);
