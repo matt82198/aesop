@@ -1,6 +1,6 @@
 // Static structural tests for the vendored one-turn-wave dispatch template.
 // The template is a Workflow script (runs inside the Claude Code harness runtime),
-// so it cannot be executed here — these assert its load-bearing structure as text.
+// exercised below with the public CLI and a controlled agent transport.
 import test from 'node:test';
 import assert from 'node:assert';
 import { readFileSync } from 'node:fs';
@@ -53,18 +53,6 @@ test('build-report existence check code present', () => {
   assert.ok(src.includes('selfCheckResults'), 'selfCheckResults tracking missing');
 });
 
-test('testCmds array support implemented', () => {
-  assert.ok(src.includes('A.testCmds'), 'testCmds array support missing');
-  assert.ok(src.includes('Array.isArray(A.testCmds)'), 'testCmds array check missing');
-  assert.ok(src.includes('testCommands.map'), 'testCmds iteration missing');
-});
-
-test('postBuild pipeline action support present', () => {
-  assert.ok(src.includes('A.postBuild'), 'postBuild config missing');
-  assert.ok(src.includes("'PostBuild'"), 'PostBuild phase missing');
-  assert.ok(src.includes('afterItems'), 'postBuild afterItems missing');
-});
-
 test('tail-cap output requirement in verify agents', () => {
   assert.ok(src.includes('tail -n 40'), 'output tail-cap instruction missing');
 });
@@ -92,12 +80,6 @@ test('deterministic label counter used instead of random', () => {
   assert.ok(src.includes('_labelCounter'), 'deterministic counter missing');
   assert.ok(src.includes('nextLabel'), 'nextLabel function missing');
   assert.ok(!src.includes('Math.random()'), 'Math.random() should not appear');
-});
-
-test('selfCheckFailed items included in repair targets', () => {
-  assert.ok(src.includes('selfCheckFailed'), 'selfCheckFailed tracking missing');
-  assert.ok(src.includes('allFailingItems'), 'combined failing items tracking missing');
-  assert.ok(src.includes('[...failingSlugs, ...selfCheckFailed]'), 'self-check failures not merged with integration failures');
 });
 
 test('existing backward compatibility: single testCmd still works', () => {
@@ -140,11 +122,6 @@ test('FIX 2: timeboxLine() helper function defined (latency fix #2)', () => {
 test('FIX 2: Build phase includes timebox line when agentTimeboxNote set (latency fix #2)', () => {
   const buildSection = src.substring(src.indexOf("phase('Build')"), src.indexOf("phase('Self-Check')"));
   assert.ok(buildSection.includes('timeboxLine()'), 'timeboxLine() call missing from Build phase');
-});
-
-test('FIX 2: SelfCheck phase includes timebox line when agentTimeboxNote set (latency fix #2)', () => {
-  const selfCheckSection = src.substring(src.indexOf("const selfCheckPrompt"), src.indexOf("phase('Integrate')"));
-  assert.ok(selfCheckSection.includes('timeboxLine()'), 'timeboxLine() call missing from SelfCheck phase');
 });
 
 test('FIX 2: Repair phase includes timebox line when agentTimeboxNote set (latency fix #2)', () => {
@@ -412,4 +389,255 @@ test('Standing default flip: explicit false disables adversarial review', () => 
   // When A.requireAdversarialReview is explicitly false, ADVERSARIAL_REVIEW is false (review disabled).
   const constant = "const ADVERSARIAL_REVIEW = typeof A.requireAdversarialReview === 'boolean' ? A.requireAdversarialReview : true";
   assert.ok(src.includes(constant), 'ternary must evaluate A.requireAdversarialReview if boolean (including false)');
+});
+
+test('wave integration grades the CLI receipt and ignores an agent verdict', async t => {
+  const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { spawnSync } = await import('node:child_process');
+  const work = mkdtempSync(join(tmpdir(), 'wave-receipt-'));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const cli = join(dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'cli.js');
+  const logfile = join(work, 'stdout.txt');
+  const Workflow = Object.getPrototypeOf(async () => {}).constructor;
+  const run = new Workflow('args', 'agent', 'parallel', 'phase', 'log', 'budget',
+    src.replace('export const meta', 'const meta'));
+  const cmd = 'python tools/ci_shard_runner.py 0 4';
+  const args = { workDir: work, testCmd: cmd, items: [{ slug: 'a', prompt: 'write a note', ownsFiles: ['a.txt'] }],
+    repairCap: 0, requireAdversarialReview: false };
+  for (const [line, expected] of [
+    ['AESOP_SHARD_COUNT mode=unittest expected=3 ran=2 skipped=1', true],
+    ['AESOP_SHARD_COUNT mode=unittest expected=3 ran=1 skipped=1', false],
+  ]) {
+    writeFileSync(logfile, line + '\n');
+    const calls = [];
+    const agent = async (prompt, opts) => {
+      calls.push(opts.phase);
+      if (opts.phase === 'Build') return { slug: 'a', filesWritten: ['a.txt'], wrote: true };
+      assert.equal(opts.phase, 'Integrate');
+      assert.match(prompt, /aesop wave check shard/);
+      assert.deepEqual(opts.schema.required, ['receipt', 'failingItems', 'detail']);
+      const r = spawnSync(process.execPath, [cli, 'wave', 'check', 'shard', '--log', logfile,
+        '--exit-code', '0', '--mode', 'unittest'], { encoding: 'utf8' });
+      assert.equal(r.status, expected ? 0 : 1, r.stderr);
+      return { receipt: r.stdout, green: !expected, passed: 999, detail: 'fixture receipt', failingItems: [] };
+    };
+    const report = await run(args, agent, jobs => Promise.all(jobs.map(j => j())), () => {}, () => {}, { spent: () => 0 });
+    assert.deepEqual(calls, ['Build', 'Integrate']);
+    assert.deepEqual(report.integration, { green: expected, passed: expected ? 2 : null,
+      failed: expected ? 0 : null, skipped: expected ? 1 : null });
+    assert.equal(report.mergeReady, expected);
+  }
+  for (const receipt of ['', '{"exitCode":0}']) {
+    const calls = [];
+    const report = await run({ ...args, repairCap: 1 }, async (_, opts) => {
+      calls.push(opts.label);
+      if (opts.phase === 'Build') return { slug: 'a', filesWritten: [], wrote: false };
+      return { receipt, failingItems: ['a'], detail: 'unconfirmed owner' };
+    }, jobs => Promise.all(jobs.map(j => j())), () => {}, () => {}, { spent: () => 0 });
+    assert.equal(report.mergeReady, false);
+    assert.equal(report.repairsUsed, 0);
+    assert.deepEqual(calls, ['build:a', 'verify:integrate']);
+  }
+});
+
+test('self-checks bind process and filesystem evidence to manifest slugs through integration', async t => {
+  const { mkdtempSync, writeFileSync, existsSync, mkdirSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { spawnSync } = await import('node:child_process');
+  const work = mkdtempSync(join(tmpdir(), 'aesop self checks '));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  mkdirSync(join(work, 'commands'));
+  const cli = join(dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'cli.js');
+  const Workflow = Object.getPrototypeOf(async () => {}).constructor;
+  const run = new Workflow('args', 'agent', 'parallel', 'phase', 'log', 'budget',
+    src.replace('export const meta', 'const meta'));
+  const bash = process.platform === 'win32' ? join(process.env.ProgramFiles, 'Git', 'bin', 'bash.exe') : 'bash';
+  const quotePath = path => "'" + path.replaceAll('\\', '/').replaceAll("'", "'\\''") + "'";
+  const slugs = ['seven', 'absent', 'control'];
+  const outputs = ['seven.txt', "missing file's name.txt", 'control.txt'];
+  const items = slugs.map((slug, i) => ({
+    slug, ownsFiles: [outputs[i]], workDir: join(work, 'commands'), prompt: 'build',
+    selfCheckCmd: i === 0 ? 'node check.cjs' : 'test -f check.cjs',
+  }));
+  const postBuild = { afterItems: ['control'], cmd: 'node -e "require(\'fs\').writeFileSync(\'post-ran\',\'yes\')"' };
+  const args = { workDir: work, items, testCmd: 'node --version', repairCap: 0,
+    requireAdversarialReview: false, git: { branch: 'fixture', expectTopLevel: work }, postBuild };
+  const parallel = jobs => Promise.all(jobs.map(j => j())).then(rows => rows.reverse());
+  for (const mode of ['red', 'repair', 'receipt lost', 'partial receipt', 'swapped', 'green']) {
+    writeFileSync(join(work, 'commands', 'check.cjs'), 'process.exit(7)');
+    rmSync(join(work, outputs[1]), { force: true });
+    rmSync(join(work, 'post-ran'), { force: true });
+    const calls = [], repaired = [], batches = [];
+    const manifest = { ...args, repairCap: ['repair','partial receipt','receipt lost'].includes(mode) ? 1 : 0 };
+    if (mode === 'green') {
+      manifest.testCmds = [
+        `node -e "const fs=require('fs'); fs.readFileSync('post-ran'); fs.writeFileSync('first-suite','ok')"`,
+        `node -e "require('fs').readFileSync('first-suite')"`,
+      ];
+      manifest.postBuild = { ...postBuild, afterItems: slugs };
+    }
+    else manifest.postBuild = { ...postBuild, afterItems: ['absent', 'control'] };
+    const agent = async (prompt, opts) => {
+      calls.push(opts.label);
+      const slug = opts.label.split(':').at(-1), i = slugs.indexOf(slug);
+      if (opts.phase === 'Build' || opts.label.startsWith('repair:')) {
+        if (opts.phase === 'Repair') repaired.push(slug);
+        if (i !== 1 || mode === 'green' || opts.phase === 'Repair') writeFileSync(join(work, outputs[i]), 'built');
+        if (i === 0 && (mode === 'green' || opts.phase === 'Repair')) {
+          writeFileSync(join(work, 'commands', 'check.cjs'), 'process.exit(0)');
+        }
+        // A wrong model-echoed slug and reversed completion order must not change attribution.
+        return { slug: slugs[(i + 1) % 3], wrote: true, filesWritten: [outputs[i]], note: '' };
+      }
+      if (opts.phase === 'Ship') return { committed: false, pushed: false, note: 'fixture' };
+      assert.ok(['Integrate', 'Repair'].includes(opts.phase), opts.label);
+      // One integration relay per attempt: testCmds run inside this single batch, never as sibling agents.
+      const match = /aesop wave check self --manifest - --url-encoded --bash "\$BASH" <<'AESOP_CHECKS'\n[^\n]+\nAESOP_CHECKS/.exec(prompt);
+      assert.ok(match, 'integration must carry the batch command');
+      const script = `function aesop() { ${quotePath(process.execPath)} ${quotePath(cli)} "$@"; }\n${match[0]}`;
+      const proc = spawnSync(bash, ['-c', script], { cwd: work, encoding: 'utf8' });
+      assert.ok([0, 1].includes(proc.status), JSON.stringify({ status: proc.status, error: proc.error?.message, stderr: proc.stderr, stdout: proc.stdout }));
+      const receipt = JSON.parse(proc.stdout);
+      batches.push(receipt);
+      if (mode === 'swapped') {
+        [receipt.checks.seven, receipt.checks.absent] = [receipt.checks.absent, receipt.checks.seven];
+      }
+      // Array receipts (testCmds) carry one zero-based row per command; scalar testCmd keeps `integration`.
+      const rows = Array.isArray(receipt.integrations) ? receipt.integrations : [receipt.integration];
+      const cmds = manifest.testCmds ?? [manifest.testCmd];
+      assert.equal(rows.length, cmds.length, 'one integration row per command');
+      rows.forEach((row, i) => {
+        assert.equal(row.exitCode, 0, `integration row ${i} exit code`);
+        if (Array.isArray(receipt.integrations)) {
+          assert.equal(row.index, i, 'integration rows must be zero-based and in command order');
+          assert.equal(row.command, cmds[i], 'integration row must carry its literal command');
+        }
+      });
+      assert.deepEqual(opts.schema.required, ['selfCheckReceipt']);
+      if (mode === 'partial receipt') {
+        delete receipt.checks.absent;
+        delete receipt.integration;
+      }
+      // A relay's free-form verdict is irrelevant, including for repair targeting.
+      return { green: false, passed: 999, failed: 7, failingItems: ['control'],
+        selfCheckReceipt: mode === 'receipt lost' ? '' : JSON.stringify(receipt) };
+    };
+    const report = await run(manifest, agent, parallel, () => {}, () => {}, { spent: () => 0 });
+    assert.deepEqual(calls.filter(c => c.startsWith('selfcheck:')), []);
+    assert.equal(batches.length, ['repair','partial receipt'].includes(mode) ? 2 : 1);
+    assert.equal(report.mergeReady, ['repair', 'green'].includes(mode));
+    assert.equal(calls.includes('ship:batched'), report.mergeReady);
+    if (mode === 'green') assert.equal(calls.filter(x => x.startsWith('verify:integrate')).length, 1, 'testCmds batch is one relay, not one agent per command');
+    if (mode === 'red') {
+      assert.deepEqual(slugs.map(s => report.selfCheck[s].passed), [false, false, true]);
+      assert.deepEqual(slugs.map(s => report.selfCheck[s].exitCode), [7, 0, 0]);
+      assert.deepEqual(slugs.map(s => report.selfCheck[s].missingFiles), [[], [outputs[1]], []]);
+      assert.deepEqual(calls, ['build:seven', 'build:absent', 'build:control', 'verify:integrate']);
+    }
+    if (mode === 'repair') assert.deepEqual(repaired.sort(), ['absent', 'seven']);
+    if (mode === 'partial receipt') assert.deepEqual(repaired, ['seven']);
+    if (mode === 'receipt lost') assert.equal(report.repairsUsed, 0);
+    if (mode === 'receipt lost') assert.ok(slugs.every(s => !report.selfCheck[s].passed));
+    if (mode === 'swapped') assert.deepEqual(slugs.map(s => report.selfCheck[s].passed), [false, false, true]);
+    assert.equal(existsSync(join(work, 'post-ran')), ['green', 'repair'].includes(mode));
+  }
+});
+
+test('integration gate: one relay runs three real commands; index-bound rows fail closed', async t => {
+  const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { spawnSync } = await import('node:child_process');
+  const work = mkdtempSync(join(tmpdir(), 'aesop integration gate '));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const cli = join(dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'cli.js');
+  const Workflow = Object.getPrototypeOf(async () => {}).constructor;
+  const run = new Workflow('args', 'agent', 'parallel', 'phase', 'log', 'budget',
+    src.replace('export const meta', 'const meta'));
+  const bash = process.platform === 'win32' ? join(process.env.ProgramFiles, 'Git', 'bin', 'bash.exe') : 'bash';
+  const quotePath = path => "'" + path.replaceAll('\\', '/').replaceAll("'", "'\\''") + "'";
+  // One real script, three invocations: identical "all done" stdout, distinct index and exit code.
+  const gateScript = join(work, 'gate.cjs');
+  writeFileSync(gateScript, [
+    "const fs = require('fs');",
+    "const output = 'all done\\n';",
+    "fs.appendFileSync('calls-' + process.argv[2], output);",
+    "process.stdout.write(output);",
+    "if (process.argv[4] && Number(process.argv[3])) {",
+    "  if (fs.readFileSync('t_b.py', 'utf8') === 'READY = True') process.exit(0);",
+    "  if (process.argv[4] === 'owned') console.error('FAILED t_b.py::test_example');",
+    "}",
+    'process.exit(Number(process.argv[3]));',
+  ].join('\n'));
+  const scenarios = [
+    { name: '0,7,0 stays red and never ships, even when the relay claims green', codes: [0, 7, 0], expectGreen: false },
+    { name: 'missing row stays red without code repair', codes: [0, 0, 0], cap: 1,
+      tamper: r => { r.integrations.splice(1, 1); }, expectGreen: false },
+    { name: 'owned exit 7 repairs only b', codes: [0, 7, 0], cap: 1, repairB: true, expectGreen: true },
+    { name: 'unattributed exit 7 skips explicitly empty a and b repairs its file', codes: [0, 7, 0],
+      cap: 1, fallbackFiles: [[], ['t_b.py']], repairB: true, expectGreen: true },
+    { name: 'unattributed exit 7 keeps omitted ownership eligible', codes: [0, 7, 0],
+      cap: 1, fallbackFiles: [undefined, ['t_b.py']], repairA: true, repairB: true, expectGreen: true },
+    { name: 'unattributed exit 7 with all ownership explicitly empty stays red', codes: [0, 7, 0],
+      cap: 2, fallbackFiles: [[], []], expectGreen: false },
+    { name: 'missing sibling preserves owned exit 7', codes: [0, 7, 0], cap: 2, repairB: true,
+      tamper: r => { r.integrations.splice(0, 1); }, expectGreen: false },
+    { name: 'swapped rows fail closed', codes: [0, 0, 0], cap: 1,
+      tamper: r => { [r.integrations[0], r.integrations[1]] = [r.integrations[1], r.integrations[0]]; }, expectGreen: false },
+    { name: 'control 0,0,0 passes and ships', codes: [0, 0, 0], expectGreen: true },
+  ];
+  for (const sc of scenarios) {
+    writeFileSync(join(work, 't_b.py'), 'READY = False');
+    for (let i = 0; i < sc.codes.length; i++) rmSync(join(work, 'calls-' + i), { force: true });
+    const diagnosis = sc.fallbackFiles ? ' unattributed' : sc.repairB ? ' owned' : '';
+    const cmds = sc.codes.map((code, i) => `node ${quotePath(gateScript)} ${i} ${code}${diagnosis}`);
+    const items = ['a', 'b'].map((slug, i) => {
+      const files = sc.fallbackFiles ? sc.fallbackFiles[i] : [`t_${slug}.py`];
+      return { slug, prompt: 'build', ...(files === undefined ? {} : { ownsFiles: files }) };
+    });
+    const args = { workDir: work, items, testCmds: cmds, repairCap: sc.cap ?? 0,
+      requireAdversarialReview: false, git: { branch: 'fixture', expectTopLevel: work } };
+    const calls = [], relays = [];
+    const agent = async (prompt, opts) => {
+      calls.push(opts.label);
+      if (opts.phase === 'Build') return { slug: opts.label.slice(6), wrote: true, filesWritten: [], note: '' };
+      if (opts.label.startsWith('repair:')) {
+        if (sc.repairA && opts.label === 'repair:a') return { slug: 'a', wrote: false, filesWritten: [], note: '' };
+        assert.equal(opts.label, 'repair:b', sc.name);
+        assert.equal(sc.repairB, true, sc.name);
+        writeFileSync(join(work, 't_b.py'), 'READY = True');
+        return { slug: 'b', wrote: true, filesWritten: ['t_b.py'], note: '' };
+      }
+      if (opts.phase === 'Ship') return { committed: false, pushed: false, sha: '', receipt: '', note: 'fixture' };
+      assert.ok(opts.label.startsWith('verify:'), opts.label);
+      relays.push(prompt);
+      const match = /aesop wave check self --manifest - --url-encoded --bash "\$BASH" <<'AESOP_CHECKS'\n[^\n]+\nAESOP_CHECKS/.exec(prompt);
+      assert.ok(match, `${sc.name}: integration must carry the batch command`);
+      const script = `function aesop() { ${quotePath(process.execPath)} ${quotePath(cli)} "$@"; }\n${match[0]}`;
+      const proc = spawnSync(bash, ['-c', script], { cwd: work, encoding: 'utf8' });
+      const codes = relays.length === 1 ? sc.codes : [0, 0, 0];
+      assert.equal(proc.status, codes.every(code => code === 0) ? 0 : 1, proc.stderr);
+      const receipt = JSON.parse(proc.stdout);
+      if (sc.fallbackFiles && relays.length === 1) assert.deepEqual(receipt.integrations[1].failingItems, [], sc.name);
+      assert.deepEqual(receipt.integrations.map(({ index, command, exitCode }) => ({ index, command, exitCode })),
+        codes.map((exitCode, index) => ({ index, command: cmds[index], exitCode })),
+        `${sc.name}: CLI must emit one zero-based row per integrationCmds entry`);
+      sc.tamper?.(receipt);
+      // The relay's own free-form verdict is always green here; grading must come from the receipt only.
+      return { green: true, passed: 999, failed: 0, failingItems: [], detail: 'relay claims green',
+        selfCheckReceipt: JSON.stringify(receipt) };
+    };
+    const report = await run(args, agent, jobs => Promise.all(jobs.map(j => j())), () => {}, () => {}, { spent: () => 0 });
+    const expectedRepairs = [...(sc.repairA ? ['repair:a'] : []), ...(sc.repairB ? ['repair:b'] : [])];
+    assert.deepEqual(calls.filter(label => label.startsWith('repair:')), expectedRepairs, sc.name);
+    assert.equal(report.repairsUsed, expectedRepairs.length, sc.name);
+    assert.equal(relays.length, sc.repairB ? 2 : 1, sc.name);
+    for (let i = 0; i < cmds.length; i++) {
+      assert.equal(readFileSync(join(work, 'calls-' + i), 'utf8'), 'all done\n'.repeat(relays.length), `${sc.name}: command ${i}`);
+    }
+    if (!sc.tamper) assert.deepEqual(report.integration.commands.map(r => r.exitCode), sc.repairB ? [0, 0, 0] : sc.codes);
+    assert.equal(report.integration.green, sc.expectGreen, sc.name);
+    assert.equal(report.mergeReady, sc.expectGreen, sc.name);
+    assert.equal(calls.includes('ship:batched'), sc.expectGreen, `${sc.name}: Ship dispatch must track integration green`);
+  }
 });

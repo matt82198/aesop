@@ -78,6 +78,31 @@ The orchestrator monitors:
 
 ### Phase 3: Code Review & Integration (10–30 min)
 
+For each item with `selfCheckCmd`, the existing integration agent relays one batch to
+`aesop wave check self --manifest -`. The host runs each command in the item's
+`workDir` and checks its reported files under the build root. The manifest slug
+binds the exit code and missing paths to the item. A confirmed self-check failure
+targets that item for repair. A gated post-build command runs before
+integration once its named checks pass. One Haiku relay runs the full `testCmds` batch per attempt. The host returns each
+command's manifest index, command text and process exit. A nonzero exit or a
+missing or misbound row keeps the wave red. Missing verification evidence alone
+ends the wave with zero code repairs. A surviving failure still routes to its
+owner, including when another command's row is missing. When a suite failure has
+no known owner, fallback repair skips items with an explicitly empty `ownsFiles`
+array. Items that omit the field remain eligible. With item self-checks, the first
+suite finishes before the others start. Plain commands report null test counts.
+
+For a direct Aesop Python shard, the wave reports passed and skipped tests from the final
+completion record. Unavailable counts are null. Native wave items that wrap a shard command
+can set `shardMode` to `unittest` or `pytest` and optionally supply the independently
+collected `expectedTests`. The runner still requires a successful process exit.
+For a Git-enabled flat Workflow supply `git.baseSha` from `git rev-parse HEAD` before Build.
+The local driver captures this baseline per repository automatically. Ship reports count the
+paths in the tip commit against its first parent and count new commits from the baseline.
+A missing baseline leaves the one-commit verdict unknown. Traceback ownership uses exact
+manifest paths and leaves ambiguous failures for repair triage.
+
+
 Pull requests are created automatically as agents push. The orchestrator:
 - Collects all PRs from this wave
 - Routes them through review (linters, unit tests, integration tests)
