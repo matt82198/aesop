@@ -6,19 +6,28 @@ aesop-review pr-check verdict JSON files (never from comments or hand-typed
 verdict flags), hash-chaining, linked-worktree ledger resolution, and GIT_* env
 scrubbing.
 """
+import hashlib
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import unittest
+import uuid
 from pathlib import Path
 from unittest.mock import patch
 
 TOOL_PATH = Path(__file__).resolve().parents[1] / "tools" / "record_acr_verdict.py"
 PR_SWEEP_PATH = Path(__file__).resolve().parents[1] / "tools" / "pr_sweep.py"
+STORE_PATH = Path(__file__).resolve().parents[1] / "tools" / "event_store" / "store.py"
 
+_MODULE_TMP = None
+_FIXTURE_REPO = None
+_FIXTURE_STATE_DIR = None
+BASE_1 = ""
+BASE_A1 = ""
 HEAD_A = "a" * 40
 HEAD_B = "b" * 40
 DIFF_1 = "1" * 64
@@ -39,18 +48,178 @@ def _load_pr_sweep():
     return mod
 
 
+def _load_store():
+    tools_dir = str(TOOL_PATH.parent)
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import event_store.store as store_mod
+    return store_mod
+
+
+def _normalize_patch_text(text):
+    return re.sub(r"(?<!\r)\r\n", "\n", text)
+
+
+def _git_diff_sha256(repo, diff_range, paths=()):
+    cmd = ["git", "-C", str(repo), "diff", "--binary", diff_range]
+    if paths:
+        cmd.append("--")
+        cmd.extend(paths)
+    proc = subprocess.run(cmd, check=True, capture_output=True, stdin=subprocess.DEVNULL,
+                          env=_scrubbed_git_env(), timeout=15)
+    norm = _normalize_patch_text(proc.stdout.decode("utf-8", errors="replace"))
+    return hashlib.sha256(norm.encode("utf-8", errors="replace")).hexdigest()
+
+
+def _ensure_fixture_repo():
+    global _MODULE_TMP, _FIXTURE_REPO, _FIXTURE_STATE_DIR, BASE_1, BASE_A1, HEAD_A, HEAD_B, DIFF_1, DIFF_2
+    if _FIXTURE_REPO is not None:
+        return
+    _MODULE_TMP = tempfile.TemporaryDirectory()
+    root = Path(_MODULE_TMP.name)
+    repo = root / "verdict-repo"
+    state_dir = root / "acr-state"
+    repo.mkdir()
+    state_dir.mkdir()
+    env = _scrubbed_git_env()
+
+    def _git(*args):
+        proc = subprocess.run(
+            ["git", "-C", str(repo), "-c", "commit.gpgSign=false", *args],
+            check=True, capture_output=True, encoding="utf-8", errors="replace",
+            stdin=subprocess.DEVNULL, env=env, timeout=15,
+        )
+        return (proc.stdout or "").strip()
+
+    _git("init", "-b", "main")
+    (repo / "file1.txt").write_text("base1\n", encoding="utf-8", newline="\n")
+    (repo / "file2.txt").write_text("base2\n", encoding="utf-8", newline="\n")
+    _git("add", "file1.txt", "file2.txt")
+    _git("commit", "-m", "base1")
+    BASE_1 = _git("rev-parse", "HEAD")
+
+    _git("checkout", "-b", "feat/a")
+    (repo / "file2.txt").write_text("changed2\n", encoding="utf-8", newline="\n")
+    _git("add", "file2.txt")
+    _git("commit", "-m", "base-a1")
+    BASE_A1 = _git("rev-parse", "HEAD")
+
+    (repo / "file1.txt").write_text("changed1\n", encoding="utf-8", newline="\n")
+    _git("add", "file1.txt")
+    _git("commit", "-m", "head-a")
+    HEAD_A = _git("rev-parse", "HEAD")
+
+    _git("checkout", "-b", "feat/b", BASE_1)
+    (repo / "file2.txt").write_text("changed2\n", encoding="utf-8", newline="\n")
+    _git("add", "file2.txt")
+    _git("commit", "-m", "head-b")
+    HEAD_B = _git("rev-parse", "HEAD")
+
+    DIFF_1 = _git_diff_sha256(repo, f"{BASE_A1}...{HEAD_A}")
+    DIFF_2 = _git_diff_sha256(repo, f"{BASE_1}...{HEAD_B}")
+    _FIXTURE_REPO = repo
+    _FIXTURE_STATE_DIR = state_dir
+
+
+def setUpModule():
+    _ensure_fixture_repo()
+
+
+def tearDownModule():
+    global _MODULE_TMP, _FIXTURE_REPO, _FIXTURE_STATE_DIR
+    if _MODULE_TMP is not None:
+        _MODULE_TMP.cleanup()
+        _MODULE_TMP = None
+        _FIXTURE_REPO = None
+        _FIXTURE_STATE_DIR = None
+
+
 def _write_verdict(path, *, verdict="APPROVED", repo="matt82198/aesop",
-                   pr_number=1565, head_sha=HEAD_A, diff_sha256=DIFF_1):
+                   pr_number=1565, head_sha=None, diff_sha256=None,
+                   base_sha=None, declared_intent=None, diff_files=None,
+                   attest=True, state_dir=None, run_id=None):
+    _ensure_fixture_repo()
+    if head_sha is None:
+        head_sha = HEAD_A
+    if diff_sha256 is None:
+        diff_sha256 = DIFF_1
+    p = Path(path)
+    tag = p.stem if p.stem in ("c1", "c2") else p.parent.name
+    if base_sha is None:
+        if tag in ("c1", "c2"):
+            base_sha = BASE_1
+        elif head_sha == HEAD_B:
+            base_sha = BASE_1
+        else:
+            base_sha = BASE_A1
+    if diff_files is None:
+        if tag == "c1":
+            diff_files = ["file1.txt"]
+        elif tag == "c2" or head_sha == HEAD_B:
+            diff_files = ["file2.txt"]
+        else:
+            diff_files = ["file1.txt"]
+    if declared_intent is None:
+        if tag == "c1":
+            declared_intent = "chunk 01 of 02: file1.txt"
+        elif tag == "c2":
+            declared_intent = "chunk 02 of 02: file2.txt"
+        else:
+            declared_intent = "whole-PR review"
+
+    target_state = Path(state_dir) if state_dir is not None else _FIXTURE_STATE_DIR
+    rid = run_id if run_id is not None else uuid.uuid4().hex
+    run_dir = target_state / "runs" / rid
+    run_dir.mkdir(parents=True, exist_ok=True)
+    seat_raw = run_dir / "seat-1.raw"
+    raw_bytes = b'{"findings":[]}\n'
+    seat_raw.write_bytes(raw_bytes)
+
     payload = {
         "verdict": verdict,
+        "decided_by": "model-findings",
         "repo_slug": repo,
         "pr_number": pr_number,
+        "base_sha": base_sha,
         "head_sha": head_sha,
         "diff_sha256": diff_sha256,
+        "layer1_result": {"passed": True, "findings": []},
+        "primitives_result": {"passed": True, "findings": []},
+        "intent_brief": {"declared_intent": declared_intent},
+        "always_review": {
+            "chunk_count": 1,
+            "chunk_files": [list(diff_files)],
+            "chunks": [{"index": 0, "files": list(diff_files), "diff_sha256": diff_sha256}],
+            "diff_files": list(diff_files),
+            "skipped_for_size": [],
+            "seat_error": None,
+        },
+        "review_evidence": [
+            {
+                "seat_id": "review-codex",
+                "kind": "cli",
+                "model_id": "gpt-6.2-astra",
+                "provider": "openai",
+                "status": "completed",
+                "exit_status": 0,
+                "output_bytes": len(raw_bytes),
+                "output_sha256": hashlib.sha256(raw_bytes).hexdigest(),
+                "raw_output_path": str(seat_raw),
+                "findings_count": 0,
+            }
+        ],
+        "review_run_id": rid,
+        "verdict_path": str(run_dir / "verdict.json"),
     }
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    Path(path).write_text(json.dumps(payload), encoding="utf-8")
-    return Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    if attest:
+        anchors = target_state / "verdict-attestations"
+        anchors.mkdir(parents=True, exist_ok=True)
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        (anchors / rid).write_text(digest, encoding="ascii")
+    return p
 
 
 def _scrubbed_git_env():
@@ -88,6 +257,19 @@ def _init_repo_with_worktree(tmp_root, name="main-repo", wt_name="wt-repo"):
 
 
 class TestRecordAcrVerdict(unittest.TestCase):
+    def setUp(self):
+        _ensure_fixture_repo()
+        env_patch = patch.dict(
+            os.environ,
+            {
+                "AESOP_REVIEW_STATE_DIR": str(_FIXTURE_STATE_DIR),
+                "AESOP_REVIEW_REPO_ROOT": str(_FIXTURE_REPO),
+            },
+            clear=False,
+        )
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+
     def test_single_approved_verdict_writes_row_and_pr_sweep_reads_it(self):
         mod = _load_tool()
         pr_sweep = _load_pr_sweep()
@@ -244,6 +426,106 @@ class TestRecordAcrVerdict(unittest.TestCase):
                 capture_output=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, timeout=30,
             )
             self.assertNotEqual(proc.returncode, 0)
+
+    def test_p0_unattested_or_mismatched_diff_verdict_fails_closed(self):
+        mod = _load_tool()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            with self.subTest(case="unattested"):
+                unattested = _write_verdict(tmp_path / "unattested.json", attest=False)
+                ledger1 = tmp_path / "l1.jsonl"
+                rc_unattested = mod.main(["--verdict-file", str(unattested), "--ledger", str(ledger1)])
+                self.assertEqual(rc_unattested, 1)
+                self.assertFalse(ledger1.exists())
+
+            with self.subTest(case="wrong_diff_sha256"):
+                wrong_diff = _write_verdict(
+                    tmp_path / "wrong_diff.json",
+                    head_sha=HEAD_A,
+                    base_sha=BASE_A1,
+                    diff_sha256="f" * 64,
+                    diff_files=["file1.txt"],
+                )
+                ledger2 = tmp_path / "l2.jsonl"
+                rc_wrong_diff = mod.main(["--verdict-file", str(wrong_diff), "--ledger", str(ledger2)])
+                self.assertEqual(rc_wrong_diff, 1)
+                self.assertFalse(ledger2.exists())
+
+    def test_p0_incomplete_or_duplicate_chunk_set_fails_closed(self):
+        mod = _load_tool()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            only_c1 = _write_verdict(
+                tmp_path / "c1" / "verdict.json",
+                head_sha=HEAD_A,
+                base_sha=BASE_1,
+                diff_sha256=DIFF_1,
+                declared_intent="chunk 01 of 02: file1.txt",
+                diff_files=["file1.txt"],
+            )
+            ledger = tmp_path / "partial.jsonl"
+            rc = mod.main(["--verdict-file", str(only_c1), "--ledger", str(ledger)])
+            self.assertEqual(rc, 1)
+            self.assertFalse(ledger.exists())
+
+            dup_c1_other = _write_verdict(
+                tmp_path / "dup" / "verdict.json",
+                head_sha=HEAD_A,
+                base_sha=BASE_1,
+                diff_sha256=DIFF_1,
+                declared_intent="chunk 01 of 02: file1.txt",
+                diff_files=["file1.txt"],
+            )
+            ledger_dup = tmp_path / "dup_idx.jsonl"
+            rc_dup = mod.main([
+                "--verdict-file", str(only_c1),
+                "--verdict-file", str(dup_c1_other),
+                "--ledger", str(ledger_dup),
+            ])
+            self.assertEqual(rc_dup, 1)
+            self.assertFalse(ledger_dup.exists())
+
+    def test_p0_broken_genesis_or_interior_hash_chain_fails_closed(self):
+        mod = _load_tool()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            vf1 = _write_verdict(tmp_path / "v1.json", pr_number=101, head_sha=HEAD_A, diff_sha256=DIFF_1)
+            vf2 = _write_verdict(tmp_path / "v2.json", pr_number=102, head_sha=HEAD_B, diff_sha256=DIFF_2)
+            vf3 = _write_verdict(tmp_path / "v3.json", pr_number=103, head_sha=HEAD_A, diff_sha256=DIFF_1)
+            ledger = tmp_path / "chain.jsonl"
+            self.assertEqual(mod.main(["--verdict-file", str(vf1), "--ledger", str(ledger)]), 0)
+            self.assertEqual(mod.main(["--verdict-file", str(vf2), "--ledger", str(ledger)]), 0)
+
+            lines = ledger.read_text(encoding="utf-8").splitlines()
+            row1 = json.loads(lines[0])
+            row1["payload"]["pr_number"] = 999999
+            tampered = "\n".join([json.dumps(row1), lines[1]]) + "\n"
+            ledger.write_text(tampered, encoding="utf-8", newline="\n")
+
+            rc = mod.main(["--verdict-file", str(vf3), "--ledger", str(ledger)])
+            self.assertEqual(rc, 1)
+            self.assertEqual(ledger.read_text(encoding="utf-8"), tampered)
+
+    def test_p0_holds_append_lock_across_tail_read_and_write(self):
+        mod = _load_tool()
+        store_mod = _load_store()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            vf = _write_verdict(tmp_path / "v.json", pr_number=201, head_sha=HEAD_A, diff_sha256=DIFF_1)
+            ledger = tmp_path / "locked.jsonl"
+            lock_path = tmp_path / ".append.lock"
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR)
+            try:
+                self.assertTrue(store_mod._try_lock(fd))
+                try:
+                    with patch.object(store_mod, "LOCK_TIMEOUT_SECONDS", 0.05):
+                        rc = mod.main(["--verdict-file", str(vf), "--ledger", str(ledger)])
+                    self.assertEqual(rc, 1)
+                    self.assertFalse(ledger.exists())
+                finally:
+                    store_mod._unlock(fd)
+            finally:
+                os.close(fd)
 
 
 if __name__ == "__main__":
