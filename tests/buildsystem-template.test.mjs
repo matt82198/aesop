@@ -53,12 +53,6 @@ test('build-report existence check code present', () => {
   assert.ok(src.includes('selfCheckResults'), 'selfCheckResults tracking missing');
 });
 
-test('testCmds array support implemented', () => {
-  assert.ok(src.includes('A.testCmds'), 'testCmds array support missing');
-  assert.ok(src.includes('Array.isArray(A.testCmds)'), 'testCmds array check missing');
-  assert.ok(src.includes('testCommands.map'), 'testCmds iteration missing');
-});
-
 test('tail-cap output requirement in verify agents', () => {
   assert.ok(src.includes('tail -n 40'), 'output tail-cap instruction missing');
 });
@@ -472,7 +466,10 @@ test('self-checks bind process and filesystem evidence to manifest slugs through
     const calls = [], repaired = [], batches = [];
     const manifest = { ...args, repairCap: mode === 'repair' ? 1 : 0 };
     if (mode === 'green') {
-      manifest.testCmds = ['node --version', 'node --version'];
+      manifest.testCmds = [
+        `node -e "const fs=require('fs'); fs.readFileSync('post-ran'); fs.writeFileSync('first-suite','ok')"`,
+        `node -e "require('fs').readFileSync('first-suite')"`,
+      ];
       manifest.postBuild = { ...postBuild, afterItems: slugs };
     }
     else manifest.postBuild = { ...postBuild, afterItems: ['absent', 'control'] };
@@ -490,12 +487,8 @@ test('self-checks bind process and filesystem evidence to manifest slugs through
       }
       if (opts.phase === 'Ship') return { committed: false, pushed: false, note: 'fixture' };
       assert.ok(['Integrate', 'Repair'].includes(opts.phase), opts.label);
+      // One integration relay per attempt: testCmds run inside this single batch, never as sibling agents.
       const match = /aesop wave check self --manifest - --url-encoded --bash "\$BASH" <<'AESOP_CHECKS'\n[^\n]+\nAESOP_CHECKS/.exec(prompt);
-      if (!match && mode === 'green' && batches.length === 1) {
-        assert.ok(existsSync(join(work, 'post-ran')), 'post-build must precede every integration command');
-        assert.equal(spawnSync(process.execPath, ['--version'], { cwd: work }).status, 0);
-        return { green: true, passed: 1, failed: 0, detail: '', failingItems: [] };
-      }
       assert.ok(match, 'integration must carry the batch command');
       const script = `function aesop() { ${quotePath(process.execPath)} ${quotePath(cli)} "$@"; }\n${match[0]}`;
       const proc = spawnSync(bash, ['-c', script], { cwd: work, encoding: 'utf8' });
@@ -505,7 +498,17 @@ test('self-checks bind process and filesystem evidence to manifest slugs through
       if (mode === 'swapped') {
         [receipt.checks.seven, receipt.checks.absent] = [receipt.checks.absent, receipt.checks.seven];
       }
-      assert.equal(receipt.integration.exitCode, 0);
+      // Array receipts (testCmds) carry one zero-based row per command; scalar testCmd keeps `integration`.
+      const rows = Array.isArray(receipt.integrations) ? receipt.integrations : [receipt.integration];
+      const cmds = manifest.testCmds ?? [manifest.testCmd];
+      assert.equal(rows.length, cmds.length, 'one integration row per command');
+      rows.forEach((row, i) => {
+        assert.equal(row.exitCode, 0, `integration row ${i} exit code`);
+        if (Array.isArray(receipt.integrations)) {
+          assert.equal(row.index, i, 'integration rows must be zero-based and in command order');
+          assert.equal(row.command, cmds[i], 'integration row must carry its literal command');
+        }
+      });
       assert.deepEqual(opts.schema.required, ['selfCheckReceipt']);
       // A relay's free-form verdict is irrelevant, including for repair targeting.
       return { green: false, passed: 999, failed: 7, failingItems: ['control'],
@@ -516,7 +519,7 @@ test('self-checks bind process and filesystem evidence to manifest slugs through
     assert.equal(batches.length, mode === 'repair' ? 2 : 1);
     assert.equal(report.mergeReady, ['repair', 'green'].includes(mode));
     assert.equal(calls.includes('ship:batched'), report.mergeReady);
-    if (mode === 'green') assert.equal(calls.filter(x => x.startsWith('verify:integrate')).length, 2);
+    if (mode === 'green') assert.equal(calls.filter(x => x.startsWith('verify:integrate')).length, 1, 'testCmds batch is one relay, not one agent per command');
     if (mode === 'red') {
       assert.deepEqual(slugs.map(s => report.selfCheck[s].passed), [false, false, true]);
       assert.deepEqual(slugs.map(s => report.selfCheck[s].exitCode), [7, 0, 0]);
@@ -527,5 +530,72 @@ test('self-checks bind process and filesystem evidence to manifest slugs through
     if (mode === 'receipt lost') assert.ok(slugs.every(s => !report.selfCheck[s].passed));
     if (mode === 'swapped') assert.deepEqual(slugs.map(s => report.selfCheck[s].passed), [false, false, true]);
     assert.equal(existsSync(join(work, 'post-ran')), ['green', 'repair'].includes(mode));
+  }
+});
+
+test('integration gate: one relay runs three real commands; index-bound rows fail closed', async t => {
+  const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { spawnSync } = await import('node:child_process');
+  const work = mkdtempSync(join(tmpdir(), 'aesop integration gate '));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const cli = join(dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'cli.js');
+  const Workflow = Object.getPrototypeOf(async () => {}).constructor;
+  const run = new Workflow('args', 'agent', 'parallel', 'phase', 'log', 'budget',
+    src.replace('export const meta', 'const meta'));
+  const bash = process.platform === 'win32' ? join(process.env.ProgramFiles, 'Git', 'bin', 'bash.exe') : 'bash';
+  const quotePath = path => "'" + path.replaceAll('\\', '/').replaceAll("'", "'\\''") + "'";
+  // One real script, three invocations: identical "all done" stdout, distinct index and exit code.
+  const gateScript = join(work, 'gate.cjs');
+  writeFileSync(gateScript, [
+    "const fs = require('fs');",
+    "const output = 'all done\\n';",
+    "fs.appendFileSync('calls-' + process.argv[2], output);",
+    "process.stdout.write(output);",
+    'process.exit(Number(process.argv[3]));',
+  ].join('\n'));
+  const scenarios = [
+    { name: '0,7,0 stays red and never ships, even when the relay claims green', codes: [0, 7, 0], expectGreen: false },
+    { name: 'missing row fails closed', codes: [0, 0, 0], tamper: r => { r.integrations.splice(1, 1); }, expectGreen: false },
+    { name: 'swapped rows fail closed', codes: [0, 0, 0],
+      tamper: r => { [r.integrations[0], r.integrations[1]] = [r.integrations[1], r.integrations[0]]; }, expectGreen: false },
+    { name: 'control 0,0,0 passes and ships', codes: [0, 0, 0], expectGreen: true },
+  ];
+  for (const sc of scenarios) {
+    for (let i = 0; i < sc.codes.length; i++) rmSync(join(work, 'calls-' + i), { force: true });
+    const cmds = sc.codes.map((code, i) => `node ${quotePath(gateScript)} ${i} ${code}`);
+    const items = [{ slug: 'gate', ownsFiles: ['gate-out.txt'], prompt: 'build' }];
+    const args = { workDir: work, items, testCmds: cmds, repairCap: 0,
+      requireAdversarialReview: false, git: { branch: 'fixture', expectTopLevel: work } };
+    const calls = [], relays = [];
+    const agent = async (prompt, opts) => {
+      calls.push(opts.label);
+      if (opts.phase === 'Build') return { slug: 'gate', wrote: true, filesWritten: [], note: '' };
+      if (opts.phase === 'Ship') return { committed: false, pushed: false, sha: '', receipt: '', note: 'fixture' };
+      assert.equal(opts.phase, 'Integrate', `${sc.name}: unexpected phase ${opts.phase}`);
+      relays.push(prompt);
+      const match = /aesop wave check self --manifest - --url-encoded --bash "\$BASH" <<'AESOP_CHECKS'\n[^\n]+\nAESOP_CHECKS/.exec(prompt);
+      assert.ok(match, `${sc.name}: integration must carry the batch command`);
+      const script = `function aesop() { ${quotePath(process.execPath)} ${quotePath(cli)} "$@"; }\n${match[0]}`;
+      const proc = spawnSync(bash, ['-c', script], { cwd: work, encoding: 'utf8' });
+      assert.equal(proc.status, sc.codes.every(code => code === 0) ? 0 : 1, proc.stderr);
+      const receipt = JSON.parse(proc.stdout);
+      assert.deepEqual(receipt.integrations.map(({ index, command, exitCode }) => ({ index, command, exitCode })),
+        sc.codes.map((exitCode, index) => ({ index, command: cmds[index], exitCode })),
+        `${sc.name}: CLI must emit one zero-based row per integrationCmds entry`);
+      sc.tamper?.(receipt);
+      // The relay's own free-form verdict is always green here; grading must come from the receipt only.
+      return { green: true, passed: 999, failed: 0, failingItems: [], detail: 'relay claims green',
+        selfCheckReceipt: JSON.stringify(receipt) };
+    };
+    const report = await run(args, agent, jobs => Promise.all(jobs.map(j => j())), () => {}, () => {}, { spent: () => 0 });
+    assert.equal(relays.length, 1, `${sc.name}: exactly one integration relay per attempt`);
+    for (let i = 0; i < cmds.length; i++) {
+      assert.equal(readFileSync(join(work, 'calls-' + i), 'utf8'), 'all done\n', `${sc.name}: command ${i}`);
+    }
+    if (!sc.tamper) assert.deepEqual(report.integration.commands.map(r => r.exitCode), sc.codes);
+    assert.equal(report.integration.green, sc.expectGreen, sc.name);
+    assert.equal(report.mergeReady, sc.expectGreen, sc.name);
+    assert.equal(calls.includes('ship:batched'), sc.expectGreen, `${sc.name}: Ship dispatch must track integration green`);
   }
 });

@@ -83,10 +83,10 @@ For each item with `selfCheckCmd`, the existing integration agent relays one bat
 `workDir` and checks its reported files under the build root. The manifest slug
 binds the exit code and missing paths to the item. A failed or missing receipt blocks
 shipping and targets the item for repair. A gated post-build command runs before
-integration once its named checks pass. With multiple integration commands, the
-first runs in the host batch before the remaining commands fan out. Its process exit
-and any shard counts are recorded independently of the item results. Plain commands
-without a count receipt report null counts.
+integration once its named checks pass. One Haiku relay runs the full `testCmds` batch per attempt. The host returns each
+command's manifest index, command text and process exit. A nonzero exit or a
+missing or misbound row keeps the wave red. With item self-checks, the first
+suite finishes before the others start. Plain commands report null test counts.
 
 For a direct Aesop Python shard, the wave reports passed and skipped tests from the final
 completion record. Unavailable counts are null. Native wave items that wrap a shard command

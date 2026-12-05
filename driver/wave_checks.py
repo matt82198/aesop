@@ -126,7 +126,32 @@ def self_check_passed(facts):
     return facts["exitCode"] == 0 and not facts["missingFiles"] and facts["error"] is None
 
 
+def grade_suite(process, command, manifest):
+    """Grade one command independently of other commands in the batch."""
+    if SHARD_COMMAND.fullmatch(command.strip()):
+        mode = "pytest" if "PYTEST_TIMEOUT" in os.environ else "unittest"
+        suite = shard_facts(process.stdout, process.exit_code, mode)
+    else:
+        suite = {"green": process.exit_code == 0, "exitCode": process.exit_code,
+                 "passed": None, "failed": None}
+    if suite["green"]:
+        return {**suite, "failingItems": [], "detail": ""}
+    output = "\n".join((process.stdout, process.stderr))
+    return {**suite, "failingItems": owner_paths(output, manifest["owners"]),
+            "detail": suite.get("reason") or output[-2000:]}
+
+
 def batch_self_checks(manifest, bash=None):
+    if not isinstance(manifest, dict):
+        raise ValueError("manifest must be a JSON object")
+    commands = manifest.get("integrationCmds")
+    if "integrationCmds" in manifest:
+        if "integrationCmd" in manifest or not isinstance(commands, list) or not commands:
+            raise ValueError("supply one integrationCmd or a nonempty integrationCmds array")
+        if not all(isinstance(cmd, str) and cmd.strip() for cmd in commands):
+            raise ValueError("integrationCmds entries must be nonempty strings")
+        if not isinstance(manifest.get("owners"), list):
+            raise ValueError("integrationCmds requires an owners array")
     root = Path(manifest["workDir"]).resolve(strict=True)
     items = manifest["items"]
     slugs = [item["slug"] for item in items]
@@ -145,20 +170,22 @@ def batch_self_checks(manifest, bash=None):
         if all(slug in checks and self_check_passed(checks[slug]) for slug in post["afterItems"]):
             post_exit = run(post["cmd"], cwd=str(root), timeout_s=900).exit_code
     result = {"checks": checks, "postBuildExit": post_exit}
-    command = manifest.get("integrationCmd")
-    if command:
-        # Full integration suites get the receipt matrix's 15-minute part budget.
+
+    def run_suite(command):
         process = run(command, cwd=str(root), timeout_s=900)
-        output = "\n".join((process.stdout, process.stderr))
-        if SHARD_COMMAND.fullmatch(command.strip()):
-            mode = "pytest" if "PYTEST_TIMEOUT" in os.environ else "unittest"
-            suite = shard_facts(process.stdout, process.exit_code, mode)
-        else:
-            suite = {"green": process.exit_code == 0, "exitCode": process.exit_code,
-                     "passed": None, "failed": None}
-        suite["failingItems"] = [] if suite["green"] else owner_paths(output, manifest["owners"])
-        suite["detail"] = "" if suite["green"] else (suite.get("reason") or output[-2000:])
-        result["integration"] = suite
+        return grade_suite(process, command, manifest)
+
+    if commands is not None:
+        # Checked waves allow later suites to consume outputs of the first suite.
+        first = [run_suite(commands[0])] if items else []
+        with ThreadPoolExecutor() as pool:
+            suites = first + list(pool.map(run_suite, commands[len(first):]))
+        result["integrations"] = [
+            {"index": index, "command": commands[index], **suite}
+            for index, suite in enumerate(suites)
+        ]
+    elif manifest.get("integrationCmd"):
+        result["integration"] = run_suite(manifest["integrationCmd"])
     return result
 
 
@@ -203,8 +230,9 @@ def main():
         return 2
     print(json.dumps(value))
     if args.command == "self":
+        suites = [value.get("integration", {}), *value.get("integrations", [])]
         return int(not all(self_check_passed(row) for row in value["checks"].values())
-                   or value.get("integration", {}).get("green") is False)
+                   or any(suite.get("green") is False for suite in suites))
     return 1 if value.get("green") is False else 0
 
 

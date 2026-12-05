@@ -129,6 +129,11 @@ class WaveFactsTests(unittest.TestCase):
             with patch.dict(os.environ):
                 os.environ.pop("PYTEST_TIMEOUT", None)
                 batch = batch_self_checks(packet)
+                multi = {k: v for k, v in packet.items() if k != "integrationCmd"}
+                multi["integrationCmds"] = ['python -c "pass"', packet["integrationCmd"]]
+                rows = batch_self_checks(multi)["integrations"]
+            self.assertEqual(rows[1], {"index": 1, "command": packet["integrationCmd"], **batch["integration"]})
+            self.assertEqual((rows[0]["green"], rows[0]["passed"], rows[0]["failed"]), (True, None, None))
             self.assertEqual(batch["checks"]["one"]["exitCode"], 0)
             suite = batch["integration"]
             self.assertEqual((suite["green"], suite["exitCode"]), (green, 0))
