@@ -13,8 +13,12 @@
  * @module chat/session
  */
 
+import { readFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
+import { stripVTControlCharacters } from 'node:util';
 import { renderFrame } from './render.mjs';
 import { parseSlash } from './input.mjs';
 import { runPipe } from '../stdio/pipe.mjs';
@@ -22,6 +26,7 @@ import { runPipe } from '../stdio/pipe.mjs';
 const HELP_LINES = [
   'Slash commands:',
   '  /help                  list these commands',
+  '  /status [all]          show the status board (first 40 rows, or all)',
   '  /codex <task>          Codex CLI task in a visible window; start and end shown in the feed',
   '  /codex-app <msg>       send one message to the Codex app thread from peers config',
   '  /agy <msg>             send one printable ASCII line to the agy CLI pid from peers config',
@@ -49,6 +54,32 @@ const DEFAULT_STATUS = {
 
 /** Interval between spinner and elapsed-time refreshes while a reply streams. */
 const SPINNER_INTERVAL_MS = 100;
+
+async function readStatusBoard(env, showAll) {
+  const file = env.AESOP_STATUS_FILE || join(env.HOME || env.USERPROFILE || homedir(), 'conductor3', 'state', 'STATUS.md');
+  let text;
+  try {
+    text = await readFile(file, 'utf8');
+  } catch (error) {
+    return `Status board ${error.code === 'ENOENT' ? 'missing' : 'unreadable'}. ${file}`;
+  }
+
+  const [header, separator, ...rows] = stripVTControlCharacters(text).trim().split(/\r?\n/).filter((line) => line.trim());
+  if (!rows.length) return `Status board empty. ${file}`;
+  const statusColumn = header.split('|').findIndex((cell) => cell.trim().toLowerCase() === 'status');
+  const active = [];
+  const done = [];
+  for (const row of rows) {
+    // Ignore Markdown-escaped pipes and backslashes when locating the cell, but display the original row.
+    const status = row.replace(/\\[\\|]/g, '').split('|')[statusColumn]?.trim();
+    if (status === 'DONE') done.push(row);
+    else active.push(row);
+  }
+  const ordered = [...active, ...done];
+  const visible = showAll ? ordered : ordered.slice(0, 40);
+  const omitted = rows.length - visible.length;
+  return [header, separator, ...visible, `${omitted} ${omitted === 1 ? 'row' : 'rows'} omitted. ${file}`].join('\n');
+}
 
 /**
  * Default backend: runs the stdio pipe runtime in raw passthrough mode for one turn. The turn text
@@ -123,7 +154,7 @@ export async function* pipeSource(line, { stdin: injected } = {}) {
 export class Session {
   /**
    * @param {{columns?: number, rows?: number, color?: boolean, unicode?: boolean,
-   *          status?: object, onFrame?: (frame: string) => void,
+   *          env?: object, status?: object, onFrame?: (frame: string) => void,
    *          source?: (line: string) => AsyncIterable<string>|Iterable<string>}} [opts]
    *   `source` is the default backend for plain turns (default: pipeSource).
    */
@@ -135,9 +166,11 @@ export class Session {
     status = {},
     onFrame = () => {},
     source = pipeSource,
+    env = process.env,
     hooks = {},
   } = {}) {
     this.opts = { columns, rows, color, unicode };
+    this.env = env;
     this.onFrame = onFrame;
     this.source = source;
     // Optional registry hooks (harness mode): setModel(arg) -> error text or null; listModels() -> lines.
@@ -217,6 +250,9 @@ export class Session {
       this.state.transcript.push({ role: 'system', text: cmd.error });
     } else if (cmd.command === 'help') {
       for (const text of HELP_LINES) this.state.transcript.push({ role: 'system', text });
+    } else if (cmd.command === 'status') {
+      const text = await readStatusBoard(this.env, cmd.arg === 'all');
+      this.state.transcript.push({ role: 'system', text });
     } else if (cmd.command === 'model') {
       if (this.hooks.setModel) {
         const error = await this.hooks.setModel(cmd.arg);
