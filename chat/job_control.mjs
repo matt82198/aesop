@@ -61,6 +61,54 @@ export const PROBE_TIMEOUT_MS = 10000;
 export const REGISTER_PROBE_TOTAL_MS = 15000;
 
 /**
+ * Windows GetProcessTimes uses KeQuerySystemTimePrecise (100ns QPC wall clock) whereas V8 Date.now() reads
+ * coarse GetSystemTimeAsFileTime (15.625ms quantum at default 64 Hz). A child spawned and registered in the
+ * same interrupt tick can legitimately carry StartTime slightly ahead of coarse Date.now().
+ */
+export const WINDOWS_CLOCK_SKEW_MS = 20;
+
+/**
+ * Samples wall-clock ms aligned with high-resolution kernel process creation times on Windows
+ * when QPC wall clock agrees with coarse Date.now() within one interrupt tick; falls back to coarse Date.now()
+ * with `precise: false` on unavailable/divergent QPC readings or to coarse Date.now() on non-Windows.
+ */
+export function preciseWallSample({
+  coarseNow = Date.now,
+  preciseNow = () => (globalThis.performance ? globalThis.performance.timeOrigin + globalThis.performance.now() : Number.NaN),
+  platform = process.platform,
+} = {}) {
+  const coarse = coarseNow();
+  if (platform !== 'win32') return { time: coarse, precise: true };
+  const rawPrecise = preciseNow();
+  if (!Number.isFinite(rawPrecise)) return { time: coarse, precise: false };
+  const precise = Math.ceil(rawPrecise);
+  const ahead = precise - coarse;
+  return ahead >= 0 && ahead <= WINDOWS_CLOCK_SKEW_MS ? { time: precise, precise: true } : { time: coarse, precise: false };
+}
+
+/**
+ * Returns a wall-clock ms timestamp aligned with high-resolution kernel process creation times on Windows
+ * when QPC wall clock agrees with coarse Date.now() within one interrupt tick; falls back to coarse Date.now()
+ * on non-Windows or if NTP jumps diverge them.
+ */
+export function preciseWallNow(opts = {}) {
+  return preciseWallSample(opts).time;
+}
+
+/** Resolves clock-skew tolerance once: 0 when registeredAt already used precise time; otherwise WINDOWS_CLOCK_SKEW_MS for real Windows probes. */
+export function resolveConfirmClockSkewMs({
+  probeAll,
+  platform = process.platform,
+  clockSkewMs,
+  registeredAtPrecise = false,
+} = {}) {
+  if (typeof clockSkewMs === 'number' && Number.isFinite(clockSkewMs) && clockSkewMs >= 0) return clockSkewMs;
+  if (registeredAtPrecise === true) return 0;
+  if (probeAll === defaultProbeAll && platform === 'win32') return WINDOWS_CLOCK_SKEW_MS;
+  return 0;
+}
+
+/**
  * Registry path: AESOP_JOBS_FILE, else <HOME || USERPROFILE || homedir()>/.aesop/state/chat/jobs.jsonl.
  * Same state directory as the chat activity feed (chat/activity_feed.mjs feedPath). Created lazily by the writer.
  * @param {object} [env]
@@ -326,12 +374,13 @@ function validateEntry(entry) {
  *   pgid?: number, spawnedAt?: number}} entry
  *   pgid: the process group the launcher started the worker in (the worker leads it). spawnedAt: when the launcher
  *   spawned it (recorded for audit; the decision does not use it).
- * @param {{file?: string, now?: Function}} [o] now() is the registration clock (default Date.now)
+ * @param {{file?: string, now?: Function}} [o] now() is the registration clock (default preciseWallNow)
  * @returns {object} the pending job record, with id and registeredAt
  */
-export function registerPending(entry, { file = jobsPath(), now = Date.now } = {}) {
+export function registerPending(entry, { file = jobsPath(), now = preciseWallNow } = {}) {
   validateEntry(entry);
   const { pid, kind, logFile, startedAt, title, threadId, pgid, spawnedAt } = entry;
+  const sample = now === preciseWallNow ? preciseWallSample() : { time: now(), precise: false };
   const job = {
     type: 'job',
     id: `job-${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`,
@@ -340,8 +389,9 @@ export function registerPending(entry, { file = jobsPath(), now = Date.now } = {
     logFile,
     startedAt,
     title,
-    registeredAt: now(),
+    registeredAt: sample.time,
     identity: 'pending',
+    ...(sample.precise ? { registeredAtPrecise: true } : {}),
     ...(threadId === undefined ? {} : { threadId }),
     ...(pgid === undefined ? {} : { pgid }),
     ...(spawnedAt === undefined ? {} : { spawnedAt }),
@@ -365,15 +415,15 @@ const decisive = (answer) => !!answer && (answer.alive === true || answer.alive 
 /**
  * PURE. The identity decision for one probe answer. Checks run in this order; the first failure decides.
  * @param {object|undefined} answer the probe's answer for the job's pid
- * @param {{began: number, owned?: Function}} o began: registeredAt; owned: the owner handle's stillOwned()
+ * @param {{began: number, owned?: Function, clockSkewMs?: number}} o began: registeredAt; owned: the owner handle's stillOwned()
  * @returns {{identity: 'confirmed', fingerprint: string} | {identity: 'unconfirmed', reason: string}}
  */
-export function decideIdentity(answer, { began, owned }) {
+export function decideIdentity(answer, { began, owned, clockSkewMs = 0 }) {
   if (!decisive(answer)) return { identity: 'unconfirmed', reason: 'probe-timeout' };
   if (answer.alive === false) return { identity: 'unconfirmed', reason: 'owner-gone' };
   const started = Date.parse(answer.fingerprint);
   if (Number.isNaN(started)) return { identity: 'unconfirmed', reason: 'start-time-unreadable' };
-  if (started > began) return { identity: 'unconfirmed', reason: 'started-after-registration' };
+  if (started > began + clockSkewMs) return { identity: 'unconfirmed', reason: 'started-after-registration' };
   if (typeof owned !== 'function') return { identity: 'unconfirmed', reason: 'no-owner-handle' };
   if (owned() !== true) return { identity: 'unconfirmed', reason: 'owner-gone' };
   return { identity: 'confirmed', fingerprint: answer.fingerprint };
@@ -387,15 +437,16 @@ const inFlight = new Map();
  * recorded it is returned and nothing is probed or appended. Concurrent calls in one process share one decision.
  * Only the registering process calls this, so there is no cross-process race to arbitrate.
  * @param {string} jobId
- * @param {{file?: string, probeAll?: Function, now?: Function, stillOwned?: Function}} [o]
+ * @param {{file?: string, probeAll?: Function, now?: Function, stillOwned?: Function, clockSkewMs?: number}} [o]
  *   stillOwned: the owner handle's check that the launcher has not reported the child's exit.
  * @returns {Promise<{identity: 'confirmed', fingerprint: string} | {identity: 'unconfirmed', reason: string}>}
  */
 export async function confirm(jobId, {
   file = jobsPath(),
   probeAll = defaultProbeAll,
-  now = Date.now,
+  now = preciseWallNow,
   stillOwned,
+  clockSkewMs,
 } = {}) {
   const key = `${file}\n${jobId}`;
   if (inFlight.has(key)) return inFlight.get(key);
@@ -417,7 +468,12 @@ export async function confirm(jobId, {
         const left = deadline - now();
         if (left > 0) answer = await probeOnce(probeAll, job.pid, left);
       }
-      decision = decideIdentity(answer, { began: job.registeredAt, owned: stillOwned });
+      const skewMs = resolveConfirmClockSkewMs({
+        probeAll,
+        clockSkewMs,
+        registeredAtPrecise: job.registeredAtPrecise === true,
+      });
+      decision = decideIdentity(answer, { began: job.registeredAt, owned: stillOwned, clockSkewMs: skewMs });
     }
     appendLine(file, { type: 'outcome', id: jobId, ...decision, at: now() });
     return decision;
@@ -435,7 +491,7 @@ export async function confirm(jobId, {
  * Never throws for a probe failure: an undecidable start time is recorded as unconfirmed.
  * @returns {Promise<object>}
  */
-export async function register(entry, { file = jobsPath(), probeAll = defaultProbeAll, now = Date.now, stillOwned } = {}) {
+export async function register(entry, { file = jobsPath(), probeAll = defaultProbeAll, now = preciseWallNow, stillOwned } = {}) {
   const job = registerPending(entry, { file, now });
   await confirm(job.id, { file, probeAll, now, stillOwned });
   return get(job.id, { file });
