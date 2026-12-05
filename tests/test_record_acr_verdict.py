@@ -31,6 +31,7 @@ BASE_1 = ""
 BASE_A1 = ""
 HEAD_A = "a" * 40
 HEAD_B = "b" * 40
+HEAD_BIG = "c" * 40
 DIFF_1 = "1" * 64
 DIFF_2 = "2" * 64
 
@@ -61,19 +62,46 @@ def _normalize_patch_text(text):
     return re.sub(r"(?<!\r)\r\n", "\n", text)
 
 
-def _git_diff_sha256(repo, diff_range, paths=()):
+def _git_diff_text(repo, diff_range, paths=()):
     cmd = ["git", "-C", str(repo), "diff", "--binary", diff_range]
     if paths:
         cmd.append("--")
         cmd.extend(paths)
     proc = subprocess.run(cmd, check=True, capture_output=True, stdin=subprocess.DEVNULL,
                           env=_scrubbed_git_env(), timeout=15)
-    norm = _normalize_patch_text(proc.stdout.decode("utf-8", errors="replace"))
+    return _normalize_patch_text(proc.stdout.decode("utf-8", errors="replace"))
+
+
+def _patch_sha256(text):
+    norm = _normalize_patch_text(text)
     return hashlib.sha256(norm.encode("utf-8", errors="replace")).hexdigest()
 
 
+def _git_diff_sha256(repo, diff_range, paths=()):
+    return _patch_sha256(_git_diff_text(repo, diff_range, paths=paths))
+
+
+def _split_added_file_diff(whole_patch, slice_sizes):
+    """Split a single-hunk added-file unified diff into hunk slices with exact @@ headers."""
+    lines = whole_patch[:-1].split("\n")
+    hunk_idx = next(i for i, ln in enumerate(lines) if ln.startswith("@@ "))
+    header = lines[:hunk_idx]
+    body = lines[hunk_idx + 1:]
+    if sum(slice_sizes) != len(body):
+        raise AssertionError("slice_sizes %r != %d" % (slice_sizes, len(body)))
+    out = []
+    pos = 0
+    for count in slice_sizes:
+        start_1 = pos + 1
+        hunk_hdr = "@@ -0,0 +%d,%d @@" % (start_1, count)
+        chunk_lines = header + [hunk_hdr] + body[pos:pos + count]
+        out.append("\n".join(chunk_lines) + "\n")
+        pos += count
+    return out
+
+
 def _ensure_fixture_repo():
-    global _MODULE_TMP, _FIXTURE_REPO, _FIXTURE_STATE_DIR, BASE_1, BASE_A1, HEAD_A, HEAD_B, DIFF_1, DIFF_2
+    global _MODULE_TMP, _FIXTURE_REPO, _FIXTURE_STATE_DIR, BASE_1, BASE_A1, HEAD_A, HEAD_B, HEAD_BIG, DIFF_1, DIFF_2
     if _FIXTURE_REPO is not None:
         return
     _MODULE_TMP = tempfile.TemporaryDirectory()
@@ -115,6 +143,13 @@ def _ensure_fixture_repo():
     _git("add", "file2.txt")
     _git("commit", "-m", "head-b")
     HEAD_B = _git("rev-parse", "HEAD")
+
+    _git("checkout", "-b", "feat/big", BASE_1)
+    big_lines = "".join("row_%02d = %d\n" % (i, i * 10) for i in range(1, 31))
+    (repo / "big.py").write_text(big_lines, encoding="utf-8", newline="\n")
+    _git("add", "big.py")
+    _git("commit", "-m", "head-big")
+    HEAD_BIG = _git("rev-parse", "HEAD")
 
     DIFF_1 = _git_diff_sha256(repo, f"{BASE_A1}...{HEAD_A}")
     DIFF_2 = _git_diff_sha256(repo, f"{BASE_1}...{HEAD_B}")
@@ -588,6 +623,194 @@ class TestRecordAcrVerdict(unittest.TestCase):
             rc = mod.main(["--verdict-file", str(vf2), "--ledger", str(ledger)])
             self.assertEqual(rc, 1)
             self.assertEqual(ledger.read_text(encoding="utf-8"), unterminated)
+
+    def _build_three_slice_big_fixture(self, tmp_path):
+        whole = _git_diff_text(_FIXTURE_REPO, f"{BASE_1}...{HEAD_BIG}", paths=("big.py",))
+        slices = _split_added_file_diff(whole, [10, 10, 10])
+        diff_paths = []
+        verdict_paths = []
+        for idx, patch_text in enumerate(slices, 1):
+            dp = tmp_path / f"chunk-0{idx}.diff"
+            dp.write_text(patch_text, encoding="utf-8", newline="\n")
+            sha = _patch_sha256(patch_text)
+            vp = _write_verdict(
+                tmp_path / f"chunk-0{idx}-verdict.json",
+                pr_number=1569,
+                base_sha=BASE_1,
+                head_sha=HEAD_BIG,
+                diff_sha256=sha,
+                declared_intent=f"chunk 0{idx} of 03: big.py",
+                diff_files=["big.py"],
+            )
+            diff_paths.append(dp)
+            verdict_paths.append(vp)
+        return whole, slices, diff_paths, verdict_paths
+
+    def test_p0_hunk_split_three_slice_set_records_whole_pr_row(self):
+        mod = _load_tool()
+        pr_sweep = _load_pr_sweep()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            _, slices, diff_paths, verdict_paths = self._build_three_slice_big_fixture(tmp_path)
+            ledger = tmp_path / "ledger.jsonl"
+            rc = mod.main([
+                "--verdict-file", str(verdict_paths[0]),
+                "--verdict-file", str(verdict_paths[1]),
+                "--verdict-file", str(verdict_paths[2]),
+                "--chunk-diff", str(diff_paths[0]),
+                "--chunk-diff", str(diff_paths[1]),
+                "--chunk-diff", str(diff_paths[2]),
+                "--ledger", str(ledger),
+            ])
+            self.assertEqual(rc, 0)
+            rows, err = pr_sweep.load_review_rows(ledger)
+            self.assertIsNone(err)
+            self.assertEqual(len(rows), 1)
+            self.assertTrue(pr_sweep.head_has_approving_verdict(rows, "matt82198/aesop", 1569, HEAD_BIG))
+            pl = rows[0]["payload"]
+            self.assertEqual(pl["diff_sha256s"], [_patch_sha256(s) for s in slices])
+
+    def test_p0_hunk_split_missing_slice_fails_closed(self):
+        mod = _load_tool()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            _, slices, diff_paths, _ = self._build_three_slice_big_fixture(tmp_path)
+            vf1 = _write_verdict(
+                tmp_path / "m1-verdict.json",
+                pr_number=1569,
+                base_sha=BASE_1,
+                head_sha=HEAD_BIG,
+                diff_sha256=_patch_sha256(slices[0]),
+                declared_intent="chunk 01 of 02: big.py",
+                diff_files=["big.py"],
+            )
+            vf3 = _write_verdict(
+                tmp_path / "m2-verdict.json",
+                pr_number=1569,
+                base_sha=BASE_1,
+                head_sha=HEAD_BIG,
+                diff_sha256=_patch_sha256(slices[2]),
+                declared_intent="chunk 02 of 02: big.py",
+                diff_files=["big.py"],
+            )
+            ledger = tmp_path / "missing-slice.jsonl"
+            rc = mod.main([
+                "--verdict-file", str(vf1),
+                "--verdict-file", str(vf3),
+                "--chunk-diff", str(diff_paths[0]),
+                "--chunk-diff", str(diff_paths[2]),
+                "--ledger", str(ledger),
+            ])
+            self.assertEqual(rc, 1)
+            self.assertFalse(ledger.exists())
+
+    def test_p0_hunk_split_repeated_slice_fails_closed(self):
+        mod = _load_tool()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            whole, slices, diff_paths, _ = self._build_three_slice_big_fixture(tmp_path)
+            with self.subTest(case="duplicate_slice_digest"):
+                vf1 = _write_verdict(
+                    tmp_path / "r1.json", pr_number=1569, base_sha=BASE_1, head_sha=HEAD_BIG,
+                    diff_sha256=_patch_sha256(slices[0]), declared_intent="chunk 01 of 03: big.py",
+                    diff_files=["big.py"],
+                )
+                vf2_dup = _write_verdict(
+                    tmp_path / "r2.json", pr_number=1569, base_sha=BASE_1, head_sha=HEAD_BIG,
+                    diff_sha256=_patch_sha256(slices[0]), declared_intent="chunk 02 of 03: big.py",
+                    diff_files=["big.py"],
+                )
+                vf3 = _write_verdict(
+                    tmp_path / "r3.json", pr_number=1569, base_sha=BASE_1, head_sha=HEAD_BIG,
+                    diff_sha256=_patch_sha256(slices[2]), declared_intent="chunk 03 of 03: big.py",
+                    diff_files=["big.py"],
+                )
+                ledger1 = tmp_path / "rep1.jsonl"
+                rc1 = mod.main([
+                    "--verdict-file", str(vf1), "--verdict-file", str(vf2_dup), "--verdict-file", str(vf3),
+                    "--chunk-diff", str(diff_paths[0]), "--chunk-diff", str(diff_paths[2]),
+                    "--ledger", str(ledger1),
+                ])
+                self.assertEqual(rc1, 1)
+                self.assertFalse(ledger1.exists())
+
+            with self.subTest(case="overlapping_slice_lines"):
+                lines = whole[:-1].split("\n")
+                hunk_idx = next(i for i, ln in enumerate(lines) if ln.startswith("@@ "))
+                header = lines[:hunk_idx]
+                body = lines[hunk_idx + 1:]
+                overlap_s2 = "\n".join(header + ["@@ -0,0 +6,15 @@"] + body[5:20]) + "\n"
+                dp_overlap = tmp_path / "overlap-02.diff"
+                dp_overlap.write_text(overlap_s2, encoding="utf-8", newline="\n")
+                ov1 = _write_verdict(
+                    tmp_path / "ov1.json", pr_number=1569, base_sha=BASE_1, head_sha=HEAD_BIG,
+                    diff_sha256=_patch_sha256(slices[0]), declared_intent="chunk 01 of 03: big.py",
+                    diff_files=["big.py"],
+                )
+                ov2 = _write_verdict(
+                    tmp_path / "ov2.json", pr_number=1569, base_sha=BASE_1, head_sha=HEAD_BIG,
+                    diff_sha256=_patch_sha256(overlap_s2), declared_intent="chunk 02 of 03: big.py",
+                    diff_files=["big.py"],
+                )
+                ov3 = _write_verdict(
+                    tmp_path / "ov3.json", pr_number=1569, base_sha=BASE_1, head_sha=HEAD_BIG,
+                    diff_sha256=_patch_sha256(slices[2]), declared_intent="chunk 03 of 03: big.py",
+                    diff_files=["big.py"],
+                )
+                ledger2 = tmp_path / "rep2.jsonl"
+                rc2 = mod.main([
+                    "--verdict-file", str(ov1), "--verdict-file", str(ov2), "--verdict-file", str(ov3),
+                    "--chunk-diff", str(diff_paths[0]), "--chunk-diff", str(dp_overlap), "--chunk-diff", str(diff_paths[2]),
+                    "--ledger", str(ledger2),
+                ])
+                self.assertEqual(rc2, 1)
+                self.assertFalse(ledger2.exists())
+
+    def test_p0_hunk_split_tampered_slice_fails_closed(self):
+        mod = _load_tool()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            _, slices, diff_paths, verdict_paths = self._build_three_slice_big_fixture(tmp_path)
+            tampered_text = slices[1].replace("row_15 = 150", "row_15 = 999999")
+            tampered_diff = tmp_path / "tampered-02.diff"
+            tampered_diff.write_text(tampered_text, encoding="utf-8", newline="\n")
+
+            with self.subTest(case="unattested_diff_tamper"):
+                ledger1 = tmp_path / "tamper1.jsonl"
+                rc1 = mod.main([
+                    "--verdict-file", str(verdict_paths[0]),
+                    "--verdict-file", str(verdict_paths[1]),
+                    "--verdict-file", str(verdict_paths[2]),
+                    "--chunk-diff", str(diff_paths[0]),
+                    "--chunk-diff", str(tampered_diff),
+                    "--chunk-diff", str(diff_paths[2]),
+                    "--ledger", str(ledger1),
+                ])
+                self.assertEqual(rc1, 1)
+                self.assertFalse(ledger1.exists())
+
+            with self.subTest(case="attested_tampered_slice_vs_git"):
+                tv2 = _write_verdict(
+                    tmp_path / "tv2-verdict.json",
+                    pr_number=1569,
+                    base_sha=BASE_1,
+                    head_sha=HEAD_BIG,
+                    diff_sha256=_patch_sha256(tampered_text),
+                    declared_intent="chunk 02 of 03: big.py",
+                    diff_files=["big.py"],
+                )
+                ledger2 = tmp_path / "tamper2.jsonl"
+                rc2 = mod.main([
+                    "--verdict-file", str(verdict_paths[0]),
+                    "--verdict-file", str(tv2),
+                    "--verdict-file", str(verdict_paths[2]),
+                    "--chunk-diff", str(diff_paths[0]),
+                    "--chunk-diff", str(tampered_diff),
+                    "--chunk-diff", str(diff_paths[2]),
+                    "--ledger", str(ledger2),
+                ])
+                self.assertEqual(rc2, 1)
+                self.assertFalse(ledger2.exists())
 
 
 if __name__ == "__main__":

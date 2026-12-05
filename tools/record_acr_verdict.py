@@ -9,6 +9,7 @@ import hmac
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -36,6 +37,8 @@ _HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _CHUNK_INTENT_RE = re.compile(r"\bchunk\s+(\d+)\s+of\s+(\d+)\b", re.IGNORECASE)
+_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?$")
+_MAX_CHUNK_DIFF_BYTES = 16 * 1024 * 1024
 _GENESIS_HASH = "0" * 64
 _REQUIRED_LEDGER_KEYS = frozenset(
     ("seq", "timestamp", "kind", "actor", "payload", "prev_sha256", "sha256")
@@ -393,7 +396,266 @@ def _git_verify_commit(root, sha, env):
         raise VerdictRecordError("commit %s not found in repository %s" % (sha, root))
 
 
-def _recompute_and_verify_diffs(records, repo_root=None):
+def _read_regular_file_bounded(path, max_bytes, label):
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError as exc:
+        raise VerdictRecordError("cannot open %s %s: %s" % (label, path, exc)) from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise VerdictRecordError("%s %s is not a regular file" % (label, path))
+        if st.st_size > max_bytes:
+            raise VerdictRecordError("%s %s exceeds %d bytes" % (label, path, max_bytes))
+        chunks = []
+        total = 0
+        while True:
+            buf = os.read(fd, 65536)
+            if not buf:
+                break
+            total += len(buf)
+            if total > max_bytes:
+                raise VerdictRecordError("%s %s exceeds %d bytes" % (label, path, max_bytes))
+            chunks.append(buf)
+        return b"".join(chunks)
+    except OSError as exc:
+        raise VerdictRecordError("cannot read %s %s: %s" % (label, path, exc)) from exc
+    finally:
+        os.close(fd)
+
+
+def _load_chunk_diffs(chunk_diffs):
+    if not chunk_diffs:
+        return {}
+    by_sha = {}
+    seen_paths = set()
+    for raw_path in chunk_diffs:
+        if not isinstance(raw_path, (str, Path)) or not str(raw_path):
+            raise VerdictRecordError("invalid --chunk-diff path")
+        try:
+            resolved = Path(raw_path).resolve()
+        except OSError as exc:
+            raise VerdictRecordError("cannot resolve chunk diff %s: %s" % (raw_path, exc)) from exc
+        if resolved in seen_paths:
+            raise VerdictRecordError("duplicate --chunk-diff file: %s" % resolved)
+        seen_paths.add(resolved)
+        raw_bytes = _read_regular_file_bounded(resolved, _MAX_CHUNK_DIFF_BYTES, "chunk diff")
+        norm = _normalize_patch_text(raw_bytes.decode("utf-8", errors="replace"))
+        digest = hashlib.sha256(norm.encode("utf-8", errors="replace")).hexdigest()
+        if digest in by_sha:
+            raise VerdictRecordError(
+                "duplicate chunk diff content (sha256 %s) across --chunk-diff files" % digest[:12]
+            )
+        by_sha[digest] = {"resolved_path": str(resolved), "norm_text": norm}
+    return by_sha
+
+
+def _parse_single_file_unified_diff(norm_text, label):
+    if not norm_text or not norm_text.endswith("\n"):
+        raise VerdictRecordError("%s is empty or missing trailing newline" % label)
+    lines = norm_text[:-1].split("\n")
+    if not lines or not lines[0].startswith("diff --git "):
+        raise VerdictRecordError("%s missing diff --git header" % label)
+    diff_git_line = lines[0]
+    minus_header = None
+    plus_header = None
+    non_index_headers = []
+    i = 1
+    while i < len(lines) and not lines[i].startswith("@@ "):
+        hdr = lines[i]
+        if hdr.startswith("diff --git "):
+            raise VerdictRecordError("%s contains multiple file diffs" % label)
+        if hdr == "GIT binary patch" or hdr.startswith("Binary files "):
+            raise VerdictRecordError("%s is a binary diff; hunk slices require unified text diff" % label)
+        if hdr.startswith("--- "):
+            if minus_header is not None:
+                raise VerdictRecordError("%s has duplicate --- header" % label)
+            minus_header = hdr
+        elif hdr.startswith("+++ "):
+            if plus_header is not None:
+                raise VerdictRecordError("%s has duplicate +++ header" % label)
+            plus_header = hdr
+        if not hdr.startswith("index "):
+            non_index_headers.append(hdr)
+        i += 1
+    if minus_header is None or plus_header is None or i >= len(lines):
+        raise VerdictRecordError("%s has no unified diff hunks" % label)
+
+    changed = []
+    ctx_map = {}
+    ctx_no_eol = set()
+    while i < len(lines):
+        m = _HUNK_HEADER_RE.match(lines[i])
+        if not m:
+            raise VerdictRecordError("%s has unexpected line outside hunk" % label)
+        old_start = int(m.group(1))
+        old_count = int(m.group(2)) if m.group(2) is not None else 1
+        new_start = int(m.group(3))
+        new_count = int(m.group(4)) if m.group(4) is not None else 1
+        if (old_count > 0 and old_start < 1) or (new_count > 0 and new_start < 1):
+            raise VerdictRecordError("%s has invalid hunk start coordinates" % label)
+        i += 1
+        old_seen = 0
+        new_seen = 0
+        old_ln = old_start
+        new_ln = new_start
+        last_op = None
+        while i < len(lines) and (old_seen < old_count or new_seen < new_count):
+            ln = lines[i]
+            if ln.startswith(" "):
+                if old_seen >= old_count or new_seen >= new_count:
+                    raise VerdictRecordError("%s hunk context exceeds declared line count" % label)
+                coord = (old_ln, new_ln)
+                if coord in ctx_map and ctx_map[coord] != ln[1:]:
+                    raise VerdictRecordError("%s has conflicting context line at %r" % (label, coord))
+                ctx_map[coord] = ln[1:]
+                old_ln += 1
+                new_ln += 1
+                old_seen += 1
+                new_seen += 1
+                last_op = " "
+                i += 1
+            elif ln.startswith("-"):
+                if old_seen >= old_count:
+                    raise VerdictRecordError("%s hunk deletions exceed declared old count" % label)
+                changed.append(("-", old_ln, ln[1:]))
+                old_ln += 1
+                old_seen += 1
+                last_op = "-"
+                i += 1
+            elif ln.startswith("+"):
+                if new_seen >= new_count:
+                    raise VerdictRecordError("%s hunk additions exceed declared new count" % label)
+                changed.append(("+", new_ln, ln[1:]))
+                new_ln += 1
+                new_seen += 1
+                last_op = "+"
+                i += 1
+            elif ln == "\\ No newline at end of file":
+                if last_op is None or last_op == "\\":
+                    raise VerdictRecordError("%s has misplaced no-newline marker" % label)
+                if last_op == "-":
+                    changed.append(("-\\", old_ln - 1, ""))
+                elif last_op == "+":
+                    changed.append(("+\\", new_ln - 1, ""))
+                else:
+                    ctx_no_eol.add((old_ln - 1, new_ln - 1))
+                last_op = "\\"
+                i += 1
+            else:
+                raise VerdictRecordError("%s has malformed hunk body line" % label)
+        if old_seen != old_count or new_seen != new_count:
+            raise VerdictRecordError("%s hunk truncated before declared line count" % label)
+        if i < len(lines) and lines[i] == "\\ No newline at end of file":
+            if last_op is None or last_op == "\\":
+                raise VerdictRecordError("%s has misplaced trailing no-newline marker" % label)
+            if last_op == "-":
+                changed.append(("-\\", old_ln - 1, ""))
+            elif last_op == "+":
+                changed.append(("+\\", new_ln - 1, ""))
+            else:
+                ctx_no_eol.add((old_ln - 1, new_ln - 1))
+            i += 1
+    if not changed:
+        raise VerdictRecordError("%s contains no changed lines" % label)
+    return {
+        "diff_git_line": diff_git_line,
+        "minus_header": minus_header,
+        "plus_header": plus_header,
+        "non_index_headers": non_index_headers,
+        "changed": changed,
+        "ctx_map": ctx_map,
+        "ctx_no_eol": ctx_no_eol,
+    }
+
+
+def _git_diff_norm(root, env, diff_range, paths, label):
+    cmd = ["git", "-C", str(root), "diff", "--binary", diff_range]
+    if paths is not None:
+        cmd.append("--")
+        cmd.extend(paths)
+    try:
+        diff_proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            env=env,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise VerdictRecordError("git diff failed for %s: %s" % (label, exc)) from exc
+    if diff_proc.returncode != 0:
+        raise VerdictRecordError("git diff exited %d for %s" % (diff_proc.returncode, label))
+    return _normalize_patch_text(diff_proc.stdout.decode("utf-8", errors="replace"))
+
+
+def _verify_hunk_split_file(file_path, file_records, chunk_diff_map, whole_norm):
+    whole = _parse_single_file_unified_diff(whole_norm, "recomputed diff for %s" % file_path)
+    whole_headers = set(whole["non_index_headers"])
+    seen_headers = set()
+    combined_changed = []
+    for rec in file_records:
+        if rec["diff_files"] != [file_path]:
+            raise VerdictRecordError(
+                "verdict file %s mixes hunk-split file %s with other files"
+                % (rec["resolved_path"], file_path)
+            )
+        cd = chunk_diff_map.get(rec["diff_sha256"])
+        if cd is None:
+            raise VerdictRecordError(
+                "verdict file %s covers hunk-split file %s (sha256 %s) without a matching --chunk-diff"
+                % (rec["resolved_path"], file_path, rec["diff_sha256"][:12])
+            )
+        parsed = _parse_single_file_unified_diff(cd["norm_text"], cd["resolved_path"])
+        if (
+            parsed["diff_git_line"] != whole["diff_git_line"]
+            or parsed["minus_header"] != whole["minus_header"]
+            or parsed["plus_header"] != whole["plus_header"]
+            or not set(parsed["non_index_headers"]).issubset(whole_headers)
+        ):
+            raise VerdictRecordError(
+                "chunk diff %s header does not match recomputed diff for %s"
+                % (cd["resolved_path"], file_path)
+            )
+        seen_headers.update(parsed["non_index_headers"])
+        for coord, txt in parsed["ctx_map"].items():
+            if coord not in whole["ctx_map"] or whole["ctx_map"][coord] != txt:
+                raise VerdictRecordError(
+                    "chunk diff %s context line at %r does not match recomputed diff for %s"
+                    % (cd["resolved_path"], coord, file_path)
+                )
+        if not parsed["ctx_no_eol"].issubset(whole["ctx_no_eol"]):
+            raise VerdictRecordError(
+                "chunk diff %s no-newline context does not match recomputed diff for %s"
+                % (cd["resolved_path"], file_path)
+            )
+        combined_changed.extend(parsed["changed"])
+
+    if seen_headers != whole_headers:
+        raise VerdictRecordError(
+            "chunk diffs for %s omit file-header metadata from recomputed diff" % file_path
+        )
+    if combined_changed != whole["changed"]:
+        raise VerdictRecordError(
+            "chunk diffs for %s do not cover recomputed whole-file diff without gap or overlap"
+            % file_path
+        )
+
+
+def _recompute_and_verify_diffs(records, repo_root=None, chunk_diffs=None):
+    chunk_diff_map = _load_chunk_diffs(chunk_diffs)
+    record_shas = [r["diff_sha256"] for r in records]
+    if len(records) > 1 and len(set(record_shas)) != len(records):
+        raise VerdictRecordError("duplicate diff_sha256 across chunk verdict files")
+    unmatched_diffs = sorted(set(chunk_diff_map) - set(record_shas))
+    if unmatched_diffs:
+        bad = chunk_diff_map[unmatched_diffs[0]]
+        raise VerdictRecordError(
+            "chunk diff %s sha256 %s does not match any verdict diff_sha256"
+            % (bad["resolved_path"], unmatched_diffs[0][:12])
+        )
+
     root = _resolve_repo_root(repo_root)
     env = _scrubbed_git_env()
     base_sha = records[0]["base_sha"]
@@ -441,8 +703,7 @@ def _recompute_and_verify_diffs(records, repo_root=None):
         raise VerdictRecordError("diff range %s has no changed files" % diff_range)
 
     reviewed_all = [f for rec in records for f in rec["diff_files"]]
-    if len(records) > 1 and len(reviewed_all) != len(set(reviewed_all)):
-        raise VerdictRecordError("duplicate file coverage across chunk verdict files")
+    file_counts = Counter(reviewed_all)
     if set(reviewed_all) != set(changed_files):
         missing = sorted(set(changed_files) - set(reviewed_all))
         extra = sorted(set(reviewed_all) - set(changed_files))
@@ -450,26 +711,19 @@ def _recompute_and_verify_diffs(records, repo_root=None):
             "verdict files do not cover exact PR changed files (missing=%r, extra=%r)" % (missing, extra)
         )
 
+    hunk_split_files = [f for f in dict.fromkeys(reviewed_all) if file_counts[f] > 1]
+    hunk_split_set = set(hunk_split_files)
+
     for rec in records:
-        cmd = ["git", "-C", str(root), "diff", "--binary", diff_range]
-        if len(records) > 1:
-            cmd.append("--")
-            cmd.extend(rec["diff_files"])
-        try:
-            diff_proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                stdin=subprocess.DEVNULL,
-                env=env,
-                timeout=30,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise VerdictRecordError("git diff failed for %s: %s" % (rec["resolved_path"], exc)) from exc
-        if diff_proc.returncode != 0:
-            raise VerdictRecordError(
-                "git diff exited %d for %s" % (diff_proc.returncode, rec["resolved_path"])
-            )
-        norm = _normalize_patch_text(diff_proc.stdout.decode("utf-8", errors="replace"))
+        if any(f in hunk_split_set for f in rec["diff_files"]):
+            if len(rec["diff_files"]) != 1:
+                raise VerdictRecordError(
+                    "verdict file %s mixes hunk-split and other files in always_review.diff_files"
+                    % rec["resolved_path"]
+                )
+            continue
+        paths = rec["diff_files"] if len(records) > 1 else None
+        norm = _git_diff_norm(root, env, diff_range, paths, rec["resolved_path"])
         recomputed = hashlib.sha256(norm.encode("utf-8", errors="replace")).hexdigest()
         if recomputed != rec["diff_sha256"]:
             raise VerdictRecordError(
@@ -477,8 +731,13 @@ def _recompute_and_verify_diffs(records, repo_root=None):
                 % (rec["resolved_path"], rec["diff_sha256"][:12], recomputed[:12], head_sha[:12])
             )
 
+    for file_path in hunk_split_files:
+        file_records = [rec for rec in records if file_path in rec["diff_files"]]
+        whole_norm = _git_diff_norm(root, env, diff_range, [file_path], file_path)
+        _verify_hunk_split_file(file_path, file_records, chunk_diff_map, whole_norm)
 
-def collect_approved_verdicts(verdict_files, repo_root=None, state_dir=None):
+
+def collect_approved_verdicts(verdict_files, repo_root=None, state_dir=None, chunk_diffs=None):
     """Validate all pr-check verdict files and return aggregated whole-PR metadata."""
     if not verdict_files:
         raise VerdictRecordError("at least one --verdict-file is required")
@@ -533,7 +792,7 @@ def collect_approved_verdicts(verdict_files, repo_root=None, state_dir=None):
         )
 
     records.sort(key=lambda r: r["chunk_index"])
-    _recompute_and_verify_diffs(records, repo_root=repo_root)
+    _recompute_and_verify_diffs(records, repo_root=repo_root, chunk_diffs=chunk_diffs)
 
     first = records[0]
     return {
@@ -641,12 +900,15 @@ def _read_existing_ledger_tail(ledger_path):
     return expected_seq, expected_prev
 
 
-def append_review_run(verdict_files, ledger_path, actor="aesop-review", repo_root=None, state_dir=None):
+def append_review_run(verdict_files, ledger_path, actor="aesop-review", repo_root=None,
+                      state_dir=None, chunk_diffs=None):
     """Validate pr-check verdict files + ledger and append one review_run row under .append.lock."""
     if not isinstance(actor, str) or not actor.strip():
         raise VerdictRecordError("actor must be a non-empty string")
     clean_actor = actor.strip()
-    summary = collect_approved_verdicts(verdict_files, repo_root=repo_root, state_dir=state_dir)
+    summary = collect_approved_verdicts(
+        verdict_files, repo_root=repo_root, state_dir=state_dir, chunk_diffs=chunk_diffs
+    )
 
     target = Path(ledger_path)
     if target.exists() and not target.is_file():
@@ -700,6 +962,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Append a whole-PR APPROVED review_run row from pr-check verdict files.")
     parser.add_argument("--verdict-file", action="append", required=True,
                         help="Path to an aesop-review pr-check verdict JSON file (repeatable for chunks).")
+    parser.add_argument("--chunk-diff", action="append", default=None,
+                        help="Path to a chunk diff file for hunk-split chunk verification (repeatable).")
     parser.add_argument("--ledger", default=None,
                         help="Target review ledger path (defaults to $AESOP_REVIEW_LEDGER or primary .aesop-review/ledger.jsonl).")
     parser.add_argument("--repo-root", default=None,
@@ -710,7 +974,13 @@ def main(argv=None):
 
     try:
         ledger_path = resolve_ledger_path(ledger_arg=args.ledger, checkout_root=args.repo_root)
-        row = append_review_run(args.verdict_file, ledger_path, actor=args.actor, repo_root=args.repo_root)
+        row = append_review_run(
+            args.verdict_file,
+            ledger_path,
+            actor=args.actor,
+            repo_root=args.repo_root,
+            chunk_diffs=args.chunk_diff,
+        )
     except (VerdictRecordError, OSError) as exc:
         msg = " ".join(str(exc).splitlines()).strip()
         print("ERROR: %s" % msg, file=sys.stderr)
