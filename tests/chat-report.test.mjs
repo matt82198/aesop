@@ -39,22 +39,15 @@ test('change summary falls back with only selectable fields and preserves every 
   assert.equal(report.source.bytes, raw.length);
 });
 
-test('receipt selection is restricted to eligible IDs on both seats', async t => {
-  const { root, raw } = await fixture(t, proof);
-  const qwen = async prompt => {
-    assert.doesNotMatch(prompt, /timed-out|private diagnostic/);
-    return { text: '"ok"' };
-  };
-  const local = await makeReport('proof-receipt', raw, { root, qwen, fallback: true,
-    haiku: () => assert.fail('unexpected fallback') });
-  assert.equal(local.backend, 'qwen');
-  assert.equal(local.result, 'ok');
-  const invalid = await makeReport('proof-receipt', raw, { root, fallback: true,
-    qwen: async () => ({ retry: true }), haiku: async () => ({ text: '"timed-out"' }) });
-  assert.equal(invalid.backend, 'source');
-  assert.equal(invalid.status, 'unavailable');
-  assert.equal(invalid.result, 'NONE');
-  assert.deepEqual(await readFile(invalid.source.path), raw);
+test('proof returns the first eligible receipt in source order without calling a seat', async t => {
+  const packet = { data: { ...proof.data, menu: [...proof.data.menu, { ...row, id: 'also-valid' }] } };
+  const { root, raw } = await fixture(t, packet);
+  const never = () => assert.fail('receipt eligibility requires no inference');
+  const report = await makeReport('proof-receipt', raw, { root, fallback: true, qwen: never, haiku: never });
+  assert.equal(report.backend, 'source');
+  assert.equal(report.status, 'deterministic');
+  assert.equal(report.result, 'ok');
+  assert.deepEqual(await readFile(report.source.path), raw);
 });
 
 test('Haiku reads its structured choice and keeps packet text off the command line', () => {
@@ -74,12 +67,12 @@ test('Haiku reads its structured choice and keeps packet text off the command li
 });
 
 test('a refusal, abstention, or disabled fallback never sends to Haiku', async t => {
-  const { root, raw } = await fixture(t, proof);
+  const { root, raw } = await fixture(t, change);
   for (const [reply, fallback, status] of [
-    [{ retry: false }, true, 'unavailable'], [{ text: '"NONE"' }, true, 'abstained'],
+    [{ retry: false }, true, 'unavailable'], [{ text: 'null' }, true, 'abstained'],
     [{ retry: true }, false, 'unavailable'],
   ]) {
-    const report = await makeReport('proof-receipt', raw, { root, fallback,
+    const report = await makeReport('change-summary', raw, { root, fallback,
       qwen: async () => reply, haiku: () => assert.fail('unexpected fallback') });
     assert.equal(report.status, status);
   }
@@ -107,6 +100,7 @@ test('empty menu needs no model and corrupt source storage fails before model us
   const both = await Promise.all([makeReport('proof-receipt', raw, opts), makeReport('proof-receipt', raw, opts)]);
   assert.deepEqual(both[0], both[1]);
   assert.equal(both[0].status, 'no-options');
+  assert.equal(both[0].result, 'NONE');
   await writeFile(both[0].source.path, 'corrupt');
   await assert.rejects(makeReport('proof-receipt', raw, opts), /source.*integrity/i);
   await assert.rejects(makeReport('proof-receipt', Buffer.from('{}'), opts), /expected data/);

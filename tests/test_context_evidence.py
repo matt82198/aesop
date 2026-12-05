@@ -25,7 +25,9 @@ class ContextEvidenceTests(unittest.TestCase):
 
     def test_exact_recovery_and_bounded_excerpt(self):
         from driver.context_evidence import recover
-        pack = context_pack.build_context_pack("verify", {}, evidence={"run": self.raw}, evidence_cap=180)
+        os.environ.pop("AESOP_CONTEXT_EXCERPT")
+        with patch("driver.context_evidence.select_index", side_effect=AssertionError("unexpected model menu")):
+            pack = context_pack.build_context_pack("verify", {}, evidence={"run": self.raw}, evidence_cap=180)
         item = pack.evidence_manifest[0]
         self.assertEqual(recover(item["original"]["sha256"]), self.raw)
         self.assertEqual(item["original"]["bytes"], len(self.raw))
@@ -57,31 +59,24 @@ class ContextEvidenceTests(unittest.TestCase):
         self.assertEqual(pack.content["buildlog_tail:1"], "finished")
         self.assertEqual(recover(pack.manifest[0]["original"]["sha256"]), raw)
 
-    def test_selector_gets_counts_only_and_ranges_copy_original_data(self):
+    def test_legacy_selector_settings_stay_local_and_ranges_copy_original_data(self):
         from driver import context_evidence
         raw = b"private-name\r\n" * 100 + b"ERROR: expected result\n" * 10 + b"# pass 10\r\n# fail 1\r\n"
-        def select(argv, **kwargs):
-            choices = json.loads(kwargs["input"])
-            self.assertGreater(len(choices), 1)
-            self.assertNotIn("private-name", kwargs["input"])
-            self.assertNotIn("expected result", kwargs["input"])
-            self.assertEqual(argv[-1], "qwen-haiku")
-            return subprocess.CompletedProcess(argv, 0, json.dumps({"backend": "haiku", "status": "selected", "index": 1}))
-        with patch.object(context_evidence.subprocess, "run", side_effect=select):
+        with patch.object(context_evidence.subprocess, "run", side_effect=AssertionError("unexpected inference")):
             pack = context_pack.build_context_pack("verify", {}, evidence={"run": raw}, evidence_cap=180,
                                                    excerpt_mode="qwen-haiku")
         selection = pack.evidence_manifest[0]["excerpt"]
-        self.assertEqual(selection["backend"], "haiku")
+        self.assertEqual(selection["backend"], "source")
         self.assertEqual(pack.evidence["run"], "\n...\n".join(raw[a:b].decode() for a, b in selection["ranges"]))
         self.assertIn("# fail 1", pack.evidence["run"])
 
     def test_no_model_and_tiny_caps_still_recover_in_fresh_process(self):
         from driver import context_evidence
-        with patch.object(context_evidence.subprocess, "run", side_effect=FileNotFoundError):
+        with patch.object(context_evidence.subprocess, "run", side_effect=AssertionError("unexpected inference")):
             pack = context_pack.build_context_pack("test", {}, evidence={"log": self.raw}, evidence_cap=150,
                                                    excerpt_mode="qwen")
         entry = pack.evidence_manifest[0]
-        self.assertEqual(entry["excerpt"]["status"], "unavailable")
+        self.assertEqual(entry["excerpt"]["status"], "deterministic")
         output = subprocess.check_output([sys.executable, "-m", "driver.context_evidence", "recover",
                                           entry["original"]["sha256"]], timeout=30)
         self.assertEqual(output, self.raw)

@@ -1,7 +1,6 @@
 """Select bounded context-pack excerpts and recover verified original bytes."""
 import argparse
 import hashlib
-import heapq
 import json
 import os
 from pathlib import Path
@@ -64,7 +63,7 @@ def _slice(data, start, end, budget, tail=False):
     return text, [start, end]
 
 
-def select_index(choices, mode, operation="context-excerpt"):
+def select_index(choices, mode, operation):
     """Select one local menu entry and return a validated index and provenance."""
     if mode == "source" or len(choices) < 2:
         return None, "source", "deterministic"
@@ -85,8 +84,8 @@ def select_index(choices, mode, operation="context-excerpt"):
     return None, "source", "unavailable"
 
 
-def excerpt(data, budget, mode):
-    """Return source slices and byte ranges. Only structural counts leave Python."""
+def excerpt(data, budget, mode="source"):
+    """Return deterministically ranked byte ranges. Historical mode names remain accepted."""
     if mode not in ("source", "qwen", "qwen-haiku"):
         raise ValueError("excerpt mode must be source, qwen or qwen-haiku")
     budget = max(0, budget)
@@ -102,8 +101,7 @@ def excerpt(data, budget, mode):
     if width <= 0 or tail_range == [0, len(data)]:
         return tail, meta
 
-    # Retain eight candidates at most, independent of log length. Prefer chunks
-    # containing diagnostics; offsets break ties in source order.
+    # Evaluate one window at a time. Earlier source offsets break ties.
     def windows():
         for lo, hi in ((0, tail_range[0]), (tail_range[1], len(data))):
             for start in range(lo, hi, width):
@@ -113,15 +111,14 @@ def excerpt(data, budget, mode):
                 failures = sum(1 for _ in _FAILED_ROW.finditer(data, start, end))
                 traces = sum(1 for _ in _TRACE.finditer(data, start, end))
                 yield (start, end, failures, traces, errors, assertions)
-    ranked = heapq.nsmallest(8, windows(), key=lambda w: (-w[3], -w[2], -(w[4] + w[5]), w[0]))
-    candidates = sorted(ranked)
-    choices = [f"bytes {a}-{b}: failure rows {f}, traceback rows {t}, error words {e}, assertion words {s}"
-               for a, b, f, t, e, s in candidates]
-    index, backend, status = select_index(choices, mode)
-    start, end, *_ = ranked[0] if index is None else candidates[index]
+    def rank(window):
+        start, _, failures, traces, errors, assertions = window
+        return (-traces, -failures, -(errors + assertions), start)
+
+    start, end, *_ = min(windows(), key=rank)
     body, body_range = _slice(data, start, end, width)
     parts = sorted(((body_range, body), (tail_range, tail)))
-    return _SEP.join(text for _, text in parts), {"backend": backend, "status": status, "ranges": [r for r, _ in parts]}
+    return _SEP.join(text for _, text in parts), {"backend": "source", "status": "deterministic", "ranges": [r for r, _ in parts]}
 
 
 def main():
@@ -129,7 +126,7 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     pack = commands.add_parser("pack", help="read one raw log from stdin and print its context-pack evidence")
     pack.add_argument("--cap", type=int, default=4096)
-    pack.add_argument("--haiku-fallback", action="store_true")
+    pack.add_argument("--haiku-fallback", action="store_true", help="legacy option; log selection is deterministic")
     read = commands.add_parser("recover", help="verify and recover the complete original")
     read.add_argument("digest")
     read.add_argument("--output", type=Path, help="create a new binary file (default: stdout)")
@@ -138,8 +135,7 @@ def main():
         write_recovered(args.digest, args.output)
         return
     from .context_pack import build_context_pack
-    result = build_context_pack("log", {}, evidence={"log": sys.stdin.buffer.read()}, evidence_cap=args.cap,
-                                excerpt_mode="qwen-haiku" if args.haiku_fallback else "qwen")
+    result = build_context_pack("log", {}, evidence={"log": sys.stdin.buffer.read()}, evidence_cap=args.cap)
     print(json.dumps({"evidence": result.evidence, "evidence_manifest": result.evidence_manifest}))
 
 
