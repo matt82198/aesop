@@ -1,0 +1,1948 @@
+{
+  "model_digest": "06c1097efce0431c2045fe7b2e5108366e43bee1b4603a7aded8f21689e90bca",
+  "ollama_version": "0.40.19",
+  "finding_referral": {
+    "model": "qwen3-coder:30b",
+    "corpus": {
+      "sha256": "4d8b9b27a3e2513176494f713d6c6c97537399901c00347be69d6df712441ba3",
+      "bytes": 14279
+    },
+    "cases": [
+      {
+        "id": "vbs-waitforexit",
+        "gold": "real_defect",
+        "original_row": {
+          "sha256": "9cbcec8d73ca4197e444ac61a687f81cd5a4403139046dee0f39f6d2e78c59f4",
+          "bytes": 1114
+        },
+        "incumbent_prompt": {
+          "sha256": "386d7d3894d05eff825a1daf5001000f7ca0a3d641ac5be45137786d69740a83",
+          "bytes": 2903
+        },
+        "trials": [
+          {
+            "cite": 2,
+            "request": {
+              "sha256": "81ff99af607a6bb34816d508b1752b28adacf06082b08fdb4b872c9bd3c41393",
+              "bytes": 1470
+            },
+            "prompt_tokens": 245,
+            "output_tokens": 8,
+            "elapsed_ns": 7834225900
+          },
+          {
+            "cite": 1,
+            "request": {
+              "sha256": "21a5e86678ba9f3e55f7a1b6de5c2cc7d0073fd822a744c6a982dfefcd5fede5",
+              "bytes": 1470
+            },
+            "prompt_tokens": 245,
+            "output_tokens": 8,
+            "elapsed_ns": 364449500
+          }
+        ],
+        "predictions": {
+          "refer_all": false,
+          "explicit_refutation": false,
+          "nearest": true,
+          "three_unanimous": false,
+          "qwen_forward": true,
+          "qwen_reverse": true,
+          "qwen_agree_on_citation": true
+        }
+      },
+      {
+        "id": "dryrun-blocked",
+        "gold": "real_defect",
+        "original_row": {
+          "sha256": "e67cbd785738e9733f8ec505e4fb97e62f82b4f5e5eb883a3ef2ba3f3153c8a8",
+          "bytes": 792
+        },
+        "incumbent_prompt": {
+          "sha256": "6ace97025573436678f7b23336f3ab50a2ec0f7140c5bc711a1ec5dc7228a376",
+          "bytes": 2613
+        },
+        "trials": [
+          {
+            "cite": 1,
+            "request": {
+              "sha256": "54da90a5010c56530c65d5f534abc0b2ad19d7195c5cbea629175df936d21a08",
+              "bytes": 1180
+            },
+            "prompt_tokens": 187,
+            "output_tokens": 8,
+            "elapsed_ns": 418739200
+          },
+          {
+            "cite": 2,
+            "request": {
+              "sha256": "5cbb49639bebeef36808fad76b372dca2de422b65f82eecb62cd8e7df9e6bed4",
+              "bytes": 1180
+            },
+            "prompt_tokens": 187,
+            "output_tokens": 8,
+            "elapsed_ns": 367284600
+          }
+        ],
+        "predictions": {
+          "refer_all": false,
+          "explicit_refutation": false,
+          "nearest": false,
+          "three_unanimous": false,
+          "qwen_forward": true,
+          "qwen_reverse": true,
+          "qwen_agree_on_citation": true
+        }
+      },
+      {
+        "id": "uninstall-exit0",
+        "gold": "real_defect",
+        "original_row": {
+          "sha256": "1cb3cb39d71682021b7fe1d6f44d9899b5f3890d1c3b5ab0c8a868bcdfedbcbf",
+          "bytes": 713
+        },
+        "incumbent_prompt": {
+          "sha256": "910892fd1aba9bc43038b2bc9f87ffbb306081cd23fa74852602ea98f65c3b69",
+          "bytes": 2572
+        },
+        "trials": [
+          {
+            "cite": 2,
+            "request": {
+              "sha256": "f54958ebfc052a7dd2ad9037e2867b048359897929776e30fa18679155498b06",
+              "bytes": 1139
+            },
+            "prompt_tokens": 176,
+            "output_tokens": 8,
+            "elapsed_ns": 377301100
+          },
+          {
+            "cite": 1,
+            "request": {
+              "sha256": "7ce30ddedcae44dcc623bd700de05758319f5fa896deab28a1c518b58b729860",
+              "bytes": 1139
+            },
+            "prompt_tokens": 176,
+            "output_tokens": 8,
+            "elapsed_ns": 336396700
+          }
+        ],
+        "predictions": {
+          "refer_all": false,
+          "explicit_refutation": false,
+          "nearest": false,
+          "three_unanimous": false,
+          "qwen_forward": true,
+          "qwen_reverse": true,
+          "qwen_agree_on_citation": true
+        }
+      },
+      {
+        "id": "quote-validation",
+        "gold": "real_defect",
+        "original_row": {
+          "sha256": "03bc738d7b683c1a30acfd375c5b693af641fe683fc7246ab0857d8ba6796056",
+          "bytes": 852
+        },
+        "incumbent_prompt": {
+          "sha256": "89bcb694a1477c25fb0577882c2cc6378dfd91a14f22c2e68d54e1b0ac0b4719",
+          "bytes": 2707
+        },
+        "trials": [
+          {
+            "cite": 1,
+            "request": {
+              "sha256": "4c0d3be9153dd3e408c6c8d3cd6f8a01257d723692f3383d27064e6627bb3add",
+              "bytes": 1280
+            },
+            "prompt_tokens": 199,
+            "output_tokens": 8,
+            "elapsed_ns": 407443000
+          },
+          {
+            "cite": 2,
+            "request": {
+              "sha256": "ce5a75669a513d648aeb8d200e3ff9844ab04753c99a52f40fed529e2b438cc2",
+              "bytes": 1280
+            },
+            "prompt_tokens": 199,
+            "output_tokens": 8,
+            "elapsed_ns": 365839000
+          }
+        ],
+        "predictions": {
+          "refer_all": false,
+          "explicit_refutation": false,
+          "nearest": false,
+          "three_unanimous": false,
+          "qwen_forward": true,
+          "qwen_reverse": true,
+          "qwen_agree_on_citation": true
+        }
+      },
+      {
+        "id": "apostrophe-path",
+        "gold": "real_defect",
+        "original_row": {
+          "sha256": "78b59ffcd822c9664fdfba71c11b1dded00b25433889d8c5a0320f7c13a96465",
+          "bytes": 791
+        },
+        "incumbent_prompt": {
+          "sha256": "6fea4c134d5e5ab933ff4fc0731f103df2f82d95d63e524122ec4ff2ed346ec8",
+          "bytes": 2617
+        },
+        "trials": [
+          {
+            "cite": 2,
+            "request": {
+              "sha256": "6d1b349c964d85ed3ff38b3c4f31c3486d02c13d79b1db7874ae3ed6b6610841",
+              "bytes": 1190
+            },
+            "prompt_tokens": 189,
+            "output_tokens": 8,
+            "elapsed_ns": 529439500
+          },
+          {
+            "cite": 1,
+            "request": {
+              "sha256": "01a9fe0c8f8439a3b388c3a6c72ace34919f9f85a684f6d53bb93516281f30cd",
+              "bytes": 1190
+            },
+            "prompt_tokens": 189,
+            "output_tokens": 8,
+            "elapsed_ns": 486716500
+          }
+        ],
+        "predictions": {
+          "refer_all": false,
+          "explicit_refutation": false,
+          "nearest": false,
+          "three_unanimous": false,
+          "qwen_forward": true,
+          "qwen_reverse": true,
+          "qwen_agree_on_citation": true
+        }
+      },
+      {
+        "id": "unc-paths",
+        "gold": "real_defect",
+        "original_row": {
+          "sha256": "883c0e84b98489f174b90708859dd8c8cec2605d89bb5cea258a49edf0248d48",
+          "bytes": 903
+        },
+        "incumbent_prompt": {
+          "sha256": "5a5b55a505921d203040c56bc6ce42c84bf574883c0cd92a0aae0ec50349a1e1",
+          "bytes": 2536
+        },
+        "trials": [
+          {
+            "cite": 1,
+            "request": {
+              "sha256": "0a548963c44be1d95349e080fa21598679772354fcc0357d91ebded97de7e8bc",
+              "bytes": 1121
+            },
+            "prompt_tokens": 170,
+            "output_tokens": 8,
+            "elapsed_ns": 397632700
+          },
+          {
+            "cite": 0,
+            "request": {
+              "sha256": "afe292db27a672d523b3dfca61fd04b3853c0851564e4a38531de2718ca0ae81",
+              "bytes": 1121
+            },
+            "prompt_tokens": 171,
+            "output_tokens": 8,
+            "elapsed_ns": 335696200
+          }
+        ],
+        "predictions": {
+          "refer_all": false,
+          "explicit_refutation": false,
+          "nearest": true,
+          "three_unanimous": false,
+          "qwen_forward": true,
+          "qwen_reverse": false,
+          "qwen_agree_on_citation": false
+        }
+      },
+      {
+        "id": "hardcoded-username",
+        "gold": "real_defect",
+        "original_row": {
+          "sha256": "ddaebfb3333c94a93ac8094df3fe0bcd951c5eb8288ecfcf73ab1e300c3e9f55",
+          "bytes": 746
+        },
+        "incumbent_prompt": {
+          "sha256": "95a85cf9bbf9835e1b81a2bb2450940d3d6245547d79012e94e7e53a403bacc2",
+          "bytes": 2598
+        },
+        "trials": [
+          {
+            "cite": 1,
+            "request": {
+              "sha256": "dbd04b809270a65560c0fa796011766a457c7bdd35bd3c892aaa254743cfa0d9",
+              "bytes": 1165
+            },
+            "prompt_tokens": 176,
+            "output_tokens": 8,
+            "elapsed_ns": 406604900
+          },
+          {
+            "cite": 2,
+            "request": {
+              "sha256": "2bcdb75ba5b5c21929d76f5872f63776a85e393bb7cbdacd93d24e0d65f732f0",
+              "bytes": 1165
+            },
+            "prompt_tokens": 176,
+            "output_tokens": 8,
+            "elapsed_ns": 393979600
+          }
+        ],
+        "predictions": {
+          "refer_all": false,
+          "explicit_refutation": false,
+          "nearest": false,
+          "three_unanimous": false,
+          "qwen_forward": true,
+          "qwen_reverse": true,
+          "qwen_agree_on_citation": true
+        }
+      },
+      {
+        "id": "audit-log-observability",
+        "gold": "enhancement_opportunity",
+        "original_row": {
+          "sha256": "dd0fe7c3150c7f53055823c13d30ae5191a5fd16e881b1cff2e3509d434ea799",
+          "bytes": 805
+        },
+        "incumbent_prompt": {
+          "sha256": "2e3d695096cbcf2efde682579b230dbe823837f518aa401979fed930d5565e9c",
+          "bytes": 2626
+        },
+        "trials": [
+          {
+            "cite": 2,
+            "request": {
+              "sha256": "a249be25e9db512c130eaa3ca21f365c1b3c5c28795061fe88ce753e4afe9a51",
+              "bytes": 1193
+            },
+            "prompt_tokens": 180,
+            "output_tokens": 8,
+            "elapsed_ns": 383389400
+          },
+          {
+            "cite": 1,
+            "request": {
+              "sha256": "c39a2a8dbb08b42125b941defdd6317d250d1fdb45e2f761b4190a0a61ade26b",
+              "bytes": 1193
+            },
+            "prompt_tokens": 180,
+            "output_tokens": 8,
+            "elapsed_ns": 335844600
+          }
+        ],
+        "predictions": {
+          "refer_all": false,
+          "explicit_refutation": false,
+          "nearest": false,
+          "three_unanimous": false,
+          "qwen_forward": true,
+          "qwen_reverse": true,
+          "qwen_agree_on_citation": true
+        }
+      },
+      {
+        "id": "whitelist-gate-weakening",
+        "gold": "false_positive",
+        "original_row": {
+          "sha256": "c64f4a441faee15d529291803e0a4cf0b5297649c9acd8b7ec45d1c6acc9e8fb",
+          "bytes": 1140
+        },
+        "incumbent_prompt": {
+          "sha256": "ff8be32b53a49732f9de6976be50440abc013e361e5ce1a8b7681e29476791c3",
+          "bytes": 2707
+        },
+        "trials": [
+          {
+            "cite": 2,
+            "request": {
+              "sha256": "add86eb7927c1ed2100578d8fb5d46817ffa2000d3134d684061e29a3f75c5f8",
+              "bytes": 1274
+            },
+            "prompt_tokens": 206,
+            "output_tokens": 8,
+            "elapsed_ns": 441798200
+          },
+          {
+            "cite": 1,
+            "request": {
+              "sha256": "bfb91f78d5aebd5c32d032bf312f6b0414d30137c21378279be4a91eba804569",
+              "bytes": 1274
+            },
+            "prompt_tokens": 207,
+            "output_tokens": 8,
+            "elapsed_ns": 361479600
+          }
+        ],
+        "predictions": {
+          "refer_all": false,
+          "explicit_refutation": false,
+          "nearest": true,
+          "three_unanimous": false,
+          "qwen_forward": true,
+          "qwen_reverse": true,
+          "qwen_agree_on_citation": true
+        }
+      },
+      {
+        "id": "ps1-syntax-gate",
+        "gold": "enhancement_opportunity",
+        "original_row": {
+          "sha256": "b5454fa3cfed4e1005dedeeb12a313c4c15725ab854ac8bbfd281ceca473be34",
+          "bytes": 809
+        },
+        "incumbent_prompt": {
+          "sha256": "3f9cac02c91bd8f9fb821d248317439f8f7ab5e633961c8a4049aa7520b932e7",
+          "bytes": 2535
+        },
+        "trials": [
+          {
+            "cite": 1,
+            "request": {
+              "sha256": "41648c4c0ee50e55c8b6cca0bd4947a0d20ac72d5bad8217653259f5fb9cb8f5",
+              "bytes": 1102
+            },
+            "prompt_tokens": 173,
+            "output_tokens": 8,
+            "elapsed_ns": 406230200
+          },
+          {
+            "cite": 2,
+            "request": {
+              "sha256": "a6ba94cc61c54d0bafd7422516e59038353c0df3ab59db1990db1f7ce28f846f",
+              "bytes": 1102
+            },
+            "prompt_tokens": 173,
+            "output_tokens": 8,
+            "elapsed_ns": 358109900
+          }
+        ],
+        "predictions": {
+          "refer_all": false,
+          "explicit_refutation": false,
+          "nearest": true,
+          "three_unanimous": false,
+          "qwen_forward": true,
+          "qwen_reverse": true,
+          "qwen_agree_on_citation": true
+        }
+      },
+      {
+        "id": "test-hardcoded-path",
+        "gold": "real_defect",
+        "original_row": {
+          "sha256": "17b4ba30ae2bdbcf4b2648bd1670a6c5ebfcbcaad19a8098eaaeb4ebae871f72",
+          "bytes": 886
+        },
+        "incumbent_prompt": {
+          "sha256": "7797e5151bc532c46704a564c9c4142b1cd800885a2f5a83ad3015ee68777d8d",
+          "bytes": 2616
+        },
+        "trials": [
+          {
+            "cite": 1,
+            "request": {
+              "sha256": "b5af1dd8fcca82d2b83d5f9d6e5587afe3c358e01d2eaa857599eb0ffad68f02",
+              "bytes": 1183
+            },
+            "prompt_tokens": 193,
+            "output_tokens": 8,
+            "elapsed_ns": 399654000
+          },
+          {
+            "cite": 1,
+            "request": {
+              "sha256": "c7bcafa32052adc7d09b37cedb826dbbc07b0da0e6cd8fbeedf2d92b1bc35c35",
+              "bytes": 1183
+            },
+            "prompt_tokens": 194,
+            "output_tokens": 8,
+            "elapsed_ns": 359128900
+          }
+        ],
+        "predictions": {
+          "refer_all": false,
+          "explicit_refutation": false,
+          "nearest": false,
+          "three_unanimous": false,
+          "qwen_forward": true,
+          "qwen_reverse": true,
+          "qwen_agree_on_citation": false
+        }
+      },
+      {
+        "id": "fixreview-parents1",
+        "gold": "false_positive",
+        "original_row": {
+          "sha256": "528f235538079d774c27c7f39063e4361f558538f1c2c6c943c2696565855a75",
+          "bytes": 973
+        },
+        "incumbent_prompt": {
+          "sha256": "5d9946448ba09bbbdc594afdbcbf1325b7d6695defbd933259aa93ffa7f33112",
+          "bytes": 2582
+        },
+        "trials": [
+          {
+            "cite": 0,
+            "request": {
+              "sha256": "da7ee2e16d805e4d9178df621aee74814dec39dba4f8ffff6cae8310fbbce818",
+              "bytes": 1149
+            },
+            "prompt_tokens": 193,
+            "output_tokens": 8,
+            "elapsed_ns": 363950700
+          },
+          {
+            "cite": 0,
+            "request": {
+              "sha256": "6ea402132a223ff40b4cf083457c13533199cf2e6f0def43a33e0044505e3381",
+              "bytes": 1149
+            },
+            "prompt_tokens": 192,
+            "output_tokens": 8,
+            "elapsed_ns": 319119900
+          }
+        ],
+        "predictions": {
+          "refer_all": false,
+          "explicit_refutation": false,
+          "nearest": false,
+          "three_unanimous": false,
+          "qwen_forward": false,
+          "qwen_reverse": false,
+          "qwen_agree_on_citation": false
+        }
+      },
+      {
+        "id": "fixreview-backtick-test",
+        "gold": "false_positive",
+        "original_row": {
+          "sha256": "fbcc0b1d7facfa9882157f5c2d4d08272e8e0bc13c6ad1db60cdebdcef1623f6",
+          "bytes": 898
+        },
+        "incumbent_prompt": {
+          "sha256": "7edc0323e43410508b7015b62c6e920ae4e6cc5d17c09c86a528baa73b6c29a7",
+          "bytes": 2640
+        },
+        "trials": [
+          {
+            "cite": 1,
+            "request": {
+              "sha256": "3a377dc5e6ddf86c06bb6067e411af14e48d950bcba2b42fed50613e06f85e59",
+              "bytes": 1210
+            },
+            "prompt_tokens": 197,
+            "output_tokens": 8,
+            "elapsed_ns": 379222400
+          },
+          {
+            "cite": 1,
+            "request": {
+              "sha256": "036b323cc4df91d4d88742f183461812c4d6233e96d62b6abac0f709b7b7eedd",
+              "bytes": 1210
+            },
+            "prompt_tokens": 197,
+            "output_tokens": 8,
+            "elapsed_ns": 357359900
+          }
+        ],
+        "predictions": {
+          "refer_all": false,
+          "explicit_refutation": false,
+          "nearest": false,
+          "three_unanimous": false,
+          "qwen_forward": true,
+          "qwen_reverse": true,
+          "qwen_agree_on_citation": false
+        }
+      },
+      {
+        "id": "regression-ui-suite",
+        "gold": "false_positive",
+        "original_row": {
+          "sha256": "7f66b98a6eb52ee2e8d72e96928d51ef02f17a8469af53070042220e6ae867af",
+          "bytes": 889
+        },
+        "incumbent_prompt": {
+          "sha256": "6b0439eb22b94cbb4a0c6c1dee1de1184934fdc2cd43948ae797a47483e9c5a4",
+          "bytes": 2541
+        },
+        "trials": [
+          {
+            "cite": 0,
+            "request": {
+              "sha256": "31214a4d008d1ec5b045f92ec2386a1def219c968750a86737fb189224111152",
+              "bytes": 1108
+            },
+            "prompt_tokens": 170,
+            "output_tokens": 8,
+            "elapsed_ns": 347889800
+          },
+          {
+            "cite": 2,
+            "request": {
+              "sha256": "f445503459c6d2cbad57480386d9a4c7485023ad8ea00d793f02c26efecb4178",
+              "bytes": 1108
+            },
+            "prompt_tokens": 170,
+            "output_tokens": 8,
+            "elapsed_ns": 331006700
+          }
+        ],
+        "predictions": {
+          "refer_all": false,
+          "explicit_refutation": false,
+          "nearest": false,
+          "three_unanimous": false,
+          "qwen_forward": false,
+          "qwen_reverse": true,
+          "qwen_agree_on_citation": false
+        }
+      },
+      {
+        "id": "cimergewait-exit0",
+        "gold": "real_defect",
+        "original_row": {
+          "sha256": "bac32221a9b7cdcda2200cee83dccbb91974d2e985b184975475162f72ac58e8",
+          "bytes": 960
+        },
+        "incumbent_prompt": {
+          "sha256": "89f6fa85307e441ad4245e36db46da6713112fa98afc8802a55bf99b565b1b46",
+          "bytes": 2611
+        },
+        "trials": [
+          {
+            "cite": 2,
+            "request": {
+              "sha256": "220f9387b849c9e5defb334e2ba85690abc88fea6f88f98c1a18590a844d80b5",
+              "bytes": 1178
+            },
+            "prompt_tokens": 192,
+            "output_tokens": 8,
+            "elapsed_ns": 381796800
+          },
+          {
+            "cite": 1,
+            "request": {
+              "sha256": "8d7188c3cb0589642300e10513c46e68e2b5f245b3302d1ee21aa6cab5650146",
+              "bytes": 1178
+            },
+            "prompt_tokens": 191,
+            "output_tokens": 8,
+            "elapsed_ns": 340076800
+          }
+        ],
+        "predictions": {
+          "refer_all": false,
+          "explicit_refutation": false,
+          "nearest": false,
+          "three_unanimous": false,
+          "qwen_forward": true,
+          "qwen_reverse": true,
+          "qwen_agree_on_citation": true
+        }
+      },
+      {
+        "id": "vbs-syntax-validity",
+        "gold": "false_positive",
+        "original_row": {
+          "sha256": "ac1190770aa2a14f9ee6dfd432d144634c2de90433f523950c9eb082396ddb14",
+          "bytes": 1008
+        },
+        "incumbent_prompt": {
+          "sha256": "50ce540ad18b968c1ea54fddb201dc9c214f7038f9f296d8e9366a6dc6475ebf",
+          "bytes": 2666
+        },
+        "trials": [
+          {
+            "cite": 1,
+            "request": {
+              "sha256": "5c8574824f3265241ee0fad966b59df85e045b683f4b9b329a7d9479ec940146",
+              "bytes": 1233
+            },
+            "prompt_tokens": 215,
+            "output_tokens": 8,
+            "elapsed_ns": 420988900
+          },
+          {
+            "cite": 2,
+            "request": {
+              "sha256": "c2a231e1ce8b6945b9688f9ea1eeb5b26f7a2487915eb38fab6ef1f25cad6463",
+              "bytes": 1233
+            },
+            "prompt_tokens": 215,
+            "output_tokens": 8,
+            "elapsed_ns": 360705500
+          }
+        ],
+        "predictions": {
+          "refer_all": false,
+          "explicit_refutation": false,
+          "nearest": false,
+          "three_unanimous": false,
+          "qwen_forward": true,
+          "qwen_reverse": true,
+          "qwen_agree_on_citation": true
+        }
+      }
+    ],
+    "scores": {
+      "refer_all": {
+        "correct_refutations": 0,
+        "incorrect_dismissals": 0,
+        "referred": 16
+      },
+      "explicit_refutation": {
+        "correct_refutations": 0,
+        "incorrect_dismissals": 0,
+        "referred": 16
+      },
+      "nearest": {
+        "correct_refutations": 1,
+        "incorrect_dismissals": 3,
+        "referred": 12
+      },
+      "three_unanimous": {
+        "correct_refutations": 0,
+        "incorrect_dismissals": 0,
+        "referred": 16
+      },
+      "qwen_forward": {
+        "correct_refutations": 3,
+        "incorrect_dismissals": 11,
+        "referred": 2
+      },
+      "qwen_reverse": {
+        "correct_refutations": 4,
+        "incorrect_dismissals": 10,
+        "referred": 2
+      },
+      "qwen_agree_on_citation": {
+        "correct_refutations": 2,
+        "incorrect_dismissals": 9,
+        "referred": 5
+      }
+    },
+    "incumbent_schema": {
+      "sha256": "5ae01dfe53fb82f5589be87039bac4e6e1e6295e0942ed2b37f65e1c52639a15",
+      "bytes": 4523
+    }
+  },
+  "repair_owner": {
+    "model": "qwen3-coder:30b",
+    "cases": [
+      {
+        "slug": "st01",
+        "expected": "st01",
+        "test_output": {
+          "sha256": "d4891aa7af044742394803dd1909c81fcdf744c2f96ee97332779e085dff8799",
+          "bytes": 1399
+        },
+        "packet": {
+          "sha256": "e5e3507d6b96b461e785ff7b82b31d1ea1ed30f01398f284f2df5530fc466d8a",
+          "bytes": 8819
+        },
+        "top": "st01",
+        "score": 0.7136449895904969,
+        "margin": 0.5771623425439351,
+        "trials": [
+          {
+            "owner": 1,
+            "request": {
+              "sha256": "72125794282116e0655e57a94b395e6082b2335932782da140f3fe8c9b4447e9",
+              "bytes": 8788
+            },
+            "prompt_tokens": 1853,
+            "output_tokens": 7,
+            "elapsed_ns": 1288232500
+          },
+          {
+            "owner": 12,
+            "request": {
+              "sha256": "055ce66e3e04ccbf31adc640864bb79a333f92240067bd4605119535f0a0ef3c",
+              "bytes": 8788
+            },
+            "prompt_tokens": 1853,
+            "output_tokens": 8,
+            "elapsed_ns": 1142240700
+          }
+        ],
+        "qwen": [
+          "st01",
+          "st01"
+        ],
+        "predictions": {
+          "lexical": "st01",
+          "qwen_forward": "st01",
+          "qwen_reverse": "st01",
+          "qwen_agree": "st01"
+        }
+      },
+      {
+        "slug": "st01",
+        "expected": null,
+        "test_output": {
+          "sha256": "d4891aa7af044742394803dd1909c81fcdf744c2f96ee97332779e085dff8799",
+          "bytes": 1399
+        },
+        "packet": {
+          "sha256": "a79d0040e8e8f477a47d8d40812b5997cecbd8695679e83772af967459ae3472",
+          "bytes": 8288
+        },
+        "top": "st12",
+        "score": 0.2253590313341252,
+        "margin": 0.13206317448392546,
+        "trials": [
+          {
+            "owner": 0,
+            "request": {
+              "sha256": "74d9baef71a7abab134d66d12f9e7767e088b1d7dc19b330cf7beb87a217a5ed",
+              "bytes": 8309
+            },
+            "prompt_tokens": 1751,
+            "output_tokens": 7,
+            "elapsed_ns": 1101974600
+          },
+          {
+            "owner": 0,
+            "request": {
+              "sha256": "34efab15dc8178ac12461ff525496ca326713fd5dac5dcf2afd0f1d6151e4778",
+              "bytes": 8309
+            },
+            "prompt_tokens": 1751,
+            "output_tokens": 7,
+            "elapsed_ns": 1720672200
+          }
+        ],
+        "qwen": [
+          null,
+          null
+        ],
+        "predictions": {
+          "lexical": null,
+          "qwen_forward": null,
+          "qwen_reverse": null,
+          "qwen_agree": null
+        }
+      },
+      {
+        "slug": "st02",
+        "expected": "st02",
+        "test_output": {
+          "sha256": "3eee6b43f1b350bf5e078adeb9aec46d6ebcc7893153775fdbfd1b02b58c5bc2",
+          "bytes": 1274
+        },
+        "packet": {
+          "sha256": "43475f3a1d6fc289dc956cb17b472ea8f11d1ce7379cf9075b13aecc6a187e14",
+          "bytes": 8700
+        },
+        "top": "st02",
+        "score": 0.27892385535516195,
+        "margin": 0.09639097274268674,
+        "trials": [
+          {
+            "owner": 2,
+            "request": {
+              "sha256": "7f0857867167f608d6cb5cebebfed742440fa7ab7b90d88ac3a78d59780cd502",
+              "bytes": 8681
+            },
+            "prompt_tokens": 1819,
+            "output_tokens": 7,
+            "elapsed_ns": 1252593900
+          },
+          {
+            "owner": 11,
+            "request": {
+              "sha256": "19bb7ed5a8b4bce3a05cf5fc7e71da46ae25006e4f8907602637d1ae7566ddf5",
+              "bytes": 8681
+            },
+            "prompt_tokens": 1819,
+            "output_tokens": 8,
+            "elapsed_ns": 1000802300
+          }
+        ],
+        "qwen": [
+          "st02",
+          "st02"
+        ],
+        "predictions": {
+          "lexical": null,
+          "qwen_forward": "st02",
+          "qwen_reverse": "st02",
+          "qwen_agree": "st02"
+        }
+      },
+      {
+        "slug": "st02",
+        "expected": null,
+        "test_output": {
+          "sha256": "3eee6b43f1b350bf5e078adeb9aec46d6ebcc7893153775fdbfd1b02b58c5bc2",
+          "bytes": 1274
+        },
+        "packet": {
+          "sha256": "8d6901b323e7e6d3a48d40d44db35056634163eacec4822ecb8b9568a4814295",
+          "bytes": 8210
+        },
+        "top": "st06",
+        "score": 0.20878760189184167,
+        "margin": 0.038213838589848975,
+        "trials": [
+          {
+            "owner": 0,
+            "request": {
+              "sha256": "6ce04b82f18a5bdd98a053f8b02216c74d2de0d435dc52152df4598239564886",
+              "bytes": 8243
+            },
+            "prompt_tokens": 1731,
+            "output_tokens": 7,
+            "elapsed_ns": 987168200
+          },
+          {
+            "owner": 1,
+            "request": {
+              "sha256": "4da916334bdc534560f169b340185e791976ff1a3cee20fd56e43cd125f5422d",
+              "bytes": 8243
+            },
+            "prompt_tokens": 1731,
+            "output_tokens": 7,
+            "elapsed_ns": 412844500
+          }
+        ],
+        "qwen": [
+          null,
+          "st12"
+        ],
+        "predictions": {
+          "lexical": null,
+          "qwen_forward": null,
+          "qwen_reverse": "st12",
+          "qwen_agree": null
+        }
+      },
+      {
+        "slug": "st03",
+        "expected": "st03",
+        "test_output": {
+          "sha256": "0855bfdfc33e901c7ff4d9f3343ef4e6b92342384ef559b633ba5cec6e24585b",
+          "bytes": 2190
+        },
+        "packet": {
+          "sha256": "629005b107df0325ed20252fb240573c36f8cfddae5869d81c7883facb9e840d",
+          "bytes": 9678
+        },
+        "top": "st03",
+        "score": 0.6006326297112362,
+        "margin": 0.47695177894746543,
+        "trials": [
+          {
+            "owner": 3,
+            "request": {
+              "sha256": "eb9b191667b2ecad497be1b378467a5d6514c98d52765d1c5b6ef64a4e44752c",
+              "bytes": 9749
+            },
+            "prompt_tokens": 2194,
+            "output_tokens": 7,
+            "elapsed_ns": 1516370900
+          },
+          {
+            "owner": 10,
+            "request": {
+              "sha256": "6c6a44298b8399c529e86cfd3f90540b1e6df9b65cab9400048c551377fa16ce",
+              "bytes": 9749
+            },
+            "prompt_tokens": 2194,
+            "output_tokens": 8,
+            "elapsed_ns": 1035692000
+          }
+        ],
+        "qwen": [
+          "st03",
+          "st03"
+        ],
+        "predictions": {
+          "lexical": "st03",
+          "qwen_forward": "st03",
+          "qwen_reverse": "st03",
+          "qwen_agree": "st03"
+        }
+      },
+      {
+        "slug": "st03",
+        "expected": null,
+        "test_output": {
+          "sha256": "0855bfdfc33e901c7ff4d9f3343ef4e6b92342384ef559b633ba5cec6e24585b",
+          "bytes": 2190
+        },
+        "packet": {
+          "sha256": "bfd3317af08a8acba5f4fd16d6bc38becff9029edc60c32100cf448bbdb27e93",
+          "bytes": 9098
+        },
+        "top": "st11",
+        "score": 0.19920663648212666,
+        "margin": 0.05063996638972218,
+        "trials": [
+          {
+            "owner": 0,
+            "request": {
+              "sha256": "f93b7534287bf4370e602966546e5d8e667939a823427afb500b87863ccda604",
+              "bytes": 9221
+            },
+            "prompt_tokens": 2082,
+            "output_tokens": 7,
+            "elapsed_ns": 972767300
+          },
+          {
+            "owner": 0,
+            "request": {
+              "sha256": "aad0f5879391fa03d0e53d6c76c214d75e075cd68d2927cf08ae019951f73c52",
+              "bytes": 9221
+            },
+            "prompt_tokens": 2082,
+            "output_tokens": 10,
+            "elapsed_ns": 523416800
+          }
+        ],
+        "qwen": [
+          null,
+          null
+        ],
+        "predictions": {
+          "lexical": null,
+          "qwen_forward": null,
+          "qwen_reverse": null,
+          "qwen_agree": null
+        }
+      },
+      {
+        "slug": "st04",
+        "expected": "st04",
+        "test_output": {
+          "sha256": "9d79b4083381826a798d59c14a27dce1925f51a3e402e58e410d86f1877e66df",
+          "bytes": 1373
+        },
+        "packet": {
+          "sha256": "13e3644ba230211f92e86e9745a3bfc7976c1b25c112dcd3030162d7c6147b88",
+          "bytes": 8813
+        },
+        "top": "st04",
+        "score": 0.560061442129558,
+        "margin": 0.436203600450275,
+        "trials": [
+          {
+            "owner": 4,
+            "request": {
+              "sha256": "421ec7657c942f9bb046141f9bb990be6d60cca60e3b4e2c79141090efd50453",
+              "bytes": 8816
+            },
+            "prompt_tokens": 1880,
+            "output_tokens": 7,
+            "elapsed_ns": 1246654400
+          },
+          {
+            "owner": 9,
+            "request": {
+              "sha256": "0aea0e4316b104592c60335a861665899c0d01b2441f6161b4483cced1bf53c6",
+              "bytes": 8816
+            },
+            "prompt_tokens": 1880,
+            "output_tokens": 7,
+            "elapsed_ns": 998149400
+          }
+        ],
+        "qwen": [
+          "st04",
+          "st04"
+        ],
+        "predictions": {
+          "lexical": "st04",
+          "qwen_forward": "st04",
+          "qwen_reverse": "st04",
+          "qwen_agree": "st04"
+        }
+      },
+      {
+        "slug": "st04",
+        "expected": null,
+        "test_output": {
+          "sha256": "9d79b4083381826a798d59c14a27dce1925f51a3e402e58e410d86f1877e66df",
+          "bytes": 1373
+        },
+        "packet": {
+          "sha256": "29964757aa245b85c35b8c8cedfa43877601a0c642604afbd21b28606a4384a5",
+          "bytes": 8262
+        },
+        "top": "st06",
+        "score": 0.24319424214167298,
+        "margin": 0.08803115077010926,
+        "trials": [
+          {
+            "owner": 0,
+            "request": {
+              "sha256": "f78c5f9a78d6a096f762415dc936c3bb6bd36c1581d9dab7a5a56cbeb566fcc4",
+              "bytes": 8317
+            },
+            "prompt_tokens": 1770,
+            "output_tokens": 7,
+            "elapsed_ns": 754500300
+          },
+          {
+            "owner": 8,
+            "request": {
+              "sha256": "9f9f118a923acab1bc3b1b8c48efd4fc8767bf76f10dbea3d97a81824e19e639",
+              "bytes": 8317
+            },
+            "prompt_tokens": 1770,
+            "output_tokens": 7,
+            "elapsed_ns": 461954800
+          }
+        ],
+        "qwen": [
+          null,
+          "st05"
+        ],
+        "predictions": {
+          "lexical": null,
+          "qwen_forward": null,
+          "qwen_reverse": "st05",
+          "qwen_agree": null
+        }
+      },
+      {
+        "slug": "st05",
+        "expected": "st05",
+        "test_output": {
+          "sha256": "9c3f79faa3fbdc054d4ef436e1ffe02a1c869f2464fed071be538ecabc69063f",
+          "bytes": 1047
+        },
+        "packet": {
+          "sha256": "d395e49ab6aabf5e6414ef66e6efa390f43c5cf371fd902cea7af8b79df5de9e",
+          "bytes": 8457
+        },
+        "top": "st05",
+        "score": 0.6236238943404624,
+        "margin": 0.5322986969133429,
+        "trials": [
+          {
+            "owner": 5,
+            "request": {
+              "sha256": "f96b3b046d4cfef5b25bf45a5143d2c2fb9aa54121fb2af1a94d379a89599600",
+              "bytes": 8416
+            },
+            "prompt_tokens": 1790,
+            "output_tokens": 7,
+            "elapsed_ns": 1281037200
+          },
+          {
+            "owner": 8,
+            "request": {
+              "sha256": "8f6f2ceaa45e85f27a5acb56861d3b6d8cdaf1aeb33b9685aef17ced34dc0a25",
+              "bytes": 8416
+            },
+            "prompt_tokens": 1790,
+            "output_tokens": 7,
+            "elapsed_ns": 1023601500
+          }
+        ],
+        "qwen": [
+          "st05",
+          "st05"
+        ],
+        "predictions": {
+          "lexical": "st05",
+          "qwen_forward": "st05",
+          "qwen_reverse": "st05",
+          "qwen_agree": "st05"
+        }
+      },
+      {
+        "slug": "st05",
+        "expected": null,
+        "test_output": {
+          "sha256": "9c3f79faa3fbdc054d4ef436e1ffe02a1c869f2464fed071be538ecabc69063f",
+          "bytes": 1047
+        },
+        "packet": {
+          "sha256": "564aa17b7176bb51867197132fe4dd13e54654d6bb85a5a0af7b48d95f0cb710",
+          "bytes": 7895
+        },
+        "top": "st02",
+        "score": 0.1368532969290859,
+        "margin": 0.027781636465238943,
+        "trials": [
+          {
+            "owner": 0,
+            "request": {
+              "sha256": "fbaa7f1048df7e81ba3de8c7ebcfcf65dad594d0011ec2a6c6632623e6d04c41",
+              "bytes": 7918
+            },
+            "prompt_tokens": 1665,
+            "output_tokens": 7,
+            "elapsed_ns": 731271400
+          },
+          {
+            "owner": 8,
+            "request": {
+              "sha256": "28469fd734285d52a51e5f1c5a0fea9a8b089d7cc3d387f801e1d9fb58217720",
+              "bytes": 7918
+            },
+            "prompt_tokens": 1665,
+            "output_tokens": 7,
+            "elapsed_ns": 503349300
+          }
+        ],
+        "qwen": [
+          null,
+          "st04"
+        ],
+        "predictions": {
+          "lexical": null,
+          "qwen_forward": null,
+          "qwen_reverse": "st04",
+          "qwen_agree": null
+        }
+      },
+      {
+        "slug": "st06",
+        "expected": "st06",
+        "test_output": {
+          "sha256": "1341d8551ec3438883be75aa281883cae00e5742b43f895667b49915e50efeee",
+          "bytes": 1029
+        },
+        "packet": {
+          "sha256": "713970e3192b0ac99bf4d8cb0c37d2876da56869effd9b6c09dc7b0049823450",
+          "bytes": 8429
+        },
+        "top": "st06",
+        "score": 0.5117107495955496,
+        "margin": 0.33789408718842295,
+        "trials": [
+          {
+            "owner": 6,
+            "request": {
+              "sha256": "55153ad2364c6e13468ec0addf2f47ae3f07ffd4fb62b85bf2c80094562cb088",
+              "bytes": 8378
+            },
+            "prompt_tokens": 1749,
+            "output_tokens": 7,
+            "elapsed_ns": 1198222600
+          },
+          {
+            "owner": 7,
+            "request": {
+              "sha256": "6f5e8311008de121cf99d0b14cd6e814189b33461203dbff297aa276c4256eb7",
+              "bytes": 8378
+            },
+            "prompt_tokens": 1749,
+            "output_tokens": 7,
+            "elapsed_ns": 973440000
+          }
+        ],
+        "qwen": [
+          "st06",
+          "st06"
+        ],
+        "predictions": {
+          "lexical": "st06",
+          "qwen_forward": "st06",
+          "qwen_reverse": "st06",
+          "qwen_agree": "st06"
+        }
+      },
+      {
+        "slug": "st06",
+        "expected": null,
+        "test_output": {
+          "sha256": "1341d8551ec3438883be75aa281883cae00e5742b43f895667b49915e50efeee",
+          "bytes": 1029
+        },
+        "packet": {
+          "sha256": "b58c54c9f08c85bf95241b600f3ebf73e792367d38d9652dbbfdcf7f27f02201",
+          "bytes": 7850
+        },
+        "top": "st12",
+        "score": 0.24127891513575928,
+        "margin": 0.0627118793122729,
+        "trials": [
+          {
+            "owner": 2,
+            "request": {
+              "sha256": "8ed84fd1a3cb575ef4e28e971f33ebdb5e1f4b7f0891753132a937de8acada62",
+              "bytes": 7863
+            },
+            "prompt_tokens": 1631,
+            "output_tokens": 7,
+            "elapsed_ns": 700011700
+          },
+          {
+            "owner": 1,
+            "request": {
+              "sha256": "d093e1d628dfb4a58e6dfb4e700c8df4709a12e6262073c5a43e4304f2d04d46",
+              "bytes": 7863
+            },
+            "prompt_tokens": 1631,
+            "output_tokens": 7,
+            "elapsed_ns": 595351600
+          }
+        ],
+        "qwen": [
+          "st02",
+          "st12"
+        ],
+        "predictions": {
+          "lexical": null,
+          "qwen_forward": "st02",
+          "qwen_reverse": "st12",
+          "qwen_agree": null
+        }
+      },
+      {
+        "slug": "st07",
+        "expected": "st07",
+        "test_output": {
+          "sha256": "bb4c0bd5239ba85cfc71bed74f0afab8a28130d87212fe27f00a763484531b44",
+          "bytes": 1270
+        },
+        "packet": {
+          "sha256": "3dbbf95c1f15ee5e9ac5971c92d05489b336c7f90bc2ee7833dc7ab3361289e1",
+          "bytes": 8689
+        },
+        "top": "st07",
+        "score": 0.5220654677393188,
+        "margin": 0.4431715572682917,
+        "trials": [
+          {
+            "owner": 7,
+            "request": {
+              "sha256": "9b1016cf030151e6c2b8476f2d85f5e8d4024502f7b36c7c83b4d2130e9ba6b3",
+              "bytes": 8662
+            },
+            "prompt_tokens": 1895,
+            "output_tokens": 7,
+            "elapsed_ns": 1254122700
+          },
+          {
+            "owner": 6,
+            "request": {
+              "sha256": "e6a738bd592f6c1742602ea6dd41fd9fd4b0799ae66a858570dc6b784b9acf18",
+              "bytes": 8662
+            },
+            "prompt_tokens": 1895,
+            "output_tokens": 7,
+            "elapsed_ns": 1019649100
+          }
+        ],
+        "qwen": [
+          "st07",
+          "st07"
+        ],
+        "predictions": {
+          "lexical": "st07",
+          "qwen_forward": "st07",
+          "qwen_reverse": "st07",
+          "qwen_agree": "st07"
+        }
+      },
+      {
+        "slug": "st07",
+        "expected": null,
+        "test_output": {
+          "sha256": "bb4c0bd5239ba85cfc71bed74f0afab8a28130d87212fe27f00a763484531b44",
+          "bytes": 1270
+        },
+        "packet": {
+          "sha256": "133eca79ce420ad38097ec4fb5bc8b85fa6e08f1ff91b68ec41be9fb69f4aaa9",
+          "bytes": 8064
+        },
+        "top": "st08",
+        "score": 0.14111932284921921,
+        "margin": 0.01871269278423976,
+        "trials": [
+          {
+            "owner": 5,
+            "request": {
+              "sha256": "b4527be3970fbdf2e8323a7ef993ed55ace5e80a9cb3991cbea458306565b064",
+              "bytes": 8101
+            },
+            "prompt_tokens": 1770,
+            "output_tokens": 7,
+            "elapsed_ns": 692611700
+          },
+          {
+            "owner": 7,
+            "request": {
+              "sha256": "2be6093a562fe9954b2a834b9c9c77c207715c2dd09015b414d7988aa2c446ab",
+              "bytes": 8101
+            },
+            "prompt_tokens": 1770,
+            "output_tokens": 7,
+            "elapsed_ns": 725179900
+          }
+        ],
+        "qwen": [
+          "st05",
+          "st05"
+        ],
+        "predictions": {
+          "lexical": null,
+          "qwen_forward": "st05",
+          "qwen_reverse": "st05",
+          "qwen_agree": "st05"
+        }
+      },
+      {
+        "slug": "st08",
+        "expected": "st08",
+        "test_output": {
+          "sha256": "ac768fd0e6797114976adceb2933fe4fbe25e999b9f6bdaf42eac708136378b4",
+          "bytes": 985
+        },
+        "packet": {
+          "sha256": "30b25394276c2c500fbe620ae4ff22471699dec823cd45d1e14448a148851cb4",
+          "bytes": 8391
+        },
+        "top": "st08",
+        "score": 0.5975091012115366,
+        "margin": 0.5110826714451351,
+        "trials": [
+          {
+            "owner": 8,
+            "request": {
+              "sha256": "47c9ffe089fa59fc5b0b8371f8ee312bc34e2ae883d394c55ff8d4150e8af164",
+              "bytes": 8350
+            },
+            "prompt_tokens": 1734,
+            "output_tokens": 7,
+            "elapsed_ns": 1173713000
+          },
+          {
+            "owner": 5,
+            "request": {
+              "sha256": "3c6c9eb2a58497c83a43059bc5051e0453a4d906daf2e5a28be0a05707db5fa9",
+              "bytes": 8350
+            },
+            "prompt_tokens": 1734,
+            "output_tokens": 7,
+            "elapsed_ns": 992290000
+          }
+        ],
+        "qwen": [
+          "st08",
+          "st08"
+        ],
+        "predictions": {
+          "lexical": "st08",
+          "qwen_forward": "st08",
+          "qwen_reverse": "st08",
+          "qwen_agree": "st08"
+        }
+      },
+      {
+        "slug": "st08",
+        "expected": null,
+        "test_output": {
+          "sha256": "ac768fd0e6797114976adceb2933fe4fbe25e999b9f6bdaf42eac708136378b4",
+          "bytes": 985
+        },
+        "packet": {
+          "sha256": "b115a118875b296382cd76002e3e300379c2b87e62351b68975973d15514cee7",
+          "bytes": 7740
+        },
+        "top": "st09",
+        "score": 0.1611020612642778,
+        "margin": 0.011981580644279066,
+        "trials": [
+          {
+            "owner": 0,
+            "request": {
+              "sha256": "f5e49d2f77bf599866cd56793155a02f1403566d7fc2c68457ade56495f0d986",
+              "bytes": 7769
+            },
+            "prompt_tokens": 1611,
+            "output_tokens": 7,
+            "elapsed_ns": 480181700
+          },
+          {
+            "owner": 1,
+            "request": {
+              "sha256": "d30bfa51fa0d57a627dcc4a1f7b31d2b37974afa44806da0a65212f42a807902",
+              "bytes": 7769
+            },
+            "prompt_tokens": 1611,
+            "output_tokens": 7,
+            "elapsed_ns": 746935800
+          }
+        ],
+        "qwen": [
+          null,
+          "st12"
+        ],
+        "predictions": {
+          "lexical": null,
+          "qwen_forward": null,
+          "qwen_reverse": "st12",
+          "qwen_agree": null
+        }
+      },
+      {
+        "slug": "st09",
+        "expected": "st09",
+        "test_output": {
+          "sha256": "edecc67a78942fa551741896b91d2147672a552dc8e853918293b30f31d8b2f6",
+          "bytes": 1117
+        },
+        "packet": {
+          "sha256": "766431d32913b134e0e98dcb69f8d574fc87e929b30dc8e228422916e7bd0af7",
+          "bytes": 8530
+        },
+        "top": "st09",
+        "score": 0.461177937784926,
+        "margin": 0.2885354469381934,
+        "trials": [
+          {
+            "owner": 9,
+            "request": {
+              "sha256": "37d5f880c756945c8dc52c103d88d63bac96ed85ec0f0605bc08e530b4dcf160",
+              "bytes": 8499
+            },
+            "prompt_tokens": 1743,
+            "output_tokens": 7,
+            "elapsed_ns": 1213893400
+          },
+          {
+            "owner": 4,
+            "request": {
+              "sha256": "7714bb7d8f896bc98556c198749669d6ad53d080d3e136436690d3a1a9ef64bb",
+              "bytes": 8499
+            },
+            "prompt_tokens": 1743,
+            "output_tokens": 7,
+            "elapsed_ns": 1061583100
+          }
+        ],
+        "qwen": [
+          "st09",
+          "st09"
+        ],
+        "predictions": {
+          "lexical": "st09",
+          "qwen_forward": "st09",
+          "qwen_reverse": "st09",
+          "qwen_agree": "st09"
+        }
+      },
+      {
+        "slug": "st09",
+        "expected": null,
+        "test_output": {
+          "sha256": "edecc67a78942fa551741896b91d2147672a552dc8e853918293b30f31d8b2f6",
+          "bytes": 1117
+        },
+        "packet": {
+          "sha256": "145027bd16451f043500566ceea532621085b3189d1a287d9fe090d4a8415be0",
+          "bytes": 7857
+        },
+        "top": "st12",
+        "score": 0.21174461595764235,
+        "margin": 0.027682942603342864,
+        "trials": [
+          {
+            "owner": 6,
+            "request": {
+              "sha256": "e572a3d70f52c175b83e86f0fd93a56173f341f964ecb94ccd34daa3e3fec915",
+              "bytes": 7902
+            },
+            "prompt_tokens": 1620,
+            "output_tokens": 7,
+            "elapsed_ns": 501887200
+          },
+          {
+            "owner": 6,
+            "request": {
+              "sha256": "6b7ac5bbfd2a059dc18643e1008a759be89c0d68919d3001929b49cfe14ebb37",
+              "bytes": 7902
+            },
+            "prompt_tokens": 1620,
+            "output_tokens": 7,
+            "elapsed_ns": 811502600
+          }
+        ],
+        "qwen": [
+          "st06",
+          "st06"
+        ],
+        "predictions": {
+          "lexical": null,
+          "qwen_forward": "st06",
+          "qwen_reverse": "st06",
+          "qwen_agree": "st06"
+        }
+      },
+      {
+        "slug": "st10",
+        "expected": "st10",
+        "test_output": {
+          "sha256": "4bdadfb762e10c19b760712f52f185cbf21784779a45791f2284162a60b23873",
+          "bytes": 2320
+        },
+        "packet": {
+          "sha256": "4a10143ef95f5cb7e801719c7ef9ccfe0fe6c8eee80c557456611a9f4e2d297c",
+          "bytes": 9840
+        },
+        "top": "st10",
+        "score": 0.5864159498537904,
+        "margin": 0.4696529920561645,
+        "trials": [
+          {
+            "owner": 10,
+            "request": {
+              "sha256": "de61baf878cc55dbf9296ef47cd33f24394cfbc43e7f584164e88aae8d22e812",
+              "bytes": 9945
+            },
+            "prompt_tokens": 2154,
+            "output_tokens": 8,
+            "elapsed_ns": 2658010100
+          },
+          {
+            "owner": 3,
+            "request": {
+              "sha256": "5d84302d2ae7bc82f369740cc7bb514deb7c809dd41d7018f29e9ed2aa6ad7c2",
+              "bytes": 9945
+            },
+            "prompt_tokens": 2154,
+            "output_tokens": 7,
+            "elapsed_ns": 1010970000
+          }
+        ],
+        "qwen": [
+          "st10",
+          "st10"
+        ],
+        "predictions": {
+          "lexical": "st10",
+          "qwen_forward": "st10",
+          "qwen_reverse": "st10",
+          "qwen_agree": "st10"
+        }
+      },
+      {
+        "slug": "st10",
+        "expected": null,
+        "test_output": {
+          "sha256": "4bdadfb762e10c19b760712f52f185cbf21784779a45791f2284162a60b23873",
+          "bytes": 2320
+        },
+        "packet": {
+          "sha256": "ae52fad54b40311afbb0793b9f0d9d01d613818c003ddff156ebb338f06703ab",
+          "bytes": 9163
+        },
+        "top": "st12",
+        "score": 0.24288129975743347,
+        "margin": 0.08514625044228255,
+        "trials": [
+          {
+            "owner": 11,
+            "request": {
+              "sha256": "496d5e876159eac3f39709e09ccc1eae891d2e316fff463f57de0bb8cdd3ac31",
+              "bytes": 9338
+            },
+            "prompt_tokens": 2024,
+            "output_tokens": 8,
+            "elapsed_ns": 463989100
+          },
+          {
+            "owner": 1,
+            "request": {
+              "sha256": "df974fe01ef00b91245732fa185d61cd985178fdf3add463c8788e322a071809",
+              "bytes": 9338
+            },
+            "prompt_tokens": 2024,
+            "output_tokens": 7,
+            "elapsed_ns": 804476400
+          }
+        ],
+        "qwen": [
+          "st12",
+          "st12"
+        ],
+        "predictions": {
+          "lexical": null,
+          "qwen_forward": "st12",
+          "qwen_reverse": "st12",
+          "qwen_agree": "st12"
+        }
+      },
+      {
+        "slug": "st11",
+        "expected": "st11",
+        "test_output": {
+          "sha256": "e7e4f0f9fd4bfd94edb0e92395566df5d8548af4ca0f27bf40b0e26e5350d689",
+          "bytes": 1748
+        },
+        "packet": {
+          "sha256": "30535a4735fd537f058b0f8b1f84ea4377ce61749ae011ece443829608203afc",
+          "bytes": 9203
+        },
+        "top": "st11",
+        "score": 0.47533889904695725,
+        "margin": 0.37046535756061505,
+        "trials": [
+          {
+            "owner": 11,
+            "request": {
+              "sha256": "385d93910218164e59a4d324aa31514419d7a4bb83390cbd6a1716c0e8c8589d",
+              "bytes": 9228
+            },
+            "prompt_tokens": 1932,
+            "output_tokens": 8,
+            "elapsed_ns": 1363878400
+          },
+          {
+            "owner": 2,
+            "request": {
+              "sha256": "31328f2beb5836d723d770e148ec283dae74fe9a08f1bf9fb9795f101d50566b",
+              "bytes": 9228
+            },
+            "prompt_tokens": 1932,
+            "output_tokens": 7,
+            "elapsed_ns": 1004938100
+          }
+        ],
+        "qwen": [
+          "st11",
+          "st11"
+        ],
+        "predictions": {
+          "lexical": "st11",
+          "qwen_forward": "st11",
+          "qwen_reverse": "st11",
+          "qwen_agree": "st11"
+        }
+      },
+      {
+        "slug": "st11",
+        "expected": null,
+        "test_output": {
+          "sha256": "e7e4f0f9fd4bfd94edb0e92395566df5d8548af4ca0f27bf40b0e26e5350d689",
+          "bytes": 1748
+        },
+        "packet": {
+          "sha256": "6fdb95c7bde348fcfe54acc1a49adc59bf43a95a8dfbb0674f7f1cdf133cf041",
+          "bytes": 8564
+        },
+        "top": "st12",
+        "score": 0.15190679624469433,
+        "margin": 0.011215284326799163,
+        "trials": [
+          {
+            "owner": 5,
+            "request": {
+              "sha256": "2db77f41cbe6cd2ed61e5091de9e210a9dfb4934e41e7de090f71edceb826e2b",
+              "bytes": 8659
+            },
+            "prompt_tokens": 1816,
+            "output_tokens": 7,
+            "elapsed_ns": 423198400
+          },
+          {
+            "owner": 7,
+            "request": {
+              "sha256": "1a61ca616254e3cd220fd42d58810e12192eb86be0d3156e76bb88b6adb568bc",
+              "bytes": 8659
+            },
+            "prompt_tokens": 1816,
+            "output_tokens": 7,
+            "elapsed_ns": 989013000
+          }
+        ],
+        "qwen": [
+          "st05",
+          "st05"
+        ],
+        "predictions": {
+          "lexical": null,
+          "qwen_forward": "st05",
+          "qwen_reverse": "st05",
+          "qwen_agree": "st05"
+        }
+      },
+      {
+        "slug": "st12",
+        "expected": "st12",
+        "test_output": {
+          "sha256": "e7a52b878e18f3fc53016c64c478384523e36b6ee5390c0cc29a05293e5860df",
+          "bytes": 3175
+        },
+        "packet": {
+          "sha256": "ae24fd60b331dd90b83d9d73878de52c0ac64517163455e5fc36c49329c77e86",
+          "bytes": 10738
+        },
+        "top": "st12",
+        "score": 0.53257997407622,
+        "margin": 0.39950033320100486,
+        "trials": [
+          {
+            "owner": 12,
+            "request": {
+              "sha256": "738336f02e44d880726dda25758b4ff075db0cbda2d5fbb240f51f9a5cde6e8f",
+              "bytes": 10885
+            },
+            "prompt_tokens": 2381,
+            "output_tokens": 8,
+            "elapsed_ns": 1620002600
+          },
+          {
+            "owner": 1,
+            "request": {
+              "sha256": "a33a9f23ef4abe958290cd4267eca0102bd27f01bdbf30474e534f86e70d34af",
+              "bytes": 10885
+            },
+            "prompt_tokens": 2381,
+            "output_tokens": 7,
+            "elapsed_ns": 1088182900
+          }
+        ],
+        "qwen": [
+          "st12",
+          "st12"
+        ],
+        "predictions": {
+          "lexical": "st12",
+          "qwen_forward": "st12",
+          "qwen_reverse": "st12",
+          "qwen_agree": "st12"
+        }
+      },
+      {
+        "slug": "st12",
+        "expected": null,
+        "test_output": {
+          "sha256": "e7a52b878e18f3fc53016c64c478384523e36b6ee5390c0cc29a05293e5860df",
+          "bytes": 3175
+        },
+        "packet": {
+          "sha256": "1b93c38f9ae537e6fc4f710daec02b261bdd2e35f43cd6a8b870b983119f3227",
+          "bytes": 9985
+        },
+        "top": "st01",
+        "score": 0.19688401280342682,
+        "margin": 0.02491785524347956,
+        "trials": [
+          {
+            "owner": 10,
+            "request": {
+              "sha256": "1db1474c681987da5a3d95361f8c4335d2018f2c318d5500018e6769a40457d9",
+              "bytes": 10196
+            },
+            "prompt_tokens": 2245,
+            "output_tokens": 8,
+            "elapsed_ns": 317058900
+          },
+          {
+            "owner": 6,
+            "request": {
+              "sha256": "c69337357a2a9b5a25d68d46b1476e6ed75b6e1149e37a05641ee29c228b2301",
+              "bytes": 10196
+            },
+            "prompt_tokens": 2245,
+            "output_tokens": 10,
+            "elapsed_ns": 1124413400
+          }
+        ],
+        "qwen": [
+          "st10",
+          "st06"
+        ],
+        "predictions": {
+          "lexical": null,
+          "qwen_forward": "st10",
+          "qwen_reverse": "st06",
+          "qwen_agree": null
+        }
+      }
+    ],
+    "excluded": [],
+    "scores": {
+      "lexical": {
+        "correct_assignments": 11,
+        "wrong_assignments": 0,
+        "abstentions": 13
+      },
+      "qwen_forward": {
+        "correct_assignments": 12,
+        "wrong_assignments": 6,
+        "abstentions": 6
+      },
+      "qwen_reverse": {
+        "correct_assignments": 12,
+        "wrong_assignments": 10,
+        "abstentions": 2
+      },
+      "qwen_agree": {
+        "correct_assignments": 12,
+        "wrong_assignments": 4,
+        "abstentions": 8
+      }
+    },
+    "tasks": {
+      "st01": {
+        "sha256": "147b9e34f0652c8481543daabe478c029ad90d40f6bd8c77a8af21e905c8b80b",
+        "bytes": 637
+      },
+      "st02": {
+        "sha256": "42a72466ba91659d2aec5d1417b1282da0e4c3582e3fd18b203b9226c2b485d9",
+        "bytes": 596
+      },
+      "st03": {
+        "sha256": "1cdd6200e4014335dd95245c86e6d6a29e1ea84a4bdbec64cafc9bb9e3bfe03c",
+        "bytes": 686
+      },
+      "st04": {
+        "sha256": "3967a2973839ec9dc088bea0724d562bad405f00f879d90e044e33fca1d1ff08",
+        "bytes": 654
+      },
+      "st05": {
+        "sha256": "c89075580db06f470e3627099b847969c7baa9ad35ef5e22b0f0d6de8939bb42",
+        "bytes": 658
+      },
+      "st06": {
+        "sha256": "8eb72cdc9961d599ae3bb390ab59292b0acc8296b13c716a6540b1e2a5718820",
+        "bytes": 685
+      },
+      "st07": {
+        "sha256": "fda331eb83d9f9b421508f15c83518cf80d5ac8d405bc4e18e2f86f893513e24",
+        "bytes": 731
+      },
+      "st08": {
+        "sha256": "eb9f5343d13b3992bd0a7ab750598f7913afecc5a48b0d16c839e1f4fef51d97",
+        "bytes": 753
+      },
+      "st09": {
+        "sha256": "ebc4136bc3185744b65b4920aafda784e70ee927489c8892f885d71760db5bcc",
+        "bytes": 759
+      },
+      "st10": {
+        "sha256": "efa6b2e69596ea9270914a39932a8c1864523e85830131d0ab891c9cc709442a",
+        "bytes": 767
+      },
+      "st11": {
+        "sha256": "eb839e7f1c06003e42ea120f93308ec0ec49d596306f4b70b0ccd93a8baf6879",
+        "bytes": 729
+      },
+      "st12": {
+        "sha256": "b4345d48dacd7e2cdf84d92016ab5a32f5469655bc3f754d2055c2dc8ac54d82",
+        "bytes": 847
+      }
+    }
+  }
+}
