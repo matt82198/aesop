@@ -224,6 +224,37 @@ class TestInboxFormat(unittest.TestCase):
     def tearDown(self):
         self._td.cleanup()
 
+    def test_real_cli_paginates_and_recovers_a_lost_seen_write(self):
+        import json
+        from tools import inbox_drain
+        from unittest.mock import Mock
+        root = self.tmp_path
+        inbox = root / "ui-inbox.md"
+        row = {"id": 123, "body": "/power", "user": {"login": "owner"}, "author_association": "OWNER"}
+        pages = [[], [row]]
+        gh = Mock(return_value=(0, json.dumps(pages), ""))
+        with (patch.dict("os.environ", {"AESOP_REMOTE_REPO": "owner/repo"}),
+                patch.multiple(remote_inbox, FLEET_STATE=root, INBOX_PATH=inbox, SEEN_PATH=root / "seen",
+                               LOG_PATH=root / "log", run_gh=gh), patch.object(inbox_drain, "INBOX_PATH", inbox),
+                patch.object(sys, "argv", ["remote_inbox", "--issue", "9"])):
+            with patch.object(remote_inbox, "mark_comment_seen", side_effect=OSError("interrupted")):
+                self.assertEqual(remote_inbox.main(), 1)
+            self.assertEqual(remote_inbox.main(), 0)
+            self.assertEqual(remote_inbox.main(), 0)
+            self.assertEqual([body for _, body in inbox_drain.read_inbox()], ["/power"])
+            gh.assert_called_with(["api", "--paginate", "--slurp", "repos/owner/repo/issues/9/comments?per_page=100"])
+
+    def test_multiline_note_survives_writer_and_reader(self):
+        from unittest.mock import patch
+        from tools import inbox_drain
+        path = Path(self._td.name) / "ui-inbox.md"
+        note = "  one\r\ntwo\u2028" + "x" * 150 + "  "
+        self.assertEqual(remote_inbox.extract_command(note), (None, note))
+        with patch.object(remote_inbox, "INBOX_PATH", path), patch.object(inbox_drain, "INBOX_PATH", path):
+            remote_inbox.append_inbox(None, note)
+            self.assertEqual(len(path.read_bytes().splitlines()), 1)
+            self.assertEqual([s for _, s in inbox_drain.read_inbox()], ["NOTE: " + note])
+
     def test_inbox_format_matches_drain_expectations(self):
         tmp_path = self.tmp_path
         """Appended entries must match inbox_drain.py's expected format."""

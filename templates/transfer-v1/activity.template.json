@@ -1,0 +1,50 @@
+{
+  "required": {
+    "start": [
+      "job",
+      "type"
+    ],
+    "chunk": [
+      "job",
+      "type",
+      "seq",
+      "text"
+    ],
+    "error": [
+      "job",
+      "type",
+      "error"
+    ],
+    "end": [
+      "job",
+      "type",
+      "status"
+    ],
+    "tool_use": [
+      "job",
+      "type"
+    ]
+  },
+  "text": [
+    "job",
+    "type",
+    "kind",
+    "dir",
+    "prompt",
+    "from",
+    "to",
+    "model",
+    "stdin_preview",
+    "text",
+    "error",
+    "status",
+    "reason"
+  ],
+  "nonnegative": [
+    "seq",
+    "ts",
+    "prompt_bytes",
+    "stdin_bytes",
+    "elapsed_ms"
+  ]
+}

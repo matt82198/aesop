@@ -1,0 +1,23 @@
+{
+  "required": [
+    "title"
+  ],
+  "strings": [
+    "title",
+    "source",
+    "priority",
+    "status",
+    "lane"
+  ],
+  "nullable_strings": [
+    "notes",
+    "pr_link"
+  ],
+  "string_lists": [
+    "tags"
+  ],
+  "criteria": [
+    "statement",
+    "verifiable_by"
+  ]
+}

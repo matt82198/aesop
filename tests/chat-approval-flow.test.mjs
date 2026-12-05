@@ -13,7 +13,7 @@ const repository = fileURLToPath(new URL('../', import.meta.url));
 const installedFiles = ['bin/cli.js', 'package.json', 'stdio/tty-decision.js', 'stdio/pipe.mjs',
   'stdio/frames.mjs', 'auth/cli.mjs', 'auth/providers.mjs', 'auth/store.mjs', 'auth/approval.mjs',
   'chat/activity_feed.mjs', 'chat/peer_format.mjs', 'chat/peer_bus.mjs', 'chat/approval/request.mjs',
-  'chat/approval/verify.mjs'];
+  'chat/approval/verify.mjs', 'templates/transfer-v1/activity.template.json'];
 const scope = { executor: 'claude', action: 'review', target: 'example/project', revision: 'f'.repeat(40),
   instruction: 'Review the pinned revision.', source: 'codex:fixture/one' };
 const hash = data => createHash('sha256').update(data).digest();

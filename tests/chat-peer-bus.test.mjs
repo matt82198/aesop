@@ -30,7 +30,9 @@ const stub = (() => {
     'const last = argv[argv.length - 1];',
     "const file = last !== undefined && existsSync(last) ? readFileSync(last, 'utf8') : null;",
     "appendFileSync(process.env.STUB_RECORD, JSON.stringify({ argv, file, pyio: process.env.PYTHONIOENCODING ?? null }) + '\\n');",
-    "process.stdout.write(process.env.STUB_SENT_LINE ?? 'SENT stub-id\\n');",
+    "const receipt = argv[0] === 'send' ? 'SENT pid=' + argv[1] + ' chars=' + file.trim().length : 'Queued message stub-id for thread ' + argv[1] + '\\nSENT stub-id';",
+    "process.stdout.write(process.env.STUB_SENT_LINE ?? receipt + '\\n');",
+    "process.stderr.write(process.env.STUB_STDERR ?? '');",
     "process.stdout.write('SECRET PEER OUTPUT LINE\\n');",
     "process.exit(Number(process.env.STUB_EXIT ?? '0'));",
     '',
@@ -129,6 +131,54 @@ test('/codex-app sends to the explicit thread through the codex_send sender and 
   assert.equal(ev[1].kind, 'peer');
   assert.equal(ev[1].exit, 0);
   assert.equal(ev[1].sent, 'stub-id');
+});
+
+test('direct sender receipts must confirm the requested destination', async () => {
+  const { runPeerCommand } = await load('chat/peer_bus.mjs');
+  for (const [command, printed] of [
+    ['codex-app', 'SENT stub-id\n'],
+    ['codex-app', 'Queued message stub-id for thread different\nSENT stub-id\n'],
+    ['codex-app', 'Queued message msg-1 for thread thread-123\nSENT msg-2\n'],
+    ['agy', 'SENT pid=111 chars=4\n'], ['agy', 'SENT pid=77648 chars=3\n'], ['agy', ''],
+  ]) {
+    const env = peerEnv({ STUB_SENT_LINE: printed });
+    handoffCfg(env);
+    const res = await runPeerCommand({ command, arg: 'test', env, notify: () => {} });
+    assert.equal(res.status, 'failed', printed);
+    assert.ok(!feedEvents(env).at(-1).sent);
+  }
+});
+
+test('direct receipts accept the native queue line on stderr and record exact console input', async () => {
+  const { runPeer } = await load('chat/peer_bus.mjs');
+  const env = peerEnv({ STUB_SENT_LINE: 'SENT msg-1\n', STUB_STDERR: 'Queued message msg-1 for thread thread-123\n' });
+  handoffCfg(env);
+  assert.equal((await runPeer({ env, peer: 'codex-app', body: 'work' })).sent, 'msg-1');
+  delete env.STUB_SENT_LINE;
+  delete env.STUB_STDERR;
+  assert.equal((await runPeer({ env, peer: 'agy', body: '  hello  ' })).status, 'ok');
+  const start = feedEvents(env).find(event => event.to === 'agy' && event.type === 'start');
+  assert.equal(start.prompt, 'hello');
+  assert.equal(start.prompt_bytes, 5);
+});
+
+test('visible Codex requires a decimal exit and its own valid final answer', async () => {
+  const { runPeerCommand } = await load('chat/peer_bus.mjs');
+  for (const [exit, answer, ok] of [['0\n', null, false], ['0x0\n', 'answer', false],
+    ['0\n', Buffer.from([255]), false], ['0\n', ' \n', false], ['0\n', 'answer\r\n', true]]) {
+    const env = peerEnv();
+    const dir = handoffCfg(env).codex_handoff_dir;
+    const pending = runPeerCommand({ command: 'codex', arg: 'work', env, notify: () => {} });
+    const job = readdirSync(dir).find(name => name.endsWith('.md')).slice(0, -3);
+    if (answer !== null) writeFileSync(join(dir, job + '.result.md'), answer);
+    writeFileSync(join(dir, job + '.exit'), exit);
+    const res = await pending;
+    assert.equal(res.status, ok ? 'ok' : 'failed', JSON.stringify([exit, answer]));
+    if (ok) {
+      assert.deepEqual(res.output_ptr, feedEvents(env).at(-1).output_ptr);
+      assert.equal(res.output_ptr.bytes, Buffer.byteLength(answer));
+    }
+  }
 });
 
 test('/codex-app never runs without an explicit thread', async () => {

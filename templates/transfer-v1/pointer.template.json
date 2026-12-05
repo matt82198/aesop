@@ -1,0 +1,10 @@
+{
+  "lines": [
+    "AESOP-TRANSFER {version}",
+    "TASK {task}",
+    "MANIFEST-PATH {manifest}",
+    "MANIFEST-ROOT {root}",
+    "BODY-PATH {body}"
+  ],
+  "detail": []
+}

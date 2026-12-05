@@ -1,0 +1,25 @@
+{
+  "type": "object",
+  "required": [
+    "turn_id",
+    "seq",
+    "chunk",
+    "final"
+  ],
+  "properties": {
+    "turn_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]+$"
+    },
+    "seq": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "chunk": {
+      "type": "string"
+    },
+    "final": {
+      "type": "boolean"
+    }
+  }
+}

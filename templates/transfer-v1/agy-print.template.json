@@ -1,0 +1,17 @@
+{
+  "argv": [
+    "agy",
+    "-p",
+    {
+      "$bind": "prompt"
+    },
+    "--output-format",
+    "json",
+    "--json-schema",
+    {
+      "$bind": "schema"
+    }
+  ],
+  "stdin": null,
+  "result": "structured-final"
+}

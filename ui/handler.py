@@ -1330,7 +1330,10 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
                 self._send_early_reject(403, {"error": "CSRF protection: " + reason})
                 return
 
-            content_length = int(self.headers.get('Content-Length', 0))
+            try:
+                content_length = int(self.headers.get('Content-Length', 0))
+            except ValueError:
+                content_length = 0
             if content_length <= 0 or content_length > 10000:  # 10KB limit, must be positive
                 self._send_early_reject(400, {
                     "error": "Invalid Content-Length (must be 1-10000 bytes)"
@@ -1338,10 +1341,18 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
                 return
 
             body_bytes = self.rfile.read(content_length)
-            data = json.loads(body_bytes.decode('utf-8', errors='replace'))
-            text = data.get("text", "").strip()
+            try:
+                if len(body_bytes) != content_length:
+                    raise ValueError("incomplete inbox message")
+                data = json.loads(body_bytes.decode("utf-8"))
+                text = data.get("text") if isinstance(data, dict) else None
+                if not isinstance(text, str):
+                    raise ValueError("expected a text field")
+            except (ValueError, RecursionError):
+                self._send_early_reject(400, {"error": "Invalid UTF-8 JSON inbox message"})
+                return
 
-            if not text:
+            if not text.strip():
                 self.send_response(400)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.end_headers()

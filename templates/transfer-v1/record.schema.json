@@ -1,0 +1,358 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Validate the record selected by its template",
+  "definitions": {
+    "task": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 96,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+    },
+    "purpose": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048,
+      "pattern": "^(?![\\s\\S]*[\\u0000-\\u001f\\u007f\\u0085\\u2028\\u2029])(?=[\\s\\S]*\\S)[\\s\\S]+$"
+    },
+    "purpose_status": {
+      "enum": [
+        "real",
+        "throwaway",
+        "oracle"
+      ]
+    },
+    "sender": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 96,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+    },
+    "recipient": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 96,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+    },
+    "reply_to": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048,
+      "pattern": "^(?![\\s\\S]*[\\u0000-\\u001f\\u007f\\u0085\\u2028\\u2029])(?=[\\s\\S]*\\S)[\\s\\S]+$"
+    },
+    "worktree": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048,
+      "pattern": "^(?![\\s\\S]*[\\u0000-\\u001f\\u007f\\u0085\\u2028\\u2029])(?=[\\s\\S]*\\S)[\\s\\S]+$"
+    },
+    "branch": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048,
+      "pattern": "^(?![\\s\\S]*[\\u0000-\\u001f\\u007f\\u0085\\u2028\\u2029])(?=[\\s\\S]*\\S)[\\s\\S]+$"
+    },
+    "base_sha": {
+      "type": "string",
+      "minLength": 40,
+      "maxLength": 40,
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "brief_path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "pattern": "^[A-Za-z0-9._/-]+$"
+    },
+    "brief_sha256": {
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "report_path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "pattern": "^[A-Za-z0-9._/-]+$"
+    },
+    "dispatch": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "task": {
+          "$ref": "#/definitions/task"
+        },
+        "purpose": {
+          "$ref": "#/definitions/purpose"
+        },
+        "purpose_status": {
+          "$ref": "#/definitions/purpose_status"
+        },
+        "sender": {
+          "$ref": "#/definitions/sender"
+        },
+        "recipient": {
+          "$ref": "#/definitions/recipient"
+        },
+        "reply_to": {
+          "$ref": "#/definitions/reply_to"
+        },
+        "worktree": {
+          "$ref": "#/definitions/worktree"
+        },
+        "branch": {
+          "$ref": "#/definitions/branch"
+        },
+        "base_sha": {
+          "$ref": "#/definitions/base_sha"
+        },
+        "brief_path": {
+          "$ref": "#/definitions/brief_path"
+        },
+        "brief_sha256": {
+          "$ref": "#/definitions/brief_sha256"
+        },
+        "report_path": {
+          "$ref": "#/definitions/report_path"
+        },
+        "inline_brief": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16777216
+        },
+        "owned_paths": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048,
+            "pattern": "^(?![\\s\\S]*[\\u0000-\\u001f\\u007f\\u0085\\u2028\\u2029])(?=[\\s\\S]*\\S)[\\s\\S]+$"
+          }
+        },
+        "constraints": {
+          "type": "array",
+          "minItems": 0,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048,
+            "pattern": "^(?![\\s\\S]*[\\u0000-\\u001f\\u007f\\u0085\\u2028\\u2029])(?=[\\s\\S]*\\S)[\\s\\S]+$"
+          }
+        },
+        "acceptance": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          }
+        }
+      },
+      "required": [
+        "task",
+        "purpose",
+        "purpose_status",
+        "sender",
+        "recipient",
+        "reply_to",
+        "worktree",
+        "branch",
+        "base_sha",
+        "brief_path",
+        "brief_sha256",
+        "report_path",
+        "owned_paths",
+        "constraints",
+        "acceptance"
+      ]
+    },
+    "note": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "task": {
+          "$ref": "#/definitions/task"
+        },
+        "purpose": {
+          "$ref": "#/definitions/purpose"
+        },
+        "purpose_status": {
+          "$ref": "#/definitions/purpose_status"
+        },
+        "sender": {
+          "$ref": "#/definitions/sender"
+        },
+        "recipient": {
+          "$ref": "#/definitions/recipient"
+        },
+        "reply_to": {
+          "$ref": "#/definitions/reply_to"
+        },
+        "worktree": {
+          "$ref": "#/definitions/worktree"
+        },
+        "branch": {
+          "$ref": "#/definitions/branch"
+        },
+        "base_sha": {
+          "$ref": "#/definitions/base_sha"
+        },
+        "brief_path": {
+          "$ref": "#/definitions/brief_path"
+        },
+        "brief_sha256": {
+          "$ref": "#/definitions/brief_sha256"
+        },
+        "report_path": {
+          "$ref": "#/definitions/report_path"
+        },
+        "subject_root": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "kind": {
+          "enum": [
+            "question",
+            "answer",
+            "progress",
+            "error",
+            "nudge"
+          ]
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        }
+      },
+      "required": [
+        "task",
+        "purpose",
+        "purpose_status",
+        "sender",
+        "recipient",
+        "reply_to",
+        "worktree",
+        "branch",
+        "base_sha",
+        "brief_path",
+        "brief_sha256",
+        "report_path",
+        "subject_root",
+        "kind",
+        "text"
+      ]
+    },
+    "receipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "task": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 96,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+        },
+        "root": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "body_sha256": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "actor": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 96,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+        },
+        "stage": {
+          "enum": [
+            "delivered",
+            "consumed",
+            "accepted",
+            "rejected"
+          ]
+        },
+        "native_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048,
+          "pattern": "^(?![\\s\\S]*[\\u0000-\\u001f\\u007f\\u0085\\u2028\\u2029])(?=[\\s\\S]*\\S)[\\s\\S]+$"
+        },
+        "writer_row": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048,
+          "pattern": "^(?![\\s\\S]*[\\u0000-\\u001f\\u007f\\u0085\\u2028\\u2029])(?=[\\s\\S]*\\S)[\\s\\S]+$"
+        }
+      },
+      "required": [
+        "task",
+        "root",
+        "body_sha256",
+        "actor",
+        "stage",
+        "native_id",
+        "writer_row"
+      ]
+    },
+    "handback": {
+      "$ref": "urn:aesop:transfer:v1:handback"
+    },
+    "brief": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "task",
+        "goal",
+        "instructions"
+      ],
+      "properties": {
+        "task": {
+          "$ref": "#/definitions/task"
+        },
+        "goal": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        },
+        "instructions": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          }
+        }
+      }
+    }
+  },
+  "oneOf": [
+    {
+      "$ref": "#/definitions/dispatch"
+    },
+    {
+      "$ref": "#/definitions/handback"
+    },
+    {
+      "$ref": "#/definitions/note"
+    },
+    {
+      "$ref": "#/definitions/receipt"
+    },
+    {
+      "$ref": "#/definitions/brief"
+    }
+  ]
+}

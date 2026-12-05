@@ -9,6 +9,18 @@ class TestFleetProbe(unittest.TestCase):
     def setUp(self): self._tmp = tempfile.TemporaryDirectory(); self.root = Path(self._tmp.name)
     def tearDown(self): self._tmp.cleanup()
 
+    def test_only_an_ack_for_the_same_line_agent_and_digest_consumes_a_handback(self):
+        from driver.fleet_probe import _unread_index
+        index = self.root / "index.jsonl"
+        report = {"agent_id": "worker", "path": "a.md", "sha256": "a" * 64, "bytes": 9}
+        ack = {"kind": "index-ack", "row_line": 1, "agent_id": "worker", "receipt_sha256": "a" * 64}
+        rows = [report, {"kind": "shape-confirmed", "row_line": 1, "agent_id": "worker"},
+                {**ack, "receipt_sha256": "b" * 64}, {**ack, "agent_id": "someone-else"}]
+        for expected in [1, 0]:
+            index.write_bytes(b"".join(json.dumps(row).encode() + b"\n" for row in rows))
+            self.assertEqual(_unread_index(index, index.stat().st_size, index.stat().st_mtime_ns), expected)
+            rows.append(ack)
+
     def test_collects_all_six_surfaces_readonly_and_untouched_locks(self):
         aesop, claude, codex, cond = self.root / "a", self.root / "cl", self.root / "cx", self.root / "co"
         lane = claude / "state/codex-lanes/run-xyz789"

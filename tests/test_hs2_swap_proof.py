@@ -68,17 +68,17 @@ _KEY_ENV = "OPENAI" + "_" + "API" + "_" + "KEY"
 # (required: verdict, evidence, confidence).
 _MERGE_DECISION = {
     "verdict": "merge",
-    "evidence": ["test exit code 0; no red flags in verification results"],
+    "evidence": ['"test_passed": true'],
     "confidence": 0.95,
 }
 _BLOCK_DECISION = {
     "verdict": "block",
-    "evidence": ["spot check flagged; refusing to ship"],
+    "evidence": ['"test_passed": true'],
     "confidence": 0.9,
 }
 _ESCALATE_DECISION = {
     "verdict": "escalate",
-    "evidence": ["ambiguous verification state; needs human review"],
+    "evidence": ['"test_passed": true'],
     "confidence": 0.4,
 }
 

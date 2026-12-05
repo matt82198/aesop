@@ -24,6 +24,7 @@ stdlib-only, ASCII-only, Windows + Linux safe.
 """
 
 import json
+from functools import lru_cache
 import os
 import secrets
 import sys
@@ -76,6 +77,41 @@ def _scrub(text: str, env) -> str:
     return out
 
 
+@lru_cache(maxsize=1)
+def _layout():
+    return json.loads((Path(__file__).resolve().parents[1] / "templates/transfer-v1/activity.template.json").read_bytes())
+
+
+def valid_event(event):
+    if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+        return False
+    layout = _layout()
+    required = layout["required"].get(event["type"])
+    if not required or any(key not in event for key in required):
+        return False
+    for key in layout["text"]:
+        if key in event:
+            if not isinstance(event[key], str):
+                return False
+            try:
+                event[key].encode("utf-8")
+            except UnicodeEncodeError:
+                return False
+    if any(type(event[key]) is not int or not 0 <= event[key] <= (1 << 53) - 1
+           for key in layout["nonnegative"] if key in event):
+        return False
+    if not event["job"].strip() or (event.get("exit") is not None and type(event["exit"]) is not int):
+        return False
+    if event["type"] == "chunk" and event["seq"] < 1 or event["type"] == "end" and not event["status"].strip():
+        return False
+    if event.get("kind") != "peer":
+        return True
+    if event["type"] == "start" and event.get("dir") == "in":
+        return bool(event.get("from", "").strip() and event.get("status", "").strip())
+    return bool(event.get("to", "").strip() and
+                (event["type"] == "end" or event["type"] == "start" and event.get("dir") == "out"))
+
+
 class ActivityFeed:
     """Writer for one job. Every method swallows failures (one stderr warning at most)."""
 
@@ -95,7 +131,10 @@ class ActivityFeed:
 
     def _put(self, obj: dict) -> None:
         try:
-            line = json.dumps({"job": self.job, **obj}, ensure_ascii=False, separators=(",", ":")) + "\n"
+            event = {"job": self.job, **obj}
+            if not valid_event(event):
+                raise ValueError("invalid activity event")
+            line = json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n"
             self.file.parent.mkdir(parents=True, exist_ok=True)
             if self.file.exists() and self.file.stat().st_size >= ROTATE_BYTES:
                 rolled = self.file.with_name(f"{self.file.stem}.1.jsonl")

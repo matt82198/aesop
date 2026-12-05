@@ -1,0 +1,3 @@
+{
+  "line": "- [{timestamp}] {sender}: to={recipient} {subject} | body={path} | {size} B | {lines} lines | {digest}\n"
+}

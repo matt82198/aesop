@@ -37,7 +37,8 @@ class TestWorkerPool(unittest.TestCase):
         def fake_run(argv, **kw):
             calls.append((list(argv), dict(kw)))
             if "-o" in argv: Path(argv[argv.index("-o") + 1]).write_text("codex-out", encoding="utf-8")
-            return subprocess.CompletedProcess(argv, 0, stdout="SENT s-1\n", stderr="")
+            stdout = "Queued message s-1 for thread th-9\nSENT s-1\n" if "--thread" in argv else ""
+            return subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr="")
         q = worker_pool.dispatch("qwen:coder", "solve x", env=self.env, qwen_runner=lambda b, m: f"{m}:{b}")
         self.assertTrue(len(q["card"].splitlines()) == 3 and Path(q["input_ptr"]["path"]).is_file() and Path(q["output_ptr"]["path"]).is_file())
         with mock.patch("driver.worker_pool.subprocess.run", side_effect=fake_run):
@@ -51,6 +52,74 @@ class TestWorkerPool(unittest.TestCase):
         self.assertTrue(all(len(r.encode("utf-8")) < 400 for r in inbox.splitlines()) and len(inbox.splitlines()) == 2)
         self.assertTrue(any("caf\u00e9 \U0001f680" in m.read_text(encoding="utf-8") for m in (Path(self.env["AESOP_CONDUCTOR_HOME"]) / "state/inbox-msgs").glob("*.md")))
         self.assertEqual((ca["status"], cc["status"], ag["status"], co["status"]), ("ok", "ok", "ok", "ok"))
+
+    def test_existing_corrupt_blob_refuses_dispatch(self):
+        ptr = worker_pool.seal_input_ptr("same", target="qwen", env=self.env)
+        Path(ptr.path).write_bytes(b"oops")
+        runner = mock.Mock(return_value="answer")
+        with self.assertRaisesRegex(worker_pool.PoolRefused, "blob"):
+            worker_pool.dispatch("qwen", "same", env=self.env, qwen_runner=runner)
+        runner.assert_not_called()
+
+    def test_codex_success_requires_its_own_final_output(self):
+        def no_answer(argv, **kwargs):
+            return subprocess.CompletedProcess(argv, 0, stdout='{"type":"thread.started"}', stderr="")
+        with mock.patch("driver.worker_pool.subprocess.run", side_effect=no_answer):
+            result = worker_pool.dispatch("codex-cli", "inspect", worktree=str(self.wt), env=self.env)
+        self.assertFalse(result["ok"])
+        self.assertNotIn("thread.started", Path(result["output_ptr"]["path"]).read_text())
+
+    def test_final_answer_is_strict_utf8_and_specific_to_each_attempt(self):
+        outputs = iter([b"answer\r\n", b"  \n", b"\xff"])
+        paths = []
+        def final(argv, **kwargs):
+            output = Path(argv[argv.index("-o") + 1])
+            paths.append(output)
+            output.write_bytes(next(outputs))
+            return subprocess.CompletedProcess(argv, 0, stdout="event log", stderr="")
+        with mock.patch("driver.worker_pool.subprocess.run", side_effect=final):
+            results = [worker_pool.dispatch("codex-cli", "test", worktree=str(self.wt), env=self.env)
+                       for _ in range(3)]
+        self.assertEqual([r["status"] for r in results], ["ok", "failed", "failed"])
+        self.assertEqual(Path(results[0]["output_ptr"]["path"]).read_bytes(), b"answer\r\n")
+        self.assertEqual(len(set(paths)), 3)
+
+    def test_peer_manifest_covers_original_index_and_bytes(self):
+        import hashlib
+        cond = Path(self.env["AESOP_CONDUCTOR_HOME"]) / "state"
+        for body in ("first\rsecond\r\n", "next"):
+            worker_pool.dispatch("claude:orch", body, env=self.env, now_ms=1000)
+        rows = (cond / "ui-inbox.md").read_bytes().splitlines(keepends=True)
+        self.assertEqual(len({row.split(b"]")[0] for row in rows}), 2)
+        for row, data in zip(rows, (b"first\rsecond\r\n", b"next")):
+            sha = hashlib.sha256(data).hexdigest()
+            self.assertTrue(row.endswith(sha.encode() + b"\n"))
+            leaves = [{"bytes": len(raw), "path": name, "sha256": hashlib.sha256(raw).hexdigest()}
+                      for name, raw in (("body.md", data), ("index-row.txt", row))]
+            manifest = json.dumps(leaves, sort_keys=True, separators=(",", ":")).encode()
+            self.assertEqual((cond / "inbox-msgs" / (hashlib.sha256(manifest).hexdigest() + ".manifest.json")).read_bytes(), manifest)
+        self.assertIn(b" | 2 lines | ", rows[0])
+
+    def test_native_receipts_bind_the_app_thread_and_agy_terminal_record(self):
+        cases = [
+            ("codex-app:t", "SENT id\n", "Queued message id for thread t\n", True),
+            ("codex-app:t", "SENT id\n", "Queued message id for thread other\n", False),
+            ("agy-cli", b'{"type":"result","result":"bad\xff"}', "", False),
+            ("agy-cli", '{"type":"progress"}\n', "", False),
+            ("agy-cli", '{"type":"result","result":"done"}\nnot-json', "", False),
+            ("agy-cli", '{"type":"progress"}\n{"type":"result","result":"done"}\n', "", True),
+        ]
+        for i, (target, stdout, stderr, ok) in enumerate(cases):
+            with self.subTest(target=target, stdout=stdout):
+                proc = subprocess.CompletedProcess([], 0, stdout=stdout, stderr=stderr)
+                with mock.patch("driver.worker_pool.subprocess.run", return_value=proc):
+                    result = worker_pool.dispatch(target, "work", worktree=str(self.wt), env=self.env, now_ms=i*90000)
+                self.assertEqual(result["ok"], ok)
+                if target == "codex-app:t" and ok:
+                    self.assertEqual(Path(result["output_ptr"]["path"]).read_text(encoding="utf-8"),
+                                     "Queued message id for thread t\nSENT id\n")
+                if target == "agy-cli" and ok:
+                    self.assertEqual(Path(result["output_ptr"]["path"]).read_bytes(), stdout.encode())
 
     def test_agy_pool_governor_stagger_and_three_slot_cap(self):
         calls = []

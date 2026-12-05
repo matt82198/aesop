@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
@@ -242,7 +243,7 @@ test('haiku is an orchestrator request with a well-formed request object', () =>
   for (const kind of ['haiku']) {
     const spec = launchSpec(kind, base, env, deps);
     assert.equal(spec.via, 'orchestrator', kind);
-    assert.deepEqual(spec.request, { kind, brief, worktree, title: base.title }, kind);
+    assert.deepEqual(spec.request, { kind, brief, worktree, title: base.title, brief_sha256: createHash('sha256').update(readFileSync(brief)).digest('hex') }, kind);
     assert.equal('command' in spec, false, `${kind}: must not invent a command`);
   }
 });
@@ -461,7 +462,7 @@ test('the generated visible script passes hostile brief, worktree and title thro
   const run = spawnSync('bash', [spec.scriptPath], { encoding: 'utf8', env: { ...process.env, STUB_RECORD: record } });
   assert.equal(run.status, 0, `script exited ${run.status}: ${run.stderr}`);
   const seen = JSON.parse(readFileSync(record, 'utf8'));
-  const prompt = `Worker "${title}": read your brief at ${hostileBrief} and carry it out.`;
+  const prompt = `Worker "${title}": read your brief at ${hostileBrief} and carry it out. Verify brief SHA-256 ${createHash('sha256').update('body\n').digest('hex')} before acting.`;
   assert.deepEqual(seen.argv, ['--yolo', prompt]);
   assert.equal(realpathSync.native(seen.cwd), realpathSync.native(hostileWt));
   assert.equal(existsSync(spec.scriptDir), false, 'the script trap removes its directory when the worker ends');
@@ -1120,6 +1121,7 @@ function fakeAppServer(scenario = 'ok') {
       return say(line({ id: msg.id, result: { thread: { id: 'thr-1' } } }));
     }
     if (msg.method === 'turn/start') {
+      if (scenario === 'null-turn') return say(line({ id: msg.id, result: { turn: null } }));
       return say(line({ id: msg.id, result: { turn: { id: 'turn-1', items: [], status: 'inProgress' } } }));
     }
     return undefined;
@@ -1172,6 +1174,12 @@ test('launchCodexApp refuses a non-codex-app spec without spawning', async () =>
   await assert.rejects(() => launchCodexApp(launchSpec('agy-headless', base, env, deps), { spawn: fake.spawn }),
     (err) => err instanceof LaunchError && err.code === 'BAD_ARG');
   assert.equal(fake.calls.length, 0);
+});
+
+test('launchCodexApp refuses a null turn acknowledgement', async () => {
+  const child = fakeAppServer('null-turn');
+  await assert.rejects(() => launchCodexApp(appSpec(), { spawn: appSpawn(child).spawn, timeoutMs: 2000 }),
+    err => err.code === 'MALFORMED_REPLY');
 });
 
 test('launchCodexApp rejects a malformed reply with MALFORMED_REPLY and kills the child', async () => {

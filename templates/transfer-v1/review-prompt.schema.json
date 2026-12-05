@@ -1,0 +1,34 @@
+{
+  "type": "object",
+  "required": [
+    "key",
+    "src",
+    "label",
+    "prompt",
+    "bytes",
+    "sha256"
+  ],
+  "properties": {
+    "key": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{16}$"
+    },
+    "src": {
+      "type": "string"
+    },
+    "label": {
+      "type": "string"
+    },
+    "prompt": {
+      "type": "string"
+    },
+    "bytes": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    }
+  }
+}

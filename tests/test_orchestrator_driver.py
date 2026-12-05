@@ -37,6 +37,25 @@ from orchestrator_backend import FakeOrchestratorBackend  # noqa: E402
 # ============================================================================
 
 
+class TestCitationRange(unittest.TestCase):
+    def test_visible_byte_range_and_unseen_text(self):
+        import hashlib
+        from orchestrator_driver import _resolve_citations
+        source = "\u03bb result withheld"
+        original = hashlib.sha256(source.encode()).hexdigest()
+        pack = ContextPack("check", evidence={"log": source[:8]},
+                           source_digests={"evidence:log": original})
+        row, = _resolve_citations(pack, ["result"])
+        self.assertEqual((row["start_byte"], row["end_byte"], row["source_sha256"]), (3, 9, original))
+        for quote in ["withheld", "invented", " "]:
+            with self.assertRaises(ValueError):
+                _resolve_citations(pack, [quote])
+        pack.content["other"] = "result"
+        pack.source_digests["content:other"] = row["excerpt_sha256"]
+        with self.assertRaisesRegex(ValueError, "exactly one"):
+            _resolve_citations(pack, ["result"])
+
+
 class TestContextPackAllowlist(unittest.TestCase):
     """Test context pack allowlist enforcement (Cardinal Rule 4 in code)."""
 
@@ -262,7 +281,7 @@ class TestOrchestratorDriverBasics(unittest.TestCase):
             canned_responses=[
                 {
                     "verdict": "ranked",
-                    "evidence": ["Items ranked by priority.", "Cost ceiling respected."],
+                    "evidence": ["# STATE"],
                     "confidence": 0.95,
                 }
             ]
@@ -289,7 +308,7 @@ class TestOrchestratorDriverBasics(unittest.TestCase):
                 "{INVALID JSON}",  # Malformed JSON
                 {
                     "verdict": "ranked",
-                    "evidence": ["Fixed on retry."],
+                    "evidence": ["# STATE"],
                 },
             ]
         )
@@ -389,7 +408,7 @@ class TestOrchestratorDriverBasics(unittest.TestCase):
             canned_responses=[
                 {
                     "verdict": "real_defect",
-                    "evidence": ["Input not sanitized before database insert"],
+                    "evidence": ["missing input validation"],
                     "confidence": 0.95,
                 }
             ]
@@ -505,7 +524,7 @@ class TestOrchestratorDriverSchemaValidation(unittest.TestCase):
         # Only verdict + evidence (array), no other fields.
         backend = FakeOrchestratorBackend(
             canned_responses=[
-                {"verdict": "ranked", "evidence": ["minimal decision"]}
+                {"verdict": "ranked", "evidence": ["# STATE"]}
             ]
         )
         driver = OrchestratorDriver(
@@ -540,8 +559,8 @@ class TestOrchestratorDriverSchemaValidation(unittest.TestCase):
 
         backend = FakeOrchestratorBackend(
             canned_responses=[
-                {"verdict": "approve", "evidence": ["test"]},
-                {"verdict": "approve", "evidence": ["test"]},
+                {"verdict": "approve", "evidence": ["# STATE"]},
+                {"verdict": "approve", "evidence": ["# STATE"]},
             ]
         )
         driver = OrchestratorDriver(
@@ -874,7 +893,7 @@ class TestSchemaConformantValidation(unittest.TestCase):
             canned_responses=[
                 {
                     "verdict": "false_positive",
-                    "evidence": ["reason a", "reason b"],
+                    "evidence": ["Potential", "security issue"],
                     "confidence": 0.85,
                 }
             ]
@@ -887,7 +906,7 @@ class TestSchemaConformantValidation(unittest.TestCase):
 
         # Should succeed with schema validation.
         self.assertEqual(result["verdict"], "false_positive")
-        self.assertEqual(result["evidence"], ["reason a", "reason b"])
+        self.assertEqual(result["evidence"], ["Potential", "security issue"])
         self.assertEqual(result["confidence"], 0.85)
         self.assertTrue(result["schema_validated"])
         self.assertEqual(result["retry_count"], 0)
@@ -1251,7 +1270,7 @@ class TestOrchestratorDriverPromptInjectionHardening(unittest.TestCase):
             canned_responses=[
                 {
                     "verdict": "ranked",
-                    "evidence": ["Ranked items."],
+                    "evidence": ["legitimate content"],
                 }
             ]
         )
@@ -1283,7 +1302,7 @@ class TestOrchestratorDriverPromptInjectionHardening(unittest.TestCase):
             canned_responses=[
                 {
                     "verdict": "real_defect",
-                    "evidence": ["Found it."],
+                    "evidence": ["legitimate evidence"],
                 }
             ]
         )
@@ -1342,7 +1361,7 @@ class TestDriverMetadataAndValidationHardening(unittest.TestCase):
             canned_responses=[
                 {
                     "verdict": "approved",
-                    "evidence": ["cite"],
+                    "evidence": ["phase: x"],
                     "schema_validated": True,
                     "retry_count": 99,
                     "decision_type": "final_catch",
@@ -1568,7 +1587,7 @@ class TestEnumInPrompt(unittest.TestCase):
             canned_responses=[
                 {
                     "verdict": "approve",
-                    "evidence": ["reason"],
+                    "evidence": ["Test finding"],
                 }
             ]
         )
@@ -1619,7 +1638,7 @@ class TestEvidenceValueInjectionHardening(unittest.TestCase):
             canned_responses=[
                 {
                     "verdict": "real_defect",
-                    "evidence": ["Found it."],
+                    "evidence": ["Normal finding text."],
                 }
             ]
         )
@@ -1686,9 +1705,9 @@ class TestSchemaErrorFailClosed(unittest.TestCase):
             canned_responses=[
                 # A verdict OUTSIDE any real enum: with the bug (minimal
                 # validation) this would pass and could ship.
-                {"verdict": "totally_made_up", "evidence": ["e"]},
-                {"verdict": "totally_made_up", "evidence": ["e"]},
-                {"verdict": "totally_made_up", "evidence": ["e"]},
+                {"verdict": "totally_made_up", "evidence": ["# S"]},
+                {"verdict": "totally_made_up", "evidence": ["# S"]},
+                {"verdict": "totally_made_up", "evidence": ["# S"]},
             ]
         )
         driver = OrchestratorDriver(backend, schema_dir=self.schema_dir, max_retries=2)
@@ -1705,7 +1724,7 @@ class TestSchemaErrorFailClosed(unittest.TestCase):
     def test_absent_schema_still_minimal_validation(self):
         """F3 (by design): schema ABSENCE stays minimal-validation, not failure."""
         backend = FakeOrchestratorBackend(
-            canned_responses=[{"verdict": "ranked", "evidence": ["e"]}]
+            canned_responses=[{"verdict": "ranked", "evidence": ["# S"]}]
         )
         driver = OrchestratorDriver(backend, schema_dir=self.schema_dir)
 
@@ -1721,7 +1740,7 @@ class TestSchemaErrorFailClosed(unittest.TestCase):
         schema_file.write_text("{INVALID JSON", encoding="utf-8")
 
         backend = FakeOrchestratorBackend(
-            canned_responses=[{"verdict": "ok", "evidence": ["e"]}]
+            canned_responses=[{"verdict": "ok", "evidence": ["# S"]}]
         )
         driver = OrchestratorDriver(backend, schema_dir=self.schema_dir, max_retries=0)
 
@@ -1757,7 +1776,7 @@ class TestDynamicFenceFraming(unittest.TestCase):
             evidence=evidence,
         )
         backend = FakeOrchestratorBackend(
-            canned_responses=[{"verdict": "real_defect", "evidence": ["e"]}]
+            canned_responses=[{"verdict": "real_defect", "evidence": ["# S"]}]
         )
         driver = OrchestratorDriver(backend)
         driver.decide("adjudicate_finding", context)
@@ -1854,7 +1873,7 @@ class TestConfidenceTypeEnforcement(unittest.TestCase):
     def _decide_with_confidence(self, confidence, schema_dir=None):
         backend = FakeOrchestratorBackend(
             canned_responses=[
-                {"verdict": "approve", "evidence": ["e"], "confidence": confidence}
+                {"verdict": "approve", "evidence": ["# S"], "confidence": confidence}
             ]
         )
         driver = OrchestratorDriver(backend, schema_dir=schema_dir, max_retries=0)
@@ -1913,8 +1932,8 @@ class TestNullEnumAndEnumSanitization(unittest.TestCase):
         )
         backend = FakeOrchestratorBackend(
             canned_responses=[
-                {"verdict": "anything", "evidence": ["e"]},
-                {"verdict": "anything", "evidence": ["e"]},
+                {"verdict": "anything", "evidence": ["# S"]},
+                {"verdict": "anything", "evidence": ["# S"]},
             ]
         )
         driver = OrchestratorDriver(backend, schema_dir=self.schema_dir, max_retries=1)
@@ -1938,7 +1957,7 @@ class TestNullEnumAndEnumSanitization(unittest.TestCase):
             json.dumps(schema), encoding="utf-8"
         )
         backend = FakeOrchestratorBackend(
-            canned_responses=[{"verdict": "approve", "evidence": ["e"]}]
+            canned_responses=[{"verdict": "approve", "evidence": ["# S"]}]
         )
         driver = OrchestratorDriver(backend, schema_dir=self.schema_dir)
 
@@ -1988,7 +2007,7 @@ class TestSchemaTypeGuardWrongTypeSchema(unittest.TestCase):
         schema_file.write_text("[1, 2, 3]", encoding="utf-8")
 
         backend = FakeOrchestratorBackend(
-            canned_responses=[{"verdict": "ok", "evidence": ["e"]}]
+            canned_responses=[{"verdict": "ok", "evidence": ["# S"]}]
         )
         driver = OrchestratorDriver(backend, schema_dir=self.schema_dir, max_retries=0)
 
@@ -2007,7 +2026,7 @@ class TestSchemaTypeGuardWrongTypeSchema(unittest.TestCase):
         schema_file.write_text("[1, 2, 3]", encoding="utf-8")
 
         backend = FakeOrchestratorBackend(
-            canned_responses=[{"verdict": "ok", "evidence": ["e"]}]
+            canned_responses=[{"verdict": "ok", "evidence": ["# S"]}]
         )
         driver = OrchestratorDriver(backend, schema_dir=self.schema_dir, max_retries=0)
 
@@ -2037,7 +2056,7 @@ class TestSchemaTypeGuardWrongTypeSchema(unittest.TestCase):
         schema_file.write_text(json.dumps(bad_schema), encoding="utf-8")
 
         backend = FakeOrchestratorBackend(
-            canned_responses=[{"verdict": "ok", "evidence": ["e"]}]
+            canned_responses=[{"verdict": "ok", "evidence": ["# S"]}]
         )
         driver = OrchestratorDriver(backend, schema_dir=self.schema_dir, max_retries=0)
 
@@ -2057,8 +2076,8 @@ class TestSchemaTypeGuardWrongTypeSchema(unittest.TestCase):
 
         backend = FakeOrchestratorBackend(
             canned_responses=[
-                {"verdict": "ok", "evidence": ["e"]},
-                {"verdict": "ok", "evidence": ["e"]},
+                {"verdict": "ok", "evidence": ["# S"]},
+                {"verdict": "ok", "evidence": ["# S"]},
             ]
         )
         driver = OrchestratorDriver(backend, schema_dir=self.schema_dir, max_retries=0)
@@ -2114,7 +2133,7 @@ class TestNonFiniteConfidenceRejection(unittest.TestCase):
         """Helper to decide with a given confidence value."""
         backend = FakeOrchestratorBackend(
             canned_responses=[
-                {"verdict": "approve", "evidence": ["e"], "confidence": confidence_value}
+                {"verdict": "approve", "evidence": ["# S"], "confidence": confidence_value}
             ]
         )
         driver = OrchestratorDriver(backend, schema_dir=self.schema_dir, max_retries=0)
@@ -2157,7 +2176,7 @@ class TestNonFiniteConfidenceRejection(unittest.TestCase):
         """Type enforcement holds on minimal-validation path too."""
         backend = FakeOrchestratorBackend(
             canned_responses=[
-                {"verdict": "approve", "evidence": ["e"], "confidence": float("inf")}
+                {"verdict": "approve", "evidence": ["# S"], "confidence": float("inf")}
             ]
         )
         driver = OrchestratorDriver(backend, max_retries=0)

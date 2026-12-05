@@ -1,0 +1,16 @@
+{
+  "argv": [
+    "codex.exe",
+    "queue",
+    "--thread",
+    {
+      "$bind": "thread"
+    },
+    "--message",
+    {
+      "$bind": "prompt"
+    }
+  ],
+  "stdin": null,
+  "result": "thread-reply"
+}

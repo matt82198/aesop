@@ -6,8 +6,10 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import pathlib
 import sys
+import tempfile
 from datetime import datetime, timedelta
 
 # Ensure this tool's own directory (tools/) is importable so the shared
@@ -15,6 +17,27 @@ from datetime import datetime, timedelta
 # (the import-gate loads tools by path, without tools/ on sys.path).
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from transcript_reader import walk_jsonl, parse_jsonl_file
+
+_ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(_ROOT / 'templates/transfer-v1'))
+from inbox_wire import transfer_lock
+
+
+_SCHEMA = pathlib.Path(__file__).resolve().parents[1] / "templates/transfer-v1/review-prompt.schema.json"
+
+
+def validate_review_prompt(row, schema):
+    for field in schema["required"]:
+        value = row[field]
+        rule = schema["properties"][field]
+        if rule["type"] == "string":
+            if not isinstance(value, str) or ("pattern" in rule and not re.fullmatch(rule["pattern"], value)):
+                raise ValueError(f"invalid review prompt field {field}")
+        elif type(value) is not int or value < rule["minimum"]:
+            raise ValueError(f"invalid review prompt field {field}")
+    raw = row["prompt"].encode("utf-8")
+    if len(raw) != row["bytes"] or hashlib.sha256(raw).hexdigest() != row["sha256"]:
+        raise ValueError("review prompt does not match its byte count or digest")
 
 
 def main():
@@ -39,6 +62,11 @@ def main():
 
     args = parser.parse_args()
 
+    with transfer_lock(pathlib.Path(args.seen_file)):
+        export_prompts(args)
+
+
+def export_prompts(args):
     # Load seen set
     seen_set = set()
     if os.path.exists(args.seen_file):
@@ -57,6 +85,7 @@ def main():
     # Time filter
     since_ms = (datetime.now() - timedelta(minutes=args.minutes)).timestamp() * 1000
 
+    schema = json.loads(_SCHEMA.read_bytes())
     out = []
     for fp in files:
         # Session exclusion
@@ -71,13 +100,13 @@ def main():
             continue
 
         # Parse JSONL file, skipping malformed lines
-        objs = parse_jsonl_file(fp)
+        objs = parse_jsonl_file(fp, complete_only=True)
 
         base = os.path.basename(fp)
         for obj in objs:
             # Quick pre-filter: only process if this line contains Agent or Task
             # (avoid processing all lines from every file)
-            if not obj or (obj.get("message") is None):
+            if not isinstance(obj.get("message"), dict):
                 continue
 
             content = obj.get("message", {}).get("content")
@@ -85,26 +114,32 @@ def main():
                 continue
 
             for c in content:
-                if c.get("type") != "tool_use" or c.get("name") not in ["Agent", "Task"]:
+                if not isinstance(c, dict) or c.get("type") != "tool_use" or c.get("name") not in ["Agent", "Task"]:
                     continue
 
-                prompt = (c.get("input", {}).get("prompt") or c.get("input", {}).get("description") or "").strip()
-                if len(prompt) < 8:
+                data = c.get("input")
+                if not isinstance(data, dict):
+                    continue
+                label = data.get("description") or ""
+                prompt = data.get("prompt") or label
+                if not isinstance(prompt, str) or not isinstance(label, str) or len(prompt.strip()) < 8:
+                    continue
+                try:
+                    raw = prompt.encode("utf-8")
+                    label.encode("utf-8")
+                except UnicodeEncodeError:
+                    continue
+                key = hashlib.sha1(prompt.strip().encode()).hexdigest()[:16]
+                digest = hashlib.sha256(raw).hexdigest()
+                legacy_complete = prompt == prompt.strip() and len(prompt) <= 700 and len(label) <= 80
+                if digest in seen_set or (legacy_complete and key in seen_set):
                     continue
 
-                key = hashlib.sha1(prompt.encode()).hexdigest()[:16]
-                if key in seen_set:
-                    continue
-
-                seen_set.add(key)
-                out.append(
-                    {
-                        "key": key,
-                        "src": base,
-                        "label": (c.get("input", {}).get("description") or "")[:80],
-                        "prompt": prompt[:700],
-                    }
-                )
+                seen_set.add(digest)
+                row = {"key": key, "src": base, "label": label, "prompt": prompt,
+                       "bytes": len(raw), "sha256": digest}
+                validate_review_prompt(row, schema)
+                out.append(row)
 
                 if len(out) >= args.max:
                     break
@@ -115,13 +150,20 @@ def main():
         if len(out) >= args.max:
             break
 
+    # A broken output pipe must leave these prompts eligible for the next review.
+    sys.stdout.write(json.dumps(out))
+    sys.stdout.flush()
+
     # Write updated seen set
     pathlib.Path(args.seen_file).parent.mkdir(parents=True, exist_ok=True)
-    with open(args.seen_file, "w", encoding="utf-8") as f:
-        json.dump(sorted(list(seen_set)), f)
+    fd, temp = tempfile.mkstemp(dir=pathlib.Path(args.seen_file).parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(sorted(seen_set), f)
+        os.replace(temp, args.seen_file)
+    finally:
+        pathlib.Path(temp).unlink(missing_ok=True)
 
-    # Output to stdout as JSON
-    sys.stdout.write(json.dumps(out))
 
 
 if __name__ == "__main__":

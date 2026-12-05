@@ -261,3 +261,23 @@ test('the tail is released on exit: events after quit render nothing', async () 
     assert.equal(chat.writes.length, n);
   } finally { await fake.close(); }
 });
+
+test('live feed preserves a UTF-8 character split between polls and rejects a malformed end', async () => {
+  const {tailFeed, parseLines, applyFeedEvent} = await import('../chat/activity_feed.mjs');
+  const file = join(tmp(), 'utf8.jsonl'), events = [];
+  writeFileSync(file, '');
+  const tail = tailFeed({file, onEvent: row => events.push(row)});
+  try {
+    const data = Buffer.from(JSON.stringify({job:'test',type:'chunk',seq:1,text:'caf\u00e9'}) + '\n');
+    const cut = data.indexOf(0xc3) + 1;
+    appendFileSync(file, data.subarray(0, cut)); tail.poll();
+    appendFileSync(file, data.subarray(cut)); tail.poll();
+    assert.equal(events[0].text, 'caf\u00e9');
+    const bad = {job:'test',type:'end'};
+    assert.deepEqual(parseLines(JSON.stringify(bad)), []);
+    const jobs = new Map(), transcript = [];
+    applyFeedEvent(jobs, transcript, {job:'test',type:'start',prompt:'test'});
+    assert.equal(applyFeedEvent(jobs,transcript,bad), false);
+    assert.equal(transcript[0].status, null);
+  } finally { tail.stop(); }
+});

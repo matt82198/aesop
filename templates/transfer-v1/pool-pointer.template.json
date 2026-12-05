@@ -1,0 +1,7 @@
+{
+  "line": "AESOP-PTR v1 kind={kind} ptr={sha256} path={path} bytes={bytes} lines={lines}",
+  "kinds": [
+    "dispatch_brief",
+    "inbox_msg"
+  ]
+}

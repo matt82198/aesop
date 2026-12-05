@@ -5,12 +5,12 @@
 // Sender command paths are env-overridable (AESOP_PEER_PYTHON, AESOP_PEER_CODEX_SEND, AESOP_PEER_CONSOLE_SEND,
 // AESOP_PEER_LAUNCH_TUI) so tests drive the real code path against stubs. Stdlib only.
 import { spawn } from 'node:child_process';
-import { appendFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, watch, writeFileSync } from 'node:fs';
+import { appendFileSync, createReadStream, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, watch, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve as absolute, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { randomBytes } from 'node:crypto';
-import { feedPath, parseLines } from './activity_feed.mjs';
+import { createHash, randomBytes } from 'node:crypto';
+import { feedFrames, feedPath, validFeedEvent } from './activity_feed.mjs';
 import { peerOutcome } from './peer_format.mjs';
 
 /** Slash commands owned by the peer bus. */
@@ -234,6 +234,8 @@ function agyRefusal(body) {
 }
 
 function assertDispatchable(peer, body, cfg, env) {
+  if (!['codex', 'codex-app', 'agy'].includes(peer)) throw new PeerRefused('refused: unknown peer');
+  if (typeof body !== 'string' || !body.trim()) throw new PeerRefused('refused: empty peer message');
   if (peer === 'codex-app' && !cfg.codex_app_thread) {
     throw new PeerRefused(`refused: /codex-app has no codex_app_thread in ${peersConfigPath(env)}; nothing sent`);
   }
@@ -255,6 +257,7 @@ function newJobId(peer) {
 /** Appends one feed line. A feed failure never propagates; it reports false. */
 function writeFeed(env, ev) {
   try {
+    if (!validFeedEvent(ev)) return false;
     const file = feedPath(env);
     mkdirSync(dirname(file), { recursive: true });
     appendFileSync(file, `${JSON.stringify(ev)}\n`);
@@ -264,20 +267,56 @@ function writeFeed(env, ev) {
   }
 }
 
-/** Runs a command, capturing stdout for the SENT id only. Nothing is ever echoed. */
+// Approval-only installations also import this module. Load each contract at its consumer.
+const contracts = new Map();
+function transferContract(name) {
+  if (!contracts.has(name)) {
+    const url = new URL('../templates/transfer-v1/' + name + '.json', import.meta.url);
+    contracts.set(name, JSON.parse(readFileSync(url, 'utf8')));
+  }
+  return contracts.get(name);
+}
+
+function senderReceipt(peer, stdout, stderr, cfg, body) {
+  const contract = transferContract('native-return.template');
+  const queueRow = new RegExp(contract.queue);
+  const sent = stdout.split(/\r?\n/).filter(line => line.startsWith('SENT '));
+  if (sent.length !== 1) return null;
+  if (peer === 'agy') {
+    const console = new RegExp(contract.console).exec(sent[0]);
+    return console && console[1] === String(cfg.agy_pid) && console[2] === String(body.trim().length)
+      ? 'pid=' + console[1] : null;
+  }
+  const app = new RegExp(contract.app).exec(sent[0]);
+  const queued = [...stdout.split(/\r?\n/), ...stderr.split(/\r?\n/)].filter(line => line.startsWith('Queued message '));
+  if (!app || !queued.length) return null;
+  return queued.every(line => {
+    const row = queueRow.exec(line);
+    return row && row[1] === app[1] && row[2] === cfg.codex_app_thread;
+  }) ? app[1] : null;
+}
+
+/** Capture bounded receipt metadata. Diagnostics stay out of the activity feed. */
 function spawnCapture(cmd, args, env, extra) {
   return new Promise((resolve) => {
-    let stdout = '';
+    const out = [], err = [];
+    let size = 0;
     let child;
     try {
-      child = spawn(cmd, args, { env: { ...env, ...extra }, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+      child = spawn(cmd, args, { env: { ...env, ...extra }, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     } catch {
-      resolve({ code: null, stdout, error: 'spawn error' });
+      resolve({ code: null, error: 'spawn error' });
       return;
     }
-    child.stdout.on('data', (d) => { stdout += d; });
-    child.on('error', () => resolve({ code: null, stdout, error: 'spawn error' }));
-    child.on('close', (code) => resolve({ code, stdout }));
+    function collect(chunks, chunk) {
+      size += chunk.length;
+      if (size <= 65536) chunks.push(chunk);
+    }
+    child.stdout.on('data', chunk => collect(out, chunk));
+    child.stderr.on('data', chunk => collect(err, chunk));
+    child.once('error', () => resolve({ code: null, error: 'spawn error' }));
+    child.once('close', code => resolve({ code, stdout: Buffer.concat(out).toString('utf8'),
+      stderr: Buffer.concat(err).toString('utf8'), overflow: size > 65536 }));
   });
 }
 
@@ -287,6 +326,7 @@ function spawnCapture(cmd, args, env, extra) {
  * still completes. The timeout bounds a window that was closed before codex finished.
  */
 function waitForExitFile(dir, job, timeoutMs) {
+  const exitRow = new RegExp(transferContract('native-return.template').exit);
   const name = `${job}.exit`;
   const file = join(dir, name);
   return new Promise((resolve) => {
@@ -302,10 +342,13 @@ function waitForExitFile(dir, job, timeoutMs) {
     };
     const check = () => {
       let text;
-      try { text = readFileSync(file, 'utf8').trim(); } catch { return; }
-      if (text === '') return;
+      try {
+        const st = lstatSync(file);
+        if (!st.isFile() || st.size > 5) return settle({ exit: null, reason: 'bad exit file' });
+        text = readFileSync(file, 'utf8').replace(/\r?\n$/, '');
+      } catch { return; }
       const code = Number(text);
-      settle(Number.isInteger(code) ? { exit: code } : { exit: null, reason: 'bad exit file' });
+      settle(exitRow.test(text) && code <= 255 ? { exit: code } : { exit: null, reason: 'bad exit file' });
     };
     try {
       watcher = watch(dir, (_event, changed) => { if (!changed || changed === name) check(); });
@@ -315,12 +358,13 @@ function waitForExitFile(dir, job, timeoutMs) {
   });
 }
 
-function finish(env, { peer, job, started, now, status, exit, sent, reason }) {
+function finish(env, { peer, job, started, now, status, exit, sent, reason, output_ptr }) {
   const ev = { job, type: 'end', kind: 'peer', to: peer, status, exit, elapsed_ms: Math.max(0, now() - started) };
+  if (output_ptr) ev.output_ptr = output_ptr;
   if (sent) ev.sent = sent;
   if (reason) ev.reason = reason;
   writeFeed(env, ev);
-  return { job, peer, status, exit, elapsedMs: ev.elapsed_ms, sent, reason };
+  return { job, peer, status, exit, elapsedMs: ev.elapsed_ms, sent, reason, ...(output_ptr ? { output_ptr } : {}) };
 }
 
 async function runSenderJob(ctx, cfg) {
@@ -329,7 +373,7 @@ async function runSenderJob(ctx, cfg) {
   let extra = {};
   let cleanup = () => {};
   if (peer === 'codex-app') {
-    args = [scriptFor(env, 'AESOP_PEER_CODEX_SEND', 'codex_send.py'), '--thread', cfg.codex_app_thread, '--message', body];
+    args = [scriptFor(env, 'AESOP_PEER_CODEX_SEND', 'codex_send.py'), '--thread', cfg.codex_app_thread, ...(body.startsWith('-') ? ['--message=' + body] : ['--message', body])];
   } else {
     const dir = mkdtempSync(join(tmpdir(), 'aesop-agy-'));
     const msg = join(dir, 'msg.txt');
@@ -340,10 +384,11 @@ async function runSenderJob(ctx, cfg) {
   }
   const res = await spawnCapture(pyCmd(env), args, env, extra);
   cleanup();
-  const sent = /^SENT (\S+)/m.exec(res.stdout)?.[1];
-  const ok = res.code === 0;
+  const sent = res.code === 0 && !res.overflow ? senderReceipt(peer, res.stdout, res.stderr, cfg, body) : null;
+  const ok = Boolean(sent);
   return finish(env, {
-    ...ctx, status: ok ? 'ok' : 'failed', exit: res.code, sent, reason: res.code === null ? res.error : undefined,
+    ...ctx, status: ok ? 'ok' : 'failed', exit: res.code === 0 && !ok ? 1 : res.code, sent: sent || undefined,
+    reason: res.error || (res.code === 0 && !ok ? 'unconfirmed sender receipt' : undefined),
   });
 }
 
@@ -354,8 +399,15 @@ async function runCodex(ctx, cfg) {
   // Written before the first await: the handoff exists as soon as the call returns.
   const md = join(dir, `${job}.md`);
   const run = join(dir, `run-${job}.sh`);
-  writeFileSync(md, body);
-  writeFileSync(run, `#!/usr/bin/env bash\nexec bash ${posix(join(dir, 'launch.sh'))} ${posix(md)}\n`);
+  const resultPath = join(dir, job + '.result.md');
+  if ([resultPath, join(dir, job + '.exit')].some(path => existsSync(path))) {
+    return finish(env, { ...ctx, status: 'failed', exit: 1, reason: 'handoff job already exists' });
+  }
+  writeFileSync(md, body, { flag: 'wx' });
+  const shellPath = path => "'" + posix(path).replace(/'/g, "'\\''") + "'";
+  const fields = { launcher: shellPath(join(dir, 'launch.sh')), brief: shellPath(md) };
+  const nativeReturn = transferContract('native-return.template');
+  writeFileSync(run, nativeReturn.launcher.replace(/\{(\w+)\}/g, (_, name) => fields[name]), { flag: 'wx' });
   const topic = body.split('\n')[0].replace(/["\r]/g, '').slice(0, 40);
   const launcher = scriptFor(env, 'AESOP_PEER_LAUNCH_TUI', 'launch_tui.py');
   const launched = await spawnCapture(pyCmd(env), [launcher, '--script', run, '--title', `codex: ${topic}`], env, {});
@@ -364,7 +416,18 @@ async function runCodex(ctx, cfg) {
   }
   const timeoutMs = Number(env.AESOP_PEER_CODEX_TIMEOUT_MS) > 0 ? Number(env.AESOP_PEER_CODEX_TIMEOUT_MS) : CODEX_TIMEOUT_MS;
   const done = await waitForExitFile(dir, job, timeoutMs);
-  return finish(env, { ...ctx, status: done.exit === 0 ? 'ok' : 'failed', exit: done.exit, reason: done.reason });
+  if (done.exit !== 0) return finish(env, { ...ctx, status: 'failed', ...done });
+  try {
+    if (!lstatSync(resultPath).isFile()) throw new Error();
+    const raw = readFileSync(resultPath);
+    const answer = new TextDecoder('utf-8', { fatal: true }).decode(raw);
+    if (!answer.trim() || !readFileSync(md).equals(Buffer.from(body, 'utf8'))) throw new Error();
+    const ptr = { path: resultPath, sha256: createHash('sha256').update(raw).digest('hex'), bytes: raw.length,
+      lines: answer.split('\n').length - Number(answer.endsWith('\n')) };
+    return finish(env, { ...ctx, status: 'ok', exit: 0, output_ptr: ptr });
+  } catch {
+    return finish(env, { ...ctx, status: 'failed', exit: 1, reason: 'invalid final answer or changed handoff' });
+  }
 }
 
 /**
@@ -375,6 +438,7 @@ async function runCodex(ctx, cfg) {
 export async function runPeer({ peer, body, env = process.env, now = Date.now }) {
   const cfg = loadPeersConfig(env);
   assertDispatchable(peer, body, cfg, env);
+  if (peer === 'agy') body = body.trim(); // The native console sender strips surrounding spaces.
   const job = newJobId(peer);
   const started = now();
   writeFeed(env, {
@@ -382,7 +446,11 @@ export async function runPeer({ peer, body, env = process.env, now = Date.now })
     model: '', prompt: body, prompt_bytes: Buffer.byteLength(body), stdin_preview: '', stdin_bytes: 0,
   });
   const ctx = { peer, job, body, started, now, env };
-  return peer === 'codex' ? runCodex(ctx, cfg) : runSenderJob(ctx, cfg);
+  try {
+    return await (peer === 'codex' ? runCodex(ctx, cfg) : runSenderJob(ctx, cfg));
+  } catch {
+    return finish(env, { ...ctx, status: 'failed', exit: 1, reason: 'peer handoff could not be prepared' });
+  }
 }
 
 /** The human sender label: the TUI's /use and the default for `aesop post --to orchestrator`. */
@@ -422,7 +490,13 @@ function appendInboxLine(inbox, isoTs, from, text, fsImpl = DEFAULT_INBOX_FS) {
   if (st.isSymbolicLink()) return { ok: false, reason: `orchestrator inbox is a symbolic link, not followed: ${inbox.file}; nothing sent` };
   if (!st.isFile()) return { ok: false, reason: `orchestrator inbox is not a regular file: ${inbox.file}; nothing sent` };
   try {
-    fsImpl.appendFileSync(inbox.file, `${sanitizeText(`- [${isoTs}] ${from}: ${String(text)}`).trim()}\n`, 'utf8');
+    const inboxLine = transferContract('inbox-line.template');
+    const senderPattern = new RegExp(inboxLine.senderPattern);
+    if (typeof from !== 'string' || !senderPattern.test(from) || CONTROL_CHAR.test(from)) throw new Error('invalid sender label');
+    if (typeof text !== 'string' || !isVisibleTask(text)) throw new Error('empty inbox text');
+    const fields = { timestamp: isoTs, sender: from, text: sanitizeText(text).trimEnd() };
+    const line = inboxLine.line.replace(/\{(\w+)\}/g, (_, field) => fields[field]);
+    fsImpl.appendFileSync(inbox.file, line, 'utf8');
     return { ok: true };
   } catch (err) {
     return { ok: false, reason: `orchestrator inbox write failed at ${inbox.file}: ${err && err.code ? err.code : (err && err.message)}; nothing sent` };
@@ -510,12 +584,12 @@ export async function runPeerCommand({ command, arg = '', env = process.env, not
 function lastPeerEvents(env) {
   let text;
   try {
-    text = readFileSync(feedPath(env), 'utf8');
+    text = readFileSync(feedPath(env));
   } catch {
     return new Map();
   }
   const last = new Map();
-  for (const ev of parseLines(text)) {
+  for (const ev of feedFrames(text)) {
     if (ev.kind !== 'peer') continue;
     if (ev.type === 'end' && ev.to) last.set(ev.to, ev);
     else if (ev.type === 'start' && ev.dir === 'in' && ev.from) last.set(ev.from, ev);
@@ -666,7 +740,7 @@ export async function postCli({ argv, env = process.env, stdout, stderr }) {
 /** Parses `@<worker_id> [--wt <dir>] [--files a,b] [--ping-console] <body...>`, or null. */
 export function parseTargetMention(line) {
   const m = typeof line === 'string' && line.startsWith('@') ? /^@([A-Za-z0-9_.:-]+)(?:\s+([\s\S]*))?$/.exec(line) : null;
-  if (!m) return null;
+  if (!m || !/^(?:claude:orch|(?:agy(?:-cli|-stream)?|codex-app|codex-cli|qwen)(?::[A-Za-z0-9_.:-]+)?)$/.test(m[1])) return null;
   let rest = m[2] ?? ''; let worktree; let files; let pingConsole = false;
   while (rest.startsWith('--')) {
     const wt = /^--(?:wt|worktree)\s+(\S+)(?:\s+([\s\S]*))?$/.exec(rest);
@@ -680,23 +754,95 @@ export function parseTargetMention(line) {
   return { target: m[1], worktree, files, pingConsole, body: rest };
 }
 
+async function verifyPoolBlob(ptr, root) {
+  const blobFields = transferContract('pool-result.schema').definitions.pointer;
+  const poolDigest = new RegExp(blobFields.properties.sha256.pattern);
+  if (!ptr || typeof ptr.path !== 'string' || typeof ptr.sha256 !== 'string' || !poolDigest.test(ptr.sha256) || Object.keys(ptr).some(k => !Object.hasOwn(blobFields.properties, k))
+      || !Number.isSafeInteger(ptr.bytes) || ptr.bytes < 0 || !Number.isSafeInteger(ptr.lines) || ptr.lines < 0) {
+    throw new Error('invalid pool pointer');
+  }
+  const leaf = join('blobs', ptr.sha256.slice(0, 2), ptr.sha256 + '.blob');
+  const expected = absolute(root, leaf);
+  if (relative(expected, absolute(ptr.path)) || relative(join(realpathSync(root), leaf), realpathSync(expected))
+      || !lstatSync(expected).isFile() || statSync(expected).size !== ptr.bytes) throw new Error('unexpected pool blob');
+  const hash = createHash('sha256');
+  let bytes = 0, lines = 0, last;
+  for await (const chunk of createReadStream(expected)) {
+    bytes += chunk.length;
+    if (bytes > ptr.bytes) throw new Error('pool blob changed');
+    hash.update(chunk);
+    for (let i = chunk.indexOf(10); i !== -1; i = chunk.indexOf(10, i + 1)) lines++;
+    last = chunk.at(-1);
+  }
+  if (bytes && last !== 10) lines++;
+  if (bytes !== ptr.bytes || lines !== ptr.lines || hash.digest('hex') !== ptr.sha256) throw new Error('pool blob integrity mismatch');
+}
+
+async function checkedPoolResult(res, code, target, body, requestId, env) {
+  const poolContract = transferContract('pool-result.template');
+  const poolSchema = transferContract('pool-result.schema');
+  const poolJob = new RegExp(poolSchema.definitions.job.pattern);
+  if (!res || typeof res !== 'object' || Object.keys(res).some(k => !Object.hasOwn(poolSchema.properties, k))
+      || !poolSchema.required.every(k => Object.hasOwn(res, k)) || res.target !== target || res.request_id !== requestId || !Object.hasOwn(poolContract.states, res.status)) {
+    throw new Error('uncorrelated worker-pool return');
+  }
+  const state = poolContract.states[res.status];
+  if (res.ok !== state.ok || code !== state.exit || !Number.isSafeInteger(res.cooldown_ms) || res.cooldown_ms < 0) {
+    throw new Error('inconsistent worker-pool status');
+  }
+  if (res.status === 'refused') {
+    if (res.job_id !== null || res.input_ptr !== null || res.output_ptr !== null || typeof res.error !== 'string' || !res.error) {
+      throw new Error('invalid pool refusal');
+    }
+    return res;
+  }
+  if (typeof res.job_id !== 'string' || !poolJob.test(res.job_id)
+      || !Number.isSafeInteger(res.launch_at_ms) || res.launch_at_ms < 0
+      || res.input_ptr?.sha256 !== createHash('sha256').update(body, 'utf8').digest('hex')) {
+    throw new Error('invalid pool job or input');
+  }
+  const root = env.AESOP_CAS_ROOT || join(homeOf(env), '.aesop', 'state', 'cas');
+  await verifyPoolBlob(res.input_ptr, root);
+  await verifyPoolBlob(res.output_ptr, root);
+  const values = { ...res.output_ptr, status: res.status.toUpperCase(), summary: target + ' job=' + res.job_id };
+  const card = poolContract.card.replace(/\{(\w+)\}/g, (_, field) => values[field]);
+  if (res.card !== card) throw new Error('pool card differs from verified output');
+  return res;
+}
+
 /** Dispatches `@<target>` via `driver/worker_pool.py` (`windowsHide: true`) and logs CAS pointers. */
 export function dispatchPoolTarget({ target, body, worktree, files, pingConsole = false, env = process.env, now = Date.now }) {
   const started = now();
+  const requestId = randomBytes(16).toString('hex');
   const script = env.AESOP_POOL_SCRIPT || join(dirname(fileURLToPath(import.meta.url)), '..', 'driver', 'worker_pool.py');
-  const args = [script, 'dispatch', '--target', target, '--body-stdin', ...(worktree ? ['--worktree', worktree] : []), ...(files?.length ? ['--files', [].concat(files).join(',')] : []), ...(pingConsole ? ['--ping-console'] : [])];
+  const args = [script, 'dispatch', '--target', target, '--body-stdin', '--request-id', requestId, ...(worktree ? ['--worktree', worktree] : []), ...(files?.length ? ['--files', [].concat(files).join(',')] : []), ...(pingConsole ? ['--ping-console'] : [])];
   return new Promise((resolve) => {
-    let stdout = '';
+    const chunks = [];
+    let size = 0, spawnError;
     const child = spawn(env.AESOP_PYTHON || 'python', args, { env: { ...env, PYTHONIOENCODING: 'utf-8' }, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
-    child.stdout.on('data', (d) => { stdout += d; });
-    const done = (code) => {
-      let res; try { res = JSON.parse(stdout.trim()); } catch { res = { ok: false, status: 'failed', error: 'pool parse error' }; }
+    child.stdout.on('data', chunk => {
+      size += chunk.length;
+      if (size <= 65536) chunks.push(chunk);
+    });
+    child.once('error', err => { spawnError = err; });
+    child.stdin.on('error', () => {}); // A refused child may close stdin early.
+    child.once('close', async code => {
+      let res, exit = code;
+      try {
+        if (spawnError) throw spawnError;
+        if (size > 65536) throw new Error('oversize pool receipt');
+        const payload = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks));
+        res = await checkedPoolResult(JSON.parse(payload), code, target, body, requestId, env);
+      } catch (err) {
+        exit = code || 1;
+        res = { ok: false, status: 'failed', target, error: 'Invalid worker-pool return: ' + err.message };
+      }
       const job = res.job_id || newJobId(target);
       const ptrs = { ...(res.input_ptr ? { input_ptr: res.input_ptr } : {}), ...(res.output_ptr ? { output_ptr: res.output_ptr } : {}) };
       writeFeed(env, { job, type: 'start', kind: 'peer', via: 'worker_pool', dir: 'out', from: 'tui', to: target, ts: started, model: '', prompt: body, prompt_bytes: Buffer.byteLength(body), stdin_preview: '', stdin_bytes: 0, ...(res.input_ptr ? { input_ptr: res.input_ptr } : {}) });
-      writeFeed(env, { job, type: 'end', kind: 'peer', via: 'worker_pool', to: target, status: res.status || (code === 0 ? 'ok' : 'failed'), exit: code, elapsed_ms: Math.max(0, now() - started), ...ptrs, ...(res.error ? { reason: res.error } : {}) });
-      resolve({ ...res, job, exit: code });
-    };
-    child.on('error', () => done(null)); child.on('close', done); child.stdin.end(body, 'utf8');
+      writeFeed(env, { job, type: 'end', kind: 'peer', via: 'worker_pool', to: target, status: res.status, exit, elapsed_ms: Math.max(0, now() - started), ...ptrs, ...(res.error ? { reason: res.error } : {}) });
+      resolve({ ...res, job, exit });
+    });
+    child.stdin.end(body, 'utf8');
   });
 }

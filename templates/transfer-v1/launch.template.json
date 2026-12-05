@@ -1,0 +1,11 @@
+{
+  "pointer": "Worker \"{title}\": read your brief at {brief} and carry it out. Verify brief SHA-256 {sha256} before acting.",
+  "request": "DISPATCH kind={kind} brief={brief} worktree={worktree} title={title}",
+  "digest_suffix": " brief_sha256={sha256}",
+  "required": [
+    "kind",
+    "brief",
+    "worktree",
+    "title"
+  ]
+}
