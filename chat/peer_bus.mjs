@@ -266,21 +266,27 @@ function writeFeed(env, ev) {
   }
 }
 
-const nativeReturn = JSON.parse(readFileSync(new URL('../templates/transfer-v1/native-return.template.json', import.meta.url), 'utf8'));
-const queueRow = new RegExp(nativeReturn.queue);
-const appRow = new RegExp(nativeReturn.app);
-const consoleRow = new RegExp(nativeReturn.console);
-const exitRow = new RegExp(nativeReturn.exit);
+// Approval-only installations also import this module. Load each contract at its consumer.
+const contracts = new Map();
+function transferContract(name) {
+  if (!contracts.has(name)) {
+    const url = new URL('../templates/transfer-v1/' + name + '.json', import.meta.url);
+    contracts.set(name, JSON.parse(readFileSync(url, 'utf8')));
+  }
+  return contracts.get(name);
+}
 
 function senderReceipt(peer, stdout, stderr, cfg, body) {
+  const contract = transferContract('native-return.template');
+  const queueRow = new RegExp(contract.queue);
   const sent = stdout.split(/\r?\n/).filter(line => line.startsWith('SENT '));
   if (sent.length !== 1) return null;
   if (peer === 'agy') {
-    const console = consoleRow.exec(sent[0]);
+    const console = new RegExp(contract.console).exec(sent[0]);
     return console && console[1] === String(cfg.agy_pid) && console[2] === String(body.trim().length)
       ? 'pid=' + console[1] : null;
   }
-  const app = appRow.exec(sent[0]);
+  const app = new RegExp(contract.app).exec(sent[0]);
   const queued = [...stdout.split(/\r?\n/), ...stderr.split(/\r?\n/)].filter(line => line.startsWith('Queued message '));
   if (!app || !queued.length) return null;
   return queued.every(line => {
@@ -319,6 +325,7 @@ function spawnCapture(cmd, args, env, extra) {
  * still completes. The timeout bounds a window that was closed before codex finished.
  */
 function waitForExitFile(dir, job, timeoutMs) {
+  const exitRow = new RegExp(transferContract('native-return.template').exit);
   const name = `${job}.exit`;
   const file = join(dir, name);
   return new Promise((resolve) => {
@@ -398,6 +405,7 @@ async function runCodex(ctx, cfg) {
   writeFileSync(md, body, { flag: 'wx' });
   const shellPath = path => "'" + posix(path).replace(/'/g, "'\\''") + "'";
   const fields = { launcher: shellPath(join(dir, 'launch.sh')), brief: shellPath(md) };
+  const nativeReturn = transferContract('native-return.template');
   writeFileSync(run, nativeReturn.launcher.replace(/\{(\w+)\}/g, (_, name) => fields[name]), { flag: 'wx' });
   const topic = body.split('\n')[0].replace(/["\r]/g, '').slice(0, 40);
   const launcher = scriptFor(env, 'AESOP_PEER_LAUNCH_TUI', 'launch_tui.py');
@@ -463,8 +471,6 @@ export function orchestratorInboxPath(env = process.env) {
  * inbox is a failure that names the path, and the file is never created here.
  * @returns {{ok: true} | {ok: false, reason: string}}
  */
-const inboxLine = JSON.parse(readFileSync(new URL('../templates/transfer-v1/inbox-line.template.json', import.meta.url), 'utf8'));
-const senderPattern = new RegExp(inboxLine.senderPattern);
 const DEFAULT_INBOX_FS = { lstatSync, appendFileSync };
 
 /**
@@ -483,6 +489,8 @@ function appendInboxLine(inbox, isoTs, from, text, fsImpl = DEFAULT_INBOX_FS) {
   if (st.isSymbolicLink()) return { ok: false, reason: `orchestrator inbox is a symbolic link, not followed: ${inbox.file}; nothing sent` };
   if (!st.isFile()) return { ok: false, reason: `orchestrator inbox is not a regular file: ${inbox.file}; nothing sent` };
   try {
+    const inboxLine = transferContract('inbox-line.template');
+    const senderPattern = new RegExp(inboxLine.senderPattern);
     if (typeof from !== 'string' || !senderPattern.test(from) || CONTROL_CHAR.test(from)) throw new Error('invalid sender label');
     if (typeof text !== 'string' || !isVisibleTask(text)) throw new Error('empty inbox text');
     const fields = { timestamp: isoTs, sender: from, text: sanitizeText(text).trimEnd() };
@@ -745,14 +753,9 @@ export function parseTargetMention(line) {
   return { target: m[1], worktree, files, pingConsole, body: rest };
 }
 
-const poolContract = JSON.parse(readFileSync(new URL('../templates/transfer-v1/pool-result.template.json', import.meta.url), 'utf8'));
-
-const poolSchema = JSON.parse(readFileSync(new URL('../templates/transfer-v1/pool-result.schema.json', import.meta.url), 'utf8'));
-const blobFields = poolSchema.definitions.pointer;
-const poolDigest = new RegExp(blobFields.properties.sha256.pattern);
-const poolJob = new RegExp(poolSchema.definitions.job.pattern);
-
 async function verifyPoolBlob(ptr, root) {
+  const blobFields = transferContract('pool-result.schema').definitions.pointer;
+  const poolDigest = new RegExp(blobFields.properties.sha256.pattern);
   if (!ptr || typeof ptr.path !== 'string' || typeof ptr.sha256 !== 'string' || !poolDigest.test(ptr.sha256) || Object.keys(ptr).some(k => !Object.hasOwn(blobFields.properties, k))
       || !Number.isSafeInteger(ptr.bytes) || ptr.bytes < 0 || !Number.isSafeInteger(ptr.lines) || ptr.lines < 0) {
     throw new Error('invalid pool pointer');
@@ -775,6 +778,9 @@ async function verifyPoolBlob(ptr, root) {
 }
 
 async function checkedPoolResult(res, code, target, body, requestId, env) {
+  const poolContract = transferContract('pool-result.template');
+  const poolSchema = transferContract('pool-result.schema');
+  const poolJob = new RegExp(poolSchema.definitions.job.pattern);
   if (!res || typeof res !== 'object' || Object.keys(res).some(k => !Object.hasOwn(poolSchema.properties, k))
       || !poolSchema.required.every(k => Object.hasOwn(res, k)) || res.target !== target || res.request_id !== requestId || !Object.hasOwn(poolContract.states, res.status)) {
     throw new Error('uncorrelated worker-pool return');
