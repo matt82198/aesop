@@ -61,7 +61,8 @@ def _select(choices, mode):
     script = Path(__file__).resolve().parents[1] / "chat" / "context_excerpt.mjs"
     try:
         proc = subprocess.run(["node", str(script), mode], input=json.dumps(choices),
-                              capture_output=True, text=True, encoding="utf-8", timeout=130, check=True)
+                              capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              timeout=130, check=True)
         choice = json.loads(proc.stdout)
         index = choice["index"]
         if (type(index) is int and 0 <= index < len(choices) and choice["status"] == "selected"
