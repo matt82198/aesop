@@ -274,6 +274,9 @@ def get_required_checks(pr_number, repo=None):
     raise GhError("pr checks #%s returned unexpected output: %r" % (pr_number, result))
 
 
+_GIT_SCRUB_ENV_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE")
+
+
 def default_review_ledger_path(checkout_root=None):
     """The ACR outcome ledger: $AESOP_REVIEW_LEDGER, else this checkout's
     .aesop-review/ledger.jsonl, else (for a linked worktree) the primary
@@ -288,6 +291,7 @@ def default_review_ledger_path(checkout_root=None):
     local = root / REVIEW_LEDGER_REL
     if local.exists():
         return local
+    git_env = {k: v for k, v in os.environ.items() if k not in _GIT_SCRUB_ENV_VARS}
     try:
         proc = subprocess.run(
             ["git", "-C", str(root), "rev-parse", "--git-common-dir"],
@@ -295,6 +299,7 @@ def default_review_ledger_path(checkout_root=None):
             encoding="utf-8",
             errors="replace",
             stdin=subprocess.DEVNULL,
+            env=git_env,
             timeout=10,
         )
     except (OSError, subprocess.TimeoutExpired):

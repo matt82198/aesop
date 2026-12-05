@@ -1028,11 +1028,13 @@ class TestWorktreeReviewLedgerFallback(unittest.TestCase):
     """When invoked from a linked worktree without its own .aesop-review/ledger.jsonl,
     default_review_ledger_path() falls back to the primary checkout's ledger."""
 
-    def _init_repo_with_worktree(self, tmp_root):
-        main_repo = Path(tmp_root) / "main-repo"
-        wt_repo = Path(tmp_root) / "wt-repo"
+    def _init_repo_with_worktree(self, tmp_root, name="main-repo", wt_name="wt-repo"):
+        main_repo = Path(tmp_root) / name
+        wt_repo = Path(tmp_root) / wt_name
         main_repo.mkdir()
         env = dict(os.environ)
+        for var in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"):
+            env.pop(var, None)
         env.update({
             "GIT_AUTHOR_NAME": "Test",
             "GIT_AUTHOR_EMAIL": "test@example.com",
@@ -1040,14 +1042,18 @@ class TestWorktreeReviewLedgerFallback(unittest.TestCase):
             "GIT_COMMITTER_EMAIL": "test@example.com",
         })
         subprocess.run(["git", "-C", str(main_repo), "init", "-b", "main"],
-                       check=True, capture_output=True, encoding="utf-8", errors="replace", env=env)
+                       check=True, capture_output=True, encoding="utf-8", errors="replace",
+                       stdin=subprocess.DEVNULL, env=env)
         (main_repo / "README.md").write_text("hi\n", encoding="utf-8")
         subprocess.run(["git", "-C", str(main_repo), "add", "README.md"],
-                       check=True, capture_output=True, encoding="utf-8", errors="replace", env=env)
-        subprocess.run(["git", "-C", str(main_repo), "commit", "-m", "init"],
-                       check=True, capture_output=True, encoding="utf-8", errors="replace", env=env)
+                       check=True, capture_output=True, encoding="utf-8", errors="replace",
+                       stdin=subprocess.DEVNULL, env=env)
+        subprocess.run(["git", "-C", str(main_repo), "-c", "commit.gpgSign=false", "commit", "-m", "init"],
+                       check=True, capture_output=True, encoding="utf-8", errors="replace",
+                       stdin=subprocess.DEVNULL, env=env)
         subprocess.run(["git", "-C", str(main_repo), "worktree", "add", "-b", "feat/wt", str(wt_repo)],
-                       check=True, capture_output=True, encoding="utf-8", errors="replace", env=env)
+                       check=True, capture_output=True, encoding="utf-8", errors="replace",
+                       stdin=subprocess.DEVNULL, env=env)
         return main_repo.resolve(), wt_repo.resolve()
 
     def test_linked_worktree_falls_back_to_primary_checkout_ledger(self):
@@ -1118,6 +1124,28 @@ class TestWorktreeReviewLedgerFallback(unittest.TestCase):
                 resolved = mod.default_review_ledger_path(checkout_root=plain)
             self.assertEqual(resolved, plain.resolve() / ".aesop-review" / "ledger.jsonl")
             self.assertFalse(resolved.exists())
+
+    def test_inherited_git_env_vars_cannot_hijack_worktree_ledger(self):
+        mod = load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            main_repo, wt_repo = self._init_repo_with_worktree(tmp, name="main-repo", wt_name="wt-repo")
+            other_repo, _ = self._init_repo_with_worktree(tmp, name="other-repo", wt_name="other-wt")
+            primary_ledger = main_repo / ".aesop-review" / "ledger.jsonl"
+            primary_ledger.parent.mkdir(parents=True, exist_ok=True)
+            write_ledger(primary_ledger, [ledger_row(1565, HEAD_A, "APPROVED", repo="acme/repo")])
+            other_ledger = other_repo / ".aesop-review" / "ledger.jsonl"
+            other_ledger.parent.mkdir(parents=True, exist_ok=True)
+            write_ledger(other_ledger, [ledger_row(9999, HEAD_B, "APPROVED", repo="other/repo")])
+            hijack = {
+                "GIT_DIR": str(other_repo / ".git"),
+                "GIT_WORK_TREE": str(other_repo),
+                "GIT_COMMON_DIR": str(other_repo / ".git"),
+                "GIT_INDEX_FILE": str(other_repo / ".git" / "index"),
+            }
+            with patch.dict(os.environ, hijack, clear=False):
+                os.environ.pop("AESOP_REVIEW_LEDGER", None)
+                resolved = mod.default_review_ledger_path(checkout_root=wt_repo)
+            self.assertEqual(resolved.resolve(), primary_ledger.resolve())
 
 
 if __name__ == "__main__":
