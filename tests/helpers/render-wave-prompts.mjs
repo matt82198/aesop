@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 
 const template = readFileSync(new URL('../../skills/buildsystem/wave-flat-dispatch.template.mjs', import.meta.url), 'utf8');
 const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
-export async function renderWavePrompts(args, slug, source = template) {
+export async function renderWavePrompts(args, slug, source = template, failureDetail = 'test result') {
   const run = new AsyncFunction('args', 'agent', 'parallel', 'phase', 'log', 'budget', source.replace('export const meta', 'const meta'));
   const prompts = {};
   let verifies = 0;
@@ -14,7 +14,7 @@ export async function renderWavePrompts(args, slug, source = template) {
     }
     (prompts.Verify ??= []).push(prompt);
     const green = ++verifies > 1;
-    return { green, passed: Number(green), failed: Number(!green), failingItems: green ? [] : [slug], detail: 'test result' };
+    return { green, passed: Number(green), failed: Number(!green), failingItems: green ? [] : [slug], detail: green ? 'test result' : failureDetail };
   };
   const result = await run(args, agent, tasks => Promise.all(tasks.map(task => task())), () => {}, () => {}, { spent: () => 0 });
   return { prompts, result };

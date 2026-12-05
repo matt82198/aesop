@@ -81,11 +81,20 @@ test('postBuild pipeline action support present', () => {
 test('raw manifests route newly captured verification logs and repair diffs through evidence selection', async () => {
   const item = { slug: 'sample', ownsFiles: ['a.js'], prompt: 'fix' };
   const manifest = { workDir: '/repo', testCmd: 'run-test', requireAdversarialReview: false, items: [item] };
-  const { prompts } = await renderWavePrompts(manifest, item.slug);
-  assert.match(prompts.Verify[0], /run-test/);
-  assert.match(prompts.Verify[0], /aesop wave evidence log/);
-  assert.match(prompts.Verify[0], /all counts and failing items/);
-  assert.match(prompts.Repair, /aesop wave evidence diff .*--failure-log/);
+  const savedLog = '/logs/verify-1.log';
+  for (const options of [{}, { testCmds: ['run-test', 'check-types'] }]) {
+    const { prompts } = await renderWavePrompts({ ...manifest, ...options }, item.slug, undefined, savedLog);
+    assert.match(prompts.Verify[0], /run-test/);
+    if (options.testCmds) assert.match(prompts.Verify[1], /check-types/);
+    for (const prompt of prompts.Verify) {
+      assert.match(prompt, /aesop wave evidence log/);
+      assert.match(prompt, /Green only on exit 0 with no failures/);
+      assert.match(prompt, /From the full log report exact passed\/failed counts/);
+      assert.match(prompt, /map every failing test to its owning slug \(sample\)/);
+    }
+    assert.ok(prompts.Repair.includes(savedLog));
+    assert.match(prompts.Repair, /aesop wave evidence diff .*--failure-log/);
+  }
 });
 
 test('pipefail / EXIT CODE handling documented', () => {
