@@ -28,7 +28,7 @@
 - **anthropic_driver.py** — Anthropic Messages API driver for bench seam (direct HTTP, no SDK).
 - **anthropic_transport.py** — stdlib urllib transport for the Anthropic endpoint.
 - **backend_config.py** — Seat config builder: reads `aesop.config.json` seats block, constructs driver instances. Also the chat provider seam (H-R26, H-R27): `validate_provider_entry(entry)` returns `(ok, reason)` for a chat `providers.<id>` entry using the same URL, loopback and key-env guards, and `load_provider_seat(entry)` accepts a valid entry unchanged as a seat; checked against `tests/fixtures/provider-config-cases.json` by `tests/test_provider_config_conformance.py`.
-- **context_pack.py** — Context-pack assembly for orchestrator decisions (allowlist-only reads).
+- **context_pack.py** — Context-pack assembly for orchestrator decisions (allowlist-only reads). The pack records pre-truncation source digests. The decision driver resolves verbatim citations to unique visible UTF-8 byte ranges. Wave resume checks the full dispatch fingerprint, and review-to-repair checks the reviewed HEAD, dispatch root and finding evidence.
   `add_evidence_to_pack()` is the ONLY supported way to attach already-in-memory evidence
   text to a pack built outside `build_context_pack()` — pure in-memory, never touches
   repo_root/conductor_root/the filesystem. Do not fake a `brief:<name>` source to reuse the
