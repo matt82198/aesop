@@ -43,19 +43,13 @@ root:
 python tools/wave_manifest_lint.py examples/first-wave-baseline/wave-manifest.json
 ```
 
-Real output (captured 2026-08-02, exit code `0`):
+For this kit, the linter reports that it can resolve every item's test command.
 
-```
-PASS: ownership_disjointness: No file ownership overlaps
-INFO: path_existence: 5 new file(s)
-PASS: prompt_sanity: All prompts valid
-PASS: git_history_churn: No high-churn files detected
-WARN: testcmd_validity: No testCmd specified
+```text
+PASS: testcmd_validity: 5 item testCmd(s) resolve
 ```
 
-That last `WARN` is expected and is a linter quirk, not a manifest defect: the check reads a
-*top-level* `testCmd`, while the wave engine reads a per-item `testCmd`. Every item in this kit
-has one. (Consequently `--strict`, which promotes warnings to failures, exits `1` here.)
+The linter checks each item's `testCmd` and warns if it finds an ignored top-level `testCmd`. With `--strict`, any warning fails the run, including a separate warning about recent file churn.
 
 > **Do not** run `python tools/wave_templates.py validate <path>`. `validate` takes
 > `--template {saas,data,library,all}` and accepts no file argument; handing it a path exits `2`
@@ -191,6 +185,8 @@ a measured run**):
 ### Copy the Kit
 
 ```bash
+# Start in the Aesop source checkout.
+aesop_src="$PWD"
 cp examples/first-wave-baseline/wave-manifest.json /path/to/your-repo/wave-manifest.json
 cd /path/to/your-repo
 ```
@@ -217,7 +213,7 @@ Edit the manifest to replace items with your backlog:
 ### Validate Before Running
 
 ```bash
-python tools/wave_manifest_lint.py your-wave-manifest.json
+python "$aesop_src/tools/wave_manifest_lint.py" wave-manifest.json --root "$PWD"
 ```
 
 (Again: `wave_templates.py validate` is for the built-in presets and takes `--template`, not a
@@ -236,7 +232,7 @@ Use the orchestrator:
 /buildsystem
 
 # Or directly:
-python driver/wave_loop.py --manifest wave-manifest.json
+python "$aesop_src/driver/wave_loop.py" --manifest wave-manifest.json
 ```
 
 ---
@@ -379,7 +375,7 @@ The orchestrator spawns 3–8 Haiku agents in parallel. Each works in its own wo
 
 **Meanwhile**: The orchestrator doesn't idle. It reads the monitor for health signals, gathers fleet status for next phase, or extends the backlog with ideas.
 
-**Watchdog**: Runs every 10s in the background, checking heartbeats and respawning any hung agents (max 3 retries).
+The orchestrator emits its own heartbeat every 10 seconds. The watchdog daemon sleeps for 150 seconds between cycles. The orchestrator handles stalled agents as described below.
 
 ### Phase 3: Verify & Merge (~30 min)
 
@@ -421,14 +417,11 @@ Wave 23 complete:
 
 ## What Happens If an Agent Hangs
 
-**Watchdog protocol** (no human intervention needed):
+The [buildsystem skill](../skills/buildsystem/SKILL.md) gives the orchestrator responsibility for stalled agents.
 
-1. **First hang** (>200s idle): Watchdog auto-restarts the agent
-2. **Second hang**: Watchdog auto-restarts again
-3. **Third hang**: Watchdog auto-restarts (last automatic attempt)
-4. **Fourth hang**: Mark BLOCKED in BUILDLOG.md and surface to you
-
-You then decide: break the task smaller, escalate to Sonnet, or park it and move on.
+1. After five minutes without an agent heartbeat, inspect its transcript for repeated errors or a prompt waiting for input.
+2. Treat ten minutes without a heartbeat as a genuine stall. Stop the stalled agent and report the failure.
+3. The orchestrator may retry the work item up to twice.
 
 ---
 
@@ -457,7 +450,7 @@ If you have `jq` installed, open the watchdog dashboard in another terminal:
 bash dash/watchdog-gui.sh
 ```
 
-This shows real-time fleet health: agents, worktrees, heartbeats, cost (refreshes every 3s, Ctrl-C to exit).
+The TUI shows agents, worktrees, heartbeats and cost. It refreshes every four seconds. Press Ctrl-C to exit.
 
 ---
 
@@ -512,16 +505,7 @@ See [CONCEPTS.md](CONCEPTS.md) for the full cost model.
 
 ### "What if an agent fails?"
 
-The watchdog handles it:
-
-1. Agent task fails → watchdog detects (heartbeat stale)
-2. Watchdog TaskStop's agent and relaunches (up to 3 times)
-3. After 3 retries → mark BLOCKED and surface to you
-
-You can then:
-- Break the task smaller
-- Escalate to Sonnet (rare)
-- Park it and move on
+For a stale heartbeat, follow the [stall procedure](#what-happens-if-an-agent-hangs). If a PR fails CI, the orchestrator collects the failure reason and routes the PR to a reviewer or dispatches a fix agent.
 
 ---
 
