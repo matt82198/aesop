@@ -1,6 +1,6 @@
 # Aesop transfer templates v1
 
-**Proposal.** Dispatch one validated set of fields through agy print mode, Codex exec or an existing Codex App chat. The worker sees the same plain-text routing lines on every surface. Its report starts with a status word and cites the dispatch it actually read. conductor3 owns the dispatch and report bodies. Aesop supplies these format definitions. No new object store is required.
+Dispatch one validated set of fields through agy print mode, Codex exec or an existing Codex App chat. The worker sees the same plain-text routing lines on every surface. Its report starts with a status word and cites the dispatch it actually read. conductor3 owns the dispatch and report bodies. Aesop supplies these format definitions. No new object store is required.
 
 ## A dispatch and its return
 
@@ -38,7 +38,7 @@ The worker or local adapter writes the rendered report at REPORT-PATH **inside t
 
 The adapter specifications contain typed `$bind` slots. Resolve each once from trusted runtime values. Prompt data is never evaluated by a shell. The renderer accepts only the fields selected by the local schema. The model's routing values must match the assignment, including the expected reversal of sender and recipient, before its report may be written or ingested. Derive output paths and authorized targets from the assignment, never from unverified model text.
 
-Aesop's current `driver/headless_cli_driver.py` already passes Codex prompts on stdin and reads a last-message file. Its agy text parser accepts raw stdout as fallback. A v1 adapter must reject that fallback on the structured route. Stage a checked copy of the brief/attachments where the recipient can read them, including on Ubuntu. Test actual read access from the worker's permission profile before sending. If a CLI build rejects the native schema or returns an unrecognized wrapper, fail the attempt and retain its diagnostics. These templates describe a design, with no production adapter registration.
+Aesop's current `driver/headless_cli_driver.py` already passes Codex prompts on stdin and reads a last-message file. Its agy text parser accepts raw stdout as fallback. A v1 adapter must reject that fallback on the structured route. Stage a checked copy of the brief/attachments where the recipient can read them, including on Ubuntu. Test actual read access from the worker's permission profile before sending. If a CLI build rejects the native schema or returns an unrecognized wrapper, fail the attempt and retain its diagnostics. The protected worker queue uses the Codex exec profile with a supervisor-owned output file. The agy and App profiles have offline binding tests. Live delivery for those profiles still depends on the installed client's structured-output or queue acknowledgement.
 
 ## Validation at both ends
 
@@ -67,4 +67,26 @@ Write objects before the index. Retry an ambiguous delivery with the same task, 
 
 ## Reproduce
 
-Run `python templates/transfer-v1/check_examples.py` with Python 3.10+ and jsonschema 4.18+. The example renders every profile against one fixture, checks a returned report, parses the exact plain-text dispatch and report back into schema-validated records, computes the manifest and challenges wrong acknowledgements, corrupt leaves, path aliases and injected header lines. It runs offline. Production rollout needs a real canary on each adapter covering successful read, sandbox-local report ingestion, a stale or wrong-thread reply, interrupted delivery and replay after restart. The repository change is the format proposal and its conformance examples.
+Run `python templates/transfer-v1/check_examples.py` with Python 3.10+ and jsonschema 4.18+. The example renders every profile against one fixture, checks a returned report, parses the exact plain-text dispatch and report back into schema-validated records, computes the manifest and challenges wrong acknowledgements, corrupt leaves, path aliases and injected header lines. It runs offline. Production rollout needs a real canary on each adapter covering successful read, sandbox-local report ingestion, a stale or wrong-thread reply, interrupted delivery and replay after restart. The shared renderer and verifier are in `transfer_v1.py`.
+
+## Implemented transfers
+
+| Transfer | Writer and reader behavior |
+| --- | --- |
+| Wave resume | The wave journal compares the SHA-256 manifest root of the current dispatch item, including acceptance criteria, before reusing a verified result. Historical partial fingerprints trigger a rebuild. |
+| Review to repair | A refutation records the reviewed HEAD, dispatch root, finding ID and evidence digest. Repair verifies all four before sending the evidence to a worker. |
+| Orchestrator verdict | Each verbatim citation must occur exactly once in the visible pack. The owner records the source snapshot digest, visible text digest, excerpt digest and half-open UTF-8 byte offsets in visible text. |
+| Successor handoff | The scripts handoff writer freezes the full contract alongside its source and emits its root in the short prompt. The successor verifies it with `--consume ROOT --ack-file FILE`. |
+| Protected checkout | The queue supervisor stages the brief, dispatch and schema under the existing job logs, outside the checkout. A dispatch may include the exact rendered brief in `inline_brief`. The supervisor validates the final JSON and rechecks branch and HEAD before publishing the handback pointer. |
+| Handback discoveries | The reader accepts the optional typed `discoveries` array and deduplicates by report root. Existing Discovery lines remain readable. |
+| Handback findings | Typed findings have a local ID, summary, files, evidence and reported disposition. Intake verifies the referenced objects and files each finding once per report root and ID in the existing findings ledger. |
+| GitHub question and reply | Intake emits a question ID bound to the task, return address and report root. The GitHub status collector accepts `--question FILE`. Its `answer` command requires that question, PR, receipt ID and expected head before emitting the response for the original requester. |
+| CI repair closure | The CI escape resolver accepts `--outcome fixed --repair-sha SHA --verifying-run ID` and checks the successful run, branch and check name. Administrative resolutions and superseded runs carry distinct outcomes. |
+
+Install the matching claude-scripts consumers and set `AESOP_ROOT` to the Aesop checkout containing this directory. To verify a protected report, run the scripts consumer against the job archive. Supply the dispatch root from the original assignment and the report root from the terminal queue row.
+
+```text
+python handback_consume.py --pointer JOB/report-pointer.json --objects-root JOB --expected-dispatch DISPATCH_ROOT --expected-root REPORT_ROOT --recipient supervisor --apply --ack-file JOB/consumed.txt
+```
+
+A separate dispatch archive can be supplied with `--dispatch-directory` and `--dispatch-pointer`. Omit `--apply` for a read-only verification. The cross-repository regression uses a temporary Git checkout and a synthetic final response. From the scripts checkout with `AESOP_ROOT` configured, run `python -m pytest -q tests/test_worker_queue.py -k host_capture`.

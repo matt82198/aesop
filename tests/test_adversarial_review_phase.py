@@ -58,6 +58,28 @@ def tearDownModule():
         shutil.rmtree(_MODULE_TMP, ignore_errors=True)
 
 
+class TestTransferIdentity(unittest.TestCase):
+    def test_changed_acceptance_forces_dispatch(self):
+        import wave_loop
+        original = {"slug": "same", "acceptanceCriteria": ["old"]}
+        revised = dict(original, acceptanceCriteria=["new"])
+        journal = {(None, "same"): {"verified": True, "fingerprint": wave_loop._item_fingerprint(original)}}
+        self.assertIsNone(wave_loop._try_resume_from_journal(0, revised, "same", ".", None,
+                                                            journal, {}, None, None))
+
+    def test_stale_review_never_reaches_repair_worker(self):
+        import wave_loop
+        from unittest.mock import Mock
+        item = {"slug": "same"}
+        driver = Mock()
+        driver.run_command.return_value = CommandResult(stdout="b" * 40, stderr="", exit_code=0)
+        result = {"review_finding": {"reviewed_head": "a" * 40}, "review_evidence": {}}
+        wave_loop._repair_refuted_item(0, item, result, driver, None, Mock())
+        self.assertFalse(result["verified"])
+        self.assertIn("fresh review", result["error"])
+        driver.dispatch_worker.assert_not_called()
+
+
 class FakeReviewDriver(AgentDriver):
     """Fake driver that can refute or approve changes."""
 
@@ -193,6 +215,8 @@ class FakeReviewDriver(AgentDriver):
                 pass
             return CommandResult(exit_code=0, stdout="OK")
 
+        if command == "git rev-parse HEAD":
+            return CommandResult(exit_code=0, stdout="1" * 40)
         # Git commands succeed
         if command.startswith("git"):
             return CommandResult(exit_code=0, stdout="OK")

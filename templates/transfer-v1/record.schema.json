@@ -115,6 +115,11 @@
         "report_path": {
           "$ref": "#/definitions/report_path"
         },
+        "inline_brief": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16777216
+        },
         "owned_paths": {
           "type": "array",
           "minItems": 1,

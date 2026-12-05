@@ -16,5 +16,6 @@
     "owned_paths",
     "constraints",
     "acceptance"
-  ]
+  ],
+  "optional_detail": ["inline_brief"]
 }

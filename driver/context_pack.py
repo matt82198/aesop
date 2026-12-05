@@ -21,6 +21,7 @@ Packs are size-bounded (default ~32KB) with deterministic truncation
 stdlib-only, ASCII-only, Windows + Linux safe.
 """
 
+import hashlib
 import json
 import os
 from dataclasses import dataclass, field
@@ -59,6 +60,12 @@ class ContextPack:
     total_size_cap: int = 32768  # ~32KB default
     evidence_size_bytes: int = 0
     evidence_size_cap: int = 4096  # ~4KB default for evidence
+    source_digests: Dict[str, str] = field(default_factory=dict)
+
+    def __post_init__(self):
+        for channel, entries in (("content", self.content), ("evidence", self.evidence)):
+            for name, value in (entries or {}).items():
+                self.source_digests.setdefault(channel + ":" + name, hashlib.sha256(value.encode()).hexdigest())
 
 
 def _is_allowed_path(path: str, repo_root: str, conductor_root: str) -> bool:
@@ -232,7 +239,9 @@ def build_context_pack(
 
         pack.content.update(content_dict)
         pack.manifest.append(manifest_entry)
-        for text in content_dict.values():
+        for key, text in content_dict.items():
+            if manifest_entry["included"]:
+                pack.source_digests["content:" + key] = hashlib.sha256(text.encode()).hexdigest()
             pack.total_size_bytes += len(text.encode("utf-8"))
 
     # Enforce size cap on main content: truncate oldest-first (log sources first).
@@ -288,6 +297,7 @@ def add_evidence_to_pack(
         if not evidence_name:
             continue
 
+        pack.source_digests['evidence:' + evidence_name] = hashlib.sha256(evidence_text.encode()).hexdigest()
         pack.evidence[evidence_name] = evidence_text
         evidence_bytes = len(evidence_text.encode("utf-8"))
         pack.evidence_size_bytes += evidence_bytes

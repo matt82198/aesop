@@ -26,5 +26,9 @@
   "repeat": {
     "field": "gh_requests",
     "line": "GH-REQUEST {task} {item}"
-  }
+  },
+  "optional_detail": [
+    "discoveries",
+    "findings"
+  ]
 }

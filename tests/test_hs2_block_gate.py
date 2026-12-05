@@ -87,12 +87,12 @@ _KEY_ENV = "OPENAI" + "_" + "API" + "_" + "KEY"
 
 _MERGE_DECISION = {
     "verdict": "merge",
-    "evidence": ["test exit code 0; no red flags"],
+    "evidence": ['"test_passed": true'],
     "confidence": 0.95,
 }
 _BLOCK_DECISION = {
     "verdict": "block",
-    "evidence": ["refusing to ship: spot check flagged"],
+    "evidence": ['"test_passed": true'],
     "confidence": 0.9,
     "hold_reason": "spot_check_flagged",
 }
@@ -100,7 +100,7 @@ _BLOCK_DECISION = {
 # (the schema requires it; the OLD prompt said it was optional).
 _BLOCK_NO_CONFIDENCE = {
     "verdict": "block",
-    "evidence": ["refusing to ship: spot check flagged"],
+    "evidence": ['"test_passed": true'],
 }
 
 
@@ -108,7 +108,7 @@ def _fresh_pack():
     return ContextPack(
         decision_type="final_catch",
         sources_requested=(),
-        evidence={"item": json.dumps({"slug": "x"})},
+        evidence={"item": json.dumps({"slug": "x", "test_passed": True})},
     )
 
 

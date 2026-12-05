@@ -152,6 +152,78 @@
         "string",
         "null"
       ]
+    },
+    "discoveries": {
+      "type": "array",
+      "maxItems": 128,
+      "minItems": 0,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "\\S",
+        "maxLength": 4096
+      }
+    },
+    "findings": {
+      "type": "array",
+      "maxItems": 128,
+      "minItems": 0,
+      "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$"
+          },
+          "summary": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S",
+            "maxLength": 4096
+          },
+          "files": {
+            "type": "array",
+            "maxItems": 128,
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512,
+              "pattern": "^[A-Za-z0-9._/-]+$"
+            }
+          },
+          "evidence": {
+            "type": "array",
+            "maxItems": 128,
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512,
+              "pattern": "^[A-Za-z0-9._/-]+$"
+            }
+          },
+          "disposition": {
+            "enum": [
+              "open",
+              "fixed",
+              "deferred"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "summary",
+          "files",
+          "evidence",
+          "disposition"
+        ],
+        "additionalProperties": false
+      }
     }
   },
   "required": [
