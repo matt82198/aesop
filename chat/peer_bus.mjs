@@ -234,6 +234,8 @@ function agyRefusal(body) {
 }
 
 function assertDispatchable(peer, body, cfg, env) {
+  if (!['codex', 'codex-app', 'agy'].includes(peer)) throw new PeerRefused('refused: unknown peer');
+  if (typeof body !== 'string' || !body.trim()) throw new PeerRefused('refused: empty peer message');
   if (peer === 'codex-app' && !cfg.codex_app_thread) {
     throw new PeerRefused(`refused: /codex-app has no codex_app_thread in ${peersConfigPath(env)}; nothing sent`);
   }
@@ -264,20 +266,50 @@ function writeFeed(env, ev) {
   }
 }
 
-/** Runs a command, capturing stdout for the SENT id only. Nothing is ever echoed. */
+const nativeReturn = JSON.parse(readFileSync(new URL('../templates/transfer-v1/native-return.template.json', import.meta.url), 'utf8'));
+const queueRow = new RegExp(nativeReturn.queue);
+const appRow = new RegExp(nativeReturn.app);
+const consoleRow = new RegExp(nativeReturn.console);
+const exitRow = new RegExp(nativeReturn.exit);
+
+function senderReceipt(peer, stdout, stderr, cfg, body) {
+  const sent = stdout.split(/\r?\n/).filter(line => line.startsWith('SENT '));
+  if (sent.length !== 1) return null;
+  if (peer === 'agy') {
+    const console = consoleRow.exec(sent[0]);
+    return console && console[1] === String(cfg.agy_pid) && console[2] === String(body.trim().length)
+      ? 'pid=' + console[1] : null;
+  }
+  const app = appRow.exec(sent[0]);
+  const queued = [...stdout.split(/\r?\n/), ...stderr.split(/\r?\n/)].filter(line => line.startsWith('Queued message '));
+  if (!app || !queued.length) return null;
+  return queued.every(line => {
+    const row = queueRow.exec(line);
+    return row && row[1] === app[1] && row[2] === cfg.codex_app_thread;
+  }) ? app[1] : null;
+}
+
+/** Capture bounded receipt metadata. Diagnostics stay out of the activity feed. */
 function spawnCapture(cmd, args, env, extra) {
   return new Promise((resolve) => {
-    let stdout = '';
+    const out = [], err = [];
+    let size = 0;
     let child;
     try {
-      child = spawn(cmd, args, { env: { ...env, ...extra }, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+      child = spawn(cmd, args, { env: { ...env, ...extra }, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     } catch {
-      resolve({ code: null, stdout, error: 'spawn error' });
+      resolve({ code: null, error: 'spawn error' });
       return;
     }
-    child.stdout.on('data', (d) => { stdout += d; });
-    child.on('error', () => resolve({ code: null, stdout, error: 'spawn error' }));
-    child.on('close', (code) => resolve({ code, stdout }));
+    function collect(chunks, chunk) {
+      size += chunk.length;
+      if (size <= 65536) chunks.push(chunk);
+    }
+    child.stdout.on('data', chunk => collect(out, chunk));
+    child.stderr.on('data', chunk => collect(err, chunk));
+    child.once('error', () => resolve({ code: null, error: 'spawn error' }));
+    child.once('close', code => resolve({ code, stdout: Buffer.concat(out).toString('utf8'),
+      stderr: Buffer.concat(err).toString('utf8'), overflow: size > 65536 }));
   });
 }
 
@@ -302,10 +334,13 @@ function waitForExitFile(dir, job, timeoutMs) {
     };
     const check = () => {
       let text;
-      try { text = readFileSync(file, 'utf8').trim(); } catch { return; }
-      if (text === '') return;
+      try {
+        const st = lstatSync(file);
+        if (!st.isFile() || st.size > 5) return settle({ exit: null, reason: 'bad exit file' });
+        text = readFileSync(file, 'utf8').replace(/\r?\n$/, '');
+      } catch { return; }
       const code = Number(text);
-      settle(Number.isInteger(code) ? { exit: code } : { exit: null, reason: 'bad exit file' });
+      settle(exitRow.test(text) && code <= 255 ? { exit: code } : { exit: null, reason: 'bad exit file' });
     };
     try {
       watcher = watch(dir, (_event, changed) => { if (!changed || changed === name) check(); });
@@ -315,12 +350,13 @@ function waitForExitFile(dir, job, timeoutMs) {
   });
 }
 
-function finish(env, { peer, job, started, now, status, exit, sent, reason }) {
+function finish(env, { peer, job, started, now, status, exit, sent, reason, output_ptr }) {
   const ev = { job, type: 'end', kind: 'peer', to: peer, status, exit, elapsed_ms: Math.max(0, now() - started) };
+  if (output_ptr) ev.output_ptr = output_ptr;
   if (sent) ev.sent = sent;
   if (reason) ev.reason = reason;
   writeFeed(env, ev);
-  return { job, peer, status, exit, elapsedMs: ev.elapsed_ms, sent, reason };
+  return { job, peer, status, exit, elapsedMs: ev.elapsed_ms, sent, reason, ...(output_ptr ? { output_ptr } : {}) };
 }
 
 async function runSenderJob(ctx, cfg) {
@@ -340,10 +376,11 @@ async function runSenderJob(ctx, cfg) {
   }
   const res = await spawnCapture(pyCmd(env), args, env, extra);
   cleanup();
-  const sent = /^SENT (\S+)/m.exec(res.stdout)?.[1];
-  const ok = res.code === 0;
+  const sent = res.code === 0 && !res.overflow ? senderReceipt(peer, res.stdout, res.stderr, cfg, body) : null;
+  const ok = Boolean(sent);
   return finish(env, {
-    ...ctx, status: ok ? 'ok' : 'failed', exit: res.code, sent, reason: res.code === null ? res.error : undefined,
+    ...ctx, status: ok ? 'ok' : 'failed', exit: res.code === 0 && !ok ? 1 : res.code, sent: sent || undefined,
+    reason: res.error || (res.code === 0 && !ok ? 'unconfirmed sender receipt' : undefined),
   });
 }
 
@@ -354,8 +391,14 @@ async function runCodex(ctx, cfg) {
   // Written before the first await: the handoff exists as soon as the call returns.
   const md = join(dir, `${job}.md`);
   const run = join(dir, `run-${job}.sh`);
-  writeFileSync(md, body);
-  writeFileSync(run, `#!/usr/bin/env bash\nexec bash ${posix(join(dir, 'launch.sh'))} ${posix(md)}\n`);
+  const resultPath = join(dir, job + '.result.md');
+  if ([resultPath, join(dir, job + '.exit')].some(path => existsSync(path))) {
+    return finish(env, { ...ctx, status: 'failed', exit: 1, reason: 'handoff job already exists' });
+  }
+  writeFileSync(md, body, { flag: 'wx' });
+  const shellPath = path => "'" + posix(path).replace(/'/g, "'\\''") + "'";
+  const fields = { launcher: shellPath(join(dir, 'launch.sh')), brief: shellPath(md) };
+  writeFileSync(run, nativeReturn.launcher.replace(/\{(\w+)\}/g, (_, name) => fields[name]), { flag: 'wx' });
   const topic = body.split('\n')[0].replace(/["\r]/g, '').slice(0, 40);
   const launcher = scriptFor(env, 'AESOP_PEER_LAUNCH_TUI', 'launch_tui.py');
   const launched = await spawnCapture(pyCmd(env), [launcher, '--script', run, '--title', `codex: ${topic}`], env, {});
@@ -364,7 +407,18 @@ async function runCodex(ctx, cfg) {
   }
   const timeoutMs = Number(env.AESOP_PEER_CODEX_TIMEOUT_MS) > 0 ? Number(env.AESOP_PEER_CODEX_TIMEOUT_MS) : CODEX_TIMEOUT_MS;
   const done = await waitForExitFile(dir, job, timeoutMs);
-  return finish(env, { ...ctx, status: done.exit === 0 ? 'ok' : 'failed', exit: done.exit, reason: done.reason });
+  if (done.exit !== 0) return finish(env, { ...ctx, status: 'failed', ...done });
+  try {
+    if (!lstatSync(resultPath).isFile()) throw new Error();
+    const raw = readFileSync(resultPath);
+    const answer = new TextDecoder('utf-8', { fatal: true }).decode(raw);
+    if (!answer.trim() || !readFileSync(md).equals(Buffer.from(body, 'utf8'))) throw new Error();
+    const ptr = { path: resultPath, sha256: createHash('sha256').update(raw).digest('hex'), bytes: raw.length,
+      lines: answer.split('\n').length - Number(answer.endsWith('\n')) };
+    return finish(env, { ...ctx, status: 'ok', exit: 0, output_ptr: ptr });
+  } catch {
+    return finish(env, { ...ctx, status: 'failed', exit: 1, reason: 'invalid final answer or changed handoff' });
+  }
 }
 
 /**
@@ -375,6 +429,7 @@ async function runCodex(ctx, cfg) {
 export async function runPeer({ peer, body, env = process.env, now = Date.now }) {
   const cfg = loadPeersConfig(env);
   assertDispatchable(peer, body, cfg, env);
+  if (peer === 'agy') body = body.trim(); // The native console sender strips surrounding spaces.
   const job = newJobId(peer);
   const started = now();
   writeFeed(env, {
@@ -382,7 +437,11 @@ export async function runPeer({ peer, body, env = process.env, now = Date.now })
     model: '', prompt: body, prompt_bytes: Buffer.byteLength(body), stdin_preview: '', stdin_bytes: 0,
   });
   const ctx = { peer, job, body, started, now, env };
-  return peer === 'codex' ? runCodex(ctx, cfg) : runSenderJob(ctx, cfg);
+  try {
+    return await (peer === 'codex' ? runCodex(ctx, cfg) : runSenderJob(ctx, cfg));
+  } catch {
+    return finish(env, { ...ctx, status: 'failed', exit: 1, reason: 'peer handoff could not be prepared' });
+  }
 }
 
 /** The human sender label: the TUI's /use and the default for `aesop post --to orchestrator`. */

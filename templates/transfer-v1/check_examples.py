@@ -23,6 +23,11 @@ def main():
     for schema in (records, result_schema, load("manifest.schema.json"), load("pointer.schema.json")):
         Draft7Validator.check_schema(schema)
 
+    agy = Draft7Validator(load("agy-answer.schema.json"))
+    agy.check_schema(agy.schema)
+    agy.validate({"result": "done"})
+    rejects(lambda: agy.validate({"status": "failed", "text": "diagnostic"}))
+    rejects(lambda: agy.validate({"result": " "}))
     pool = Draft7Validator(load("pool-result.schema.json"))
     pool.check_schema(pool.schema)
     refused = dict(ok=False, status="refused", target="agy", cooldown_ms=0, job_id=None,

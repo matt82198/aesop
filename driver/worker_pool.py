@@ -8,6 +8,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterable, Mapping, Optional
 
+if __package__:
+    from .native_returns import agy_stream, app_receipt, codex_answer
+else:
+    from native_returns import agy_stream, app_receipt, codex_answer
+
 AGY_STREAM_ARGV = ("agy", "--print", "--input-format", "text", "--output-format", "stream-json")
 
 class PoolRefused(ValueError):
@@ -198,8 +203,11 @@ class AgyPoolGovernor:
     def release(self, job_id: str) -> None:
         st = self._load(); st["active_slots"] = [s for s in (st.get("active_slots") or []) if s != job_id]; self._save(st)
 
-def _run_hidden(argv: list, *, env: Mapping[str, str], cwd: Optional[str] = None, stdin_text: Optional[str] = None):
+def _run_hidden(argv: list, *, env: Mapping[str, str], cwd: Optional[str] = None, stdin_text: Optional[str] = None, binary=False):
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    if binary:
+        return subprocess.run(argv, cwd=cwd, env=dict(env), input=stdin_text.encode("utf-8"), capture_output=True,
+                              timeout=600, check=False, creationflags=flags)
     return subprocess.run(argv, cwd=cwd, env=dict(env), input=stdin_text, capture_output=True, encoding="utf-8", errors="replace", timeout=600, check=False, creationflags=flags)
 
 def dispatch(target: str, body: str, *, worktree: Optional[str] = None, branch: Optional[str] = None, owned_files: Iterable[str] = (), ping_console: bool = False, env: Optional[Mapping[str, str]] = None, now_ms: Optional[int] = None, qwen_runner=None) -> dict:
@@ -222,7 +230,13 @@ def dispatch(target: str, body: str, *, worktree: Optional[str] = None, branch: 
         if not thread: raise PoolRefused("refused: codex-app requires thread id")
         msg = _notice("dispatch_brief", in_ptr, in_ptr.path)
         proc = _run_hidden([py, env.get("AESOP_PEER_CODEX_SEND") or str(_home(env) / "scripts/codex_send.py"), "--thread", thread, "--message", msg], env=env)
-        status, out_text = ("ok" if proc.returncode == 0 else "failed"), (proc.stdout or proc.stderr)
+        if proc.returncode:
+            status, out_text = "failed", proc.stderr or proc.stdout
+        else:
+            try:
+                out_text = app_receipt(proc.stdout or "", proc.stderr or "", thread)
+            except ValueError as exc:
+                status, out_text = "failed", str(exc)
     elif surface == "codex-cli":
         lane = env.get("AESOP_CODEX_LANE_SCRIPT")
         if lane:
@@ -239,9 +253,7 @@ def dispatch(target: str, body: str, *, worktree: Optional[str] = None, branch: 
                     out_text = proc.stderr or proc.stdout
                 else:
                     try:
-                        out_text = output.read_bytes().decode("utf-8")
-                        if not out_text.strip():
-                            raise ValueError("empty answer")
+                        out_text = codex_answer(output)
                         _atomic_write(parent / f"{job_id}.txt", out_text.encode("utf-8"))
                     except (OSError, ValueError) as exc:
                         out_text = f"Missing or invalid Codex final answer: {exc}"
@@ -254,8 +266,15 @@ def dispatch(target: str, body: str, *, worktree: Optional[str] = None, branch: 
         if not slot["ready"]: status, cooldown_ms, launch_at_ms, out_text = "staggered", slot["cooldown_ms"], slot["launch_at_ms"], json.dumps(slot)
         else:
             try:
-                proc = _run_hidden([env.get("AESOP_AGY_BIN", AGY_STREAM_ARGV[0]), *AGY_STREAM_ARGV[1:]], env=env, cwd=str(wt), stdin_text=body)
-                status, out_text = ("ok" if proc.returncode == 0 else "failed"), (proc.stdout or proc.stderr)
+                proc = _run_hidden([env.get("AESOP_AGY_BIN", AGY_STREAM_ARGV[0]), *AGY_STREAM_ARGV[1:]], env=env, cwd=str(wt), stdin_text=body, binary=True)
+                if proc.returncode:
+                    status, out_text = "failed", proc.stderr or proc.stdout
+                else:
+                    try:
+                        raw = proc.stdout or b""
+                        out_text = agy_stream(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+                    except ValueError as exc:
+                        status, out_text = "failed", f"Invalid agy stream: {exc}"
             finally: gov.release(job_id)
     else:
         cond = Path(env.get("CONDUCTOR_ROOT") or env.get("AESOP_CONDUCTOR_HOME") or (_home(env) / "conductor3")) / "state"  # default sibling root

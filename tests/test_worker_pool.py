@@ -37,7 +37,8 @@ class TestWorkerPool(unittest.TestCase):
         def fake_run(argv, **kw):
             calls.append((list(argv), dict(kw)))
             if "-o" in argv: Path(argv[argv.index("-o") + 1]).write_text("codex-out", encoding="utf-8")
-            return subprocess.CompletedProcess(argv, 0, stdout="SENT s-1\n", stderr="")
+            stdout = "Queued message s-1 for thread th-9\nSENT s-1\n" if "--thread" in argv else ""
+            return subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr="")
         q = worker_pool.dispatch("qwen:coder", "solve x", env=self.env, qwen_runner=lambda b, m: f"{m}:{b}")
         self.assertTrue(len(q["card"].splitlines()) == 3 and Path(q["input_ptr"]["path"]).is_file() and Path(q["output_ptr"]["path"]).is_file())
         with mock.patch("driver.worker_pool.subprocess.run", side_effect=fake_run):
@@ -98,6 +99,27 @@ class TestWorkerPool(unittest.TestCase):
             manifest = json.dumps(leaves, sort_keys=True, separators=(",", ":")).encode()
             self.assertEqual((cond / "inbox-msgs" / (hashlib.sha256(manifest).hexdigest() + ".manifest.json")).read_bytes(), manifest)
         self.assertIn(b" | 2 lines | ", rows[0])
+
+    def test_native_receipts_bind_the_app_thread_and_agy_terminal_record(self):
+        cases = [
+            ("codex-app:t", "SENT id\n", "Queued message id for thread t\n", True),
+            ("codex-app:t", "SENT id\n", "Queued message id for thread other\n", False),
+            ("agy-cli", b'{"type":"result","result":"bad\xff"}', "", False),
+            ("agy-cli", '{"type":"progress"}\n', "", False),
+            ("agy-cli", '{"type":"result","result":"done"}\nnot-json', "", False),
+            ("agy-cli", '{"type":"progress"}\n{"type":"result","result":"done"}\n', "", True),
+        ]
+        for i, (target, stdout, stderr, ok) in enumerate(cases):
+            with self.subTest(target=target, stdout=stdout):
+                proc = subprocess.CompletedProcess([], 0, stdout=stdout, stderr=stderr)
+                with mock.patch("driver.worker_pool.subprocess.run", return_value=proc):
+                    result = worker_pool.dispatch(target, "work", worktree=str(self.wt), env=self.env, now_ms=i*90000)
+                self.assertEqual(result["ok"], ok)
+                if target == "codex-app:t" and ok:
+                    self.assertEqual(Path(result["output_ptr"]["path"]).read_text(encoding="utf-8"),
+                                     "Queued message id for thread t\nSENT id\n")
+                if target == "agy-cli" and ok:
+                    self.assertEqual(Path(result["output_ptr"]["path"]).read_bytes(), stdout.encode())
 
     def test_agy_pool_governor_stagger_and_three_slot_cap(self):
         calls = []

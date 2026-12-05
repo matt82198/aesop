@@ -142,4 +142,4 @@ Thread-safety: no locks in wave_scheduler, preserved as-is. Exception envelope c
 
 **Metrics**: `run_wave_scheduler` CC 82 → 15 (grade F → C). Total extracted functions: 10. Max extracted CC: 17 (still grade C). Test pass rate: 35/35 (100%). <!-- metrics-verified: python -m radon cc driver/wave_scheduler.py -s -->
 
-The worker pool verifies previously sealed blobs before launch. Interactive peer deliveries seal the exact inbox row and body together. A successful native Codex exec must produce a fresh nonempty UTF-8 final answer file. The pool CLI echoes an optional 32-hex request ID in its return record.
+The pool and headless drivers use `native_returns.py` for native responses. Codex App receipts bind the queue ID and destination thread. Headless agy requires an answer in its JSON envelope, and stream mode requires a terminal answer. The worker pool verifies previously sealed blobs before launch. Interactive peer deliveries seal the exact inbox row and body together. A successful native Codex exec must produce a fresh nonempty UTF-8 final answer file. The pool CLI echoes an optional 32-hex request ID in its return record.
