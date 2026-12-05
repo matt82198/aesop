@@ -277,6 +277,14 @@ def get_required_checks(pr_number, repo=None):
 _GIT_SCRUB_ENV_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE")
 
 
+class ReviewLedgerLookupError(Exception):
+    """Raised when resolving checkout/worktree review ledger paths fails."""
+
+
+def _scrubbed_git_env():
+    return {k: v for k, v in os.environ.items() if k not in _GIT_SCRUB_ENV_VARS}
+
+
 def default_review_ledger_path(checkout_root=None):
     """The ACR outcome ledger: $AESOP_REVIEW_LEDGER, else this checkout's
     .aesop-review/ledger.jsonl, else (for a linked worktree) the primary
@@ -289,9 +297,12 @@ def default_review_ledger_path(checkout_root=None):
             if checkout_root is not None
             else Path(__file__).resolve().parent.parent)
     local = root / REVIEW_LEDGER_REL
-    if local.exists():
+    try:
+        local_exists = local.exists()
+    except OSError:
         return local
-    git_env = {k: v for k, v in os.environ.items() if k not in _GIT_SCRUB_ENV_VARS}
+    if local_exists:
+        return local
     try:
         proc = subprocess.run(
             ["git", "-C", str(root), "rev-parse", "--git-common-dir"],
@@ -299,7 +310,7 @@ def default_review_ledger_path(checkout_root=None):
             encoding="utf-8",
             errors="replace",
             stdin=subprocess.DEVNULL,
-            env=git_env,
+            env=_scrubbed_git_env(),
             timeout=10,
         )
     except (OSError, subprocess.TimeoutExpired):
@@ -311,9 +322,107 @@ def default_review_ledger_path(checkout_root=None):
             common_dir = raw_path.resolve() if raw_path.is_absolute() else (root / raw_path).resolve()
             if common_dir.name == ".git" and common_dir.parent != root:
                 primary_ledger = common_dir.parent / REVIEW_LEDGER_REL
-                if primary_ledger.exists():
+                try:
+                    primary_exists = primary_ledger.exists()
+                except OSError:
+                    return primary_ledger
+                if primary_exists:
                     return primary_ledger
     return local
+
+
+def _lexical_path_key(path):
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+def default_review_ledger_paths(checkout_root=None, home_dir=None):
+    """Ordered ACR outcome ledgers: explicit $AESOP_REVIEW_LEDGER (isolated; no fallback),
+    else lexically deduplicated [local checkout ledger, linked-worktree primary checkout
+    ledger, ~/.aesop-review/ledger.jsonl]. Candidates are classified before symlink
+    resolution so dangling symlinks cannot be deduplicated away. Fails closed by raising
+    ReviewLedgerLookupError if the scrubbed git common-dir lookup fails."""
+    env = os.environ.get(REVIEW_LEDGER_ENV)
+    if env:
+        return [Path(env)]
+    root = (Path(checkout_root).resolve()
+            if checkout_root is not None
+            else Path(__file__).resolve().parent.parent)
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--git-common-dir"],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            stdin=subprocess.DEVNULL,
+            env=_scrubbed_git_env(),
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ReviewLedgerLookupError(
+            "git common-dir lookup failed for %s: %s" % (root, exc)
+        ) from exc
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise ReviewLedgerLookupError(
+            "git common-dir lookup exited %d for %s%s"
+            % (proc.returncode, root, (": " + detail) if detail else "")
+        )
+    raw = (proc.stdout or "").strip()
+    if not raw:
+        raise ReviewLedgerLookupError("git common-dir lookup returned empty output for %s" % root)
+    raw_path = Path(raw)
+    common_dir = raw_path.resolve() if raw_path.is_absolute() else (root / raw_path).resolve()
+    candidates = [root / REVIEW_LEDGER_REL]
+    if common_dir.name == ".git" and common_dir.parent != root:
+        candidates.append(common_dir.parent / REVIEW_LEDGER_REL)
+    home_base = Path(home_dir).resolve() if home_dir is not None else Path.home().resolve()
+    candidates.append(home_base / REVIEW_LEDGER_REL)
+    paths = []
+    seen = set()
+    for cand in candidates:
+        key = _lexical_path_key(cand)
+        if key not in seen:
+            seen.add(key)
+            paths.append(cand)
+    return paths
+
+
+def _load_review_rows_classified(path):
+    """Parse one ACR ledger. Returns (rows, error, is_missing).
+
+    Only a path confirmed absent by os.lstat raising FileNotFoundError after
+    read_text raises FileNotFoundError has is_missing=True. Any unreadable existing
+    file or symlink race (PermissionError, directory, dangling symlink, lstat
+    succeeding or failing non-ENOENT, invalid UTF-8, malformed JSON, non-object JSON)
+    returns is_missing=False so callers fail closed.
+    """
+    if path is None:
+        return [], "no review ledger path configured", True
+    p = Path(path)
+    try:
+        text = p.read_text(encoding="utf-8")
+    except FileNotFoundError as exc:
+        try:
+            os.lstat(p)
+        except FileNotFoundError:
+            return [], "review ledger unreadable (%s): %s" % (path, exc), True
+        except OSError:
+            return [], "review ledger unreadable (%s): %s" % (path, exc), False
+        return [], "review ledger unreadable (%s): %s" % (path, exc), False
+    except (OSError, UnicodeDecodeError) as exc:
+        return [], "review ledger unreadable (%s): %s" % (path, exc), False
+    rows = []
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except (ValueError, RecursionError):
+            return [], "review ledger line %d is not JSON" % lineno, False
+        if not isinstance(row, dict):
+            return [], "review ledger line %d is not an object" % lineno, False
+        rows.append(row)
+    return rows, None, False
 
 
 def load_review_rows(path):
@@ -322,32 +431,67 @@ def load_review_rows(path):
     a missing ledger does. A damaged ledger is unreadable as a whole: if ANY line is
     not a JSON object, the good lines before or after it do NOT count (fail closed).
     Decode and parse errors are caught here so no ledger problem aborts planning."""
-    if path is None:
-        return [], "no review ledger path configured"
-    try:
-        text = Path(path).read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        return [], "review ledger unreadable (%s): %s" % (path, exc)
-    rows = []
-    for lineno, line in enumerate(text.splitlines(), 1):
-        if not line.strip():
-            continue
+    rows, err, _is_missing = _load_review_rows_classified(path)
+    return rows, err
+
+
+def _load_review_ledgers_with_paths(review_ledger):
+    """Classify every candidate ledger first, deduplicate readable targets by
+    resolved path afterward, and return (ledger_row_lists, error, examined_paths)."""
+    if callable(review_ledger):
         try:
-            row = json.loads(line)
-        except (ValueError, RecursionError):
-            return [], "review ledger line %d is not JSON" % lineno
-        if not isinstance(row, dict):
-            return [], "review ledger line %d is not an object" % lineno
-        rows.append(row)
-    return rows, None
+            review_ledger = review_ledger()
+        except ReviewLedgerLookupError as exc:
+            return [], str(exc), None
+    if review_ledger is None:
+        return [], "no review ledger path configured", None
+    paths = (list(review_ledger)
+             if isinstance(review_ledger, (list, tuple))
+             else [review_ledger])
+    if not paths:
+        return [], "no review ledger path configured", paths
+    loaded = []
+    missing_errors = []
+    for path in paths:
+        rows, err, is_missing = _load_review_rows_classified(path)
+        if err is None:
+            loaded.append((path, rows))
+        elif not is_missing:
+            return [], err, paths
+        else:
+            missing_errors.append(err)
+    if not loaded:
+        return [], missing_errors[0], paths
+    loaded_lists = []
+    seen_targets = set()
+    for path, rows in loaded:
+        try:
+            key = os.path.normcase(str(Path(path).resolve()))
+        except OSError:
+            key = _lexical_path_key(path)
+        if key not in seen_targets:
+            seen_targets.add(key)
+            loaded_lists.append(rows)
+    return loaded_lists, None, paths
 
 
-def head_has_approving_verdict(rows, repo, number, head):
-    """True only when the LATEST review_run row for this repo, PR number and head sha
-    says APPROVED. A missing repo or head never matches; a record for any other head
-    is not a verdict for this one."""
+def load_review_ledgers(review_ledger):
+    """Load one ledger path, a sequence of paths, or a resolver callable.
+
+    Resolver LookupErrors fail closed. Missing confirmed-absent ledgers do not block
+    reading later fallback ledgers unless every ledger is missing (fail closed). Any
+    unreadable or corrupt existing ledger fails closed immediately across all ledgers.
+    Returns (ledger_row_lists, error).
+    """
+    loaded_lists, err, _paths = _load_review_ledgers_with_paths(review_ledger)
+    return loaded_lists, err
+
+
+def _latest_verdict_for_head(rows, repo, number, head):
+    """Return (found, latest_verdict) for exact (repo, number, head) in `rows`."""
     if not repo or not head:
-        return False
+        return False, None
+    found = False
     verdict = None
     for row in rows:
         payload = row.get("payload")
@@ -357,8 +501,32 @@ def head_has_approving_verdict(rows, repo, number, head):
             continue
         if payload.get("head_sha") != head:
             continue
+        found = True
         verdict = payload.get("verdict")
-    return verdict == APPROVING_VERDICT
+    return found, verdict
+
+
+def head_has_approving_verdict(rows, repo, number, head):
+    """True only when the LATEST review_run row for this repo, PR number and head sha
+    says APPROVED. A missing repo or head never matches; a record for any other head
+    is not a verdict for this one."""
+    found, verdict = _latest_verdict_for_head(rows, repo, number, head)
+    return found and verdict == APPROVING_VERDICT
+
+
+def head_has_approving_verdict_in_ledgers(ledger_row_lists, repo, number, head):
+    """Evaluate all loaded ledgers for exact (repo, number, head). Any ledger whose
+    latest matching review_run row is non-approving blocks approval (fail closed on
+    ledger disagreement). True only when at least one ledger approves and none
+    disagree."""
+    any_approved = False
+    for rows in ledger_row_lists:
+        found, verdict = _latest_verdict_for_head(rows, repo, number, head)
+        if found:
+            if verdict != APPROVING_VERDICT:
+                return False
+            any_approved = True
+    return any_approved
 
 
 def read_pr_state(pr_number, repo=None):
@@ -431,10 +599,10 @@ def recheck_before_arm(pr_number, planned_head, *, repo, trunk, ledger_path):
         changes.append("base is %r, not %r" % (state["baseRefName"], trunk))
     if state.get("autoMergeRequest"):
         changes.append("auto-merge already armed")
-    rows, ledger_error = load_review_rows(ledger_path)
+    ledger_row_lists, ledger_error = load_review_ledgers(ledger_path)
     if ledger_error:
         changes.append("review ledger unreadable: %s" % ledger_error)
-    elif not head_has_approving_verdict(rows, repo, pr_number, head):
+    elif not head_has_approving_verdict_in_ledgers(ledger_row_lists, repo, pr_number, head):
         changes.append("no APPROVED verdict for head %s in the ledger" % head[:12])
     if changes:
         return False, head, "; ".join(changes)
@@ -623,6 +791,13 @@ def stacked_action(p, base, trunk, open_by_head):
             "parent": parent, "reason": reason}
 
 
+def _format_review_ledger_label(examined_paths):
+    if isinstance(examined_paths, (list, tuple)):
+        return (", ".join(" ".join(str(p).split()) for p in examined_paths)
+                or "(no path configured)")
+    return os.environ.get(REVIEW_LEDGER_ENV) or "(checkout review ledgers)"
+
+
 def build_plan(open_prs, repo, now, queue_path, behind_cap=DEFAULT_BEHIND_CAP,
                review_ledger=None):
     """Pure(ish) planning pass: gh reads only, no mutation. Returns a list of action
@@ -641,9 +816,13 @@ def build_plan(open_prs, repo, now, queue_path, behind_cap=DEFAULT_BEHIND_CAP,
     trunk = default_branch(repo)
     open_by_head = {p.get("headRefName"): p["number"] for p in open_prs
                     if p.get("headRefName")}
-    verdict_rows, verdict_error = load_review_rows(review_ledger)
+    ledger_row_lists, verdict_error, examined_paths = _load_review_ledgers_with_paths(review_ledger)
     if verdict_error:
-        ledger_text = " ".join(str(review_ledger or "(no path configured)").split())
+        if examined_paths is None:
+            ledger_text = (os.environ.get(REVIEW_LEDGER_ENV)
+                           or ("(no path configured)" if review_ledger is None else "(checkout review ledgers)"))
+        else:
+            ledger_text = _format_review_ledger_label(examined_paths)
         print("WARN: review ledger missing or unreadable at %s (%s); set %s to a readable "
               "ledger path. No head has a verdict: nothing is armed and armed PRs are "
               "disarmed." % (ledger_text, " ".join(verdict_error.split()),
@@ -658,7 +837,7 @@ def build_plan(open_prs, repo, now, queue_path, behind_cap=DEFAULT_BEHIND_CAP,
                             "reason": "gh read failed: %s" % exc})
             continue
         head = state["headRefOid"]
-        approved = head_has_approving_verdict(verdict_rows, repo, num, head)
+        approved = head_has_approving_verdict_in_ledgers(ledger_row_lists, repo, num, head)
         if state.get("autoMergeRequest"):
             if not approved:
                 disarm_nums.add(num)
@@ -937,15 +1116,16 @@ def main(argv=None):
 
     # All gh reads happen inside build_plan; a failed read stops here, before
     # any write (fail closed: exit 3, nothing acted on).
-    ledger_path = default_review_ledger_path()
+    # Pass the resolver callable so recheck_before_arm re-resolves ledger paths right before arming.
+    ledger_resolver = default_review_ledger_paths
     try:
         actions = build_plan(open_prs, repo, now, queue_path, behind_cap=args.behind_cap,
-                             review_ledger=ledger_path)
+                             review_ledger=ledger_resolver)
     except GhError as exc:
         print("ERROR: read failed, acted on nothing: %s" % exc, file=sys.stderr)
         return 3
 
-    # Rule (b): every real arm re-reads the PR and the ledger first. The trunk is
+    # Rule (b): every real arm re-reads the PR and re-resolves the ledgers first. The trunk is
     # read here only when an arm is possible, and a failed read acts on nothing.
     arm_recheck = None
     if not args.dry_run and any(a["kind"] == "arm" for a in actions):
@@ -954,7 +1134,7 @@ def main(argv=None):
         except GhError as exc:
             print("ERROR: read failed, acted on nothing: %s" % exc, file=sys.stderr)
             return 3
-        arm_recheck = make_arm_recheck(repo, trunk, ledger_path)
+        arm_recheck = make_arm_recheck(repo, trunk, ledger_resolver)
     try:
         lines, results = execute_plan(actions, repo, args.dry_run, queue_path, log_path,
                                       arm_recheck=arm_recheck)
