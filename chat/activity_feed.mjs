@@ -1,7 +1,7 @@
 // Cross-process activity feed: every `aesop ask` appends start/chunk/end events to one JSONL file and
 // `aesop chat` tails it, so offloaded work shows up in one terminal. Stdlib only. Feed failures never
 // propagate: a writer warns once on stderr and goes quiet, a reader just stops seeing events.
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readSync, renameSync, statSync, watch } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, watch } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { homedir } from 'node:os';
@@ -54,6 +54,7 @@ export function createFeedWriter({ env = process.env, stderr = process.stderr, j
   let seq = 0;
   const put = (obj) => {
     try {
+      if (!validFeedEvent({ job: id, ...obj })) throw new Error('invalid activity event');
       appendFileSync(file, `${JSON.stringify({ job: id, ...obj })}\n`);
     } catch (err) {
       if (!warned) {
@@ -97,6 +98,24 @@ export function createFeedWriter({ env = process.env, stderr = process.stderr, j
   };
 }
 
+let layout;
+export function validFeedEvent(event) {
+  if (!event || typeof event !== 'object' || typeof event.type !== 'string') return false;
+  layout ??= JSON.parse(readFileSync(new URL('../templates/transfer-v1/activity.template.json', import.meta.url)));
+  const keys = Object.hasOwn(layout.required, event.type) && layout.required[event.type];
+  if (!keys || !keys.every(key => Object.hasOwn(event, key))) return false;
+  if (layout.text.some(key => key in event && (typeof event[key] !== 'string' || /[\uD800-\uDFFF]/u.test(event[key])))) return false;
+  if (layout.nonnegative.some(key => key in event && (!Number.isSafeInteger(event[key]) || event[key] < 0))) return false;
+  if (!event.job.trim() || ('exit' in event && event.exit != null && !Number.isSafeInteger(event.exit))) return false;
+  if (event.type === 'chunk' && event.seq < 1) return false;
+  if (event.type === 'end' && !event.status.trim()) return false;
+  if (event.kind === 'peer' && event.type === 'start') {
+    if (event.dir === 'in') return !!event.from?.trim() && !!event.status?.trim();
+    return event.dir === 'out' && !!event.to?.trim();
+  }
+  return event.kind !== 'peer' || (event.type === 'end' && !!event.to?.trim());
+}
+
 /** Parses JSONL text into events; malformed or foreign lines are skipped. */
 export function parseLines(text) {
   const out = [];
@@ -104,10 +123,21 @@ export function parseLines(text) {
     if (l === '') continue;
     try {
       const o = JSON.parse(l);
-      if (o && typeof o.job === 'string' && typeof o.type === 'string') out.push(o);
+      if (validFeedEvent(o)) out.push(o);
     } catch { /* skip */ }
   }
   return out;
+}
+
+/** Decode only complete, independently valid UTF-8 frames. */
+export function feedFrames(bytes) {
+  const events = [];
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  let start = 0;
+  for (let end; (end = bytes.indexOf(10, start)) >= 0; start = end + 1) {
+    try { events.push(...parseLines(decoder.decode(bytes.subarray(start, end)))); } catch { /* damaged line */ }
+  }
+  return events;
 }
 
 function readRange(file, from, to) {
@@ -129,9 +159,13 @@ export function lastJobs(file, n) {
   try {
     const size = statSync(file).size;
     const from = Math.max(0, size - 1024 * 1024);
-    let text = readRange(file, from, size).toString('utf8');
-    if (from > 0) text = text.slice(text.indexOf('\n') + 1);
-    const events = parseLines(text);
+    let bytes = readRange(file, Math.max(0, from - 1), size);
+    if (from > 0) {
+      const boundary = bytes.indexOf(10);
+      if (boundary < 0) return [];
+      bytes = bytes.subarray(boundary + 1);
+    }
+    const events = feedFrames(bytes);
     const order = [];
     for (const e of events) if (!order.includes(e.job)) order.push(e.job);
     const keep = new Set(order.slice(-n));
@@ -148,22 +182,24 @@ export function lastJobs(file, n) {
  */
 export function tailFeed({ file, onEvent, intervalMs = 1000 }) {
   let offset = 0;
-  let partial = '';
-  try { offset = statSync(file).size; } catch { offset = 0; }
+  let partial = Buffer.alloc(0);
+  let inode;
+  try { const stat = statSync(file); offset = stat.size; inode = stat.ino; } catch { offset = 0; }
   let stopped = false;
   const poll = () => {
     if (stopped) return;
     try {
-      const size = statSync(file).size;
-      if (size < offset) { offset = 0; partial = ''; } // rotated or truncated
+      const { size, ino } = statSync(file);
+      if (size < offset || ino !== inode) { offset = 0; partial = Buffer.alloc(0); }
+      inode = ino; // rotated or truncated
       if (size === offset) return;
       const buf = readRange(file, offset, size);
       offset += buf.length;
-      const text = partial + buf.toString('utf8');
+      const text = partial.length ? Buffer.concat([partial, buf]) : buf;
       const cut = text.lastIndexOf('\n');
       if (cut < 0) { partial = text; return; }
       partial = text.slice(cut + 1);
-      for (const ev of parseLines(text.slice(0, cut))) {
+      for (const ev of feedFrames(text.subarray(0, cut + 1))) {
         try { onEvent(ev); } catch { /* a bad handler never kills the tail */ }
       }
     } catch { /* file absent or unreadable: try again next tick */ }
@@ -214,7 +250,7 @@ function applyPeerEvent(jobs, transcript, ev) {
     transcript.push(entry);
     return true;
   }
-  if (!entry) return false;
+  if (!entry || entry.kind !== 'peer' || entry.status !== null || entry.peer !== ev.to) return false;
   if (ev.type === 'end') {
     entry.status = ev.status ?? 'ok';
     entry.exit = ev.exit ?? null;
@@ -235,6 +271,7 @@ function applyPeerEvent(jobs, transcript, ev) {
  * @param {object} ev
  */
 export function applyFeedEvent(jobs, transcript, ev) {
+  if (!validFeedEvent(ev)) return false;
   if (ev.kind === 'peer') return applyPeerEvent(jobs, transcript, ev);
   let entry = jobs.get(ev.job);
   if (ev.type === 'start') {
@@ -247,11 +284,17 @@ export function applyFeedEvent(jobs, transcript, ev) {
     transcript.push(entry);
     return true;
   }
-  if (!entry) return false; // a job that began before we tailed: ignore its tail events
-  if (ev.type === 'chunk') { entry.text += ev.text ?? ''; return true; }
+  if (!entry || entry.kind === 'peer' || entry.status !== null) return false; // a job that began before we tailed: ignore its tail events
+  if (ev.type === 'chunk') {
+    if (ev.seq <= (entry.seq ?? 0)) return false;
+    if (ev.seq !== (entry.seq ?? 0) + 1) { entry.incomplete = true; return false; }
+    entry.seq = ev.seq;
+    entry.text += ev.text;
+    return true;
+  }
   if (ev.type === 'error') { entry.error = ev.error; return true; }
   if (ev.type === 'end') {
-    entry.status = ev.status ?? 'ok';
+    entry.status = entry.incomplete ? 'incomplete' : ev.status;
     entry.exit = ev.exit;
     entry.elapsedMs = ev.elapsed_ms;
     entry.error = ev.error;

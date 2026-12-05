@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Read-only 6-surface fleet presence probe and AESOP-PIPE/1 server (Wave 1 Slice P3)."""
-import argparse, ctypes, http.client, ipaddress, json, os, socket, sqlite3, sys, time
+import argparse, ctypes, http.client, ipaddress, json, os, re, socket, sqlite3, sys, time
+from functools import lru_cache
 from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlparse
 
 if str(Path(__file__).resolve().parent) not in sys.path: sys.path.insert(0, str(Path(__file__).resolve().parent))
+from activity_feed import valid_event
 from cross_llm_bus import CrossLlmBus, read_json, resolve_roots, tail_jsonl  # noqa: E402
 from turn_frames import FrameWriter  # noqa: E402
 
@@ -96,11 +98,50 @@ def _get_ps_pinned(base: str, addr: str, timeout: float = 0.5):
         return json.loads(resp.read().decode("utf-8", errors="replace"))
     finally: conn.close()
 
+@lru_cache(maxsize=32)
+def _unread_index(path, size, mtime_ns):
+    """Apply receipts to physical report lines, including when the index exceeds the tail window."""
+    reports, legacy_ids = {}, {}
+    with path.open("rb") as stream:
+        for number, raw in enumerate(stream, 1):
+            if not raw.endswith(b"\n"):
+                break
+            try:
+                row = json.loads(raw.decode("utf-8"))
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(row, dict):
+                continue
+            kind, agent = row.get("kind"), row.get("agent_id")
+            if kind == "index-ack":
+                target = row.get("row_line")
+                if type(target) is int and target in reports:
+                    owner, digest = reports[target]
+                    if (isinstance(agent, str) and agent == owner and isinstance(digest, str)
+                            and re.fullmatch(r"[a-f0-9]{64}", digest) and digest == row.get("receipt_sha256")):
+                        reports.pop(target)
+                elif "row_line" not in row and type(row.get("through_line")) is int and 0 < row["through_line"] < number:
+                    for line, (owner, digest) in list(reports.items()):
+                        if owner == agent and line <= row["through_line"] and digest is None:
+                            reports.pop(line)
+            elif kind not in ("shape-confirmed", "fallback-ack"):
+                legacy_id = row.get("id")
+                if row.get("type") == "ack" or row.get("acked") or row.get("acked_at") or row.get("status") == "acked":
+                    if isinstance(legacy_id, str):
+                        reports.pop(legacy_ids.get(legacy_id), None)
+                elif isinstance(agent, str) or isinstance(legacy_id, str):
+                    reports[number] = (agent, row.get("sha256"))
+                    if isinstance(legacy_id, str):
+                        legacy_ids[legacy_id] = number
+    return len(reports)
+
+
 def collect_workers(env=None, now_ms=None, ollama_get=None) -> list:
     roots, now_ms = resolve_roots(env), (int(time.time() * 1000) if now_ms is None else int(now_ms))
     workers, open_ask, open_agy = [], {}, set()
     for ev in tail_jsonl(roots["activity"], 65536):
-        jid, tp = ev.get("job"), ev.get("type")
+        if not valid_event(ev): continue
+        jid, tp = ev["job"], ev["type"]
         if jid and ev.get("kind") == "peer" and ev.get("to") == "agy": open_agy.add(jid) if tp == "start" else (open_agy.discard(jid) if tp == "end" else None)
         elif jid and ev.get("kind") != "peer" and tp in ("start", "tool_use", "end"): open_ask.pop(jid, None) if tp == "end" else open_ask.__setitem__(jid, "tool_use" if tp == "tool_use" else "streaming")
     qwen_st = "tool_use" if "tool_use" in open_ask.values() else ("streaming" if open_ask else "idle")
@@ -139,9 +180,12 @@ def collect_workers(env=None, now_ms=None, ollama_get=None) -> list:
     def _unacked(sid: str) -> int:
         if not sid: return 0
         if sid not in ucache:
-            rows = tail_jsonl(roots["claude"] / "state/handbacks" / str(sid) / "index.jsonl", 65536)
-            ack = {r.get("id") for r in rows if r.get("acked") or r.get("acked_at") or r.get("status") == "acked"}
-            ucache[sid] = sum(1 for r in rows if r.get("type") != "ack" and not r.get("acked") and not r.get("acked_at") and r.get("id") not in ack)
+            path = roots["claude"] / "state/handbacks" / str(sid) / "index.jsonl"
+            try:
+                stat = path.stat()
+                ucache[sid] = _unread_index(path, stat.st_size, stat.st_mtime_ns)
+            except OSError:
+                ucache[sid] = 0
         return ucache[sid]
     sfiles = sorted((roots["claude"] / "sessions").glob("*.json")) if (roots["claude"] / "sessions").is_dir() else []
     active_sids = None

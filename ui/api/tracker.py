@@ -18,7 +18,7 @@ Reads collectors' tracker CRUD, which itself reads config.X live via
 import json
 
 from . import validate_mutation
-from collectors import (create_tracker_item, delete_tracker_item,
+from collectors import (validate_tracker, create_tracker_item, delete_tracker_item,
                          get_tracker_items, update_tracker_item)
 
 
@@ -58,9 +58,13 @@ def create(headers, body_bytes, *, expected_port):
         if not ok:
             status, error = result
             return status, error
+        try:
+            validate_tracker(result)
+        except (ValueError, RecursionError) as exc:
+            return 400, {"error": str(exc)}
         item = create_tracker_item(result)
         return 201, item
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, UnicodeError):
         return 400, {"error": "Invalid JSON"}
     except Exception as e:
         import sys
@@ -76,9 +80,7 @@ def update(item_id, body_bytes):
     CSRF must already have been validated by the caller before invoking this
     (see ui/handler.py's handle_tracker_mutate: CSRF is checked once up front,
     shared with the delete branch). This function only handles JSON parse +
-    the update itself, matching the pre-split handler's behavior where a
-    malformed JSON body on this path falls through to a generic error rather
-    than a dedicated "Invalid JSON" 400 (unlike create()).
+    the update itself. Malformed UTF-8, JSON and field types return HTTP 400.
 
     Args:
         item_id: tracker item id extracted from the URL path by the caller.
@@ -87,12 +89,15 @@ def update(item_id, body_bytes):
     Returns:
         (200, item_dict) on success.
         (404, error_dict) if item_id is unknown.
-        (500, error_dict) on any other failure (including malformed JSON --
-            preserves the pre-split handler's behavior).
+        (400, error_dict) on malformed input.
+        (500, error_dict) on an internal failure.
     """
     try:
-        body_str = (body_bytes or b'').decode('utf-8', errors='replace')
-        update_data = json.loads(body_str)
+        try:
+            update_data = json.loads((body_bytes or b'').decode('utf-8'))
+            validate_tracker(update_data, patch=True)
+        except (ValueError, RecursionError):
+            return 400, {"error": "Invalid tracker update"}
         item = update_tracker_item(item_id, update_data)
         return 200, item
     except Exception as e:

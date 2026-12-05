@@ -10,7 +10,7 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve as absolute, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomBytes } from 'node:crypto';
-import { feedPath, parseLines } from './activity_feed.mjs';
+import { feedFrames, feedPath, validFeedEvent } from './activity_feed.mjs';
 import { peerOutcome } from './peer_format.mjs';
 
 /** Slash commands owned by the peer bus. */
@@ -257,6 +257,7 @@ function newJobId(peer) {
 /** Appends one feed line. A feed failure never propagates; it reports false. */
 function writeFeed(env, ev) {
   try {
+    if (!validFeedEvent(ev)) return false;
     const file = feedPath(env);
     mkdirSync(dirname(file), { recursive: true });
     appendFileSync(file, `${JSON.stringify(ev)}\n`);
@@ -372,7 +373,7 @@ async function runSenderJob(ctx, cfg) {
   let extra = {};
   let cleanup = () => {};
   if (peer === 'codex-app') {
-    args = [scriptFor(env, 'AESOP_PEER_CODEX_SEND', 'codex_send.py'), '--thread', cfg.codex_app_thread, '--message', body];
+    args = [scriptFor(env, 'AESOP_PEER_CODEX_SEND', 'codex_send.py'), '--thread', cfg.codex_app_thread, ...(body.startsWith('-') ? ['--message=' + body] : ['--message', body])];
   } else {
     const dir = mkdtempSync(join(tmpdir(), 'aesop-agy-'));
     const msg = join(dir, 'msg.txt');
@@ -583,12 +584,12 @@ export async function runPeerCommand({ command, arg = '', env = process.env, not
 function lastPeerEvents(env) {
   let text;
   try {
-    text = readFileSync(feedPath(env), 'utf8');
+    text = readFileSync(feedPath(env));
   } catch {
     return new Map();
   }
   const last = new Map();
-  for (const ev of parseLines(text)) {
+  for (const ev of feedFrames(text)) {
     if (ev.kind !== 'peer') continue;
     if (ev.type === 'end' && ev.to) last.set(ev.to, ev);
     else if (ev.type === 'start' && ev.dir === 'in' && ev.from) last.set(ev.from, ev);

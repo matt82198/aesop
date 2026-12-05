@@ -72,6 +72,22 @@ class TestWalkJsonl(unittest.TestCase):
 class TestParseJsonlFile(unittest.TestCase):
     """Tests for parse_jsonl_file() function."""
 
+    def test_review_export_preserves_exact_text_past_the_preview_and_skips_damaged_rows(self):
+        import hashlib, json, subprocess
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            prompt = "  original " + "x" * 710 + "\u2028tail\n"
+            row = {"message": {"content": [None, {"type": "tool_use", "name": "Agent",
+                   "input": {"prompt": prompt, "description": "review"}}]}}
+            (root / "input.jsonl").write_bytes(b"[]\n\xff\n" + json.dumps(row).encode() + b"\n")
+            command = [sys.executable, str(Path(__file__).resolve().parents[1] / "tools/fleet_prompt_extractor.py"),
+                       directory, "-s", str(root / "seen.json")]
+            (root / "seen.json").write_text(json.dumps([hashlib.sha1(prompt.strip().encode()).hexdigest()[:16]]))
+            record, = json.loads(subprocess.check_output(command))
+            self.assertEqual((record["prompt"], record["bytes"], record["sha256"]),
+                             (prompt, len(prompt.encode()), hashlib.sha256(prompt.encode()).hexdigest()))
+            self.assertEqual(json.loads(subprocess.check_output(command)), [])
+
     def test_parse_valid_jsonl(self):
         """parse_jsonl_file() parses valid JSONL lines."""
         with tempfile.TemporaryDirectory() as tmpdir:

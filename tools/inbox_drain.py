@@ -44,6 +44,9 @@ import os
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "templates/transfer-v1"))
+from inbox_wire import parse_row, valid_stamp, wire_body
+
 
 def load_config():
     """Load aesop.config.json if present; return dict."""
@@ -101,22 +104,18 @@ def read_inbox():
 
     items = []
     try:
-        # Try UTF-8 first, fall back to latin-1 for extended-ASCII files
-        try:
-            with open(INBOX_PATH, "r", encoding="utf-8") as f:
-                content = f.read()
-        except UnicodeDecodeError:
-            with open(INBOX_PATH, "r", encoding="latin-1") as f:
-                content = f.read()
-
-        for line in content.splitlines():
-            line = line.rstrip("\r\n")
-            if line.startswith("- [") and "]" in line:
-                # Parse "- [ISO-TS] text"
-                end_bracket = line.index("]")
-                ts = line[3:end_bracket]  # Extract ISO-TS from - [ISO-TS]
-                text = line[end_bracket + 2 :] if end_bracket + 2 < len(line) else ""
-                items.append((ts, text))
+        with INBOX_PATH.open("rb") as source:
+            for raw in source:
+                if not raw.endswith(b"\n"):
+                    continue
+                raw = raw[:-1].removesuffix(b"\r")
+                try:
+                    line = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    line = raw.decode("latin-1")
+                row = parse_row(line)
+                if row is not None:
+                    items.append(row)
     except Exception:
         pass
 
@@ -170,7 +169,7 @@ def cmd_pending():
         return
 
     for ts, text in pending:
-        print(f"[{ts}] {text}")
+        print(f"[{ts}] {wire_body(text)}")
 
 
 def cmd_mark(timestamp):
@@ -179,6 +178,8 @@ def cmd_mark(timestamp):
     Args:
         timestamp: ISO timestamp string.
     """
+    if not valid_stamp(timestamp):
+        raise ValueError("invalid inbox timestamp")
     seen = read_seen()
     if timestamp in seen:
         print(f"[1/1] already marked", file=sys.stderr)

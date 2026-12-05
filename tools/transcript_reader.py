@@ -44,7 +44,7 @@ def walk_jsonl(directory):
     return result
 
 
-def parse_jsonl_file(path):
+def parse_jsonl_file(path, *, complete_only=False):
     """Parse a JSONL file and return list of JSON objects.
 
     Skips malformed lines without crashing. Handles file read errors gracefully.
@@ -59,20 +59,18 @@ def parse_jsonl_file(path):
     path = Path(path)
 
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            lines = f.read().split("\n")
-    except Exception:
-        return result
-
-    for line in lines:
-        if not line.strip():
-            continue
-        try:
-            obj = json.loads(line)
-            result.append(obj)
-        except json.JSONDecodeError:
-            # Skip malformed lines, do not crash
-            continue
+        with path.open("rb") as stream:
+            for raw in stream:
+                if complete_only and not raw.endswith(b"\n"):
+                    break
+                try:
+                    obj = json.loads(raw.decode("utf-8"))
+                except (ValueError, RecursionError):
+                    continue
+                if isinstance(obj, dict):
+                    result.append(obj)
+    except OSError:
+        pass
 
     return result
 
@@ -97,7 +95,7 @@ def extract_tool_uses(messages, filter_names=None):
         return tool_uses
 
     for c in content:
-        if c.get("type") != "tool_use":
+        if not isinstance(c, dict) or c.get("type") != "tool_use":
             continue
 
         name = c.get("name")

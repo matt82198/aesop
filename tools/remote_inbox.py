@@ -41,6 +41,7 @@ Idempotence:
 """
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -48,6 +49,9 @@ import subprocess
 from pathlib import Path
 from datetime import datetime, timezone
 from typing import Optional, Tuple, List, Dict, Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "templates/transfer-v1"))
+from inbox_wire import render_row, transfer_lock
 
 
 # Allowlisted commands that can be executed
@@ -102,19 +106,9 @@ def run_gh(args: List[str]) -> Tuple[int, str, str]:
             capture_output=True,
             text=False,  # We'll decode ourselves
             timeout=30,
-            encoding=None, errors='replace',
         )
-        # Decode as UTF-8, fallback to latin-1
-        try:
-            stdout = result.stdout.decode("utf-8")
-        except UnicodeDecodeError:
-            stdout = result.stdout.decode("latin-1", errors="replace")
-
-        try:
-            stderr = result.stderr.decode("utf-8")
-        except UnicodeDecodeError:
-            stderr = result.stderr.decode("latin-1", errors="replace")
-
+        stdout = result.stdout.decode("utf-8")
+        stderr = result.stderr.decode("utf-8", errors="replace")
         return result.returncode, stdout, stderr
     except subprocess.TimeoutExpired:
         return 1, "", "gh command timed out"
@@ -134,7 +128,7 @@ def get_issue_comments(issue_number: int) -> Optional[List[Dict[str, Any]]]:
         return None
 
     rc, stdout, stderr = run_gh(
-        ["api", f"repos/{slug}/issues/{issue_number}/comments", "--json", "id,body,author,authorAssociation,createdAt"]
+        ["api", "--paginate", "--slurp", f"repos/{slug}/issues/{issue_number}/comments?per_page=100"]
     )
 
     if rc != 0:
@@ -142,9 +136,19 @@ def get_issue_comments(issue_number: int) -> Optional[List[Dict[str, Any]]]:
         return None
 
     try:
-        comments = json.loads(stdout)
-        return comments if isinstance(comments, list) else []
-    except json.JSONDecodeError as e:
+        pages = json.loads(stdout)
+        if not isinstance(pages, list) or not all(isinstance(page, list) for page in pages):
+            raise ValueError("expected pages of REST comments")
+        comments = []
+        for page in pages:
+            for row in page:
+                if (not isinstance(row, dict) or type(row.get("id")) is not int or row["id"] < 1
+                        or not isinstance(row.get("body"), str)):
+                    raise ValueError("invalid REST comment")
+                comments.append({"id": row["id"], "body": row["body"], "author": row.get("user"),
+                                 "authorAssociation": row.get("author_association")})
+        return comments
+    except (ValueError, RecursionError) as e:
         print(f"ERROR: Failed to parse gh response: {e}", file=sys.stderr)
         return None
 
@@ -154,28 +158,12 @@ def read_seen_comments() -> set:
     if not SEEN_PATH.exists():
         return set()
 
-    seen = set()
-    try:
-        with open(SEEN_PATH, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.rstrip("\r\n")
-                if line:
-                    seen.add(line)
-    except Exception:
-        pass
-
-    return seen
+    return {line for line in SEEN_PATH.read_text(encoding="utf-8").split("\n") if line.isdecimal()}
 
 
 def mark_comment_seen(comment_id: int) -> None:
-    """Append comment ID to seen-file."""
-    SEEN_PATH.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        with open(SEEN_PATH, "a", encoding="utf-8") as f:
-            f.write(f"{comment_id}\n")
-    except Exception as e:
-        print(f"WARNING: Failed to mark comment seen: {e}", file=sys.stderr)
-
+    with SEEN_PATH.open("a", encoding="utf-8", newline="\n") as journal:
+        journal.write(f"{comment_id}\n")
 
 def verify_author(comment: Dict[str, Any], owner_login: Optional[str] = None) -> bool:
     """Verify comment author is repo owner. Check both author_association and login.
@@ -184,7 +172,7 @@ def verify_author(comment: Dict[str, Any], owner_login: Optional[str] = None) ->
     an unknown owner must never widen who may issue remote commands.
     """
     author = comment.get("author", {})
-    if not author:
+    if not isinstance(author, dict):
         return False
 
     author_login = author.get("login", "")
@@ -212,12 +200,11 @@ def verify_author(comment: Dict[str, Any], owner_login: Optional[str] = None) ->
 
 def extract_command(body: str) -> Tuple[Optional[str], str]:
     """Extract command from comment body. Return (command_or_None, clean_text)."""
-    body = body.strip()
-    if not body:
+    if not body.strip():
         return None, ""
 
     # Look for the first line starting with /
-    lines = body.splitlines()
+    lines = body.strip().splitlines()
     if lines and lines[0].startswith("/"):
         first_line = lines[0].split()[0].lower()  # Get the command part
         # Check if it's in the allowlist
@@ -231,7 +218,7 @@ def extract_command(body: str) -> Tuple[Optional[str], str]:
     return None, body
 
 
-def append_inbox(command: Optional[str], text: str) -> None:
+def append_inbox(command: Optional[str], text: str, *, comment_id=None) -> None:
     """Append to ui-inbox.md in format: - [ISO-TS] text."""
     INBOX_PATH.parent.mkdir(parents=True, exist_ok=True)
 
@@ -240,14 +227,44 @@ def append_inbox(command: Optional[str], text: str) -> None:
 
     # If a command, use it; otherwise use the full text as a NOTE
     if command:
+        if command not in ALLOWED_COMMANDS:
+            raise ValueError("unsupported remote command")
         entry_text = command
     else:
-        entry_text = f"NOTE: {text[:100]}"  # Truncate notes to avoid huge entries
+        entry_text = f"NOTE: {text}"
 
-    entry = f"- [{iso_ts}] {entry_text}\n"
+    if comment_id is not None:
+        # Save the exact intended row before delivery. A retry after a lost seen
+        # write can recognize that row without issuing a second command.
+        digest = hashlib.sha256(entry_text.encode("utf-8")).hexdigest()
+        with transfer_lock(SEEN_PATH):
+            if str(comment_id) in read_seen_comments():
+                return
+            prefix = f"pending {comment_id} "
+            journal = SEEN_PATH.read_text(encoding="utf-8") if SEEN_PATH.exists() else ""
+            pending = [line for line in journal.split("\n") if line.startswith(prefix)]
+            if pending:
+                iso_ts, recorded = pending[-1][len(prefix):].split(" ")
+                if recorded != digest:
+                    raise ValueError("remote comment changed during delivery")
+            else:
+                with SEEN_PATH.open("a", encoding="utf-8", newline="\n") as state:
+                    state.write(f"{prefix}{iso_ts} {digest}\n")
+            wire = render_row(iso_ts, entry_text).encode("utf-8")
+            delivered = False
+            if pending and INBOX_PATH.exists():
+                with INBOX_PATH.open("rb") as inbox:
+                    delivered = any(line == wire for line in inbox)
+            if not delivered:
+                with INBOX_PATH.open("ab") as inbox:
+                    inbox.write(wire)
+            mark_comment_seen(comment_id)
+        return
+
+    entry = render_row(iso_ts, entry_text)
 
     try:
-        with open(INBOX_PATH, "a", encoding="utf-8") as f:
+        with open(INBOX_PATH, "a", encoding="utf-8", newline="\n") as f:
             f.write(entry)
     except Exception as e:
         print(f"ERROR: Failed to append to inbox: {e}", file=sys.stderr)
@@ -303,7 +320,7 @@ def process_comments(issue_number: int, dry_run: bool = False) -> bool:
             continue
 
         author_info = comment.get("author", {})
-        author_login = author_info.get("login", "UNKNOWN")
+        author_login = author_info.get("login", "UNKNOWN") if isinstance(author_info, dict) else "UNKNOWN"
 
         # Verify author
         if not verify_author(comment):
@@ -311,8 +328,8 @@ def process_comments(issue_number: int, dry_run: bool = False) -> bool:
             print(f"REJECT comment {comment_id}: author '{author_login}' not repo owner", file=sys.stderr)
             continue
 
-        body = comment.get("body", "").strip()
-        if not body:
+        body = comment.get("body", "")
+        if not body.strip():
             log_action("REJECT", comment_id, author_login, None, "empty body")
             print(f"REJECT comment {comment_id}: empty body", file=sys.stderr)
             continue
@@ -331,8 +348,8 @@ def process_comments(issue_number: int, dry_run: bool = False) -> bool:
         # Append to inbox (unless dry-run)
         if not dry_run:
             try:
-                append_inbox(command, text)
-                mark_comment_seen(comment_id)
+                append_inbox(command, text, comment_id=comment_id)
+                seen.add(comment_id_str)
                 processed_count += 1
             except Exception as e:
                 print(f"ERROR: Failed to process comment {comment_id}: {e}", file=sys.stderr)
@@ -380,9 +397,9 @@ def main():
     args = parser.parse_args()
 
     # Validate state directory exists
-    if not CONDUCTOR3_STATE.exists():
+    if not FLEET_STATE.exists():
         print(
-            f"ERROR: State directory not found: {CONDUCTOR3_STATE}",
+            f"ERROR: State directory not found: {FLEET_STATE}",
             file=sys.stderr,
         )
         return 1

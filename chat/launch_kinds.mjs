@@ -12,7 +12,7 @@ import { execFileSync, spawn as nodeSpawn } from 'node:child_process';
 import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, posix, win32 } from 'node:path';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 
 /** Every kind this module knows. Each maps to exactly one roster row (see ROSTER_LABELS). */
 export const KINDS = Object.freeze([
@@ -129,7 +129,7 @@ function assertRosterKind(kind, env) {
 
 /** A string that is non-empty and single-line; anything else is BAD_ARG. */
 function requireLine(value, name) {
-  if (typeof value !== 'string' || value.trim() === '' || LINE_BREAK.test(value)) {
+  if (typeof value !== 'string' || value.trim() === '' || LINE_BREAK.test(value) || /[\u0000-\u001f\u007f-\u009f\uD800-\uDFFF]/u.test(value)) {
     throw new LaunchError('BAD_ARG', `${name} must be a non-empty single-line string`);
   }
   return value;
@@ -278,8 +278,13 @@ function shimTarget(shimPath, P, exists, readFile) {
  * @param {string} title worker title
  * @returns {string}
  */
-function pointerPrompt(brief, title) {
-  return `Worker "${title}": read your brief at ${brief} and carry it out.`;
+let launchLayout;
+function layout() {
+  return launchLayout ??= JSON.parse(readFileSync(new URL('../templates/transfer-v1/launch.template.json', import.meta.url)));
+}
+
+function formatFields(template, fields) {
+  return template.replace(/\{(\w+)\}/g, (_, key) => fields[key]);
 }
 
 /** Launch log directory: <AESOP_STATE_ROOT>/launch-logs (else ~/.aesop/launch-logs). */
@@ -395,7 +400,8 @@ export function launchSpec(kind, opts = {}, env = process.env, deps = {}) {
     throw new LaunchError('BAD_ARG', `model applies to agy interactive only, not ${kind}`);
   }
   const resolve = deps.resolve ?? ((name) => resolveExecutable(name, { env, avoid: [worktree] }));
-  const prompt = pointerPrompt(brief, title);
+  const sha256 = createHash('sha256').update(readFileSync(brief)).digest('hex');
+  const prompt = formatFields(layout().pointer, { title, brief, sha256 });
   const logDir = logDirFor(env);
   const safe = title.replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'worker';
   const logBase = join(logDir, `${kind}-${safe}-${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`);
@@ -495,7 +501,7 @@ export function launchSpec(kind, opts = {}, env = process.env, deps = {}) {
       return plain('agy', [`--print=${prompt}`, '--output-format=json', `--print-timeout=${duration}`, `--settings=${settings}`]);
     }
     case 'haiku':
-      return { kind, via: 'orchestrator', expectsLauncherExit: false, request: { kind, brief, worktree, title } };
+      return { kind, via: 'orchestrator', expectsLauncherExit: false, request: { kind, brief, worktree, title, brief_sha256: sha256 } };
     default:
       throw new LaunchError('UNKNOWN_KIND', `no builder for kind "${kind}"`);
   }
@@ -510,10 +516,15 @@ export function launchSpec(kind, opts = {}, env = process.env, deps = {}) {
  */
 export function formatOrchestratorRequest(request) {
   if (!request || typeof request !== 'object') throw new LaunchError('BAD_ARG', 'orchestrator request must be an object');
-  for (const key of ['kind', 'brief', 'worktree', 'title']) requireLine(request[key], key);
+  for (const key of layout().required) requireLine(request[key], key);
   if (!KINDS.includes(request.kind)) throw new LaunchError('UNKNOWN_KIND', `unknown worker kind "${request.kind}"`);
-  return `DISPATCH kind=${request.kind} brief=${JSON.stringify(request.brief)} `
-    + `worktree=${JSON.stringify(request.worktree)} title=${JSON.stringify(request.title)}`;
+  const line = formatFields(layout().request, { kind: request.kind, brief: JSON.stringify(request.brief),
+    worktree: JSON.stringify(request.worktree), title: JSON.stringify(request.title) });
+  if (request.brief_sha256 === undefined) return line;
+  if (typeof request.brief_sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(request.brief_sha256)) {
+    throw new LaunchError('BAD_ARG', 'invalid brief SHA-256');
+  }
+  return line + formatFields(layout().digest_suffix, { sha256: request.brief_sha256 });
 }
 
 /**
@@ -939,8 +950,10 @@ function handshake(child, spec, timeoutMs) {
     };
 
     let buffer = '';
+    const decoder = new TextDecoder('utf-8', { fatal: true });
     child.stdout.on('data', (chunk) => {
-      buffer += chunk.toString('utf8');
+      try { buffer += decoder.decode(Buffer.from(chunk), { stream: true }); }
+      catch { finish(new LaunchError('MALFORMED_REPLY', 'invalid app-server UTF-8')); return; }
       let nl = buffer.indexOf('\n');
       while (nl !== -1) {
         const raw = buffer.slice(0, nl).replace(/\r$/, '');
@@ -969,12 +982,12 @@ function handshake(child, spec, timeoutMs) {
       send({ method: 'initialized' });
       ask(2, 'thread/start', { cwd: spec.cwd }, (started) => {
         const threadId = started?.thread?.id;
-        if (typeof threadId !== 'string' || threadId === '') {
+        if (typeof threadId !== 'string' || !threadId.trim() || LINE_BREAK.test(threadId)) {
           finish(new LaunchError('MALFORMED_REPLY', 'thread/start reply has no thread.id'));
           return;
         }
         ask(3, 'turn/start', { threadId, input: [{ type: 'text', text: spec.prompt }] }, (turn) => {
-          if (!turn || typeof turn.turn !== 'object') {
+          if (typeof turn?.turn?.id !== 'string' || !turn.turn.id.trim() || LINE_BREAK.test(turn.turn.id)) {
             finish(new LaunchError('MALFORMED_REPLY', 'turn/start reply has no turn'));
             return;
           }

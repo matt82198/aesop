@@ -100,3 +100,16 @@ A separate dispatch archive can be supplied with `--dispatch-directory` and `--d
 The worker pool uses `pool-pointer.template.json` for Codex App and interactive agy notices and `pool-result.template.json` for the return card and exit codes. Chat checks the request ID and both CAS pointers before recording the result. The interactive pool uses `peer-index.template.json` and seals the original index line, including its LF, alongside the body in a flat manifest. Install the full-digest inbox reader from claude-scripts PR #552 before deploying the writer. An addressed reader can record consumption with `inbox_post.py show --line N --reader NAME --ack-file FILE`. Human and roster commands use `inbox-line.template.json` for their legacy single-line inbox posts.
 
 Direct peer commands use `native-return.template.json` for queue confirmations, console receipts, launcher quoting and decimal exit records. A successful visible Codex job also names its final UTF-8 file by path, size and SHA-256. The headless agy JSON contract is `agy-answer.schema.json`. Its answer aliases must agree when several occur. Stream mode keeps the complete NDJSON after validating its terminal answer. Native send confirmations record delivery only. Reader acknowledgement remains a separate operation.
+
+### Chat, inbox and review transfers
+
+| Route | Contract and validation |
+| --- | --- |
+| Dashboard and GitHub comments | `ui-inbox.template.json` keeps each message on one LF-terminated row. Printable legacy rows stay readable. Controls and multiline notes use a quoted UTF-8 text representation. The GitHub poller reads each REST page and uses the existing seen journal to recover a delivery interrupted before the comment ID was marked. |
+| Tracker inbox and API | `tracker-item.template.json` checks title, source, tags, notes and acceptance criteria. The normal and crash-recovery drains share validation and retain failed batches for retry. |
+| Orchestrator chat | `chat-request.template.json` identifies the turn in the inbox. `chat-reply.schema.json` defines the return stream. The first sequence is zero. Writers and readers require contiguous chunks and a boolean final marker. |
+| Activity and peer posts | `activity.template.json` defines required fields by event type. File consumers process complete UTF-8 records. A terminal event needs an explicit status. Worker output in the activity display remains a preview. |
+| Worker launch | `launch.template.json` carries the brief path and its SHA-256 in the launch notice. Codex App delivery requires a thread ID and a turn ID. |
+| Prompt review | `review-prompt.schema.json` carries the full agent prompt, original byte count and SHA-256. The existing key remains available for deduplication. |
+
+Run `python templates/transfer-v1/audit_routes.py` to find unreviewed source files that reference the named transports, inbox paths and transfer APIs. It scans tracked and nonignored source, including pending worktree changes. Its groups name the tests for each route. A zero means every matching source file was reviewed and the named test files exist. Run those tests to verify behavior.

@@ -1,8 +1,16 @@
 #!/usr/bin/env python3
 """Read-only incremental Cross-LLM message bus sidecar (Wave 1 Slice P3)."""
-import hashlib, json, logging, os, re
+import hashlib, json, logging, os, re, sys
 from datetime import datetime
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'templates/transfer-v1'))
+from inbox_wire import parse_row
+
+if __package__:
+    from .activity_feed import valid_event
+else:
+    from activity_feed import valid_event
 
 _LOG = logging.getLogger(__name__)
 _SECRET_RE = re.compile(r"(?:gh[po]_[A-Za-z0-9_]{4,}|sk-[A-Za-z0-9_-]{4,})")
@@ -26,16 +34,32 @@ def parse_jsonl(lines) -> list:
     for ln in lines:
         try:
             if isinstance(o := json.loads(ln), dict): out.append(o)
-        except ValueError: pass
+        except (ValueError, RecursionError): pass
     return out
 
 def tail_jsonl(p: Path, nbytes: int = 8192) -> list:
     if not p.is_file(): return []
     try:
         off = max(0, p.stat().st_size - nbytes)
-        with open(p, "rb") as fh: fh.seek(off); txt = fh.read().decode("utf-8", errors="replace")
+        with open(p, "rb") as fh:
+            lines, _ = _read_lines(fh, off, nbytes)
     except OSError: return []
-    return parse_jsonl(txt.splitlines()[1:] if off > 0 and "\n" in txt else txt.splitlines())
+    return parse_jsonl(lines)
+
+
+def _read_lines(fh, offset, length):
+    fh.seek(max(0, offset - 1))
+    at_boundary = offset == 0 or fh.read(1) == b"\n"
+    raw = fh.read(length)
+    end = raw.rfind(b"\n") + 1
+    frames = raw[:end].split(b"\n")[:-1]
+    lines = []
+    for frame in frames if at_boundary else frames[1:]:
+        try:
+            lines.append(frame.removesuffix(b"\r").decode("utf-8"))
+        except UnicodeDecodeError:
+            continue
+    return lines, end
 
 def _ts_ms(v) -> int:
     if isinstance(v, (int, float)) and not isinstance(v, bool): return int(v * 1000) if v < 10_000_000_000 else int(v)
@@ -70,17 +94,15 @@ class CrossLlmBus:
         if prev == size: return []
         off = max(0, size - max_bytes) if prev is None else (0 if size < prev else max(prev, size - 65536))
         try:
-            with open(path, "rb") as fh: fh.seek(off); raw = fh.read(size - off)
+            with open(path, "rb") as fh:
+                lines, consumed = _read_lines(fh, off, size - off)
         except OSError: return []
         if prev is not None and size >= prev and off > prev:  # counted only once the window was actually read
             self.skipped_bytes += off - prev
             _LOG.warning("cross_llm_bus: %s grew by %d bytes since the last poll; skipped %d unread bytes in its middle",
                          key, size - prev, off - prev)
-        nl = raw.rfind(b"\n")
-        complete = raw[:nl + 1] if nl >= 0 else b""  # a trailing partial line stays unread until its newline lands
-        offsets[key] = off + len(complete)
-        txt = complete.decode("utf-8", errors="replace")
-        return [ln for ln in (txt.splitlines()[1:] if off > (prev or 0) and "\n" in txt else txt.splitlines()) if ln.strip()]
+        offsets[key] = off + consumed
+        return lines
 
     def poll(self) -> list:
         st = {"offsets": {}, "ptrs": {}, "recent": [], **(read_json(self.cursor_file) or {})}
@@ -91,15 +113,25 @@ class CrossLlmBus:
                     "job_id": (r.get("job_id") or r.get("job")) if src == "ui-inbox" else r.get("job_id"), "_act_job": r.get("job") if src == "activity" else None,
                     "in_reply_to_ptr": r.get("in_reply_to_ptr") or r.get("in_reply_to") or r.get("reply_to"), "session_id": r.get("session_id") or sid, "thread_id": r.get("thread_id"), "pr_ref": _norm_pr(c, r)}
         for ln in self._tail(self.roots["conductor"] / "state/ui-inbox.md", offsets):
+            row = parse_row(ln)
+            if row is None:
+                continue
+            iso, text = row
+            if text.startswith("NOTE: "):
+                raw.append(mk("ui-inbox", iso, "remote-inbox", "orch", text[6:], {}))
+                continue
+            if text != ln.partition("] ")[2] or ":" not in text:
+                raw.append(mk("ui-inbox", iso, "dashboard", "orch", text, {}))
+                continue
             if m := _INBOX_RE.match(ln.strip()):
                 iso, snd, rest = m.groups(); parts = [p.strip() for p in rest.split("|")]; kvs = dict(_KV_RE.findall(parts[0]))
                 bv = next((p[5:] for p in parts if p.startswith("body=")), rest if len(parts) == 1 else parts[0])
                 raw.append(mk("ui-inbox", iso, snd.strip(), kvs.get("to", "orch"), f"{parts[0]} [{Path(bv).name}]" if bv.endswith(".md") and "inbox-msgs" in bv and parts[0] else bv, kvs))
-        raw.extend(mk("activity", r.get("ts"), r.get("from") or "agent", r.get("to") or r.get("model") or "qwen", r.get("prompt"), r) for r in parse_jsonl(self._tail(self.roots["activity"], offsets)) if r.get("type") == "start")
+        raw.extend(mk("activity", r.get("ts"), r.get("from") or "agent", r.get("to") or r.get("model") or "qwen", r.get("prompt"), r) for r in parse_jsonl(self._tail(self.roots["activity"], offsets)) if valid_event(r) and r["type"] == "start")
         hb = self.roots["claude"] / "state/handbacks"
         for idx, f in enumerate(sorted(hb.glob("*/index.jsonl"), key=lambda p: p.stat().st_mtime if p.is_file() else 0, reverse=True) if hb.is_dir() else []):
             if idx >= 12 and (k := f.resolve().as_posix()) not in offsets: offsets[k] = f.stat().st_size if f.is_file() else 0; continue
-            raw.extend(mk("handback", r.get("ts") or r.get("timestamp"), (f"haiku:{a[:6]}" if len(a := str(r.get("agent_id") or "")) >= 12 and all(c in "0123456789abcdef" for c in a[1:]) else (a or r.get("from") or "haiku")), r.get("to") or "claude:orch", r.get("body") or r.get("summary") or r.get("message"), r, f.parent.name) for r in parse_jsonl(self._tail(f, offsets)) if r.get("type") != "ack")
+            raw.extend(mk("handback", r.get("ts") or r.get("timestamp"), (f"haiku:{a[:6]}" if len(a := str(r.get("agent_id") or "")) >= 12 and all(c in "0123456789abcdef" for c in a[1:]) else (a or r.get("from") or "haiku")), r.get("to") or "claude:orch", r.get("body") or r.get("summary") or r.get("message"), r, f.parent.name) for r in parse_jsonl(self._tail(f, offsets)) if r.get("type") not in ("ack", "index-ack") and r.get("kind") not in ("index-ack", "shape-confirmed", "fallback-ack"))
         raw.extend(mk("review", r.get("ts") or r.get("timestamp"), r.get("reviewer") or r.get("from") or "review-pipeline", r.get("to") or "claude:orch", r.get("body") or r.get("summary") or f"{r.get('verdict') or ''} {r.get('repo') or ''}#{r.get('pr') or r.get('pr_number') or ''}".strip("# "), r) for r in parse_jsonl(self._tail(self.roots["claude"] / "state/review-pipeline-outcomes.jsonl", offsets)))
         raw.sort(key=lambda e: e.get("ts_ms") or 0); out = []
         for ev in raw[-120:]:
