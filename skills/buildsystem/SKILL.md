@@ -59,6 +59,8 @@ The orchestrator reads the backlog and assigns agents:
 
 The orchestrator then spawns 3–8 Haiku agents in parallel, each with its own worktree and task brief.
 
+When a flat-dispatch manifest includes captured test output or owned-file diffs, run `aesop wave evidence prepare manifest.json` and pass its JSON output directly as the workflow arguments. Use a file or pipe for that handoff so the orchestrator does not reread the original evidence. Preparation preserves the work orders and ownership lists, and gives the worker a recovery command alongside each large excerpt. Add `--haiku-fallback` to allow Haiku to select when local Qwen is unavailable, or `--source-only` for deterministic local ranking.
+
 ### Phase 2: Fleet Execution (30–90 min)
 
 Haiku agents work independently in parallel:

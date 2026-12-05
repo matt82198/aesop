@@ -30,6 +30,15 @@ def seal(data):
     return ref
 
 
+def write_recovered(digest, output):
+    raw = recover(digest)
+    if output:
+        with output.open("xb") as stream:
+            stream.write(raw)
+    else:
+        sys.stdout.buffer.write(raw)
+
+
 _COUNTS = re.compile(rb"(?im)^(?:(?:#|\xe2\x84\xb9) (?:pass|fail) \d+\b|final result:)[^\r\n]*")
 _DIAGNOSTIC = re.compile(rb"\b(?:errors?|fail(?:ed|ure)?|exception|traceback)\b", re.I)
 _ASSERTION = re.compile(rb"\b(?:assert(?:ionerror)?|expected|actual)\b", re.I)
@@ -126,12 +135,7 @@ def main():
     read.add_argument("--output", type=Path, help="create a new binary file (default: stdout)")
     args = parser.parse_args()
     if args.command == "recover":
-        raw = recover(args.digest)
-        if args.output:
-            with args.output.open("xb") as stream:
-                stream.write(raw)
-        else:
-            sys.stdout.buffer.write(raw)
+        write_recovered(args.digest, args.output)
         return
     from .context_pack import build_context_pack
     result = build_context_pack("log", {}, evidence={"log": sys.stdin.buffer.read()}, evidence_cap=args.cap,

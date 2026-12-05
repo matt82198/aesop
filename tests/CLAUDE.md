@@ -23,6 +23,7 @@ Its multi-step fixture resolves GitHub pointers against the original step text a
 
 Source-backed report checks run with `node --test tests/chat-report.test.mjs`. Run `python -m unittest tests.test_context_evidence` for context-pack excerpt selection, byte recovery and corruption checks.
 Run `python -m unittest tests.test_transcript_digest` for transcript error selection and full JSONL recovery.
+Run `python -m unittest tests.test_wave_evidence` and `node --test tests/buildsystem-template.test.mjs` to check recovery and delivery to Build and Repair prompts.
 
 **Python**: Discovered dynamically from `tests/test_*.py`.
 Native ticket qualification and offline receipt labels: `python -m unittest tests.test_native_qualification`.
