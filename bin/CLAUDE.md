@@ -6,7 +6,7 @@
 - In worktrees use ABSOLUTE paths under the worktree for every write.
 - Domain docs stay minimal-but-complete; update this file in the same PR as code it describes.
 ## Invocation modes
-`aesop report change-summary|proof-receipt [--haiku-fallback]` reads a packet from stdin and returns the result and its verified source pointer. The command contract is in `chat/CLAUDE.md`. `aesop wave evidence prepare MANIFEST` produces arguments for flat dispatch. `log FILE` and `diff FILE --failure-log LOG` work independently. Pass `-` for binary stdin. `recover SHA --output FILE` writes the verified original bytes to a new file.
+`aesop report change-summary|proof-receipt [--haiku-fallback]` reads a packet from stdin and returns the result and its verified source pointer. The command contract is in `chat/CLAUDE.md`.
 **CI failure excerpts** stream a UTF-8 log and print a JSON array in log order. Save `gh run view RUN --json jobs > jobs.json`, then run `gh run view RUN --log | aesop excerpt --log - --jobs jobs.json` for GitHub permalinks. Use the same run attempt for both commands. For a raw single-step log, supply `--job <id-or-name> --step <name>`. GitHub anchors use `<job.url>#step:<step.number>:<line>`. This assumes each supplied step starts at its first original line and includes every row in order, including blank lines. `--log-failed` may omit whole steps. The metadata supplies their actual numbers. Parent and assertion records keep the 1-based step-local line and verbatim input text including any timestamp and gh prefix.
 Each excerpt includes suite, subcase, test ID, parent, assertion and `source`. The pointer targets the assertion when unique, otherwise its failure heading or runner failure line. Without unique job and step metadata, it uses `<file>:<physical-line>` or `-:<physical-line>` for stdin. Save the input and pass its path to share a local pointer. Missing or ambiguous evidence is `"unknown"`. No failures yields `[]`. Exit 0 indicates success and exit 2 an argument or input error.
 
@@ -64,7 +64,7 @@ require(commandMap[args[0]]); // Load + run; returns immediately after
 aesop lint      encoding|claudemd|commit|deadcode|docstring|filesize|imports|todos|bash
 aesop gate      secret-scan|dispatch|spec-contract|portability|stateapi|subprocess|watcher|metrics
 aesop verify    dashboard|activity-filter|cost-panel|dispatch-panel|failure-drilldown|prboard|scorecards|submit-encoding|wave-telemetry|test-coverage|counts
-aesop wave      preflight|manifest-lint|template|scorecard|resume
+aesop wave      preflight|manifest-lint|template|scorecard|resume `aesop wave evidence prepare MANIFEST` produces arguments for flat dispatch. `log FILE` and `diff FILE --failure-log LOG` work independently. Pass `-` for binary stdin. `recover SHA --output FILE` writes the verified original bytes to a new file.
 aesop state     query|rebuild|verify|ensure
 aesop tracker   autoclose|guard|reconcile
 aesop cost      ceiling|projection|forecast|econ
