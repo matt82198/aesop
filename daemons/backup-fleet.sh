@@ -516,7 +516,7 @@ $real_dir"
       mv "$temp_json" "$REPOS_STATUS"
       exit 0
     }
-    timeout "$AUTODISCOVERY_TIMEOUT" discover_repos "$processed_paths" "$discovery_file" 2>&1 || {
+    timeout "$AUTODISCOVERY_TIMEOUT" bash -c "$(declare -f discover_repos is_touched); discover_repos \"\$1\" \"\$2\"" _ "$processed_paths" "$discovery_file" 2>&1 || {
       local disc_exit=$?
       autodiscovery_failed=1
       autodiscovery_exit=$disc_exit
