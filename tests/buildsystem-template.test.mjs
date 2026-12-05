@@ -10,7 +10,7 @@ import flatHost from '../skills/buildsystem/flat-host.cjs';
 
 const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'skills', 'buildsystem', 'wave-flat-dispatch.template.mjs'), 'utf8');
 
-test('host-backed flat wave reruns the real suite after repair without dispatching a verifier', async t => {
+test('host-backed flat wave verifies batches directly before and after repair', async t => {
   const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');
   const { spawnSync } = await import('node:child_process');
@@ -20,20 +20,20 @@ test('host-backed flat wave reruns the real suite after repair without dispatchi
   writeFileSync(join(work, 'gate.cjs'), [
     "const fs = require('node:fs');",
     "const n = process.argv[2];",
-    "const code = n === '1' && fs.readFileSync('b.txt','utf8') !== 'ready' ? 7 : 0;",
+    "const code = n === '1' && fs.readFileSync('b.py','utf8') !== 'ready' ? 7 : 0;",
     "fs.appendFileSync('exits-' + n, code + '\\n');",
-    "if (code) console.log('FAILED b.txt::readiness');",
+    "if (code) console.log('FAILED b.py::readiness');",
     'process.exit(code);',
   ].join('\n'));
-  for (const mode of ['fixed', 'ineffective', 'missing repaired file', 'scalar', 'scalar with checks']) {
+  for (const mode of ['clean', 'fixed', 'ineffective', 'second repair', 'missing repaired file', 'scalar', 'scalar with checks']) {
     const scalar = mode.startsWith('scalar');
     const commands = ['node gate.cjs 0', 'node gate.cjs 1', 'node gate.cjs 2'];
-    writeFileSync(join(work, 'b.txt'), 'before');
+    writeFileSync(join(work, 'b.py'), mode === 'clean' ? 'ready' : 'before');
     for (let i = 0; i < commands.length; i++) writeFileSync(join(work, 'exits-' + i), '');
-    const item = { slug: 'b', ownsFiles: ['b.txt'], prompt: 'build' };
+    const item = { slug: 'b', ownsFiles: ['b.py'], prompt: 'build' };
     if (mode === 'missing repaired file' || mode === 'scalar with checks') item.selfCheckCmd = 'node --version';
-    const manifest = { workDir: work, items: [{ slug: 'a', prompt: 'build', ownsFiles: [] }, item],
-      repairCap: 1, requireAdversarialReview: false, git: { branch: 'fixture', expectTopLevel: work },
+    const manifest = { workDir: work, items: [{ slug: 'a', prompt: 'build', ownsFiles: ['a.py'] }, item],
+      repairCap: mode === 'second repair' ? 2 : 1, requireAdversarialReview: false, git: { branch: 'fixture', expectTopLevel: work },
       ...(scalar ? { testCmd: commands[1] } : { testCmds: commands }) };
     const labels = [];
     const seat = async (prompt, opts) => {
@@ -44,29 +44,35 @@ test('host-backed flat wave reruns the real suite after repair without dispatchi
         const first = spawnSync(process.execPath, ['gate.cjs', '1'], { cwd: work });
         assert.equal(first.status, 7);
         report = { green: false, failed: null, passed: null, failingItems: ['b'], detail: first.stdout.toString() };
-      } else if (opts.label === 'verify:integrate') {
+      } else if (opts.label === 'verify:integrate' && scalar) {
         const encoded = prompt.split('\n').at(-2);
         const child = spawnSync(process.execPath, [cli, 'wave', 'check', 'self', '--manifest', '-', '--url-encoded'],
           { input: encoded, encoding: 'utf8' });
         assert.equal(child.status, 1, child.stderr);
         report = { selfCheckReceipt: child.stdout };
       } else if (opts.label === 'repair:b') {
-        writeFileSync(join(work, 'b.txt'), mode === 'ineffective' ? 'still broken' : 'ready');
-        report = { slug: 'b', wrote: true, filesWritten: mode === 'missing repaired file' ? ['absent.txt'] : ['b.txt'] };
+        const ineffective = mode === 'ineffective' || (mode === 'second repair' && labels.filter(l => l === 'repair:b').length === 1);
+        writeFileSync(join(work, 'b.py'), ineffective ? 'still broken' : 'ready');
+        report = { slug: 'b', wrote: true, filesWritten: mode === 'missing repaired file' ? ['absent.txt'] : ['b.py'] };
       } else if (opts.phase === 'Ship') report = { committed: false, pushed: false, receipt: '' };
       else assert.fail('unexpected model dispatch ' + opts.label);
       return { report, outputTokens: 1 };
     };
     const report = await flatHost.runFlatWave(manifest, seat, () => {});
-    const green = mode === 'fixed' || scalar;
-    const expected = ['build:a', 'build:b', 'verify:integrate', 'repair:b'];
+    const green = !['ineffective', 'missing repaired file'].includes(mode);
+    const expected = ['build:a', 'build:b'];
+    if (scalar) expected.push('verify:integrate');
+    const repairs = mode === 'clean' ? 0 : mode === 'second repair' ? 2 : 1;
+    expected.push(...Array(repairs).fill('repair:b'));
+    if (mode === 'clean') assert.equal(report.repairsUsed, 0);
     if (green) expected.push('ship:batched');
     assert.deepEqual(labels, expected);
     assert.equal(report.mergeReady, green);
     assert.equal(report.ship !== null, green);
-    assert.equal(readFileSync(join(work, 'exits-1'), 'utf8'), mode === 'ineffective' ? '7\n7\n' : '7\n0\n');
+    const exits = [...Array(repairs).fill(7), mode === 'ineffective' ? 7 : 0];
+    assert.equal(readFileSync(join(work, 'exits-1'), 'utf8'), exits.join('\n') + '\n');
     if (!scalar) {
-      for (const i of [0, 2]) assert.equal(readFileSync(join(work, 'exits-' + i), 'utf8'), '0\n0\n');
+      for (const i of [0, 2]) assert.equal(readFileSync(join(work, 'exits-' + i), 'utf8'), '0\n'.repeat(repairs + 1));
     }
     if (mode === 'missing repaired file') assert.deepEqual(report.selfCheck.b.missingFiles, ['absent.txt']);
   }

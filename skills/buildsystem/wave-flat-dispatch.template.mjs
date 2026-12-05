@@ -15,7 +15,7 @@
 //   * Bounded repair with per-item failure attribution.
 //   * Per-item selfCheckCmd validation (cheap post-build checks).
 //   * Build-report existence verification (deterministic, agent-free).
-//   * Multi-testCmd support (parallel verify agents, merged verdicts).
+//   * Batched integration commands with per-command exit receipts.
 //   * postBuild pipeline actions (run after items pass self-check).
 //
 // args = {
@@ -208,16 +208,14 @@ function isShardCmd(cmd) {
   return /^(?:python(?:3(?:\.\d+)?)?|py(?: -3)?)\s+(?:\.\/)?tools\/ci_shard_runner\.py\s+\d+\s+\d+(?:\s+[A-Za-z0-9_./=-]+)*$/.test(String(cmd).trim())
 }
 
-// Single relay agent (one per verify attempt): runs `aesop wave check self` once, returns raw receipt text.
+// Both verification transports return the host checker's raw receipt.
 const RELAY = {
   type: 'object', additionalProperties: false,
   properties: { selfCheckReceipt: { type: 'string' } },
   required: ['selfCheckReceipt'],
 }
 function relayAgent(input, label, ph) {
-  // The Aesop host runs the same checker after the repair barrier. Saved Claude
-  // Workflows have no host binding and continue to use their existing relay.
-  if (ph === 'Repair' && typeof waveHost !== 'undefined') {
+  if (typeof waveHost !== 'undefined' && (ph === 'Repair' || Array.isArray(input.integrationCmds))) {
     log(`host ${label}`)
     return waveHost.check(input)
   }
