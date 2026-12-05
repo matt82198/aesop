@@ -30,6 +30,15 @@ def seal(data):
     return ref
 
 
+def write_recovered(digest, output):
+    raw = recover(digest)
+    if output:
+        with output.open("xb") as stream:
+            stream.write(raw)
+    else:
+        sys.stdout.buffer.write(raw)
+
+
 _COUNTS = re.compile(rb"(?im)^(?:(?:#|\xe2\x84\xb9) (?:pass|fail) \d+\b|final result:)[^\r\n]*")
 _DIAGNOSTIC = re.compile(rb"\b(?:errors?|fail(?:ed|ure)?|exception|traceback)\b", re.I)
 _ASSERTION = re.compile(rb"\b(?:assert(?:ionerror)?|expected|actual)\b", re.I)
@@ -127,14 +136,9 @@ def main():
     args = parser.parse_args()
     if args.command == "recover":
         try:
-            raw = recover(args.digest)
+            write_recovered(args.digest, args.output)
         except (FileNotFoundError, ValueError) as exc:
             parser.exit(2, f"{exc}\n")
-        if args.output:
-            with args.output.open("xb") as stream:
-                stream.write(raw)
-        else:
-            sys.stdout.buffer.write(raw)
         return
     if __package__:
         from .context_pack import build_context_pack

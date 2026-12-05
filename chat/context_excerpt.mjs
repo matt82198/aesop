@@ -2,6 +2,7 @@
 import { selectOption } from './report.mjs';
 
 const prompts = {
+  'repair-diff': 'Choose the changed hunk most relevant to the failed test. Prefer distinct identifiers shared with the diagnostic, then changed lines with matches. If the symptoms give no information, abstain.',
   'context-excerpt': 'Select the diagnostic window. Prefer a traceback row, then an actual failed test row. Mere mentions of errors or assertions in passing test names are weak evidence. The final counts are displayed separately.',
   'transcript-error': 'Select the tool error to feature for diagnosis. Prefer a concrete failing assertion or exception over incidental missing files or generic errors. Each option identifies the latest occurrence of a category and its frequency.',
 };

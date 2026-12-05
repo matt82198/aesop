@@ -6,8 +6,21 @@ import assert from 'node:assert';
 import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { renderWavePrompts } from './helpers/render-wave-prompts.mjs';
 
 const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'skills', 'buildsystem', 'wave-flat-dispatch.template.mjs'), 'utf8');
+
+test('prepared evidence reaches the actual build and repair workers', async () => {
+  const item = { slug: 'sample', ownsFiles: ['a.js'], prompt: 'fix', initialFailedTestOutput: 'build-view',
+    lastTestOutput: 'repair-view', ownsFilesDiff: 'diff-view' };
+  const manifest = { workDir: '/repo', testCmd: 'test', requireAdversarialReview: false, items: [item] };
+  const { prompts, result } = await renderWavePrompts(JSON.stringify({ format: 'aesop.wave-evidence.v1', manifest }), item.slug);
+  assert.equal(result.mergeReady, true);
+  assert.match(prompts.Build, /build-view/);
+  assert.match(prompts.Repair, /repair-view/);
+  assert.match(prompts.Repair, /diff-view/);
+  assert.doesNotMatch(prompts.Repair, /git -C .* diff/);
+});
 
 test('meta block is a pure literal export', () => {
   assert.match(src, /export const meta = \{/);
@@ -65,8 +78,14 @@ test('postBuild pipeline action support present', () => {
   assert.ok(src.includes('afterItems'), 'postBuild afterItems missing');
 });
 
-test('tail-cap output requirement in verify agents', () => {
-  assert.ok(src.includes('tail -n 40'), 'output tail-cap instruction missing');
+test('raw manifests route newly captured verification logs and repair diffs through evidence selection', async () => {
+  const item = { slug: 'sample', ownsFiles: ['a.js'], prompt: 'fix' };
+  const manifest = { workDir: '/repo', testCmd: 'run-test', requireAdversarialReview: false, items: [item] };
+  const { prompts } = await renderWavePrompts(manifest, item.slug);
+  assert.match(prompts.Verify[0], /run-test/);
+  assert.match(prompts.Verify[0], /aesop wave evidence log/);
+  assert.match(prompts.Verify[0], /all counts and failing items/);
+  assert.match(prompts.Repair, /aesop wave evidence diff .*--failure-log/);
 });
 
 test('pipefail / EXIT CODE handling documented', () => {
@@ -115,11 +134,13 @@ test('FIX 1: repair prompt contains targeted-tests directive (latency fix #1)', 
   assert.ok(src.includes('never the full union suite'), 'full suite prohibition missing');
 });
 
-test('FIX 1: repair prompt contains run-once-to-file directive (latency fix #1)', () => {
-  assert.ok(src.includes('RUN-ONCE-TO-FILE'), 'RUN-ONCE-TO-FILE directive missing');
-  assert.ok(src.includes('/tmp/repair-output.log'), 'output file name missing');
-  assert.ok(src.includes('never re-run the suite'), 'no-rerun guidance missing');
-  assert.ok(src.includes('Read the file to see results'), 'read file instead of rerun missing');
+test('repair workers run the test once and reuse a unique saved log', async () => {
+  const item = { slug: 'sample', ownsFiles: ['a.js'], prompt: 'fix' };
+  const { prompts } = await renderWavePrompts({ workDir: '/repo', testCmd: 'test', requireAdversarialReview: false, items: [item] }, item.slug);
+  assert.match(prompts.Repair, /Run it ONCE/);
+  assert.match(prompts.Repair, /unique local log/);
+  assert.match(prompts.Repair, /exit code separately/);
+  assert.match(prompts.Repair, /aesop wave evidence log <saved-log>/);
 });
 
 // ============================================================================
@@ -258,7 +279,7 @@ test('LEVER 1: repair prompt has SCOPED REPAIR CONTEXT (cache-read tax fix)', ()
 });
 
 test('LEVER 1: repair prompt directs worker to diff ONLY its owned files', () => {
-  assert.ok(src.includes('git -C ${WORK} diff --'), 'git diff of owned files command missing');
+  assert.ok(src.includes('git diff --output=<local-file> -- <owned paths>'), 'git diff of owned files command missing');
   assert.ok(src.includes('(your owned files only)'), 'owned-files-only qualifier missing');
 });
 
