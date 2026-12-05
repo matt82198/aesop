@@ -68,25 +68,42 @@ export const REGISTER_PROBE_TOTAL_MS = 15000;
 export const WINDOWS_CLOCK_SKEW_MS = 20;
 
 /**
+ * Samples wall-clock ms aligned with high-resolution kernel process creation times on Windows
+ * when QPC wall clock agrees with coarse Date.now() within one interrupt tick; falls back to coarse Date.now()
+ * with `precise: false` on unavailable/divergent QPC readings or to coarse Date.now() on non-Windows.
+ */
+export function preciseWallSample({
+  coarseNow = Date.now,
+  preciseNow = () => (globalThis.performance ? globalThis.performance.timeOrigin + globalThis.performance.now() : Number.NaN),
+  platform = process.platform,
+} = {}) {
+  const coarse = coarseNow();
+  if (platform !== 'win32') return { time: coarse, precise: true };
+  const rawPrecise = preciseNow();
+  if (!Number.isFinite(rawPrecise)) return { time: coarse, precise: false };
+  const precise = Math.ceil(rawPrecise);
+  const ahead = precise - coarse;
+  return ahead >= 0 && ahead <= WINDOWS_CLOCK_SKEW_MS ? { time: precise, precise: true } : { time: coarse, precise: false };
+}
+
+/**
  * Returns a wall-clock ms timestamp aligned with high-resolution kernel process creation times on Windows
  * when QPC wall clock agrees with coarse Date.now() within one interrupt tick; falls back to coarse Date.now()
  * on non-Windows or if NTP jumps diverge them.
  */
-export function preciseWallNow({
-  coarseNow = Date.now,
-  preciseNow = () => globalThis.performance.timeOrigin + globalThis.performance.now(),
-  platform = process.platform,
-} = {}) {
-  const coarse = coarseNow();
-  if (platform !== 'win32') return coarse;
-  const precise = Math.ceil(preciseNow());
-  const ahead = precise - coarse;
-  return Number.isFinite(ahead) && ahead > 0 && ahead <= WINDOWS_CLOCK_SKEW_MS ? precise : coarse;
+export function preciseWallNow(opts = {}) {
+  return preciseWallSample(opts).time;
 }
 
-/** Resolves clock-skew tolerance: non-zero only for the real Windows probe (never masks fake/POSIX tests). */
-export function resolveConfirmClockSkewMs({ probeAll, platform = process.platform, clockSkewMs } = {}) {
+/** Resolves clock-skew tolerance once: 0 when registeredAt already used precise time; otherwise WINDOWS_CLOCK_SKEW_MS for real Windows probes. */
+export function resolveConfirmClockSkewMs({
+  probeAll,
+  platform = process.platform,
+  clockSkewMs,
+  registeredAtPrecise = false,
+} = {}) {
   if (typeof clockSkewMs === 'number' && Number.isFinite(clockSkewMs) && clockSkewMs >= 0) return clockSkewMs;
+  if (registeredAtPrecise === true) return 0;
   if (probeAll === defaultProbeAll && platform === 'win32') return WINDOWS_CLOCK_SKEW_MS;
   return 0;
 }
@@ -363,6 +380,7 @@ function validateEntry(entry) {
 export function registerPending(entry, { file = jobsPath(), now = preciseWallNow } = {}) {
   validateEntry(entry);
   const { pid, kind, logFile, startedAt, title, threadId, pgid, spawnedAt } = entry;
+  const sample = now === preciseWallNow ? preciseWallSample() : { time: now(), precise: false };
   const job = {
     type: 'job',
     id: `job-${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`,
@@ -371,8 +389,9 @@ export function registerPending(entry, { file = jobsPath(), now = preciseWallNow
     logFile,
     startedAt,
     title,
-    registeredAt: now(),
+    registeredAt: sample.time,
     identity: 'pending',
+    ...(sample.precise ? { registeredAtPrecise: true } : {}),
     ...(threadId === undefined ? {} : { threadId }),
     ...(pgid === undefined ? {} : { pgid }),
     ...(spawnedAt === undefined ? {} : { spawnedAt }),
@@ -449,7 +468,11 @@ export async function confirm(jobId, {
         const left = deadline - now();
         if (left > 0) answer = await probeOnce(probeAll, job.pid, left);
       }
-      const skewMs = resolveConfirmClockSkewMs({ probeAll, clockSkewMs });
+      const skewMs = resolveConfirmClockSkewMs({
+        probeAll,
+        clockSkewMs,
+        registeredAtPrecise: job.registeredAtPrecise === true,
+      });
       decision = decideIdentity(answer, { began: job.registeredAt, owned: stillOwned, clockSkewMs: skewMs });
     }
     appendLine(file, { type: 'outcome', id: jobId, ...decision, at: now() });
@@ -468,7 +491,7 @@ export async function confirm(jobId, {
  * Never throws for a probe failure: an undecidable start time is recorded as unconfirmed.
  * @returns {Promise<object>}
  */
-export async function register(entry, { file = jobsPath(), probeAll = defaultProbeAll, now = Date.now, stillOwned } = {}) {
+export async function register(entry, { file = jobsPath(), probeAll = defaultProbeAll, now = preciseWallNow, stillOwned } = {}) {
   const job = registerPending(entry, { file, now });
   await confirm(job.id, { file, probeAll, now, stillOwned });
   return get(job.id, { file });
