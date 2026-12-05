@@ -147,3 +147,5 @@ Config: `AESOP_PEERS`, else `~/.aesop/peers.json`, created with defaults on firs
 ## Spec
 
 `chat/SPEC.md` is the durable improvement spec (R1..R24). `chat/SPEC.original.md` is its frozen original and never changes. `tests/chat-spec.test.mjs` has one `R<n>:` test per requirement.
+
+Pool mentions verify the request ID, target, process exit, original input digest, both stored blobs and the rendered return card before recording an outcome. A malformed return produces a failed feed event. Human and roster posts retain their established single-line inbox format and validate sender and text at the writer.

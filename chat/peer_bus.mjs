@@ -5,11 +5,11 @@
 // Sender command paths are env-overridable (AESOP_PEER_PYTHON, AESOP_PEER_CODEX_SEND, AESOP_PEER_CONSOLE_SEND,
 // AESOP_PEER_LAUNCH_TUI) so tests drive the real code path against stubs. Stdlib only.
 import { spawn } from 'node:child_process';
-import { appendFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, watch, writeFileSync } from 'node:fs';
+import { appendFileSync, createReadStream, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, watch, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve as absolute, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { feedPath, parseLines } from './activity_feed.mjs';
 import { peerOutcome } from './peer_format.mjs';
 
@@ -404,6 +404,8 @@ export function orchestratorInboxPath(env = process.env) {
  * inbox is a failure that names the path, and the file is never created here.
  * @returns {{ok: true} | {ok: false, reason: string}}
  */
+const inboxLine = JSON.parse(readFileSync(new URL('../templates/transfer-v1/inbox-line.template.json', import.meta.url), 'utf8'));
+const senderPattern = new RegExp(inboxLine.senderPattern);
 const DEFAULT_INBOX_FS = { lstatSync, appendFileSync };
 
 /**
@@ -422,7 +424,11 @@ function appendInboxLine(inbox, isoTs, from, text, fsImpl = DEFAULT_INBOX_FS) {
   if (st.isSymbolicLink()) return { ok: false, reason: `orchestrator inbox is a symbolic link, not followed: ${inbox.file}; nothing sent` };
   if (!st.isFile()) return { ok: false, reason: `orchestrator inbox is not a regular file: ${inbox.file}; nothing sent` };
   try {
-    fsImpl.appendFileSync(inbox.file, `${sanitizeText(`- [${isoTs}] ${from}: ${String(text)}`).trim()}\n`, 'utf8');
+    if (typeof from !== 'string' || !senderPattern.test(from) || CONTROL_CHAR.test(from)) throw new Error('invalid sender label');
+    if (typeof text !== 'string' || !isVisibleTask(text)) throw new Error('empty inbox text');
+    const fields = { timestamp: isoTs, sender: from, text: sanitizeText(text).trimEnd() };
+    const line = inboxLine.line.replace(/\{(\w+)\}/g, (_, field) => fields[field]);
+    fsImpl.appendFileSync(inbox.file, line, 'utf8');
     return { ok: true };
   } catch (err) {
     return { ok: false, reason: `orchestrator inbox write failed at ${inbox.file}: ${err && err.code ? err.code : (err && err.message)}; nothing sent` };
@@ -666,7 +672,7 @@ export async function postCli({ argv, env = process.env, stdout, stderr }) {
 /** Parses `@<worker_id> [--wt <dir>] [--files a,b] [--ping-console] <body...>`, or null. */
 export function parseTargetMention(line) {
   const m = typeof line === 'string' && line.startsWith('@') ? /^@([A-Za-z0-9_.:-]+)(?:\s+([\s\S]*))?$/.exec(line) : null;
-  if (!m) return null;
+  if (!m || !/^(?:claude:orch|(?:agy(?:-cli|-stream)?|codex-app|codex-cli|qwen)(?::[A-Za-z0-9_.:-]+)?)$/.test(m[1])) return null;
   let rest = m[2] ?? ''; let worktree; let files; let pingConsole = false;
   while (rest.startsWith('--')) {
     const wt = /^--(?:wt|worktree)\s+(\S+)(?:\s+([\s\S]*))?$/.exec(rest);
@@ -680,23 +686,97 @@ export function parseTargetMention(line) {
   return { target: m[1], worktree, files, pingConsole, body: rest };
 }
 
+const poolContract = JSON.parse(readFileSync(new URL('../templates/transfer-v1/pool-result.template.json', import.meta.url), 'utf8'));
+
+const poolSchema = JSON.parse(readFileSync(new URL('../templates/transfer-v1/pool-result.schema.json', import.meta.url), 'utf8'));
+const blobFields = poolSchema.definitions.pointer;
+const poolDigest = new RegExp(blobFields.properties.sha256.pattern);
+const poolJob = new RegExp(poolSchema.definitions.job.pattern);
+
+async function verifyPoolBlob(ptr, root) {
+  if (!ptr || typeof ptr.path !== 'string' || typeof ptr.sha256 !== 'string' || !poolDigest.test(ptr.sha256) || Object.keys(ptr).some(k => !Object.hasOwn(blobFields.properties, k))
+      || !Number.isSafeInteger(ptr.bytes) || ptr.bytes < 0 || !Number.isSafeInteger(ptr.lines) || ptr.lines < 0) {
+    throw new Error('invalid pool pointer');
+  }
+  const leaf = join('blobs', ptr.sha256.slice(0, 2), ptr.sha256 + '.blob');
+  const expected = absolute(root, leaf);
+  if (relative(expected, absolute(ptr.path)) || relative(join(realpathSync(root), leaf), realpathSync(expected))
+      || !lstatSync(expected).isFile() || statSync(expected).size !== ptr.bytes) throw new Error('unexpected pool blob');
+  const hash = createHash('sha256');
+  let bytes = 0, lines = 0, last;
+  for await (const chunk of createReadStream(expected)) {
+    bytes += chunk.length;
+    if (bytes > ptr.bytes) throw new Error('pool blob changed');
+    hash.update(chunk);
+    for (let i = chunk.indexOf(10); i !== -1; i = chunk.indexOf(10, i + 1)) lines++;
+    last = chunk.at(-1);
+  }
+  if (bytes && last !== 10) lines++;
+  if (bytes !== ptr.bytes || lines !== ptr.lines || hash.digest('hex') !== ptr.sha256) throw new Error('pool blob integrity mismatch');
+}
+
+async function checkedPoolResult(res, code, target, body, requestId, env) {
+  if (!res || typeof res !== 'object' || Object.keys(res).some(k => !Object.hasOwn(poolSchema.properties, k))
+      || !poolSchema.required.every(k => Object.hasOwn(res, k)) || res.target !== target || res.request_id !== requestId || !Object.hasOwn(poolContract.states, res.status)) {
+    throw new Error('uncorrelated worker-pool return');
+  }
+  const state = poolContract.states[res.status];
+  if (res.ok !== state.ok || code !== state.exit || !Number.isSafeInteger(res.cooldown_ms) || res.cooldown_ms < 0) {
+    throw new Error('inconsistent worker-pool status');
+  }
+  if (res.status === 'refused') {
+    if (res.job_id !== null || res.input_ptr !== null || res.output_ptr !== null || typeof res.error !== 'string' || !res.error) {
+      throw new Error('invalid pool refusal');
+    }
+    return res;
+  }
+  if (typeof res.job_id !== 'string' || !poolJob.test(res.job_id)
+      || !Number.isSafeInteger(res.launch_at_ms) || res.launch_at_ms < 0
+      || res.input_ptr?.sha256 !== createHash('sha256').update(body, 'utf8').digest('hex')) {
+    throw new Error('invalid pool job or input');
+  }
+  const root = env.AESOP_CAS_ROOT || join(homeOf(env), '.aesop', 'state', 'cas');
+  await verifyPoolBlob(res.input_ptr, root);
+  await verifyPoolBlob(res.output_ptr, root);
+  const values = { ...res.output_ptr, status: res.status.toUpperCase(), summary: target + ' job=' + res.job_id };
+  const card = poolContract.card.replace(/\{(\w+)\}/g, (_, field) => values[field]);
+  if (res.card !== card) throw new Error('pool card differs from verified output');
+  return res;
+}
+
 /** Dispatches `@<target>` via `driver/worker_pool.py` (`windowsHide: true`) and logs CAS pointers. */
 export function dispatchPoolTarget({ target, body, worktree, files, pingConsole = false, env = process.env, now = Date.now }) {
   const started = now();
+  const requestId = randomBytes(16).toString('hex');
   const script = env.AESOP_POOL_SCRIPT || join(dirname(fileURLToPath(import.meta.url)), '..', 'driver', 'worker_pool.py');
-  const args = [script, 'dispatch', '--target', target, '--body-stdin', ...(worktree ? ['--worktree', worktree] : []), ...(files?.length ? ['--files', [].concat(files).join(',')] : []), ...(pingConsole ? ['--ping-console'] : [])];
+  const args = [script, 'dispatch', '--target', target, '--body-stdin', '--request-id', requestId, ...(worktree ? ['--worktree', worktree] : []), ...(files?.length ? ['--files', [].concat(files).join(',')] : []), ...(pingConsole ? ['--ping-console'] : [])];
   return new Promise((resolve) => {
-    let stdout = '';
+    const chunks = [];
+    let size = 0, spawnError;
     const child = spawn(env.AESOP_PYTHON || 'python', args, { env: { ...env, PYTHONIOENCODING: 'utf-8' }, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
-    child.stdout.on('data', (d) => { stdout += d; });
-    const done = (code) => {
-      let res; try { res = JSON.parse(stdout.trim()); } catch { res = { ok: false, status: 'failed', error: 'pool parse error' }; }
+    child.stdout.on('data', chunk => {
+      size += chunk.length;
+      if (size <= 65536) chunks.push(chunk);
+    });
+    child.once('error', err => { spawnError = err; });
+    child.stdin.on('error', () => {}); // A refused child may close stdin early.
+    child.once('close', async code => {
+      let res, exit = code;
+      try {
+        if (spawnError) throw spawnError;
+        if (size > 65536) throw new Error('oversize pool receipt');
+        const payload = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks));
+        res = await checkedPoolResult(JSON.parse(payload), code, target, body, requestId, env);
+      } catch (err) {
+        exit = code || 1;
+        res = { ok: false, status: 'failed', target, error: 'Invalid worker-pool return: ' + err.message };
+      }
       const job = res.job_id || newJobId(target);
       const ptrs = { ...(res.input_ptr ? { input_ptr: res.input_ptr } : {}), ...(res.output_ptr ? { output_ptr: res.output_ptr } : {}) };
       writeFeed(env, { job, type: 'start', kind: 'peer', via: 'worker_pool', dir: 'out', from: 'tui', to: target, ts: started, model: '', prompt: body, prompt_bytes: Buffer.byteLength(body), stdin_preview: '', stdin_bytes: 0, ...(res.input_ptr ? { input_ptr: res.input_ptr } : {}) });
-      writeFeed(env, { job, type: 'end', kind: 'peer', via: 'worker_pool', to: target, status: res.status || (code === 0 ? 'ok' : 'failed'), exit: code, elapsed_ms: Math.max(0, now() - started), ...ptrs, ...(res.error ? { reason: res.error } : {}) });
-      resolve({ ...res, job, exit: code });
-    };
-    child.on('error', () => done(null)); child.on('close', done); child.stdin.end(body, 'utf8');
+      writeFeed(env, { job, type: 'end', kind: 'peer', via: 'worker_pool', to: target, status: res.status, exit, elapsed_ms: Math.max(0, now() - started), ...ptrs, ...(res.error ? { reason: res.error } : {}) });
+      resolve({ ...res, job, exit });
+    });
+    child.stdin.end(body, 'utf8');
   });
 }

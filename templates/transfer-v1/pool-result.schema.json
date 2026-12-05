@@ -1,0 +1,156 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "required": [
+    "target",
+    "job_id",
+    "status",
+    "ok",
+    "cooldown_ms",
+    "input_ptr",
+    "output_ptr"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "target": {
+      "type": "string"
+    },
+    "request_id": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{32}$"
+    },
+    "cooldown_ms": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "launch_at_ms": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "card": {
+      "type": "string"
+    },
+    "error": {
+      "type": "string",
+      "minLength": 1
+    },
+    "ok": {
+      "type": "boolean"
+    },
+    "status": {
+      "enum": [
+        "ok",
+        "staggered",
+        "failed",
+        "refused"
+      ]
+    },
+    "job_id": {},
+    "input_ptr": {},
+    "output_ptr": {}
+  },
+  "definitions": {
+    "pointer": {
+      "type": "object",
+      "required": [
+        "bytes",
+        "lines",
+        "path",
+        "sha256"
+      ],
+      "properties": {
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "lines": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "job": {
+      "type": "string",
+      "pattern": "^[a-z0-9:-]+-[0-9a-f]{8}$"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "refused"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "job_id": {
+            "type": "null"
+          },
+          "input_ptr": {
+            "type": "null"
+          },
+          "output_ptr": {
+            "type": "null"
+          }
+        }
+      },
+      "else": {
+        "required": [
+          "launch_at_ms",
+          "card"
+        ],
+        "properties": {
+          "job_id": {
+            "$ref": "#/definitions/job"
+          },
+          "input_ptr": {
+            "$ref": "#/definitions/pointer"
+          },
+          "output_ptr": {
+            "$ref": "#/definitions/pointer"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "enum": [
+              "ok",
+              "staggered"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "ok": {
+            "const": true
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "ok": {
+            "const": false
+          }
+        }
+      }
+    }
+  ]
+}

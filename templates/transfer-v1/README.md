@@ -96,3 +96,5 @@ python handback_consume.py --pointer JOB/report-pointer.json --objects-root JOB 
 ```
 
 A separate dispatch archive can be supplied with `--dispatch-directory` and `--dispatch-pointer`. Omit `--apply` for a read-only verification. The cross-repository regression uses a temporary Git checkout and a synthetic final response. From the scripts checkout with `AESOP_ROOT` configured, run `python -m pytest -q tests/test_worker_queue.py -k host_capture`.
+
+The worker pool uses `pool-pointer.template.json` for Codex App and interactive agy notices and `pool-result.template.json` for the return card and exit codes. Chat checks the request ID and both CAS pointers before recording the result. The interactive pool uses `peer-index.template.json` and seals the original index line, including its LF, alongside the body in a flat manifest. Install the full-digest inbox reader from claude-scripts PR #552 before deploying the writer. An addressed reader can record consumption with `inbox_post.py show --line N --reader NAME --ack-file FILE`. Human and roster commands use `inbox-line.template.json` for their legacy single-line inbox posts.

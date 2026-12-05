@@ -23,6 +23,14 @@ def main():
     for schema in (records, result_schema, load("manifest.schema.json"), load("pointer.schema.json")):
         Draft7Validator.check_schema(schema)
 
+    pool = Draft7Validator(load("pool-result.schema.json"))
+    pool.check_schema(pool.schema)
+    refused = dict(ok=False, status="refused", target="agy", cooldown_ms=0, job_id=None,
+                   input_ptr=None, output_ptr=None, error="empty prompt")
+    pool.validate(refused)
+    rejects(lambda: pool.validate(dict(refused, ok=True)))
+    rejects(lambda: pool.validate(dict(refused, request_id="stale")))
+
     brief = render("brief", dict(task="T-71", goal="Explain the legacy failure",
                                 instructions=["Read the fixture.\r\nKeep {task} literal."]),
                    validator("brief"))

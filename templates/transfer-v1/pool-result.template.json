@@ -1,0 +1,21 @@
+{
+  "states": {
+    "ok": {
+      "ok": true,
+      "exit": 0
+    },
+    "staggered": {
+      "ok": true,
+      "exit": 0
+    },
+    "failed": {
+      "ok": false,
+      "exit": 1
+    },
+    "refused": {
+      "ok": false,
+      "exit": 6
+    }
+  },
+  "card": "{status}\n{summary}\n{path} ({bytes} B, {lines} lines, {sha256})"
+}
