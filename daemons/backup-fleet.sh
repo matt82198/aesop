@@ -511,12 +511,19 @@ $real_dir"
     log "No repos configured, using autodiscovery"
     local discovery_file
     discovery_file=$(mktemp) || {
-      log "ERROR: cannot create autodiscovery scratch file; skipping autodiscovery"
+      log "ERROR: cannot create autodiscovery scratch file; failing closed"
+      echo "" >> "$temp_json"
       echo "]" >> "$temp_json"
-      mv "$temp_json" "$REPOS_STATUS"
-      exit 0
+      mv "$temp_json" "$REPOS_STATUS" || rm -f "$temp_json"
+      if [ "$any_blocked" -eq 1 ]; then
+        write_blocked_marker "$blocked_names"
+      else
+        clear_blocked_marker
+      fi
+      log "=== cycle end (FAILED: autodiscovery scratch file creation failed) ==="
+      exit 1
     }
-    timeout "$AUTODISCOVERY_TIMEOUT" bash -c "$(declare -f discover_repos is_touched); discover_repos \"\$1\" \"\$2\"" _ "$processed_paths" "$discovery_file" 2>&1 || {
+    timeout -k "${AUTODISCOVERY_KILL_AFTER:-5}" "$AUTODISCOVERY_TIMEOUT" bash -c "$(declare -f discover_repos is_touched); discover_repos \"\$1\" \"\$2\"" _ "$processed_paths" "$discovery_file" 2>&1 || {
       local disc_exit=$?
       autodiscovery_failed=1
       autodiscovery_exit=$disc_exit

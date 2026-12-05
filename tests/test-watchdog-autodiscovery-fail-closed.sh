@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 set -uo pipefail
 
-# Behavioral regression test: when autodiscovery (discover_repos) fails or
-# times out in daemons/backup-fleet.sh, the cycle must fail closed (exit 1,
-# no end heartbeat) so daemons/run-watchdog.sh --once prints
-# "WATCHDOG SMOKE: FAILED", never "WATCHDOG SMOKE: PASSED".
+# Behavioral regression test: when autodiscovery setup (mktemp) or execution
+# (discover_repos) fails or times out in daemons/backup-fleet.sh, the cycle
+# fails closed (exit 1, skipping the end-of-cycle write_heartbeat while retaining
+# the cycle-start heartbeat from line 416) so daemons/run-watchdog.sh --once
+# prints "WATCHDOG SMOKE: FAILED", never "WATCHDOG SMOKE: PASSED".
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TEST_DIR="$(mktemp -d "${TMPDIR:-/tmp}/aesop-wd-disc-fc-XXXXXX")"
@@ -33,6 +34,8 @@ fail() { echo "FAIL: $*" >&2; ((FAILED++)); }
 pass() { echo "PASS: $*"; ((PASSED++)); }
 
 REAL_TIMEOUT="$(command -v timeout)"
+REAL_MKTEMP="$(command -v mktemp)"
+REAL_GIT="$(command -v git)"
 
 setup_fixture() {
   local name="$1"
@@ -53,8 +56,14 @@ setup_fixture() {
   cat > "$stub_bin/timeout" <<EOF
 #!/usr/bin/env bash
 for arg in "\$@"; do
-  if [[ "\$arg" == *discover_repos* ]] && [ -n "\${STUB_DISCOVER_EXIT:-}" ]; then
-    exit "\$STUB_DISCOVER_EXIT"
+  if [[ "\$arg" == *discover_repos* ]]; then
+    if [ -n "\${STUB_TIMEOUT_LOG:-}" ]; then
+      printf '%s\n' "\$*" >> "\$STUB_TIMEOUT_LOG"
+    fi
+    if [ -n "\${STUB_DISCOVER_EXIT:-}" ]; then
+      exit "\$STUB_DISCOVER_EXIT"
+    fi
+    break
   fi
 done
 exec "$REAL_TIMEOUT" "\$@"
@@ -76,12 +85,13 @@ run_watchdog_case() {
   PATH="$stub_bin:$PATH" HOME="$fake_home" AESOP_ROOT="$aesop_root" \
     CONDUCTOR_ROOT="$conductor_root" AESOP_STATE_ROOT="$aesop_root/state" \
     STUB_DISCOVER_EXIT="$stub_exit" \
+    STUB_TIMEOUT_LOG="$case_dir/timeout.args" \
     bash "$aesop_root/daemons/run-watchdog.sh" --once > "$out_file" 2>&1 || rc=$?
 
   LAST_RC=$rc
   LAST_OUT="$out_file"
-  LAST_HB="$conductor_root/state/.watchdog-heartbeat"
   LAST_LOG="$aesop_root/state/FLEET-BACKUP.log"
+  LAST_TIMEOUT_LOG="$case_dir/timeout.args"
 }
 
 test_autodiscovery_exit_127_fails_watchdog_smoke() {
@@ -138,10 +148,6 @@ test_autodiscovery_timeout_124_fails_watchdog_smoke() {
 test_autodiscovery_success_still_passes_watchdog_smoke() {
   log "TEST 3: clean autodiscovery cycle still passes run-watchdog --once"
   setup_fixture "case_ok"
-  # Simulate clean discover_repos (0) via stub when testing against pre-#1566 base
-  # OR real discover_repos if function is wrapped; pass empty STUB_DISCOVER_EXIT=0
-  # only if discover_repos itself would exit 127 without #1566. Here we stub 0
-  # when testing the fail-closed handler cleanly.
   run_watchdog_case "case_ok" "0"
 
   if [ "$LAST_RC" -ne 0 ]; then
@@ -157,9 +163,107 @@ test_autodiscovery_success_still_passes_watchdog_smoke() {
   pass "clean autodiscovery exits 0 with WATCHDOG SMOKE: PASSED"
 }
 
+test_autodiscovery_mktemp_failure_fails_watchdog_smoke() {
+  log "TEST 4: autodiscovery scratch mktemp failure must fail run-watchdog --once"
+  setup_fixture "case_mktemp"
+  local case_dir="$TEST_DIR/case_mktemp"
+  cat > "$case_dir/bin/mktemp" <<EOF
+#!/usr/bin/env bash
+count_file="$case_dir/mktemp.count"
+n=0
+if [ -f "\$count_file" ]; then
+  n=\$(cat "\$count_file")
+fi
+n=\$((n + 1))
+printf '%s\n' "\$n" > "\$count_file"
+if [ "\$n" -eq 2 ]; then
+  exit 1
+fi
+exec "$REAL_MKTEMP" "\$@"
+EOF
+  chmod +x "$case_dir/bin/mktemp"
+
+  run_watchdog_case "case_mktemp" ""
+
+  if [ "$LAST_RC" -eq 0 ]; then
+    fail "run-watchdog.sh --once exited 0 on discovery_file mktemp failure"
+    cat "$LAST_OUT" >&2
+    return 1
+  fi
+  if grep -q "WATCHDOG SMOKE: PASSED" "$LAST_OUT"; then
+    fail "run-watchdog.sh --once printed WATCHDOG SMOKE: PASSED on mktemp failure"
+    cat "$LAST_OUT" >&2
+    return 1
+  fi
+  if ! grep -q "WATCHDOG SMOKE: FAILED" "$LAST_OUT"; then
+    fail "run-watchdog.sh --once did not print WATCHDOG SMOKE: FAILED on mktemp failure"
+    cat "$LAST_OUT" >&2
+    return 1
+  fi
+  if ! grep -q "ERROR: cannot create autodiscovery scratch file" "$LAST_LOG"; then
+    fail "FLEET-BACKUP.log missing mktemp failure error line"
+    cat "$LAST_LOG" >&2
+    return 1
+  fi
+  pass "autodiscovery mktemp failure fails closed with WATCHDOG SMOKE: FAILED"
+}
+
+test_autodiscovery_timeout_passes_kill_escalation() {
+  log "TEST 5: autodiscovery timeout invocation includes -k kill escalation"
+  setup_fixture "case_kflag"
+  run_watchdog_case "case_kflag" "0"
+
+  if [ ! -f "$LAST_TIMEOUT_LOG" ] || ! grep -q -- " -k \|^-k " "$LAST_TIMEOUT_LOG"; then
+    fail "timeout call for discover_repos did not include -k kill escalation"
+    [ -f "$LAST_TIMEOUT_LOG" ] && cat "$LAST_TIMEOUT_LOG" >&2
+    return 1
+  fi
+  pass "discover_repos timeout passes -k kill escalation"
+}
+
+test_autodiscovery_real_timeout_reaps_sigterm_ignorer() {
+  log "TEST 6: real timeout -k reaps SIGTERM-ignoring discovery child before 8s sleep completes"
+  setup_fixture "case_real_kill"
+  local case_dir="$TEST_DIR/case_real_kill"
+  mkdir -p "$case_dir/home/hang-repo/.git"
+  cat > "$case_dir/bin/git" <<EOF
+#!/usr/bin/env bash
+if [[ "\${PWD##*/}" = "hang-repo" ]]; then
+  trap '' TERM
+  sleep 8
+  exit 0
+fi
+exec "$REAL_GIT" "\$@"
+EOF
+  chmod +x "$case_dir/bin/git"
+
+  local t0 t1 elapsed rc=0
+  t0=$(date +%s)
+  PATH="$case_dir/bin:$PATH" HOME="$case_dir/home" AESOP_ROOT="$case_dir/aesop-fixture" \
+    CONDUCTOR_ROOT="$case_dir/conductor-fixture" AESOP_STATE_ROOT="$case_dir/aesop-fixture/state" \
+    AUTODISCOVERY_TIMEOUT=1 AUTODISCOVERY_KILL_AFTER=1 \
+    bash "$case_dir/aesop-fixture/daemons/run-watchdog.sh" --once > "$case_dir/watchdog.out" 2>&1 || rc=$?
+  t1=$(date +%s)
+  elapsed=$((t1 - t0))
+
+  if [ "$rc" -eq 0 ] || ! grep -q "WATCHDOG SMOKE: FAILED" "$case_dir/watchdog.out"; then
+    fail "real timeout did not fail closed (rc=$rc)"
+    cat "$case_dir/watchdog.out" >&2
+    return 1
+  fi
+  if [ "$elapsed" -ge 6 ]; then
+    fail "timeout did not kill SIGTERM-ignoring child promptly (elapsed=${elapsed}s >= 6s)"
+    return 1
+  fi
+  pass "real timeout -k reaps SIGTERM-ignoring child in ${elapsed}s (<6s)"
+}
+
 test_autodiscovery_exit_127_fails_watchdog_smoke
 test_autodiscovery_timeout_124_fails_watchdog_smoke
 test_autodiscovery_success_still_passes_watchdog_smoke
+test_autodiscovery_mktemp_failure_fails_watchdog_smoke
+test_autodiscovery_timeout_passes_kill_escalation
+test_autodiscovery_real_timeout_reaps_sigterm_ignorer
 
 echo "Summary: $PASSED passed, $FAILED failed"
 [ "$FAILED" -eq 0 ]
