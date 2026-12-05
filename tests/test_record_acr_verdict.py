@@ -288,7 +288,15 @@ def _write_verdict(path, *, verdict="APPROVED", repo="matt82198/aesop",
 
 def _scrubbed_git_env():
     env = dict(os.environ)
-    for var in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"):
+    for var in (
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_PREFIX",
+    ):
         env.pop(var, None)
     env.update({
         "GIT_AUTHOR_NAME": "Test",
@@ -477,19 +485,29 @@ class TestRecordAcrVerdict(unittest.TestCase):
                 "GIT_WORK_TREE": str(other_repo),
                 "GIT_COMMON_DIR": str(other_repo / ".git"),
                 "GIT_INDEX_FILE": str(other_repo / ".git" / "index"),
+                "GIT_OBJECT_DIRECTORY": str(other_repo / ".git" / "objects"),
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(other_repo / ".git" / "objects"),
+                "GIT_PREFIX": "subdir/",
             }
             with patch.dict(os.environ, hijack, clear=False):
                 os.environ.pop("AESOP_REVIEW_LEDGER", None)
                 resolved = mod.resolve_ledger_path(checkout_root=wt_repo)
             self.assertEqual(resolved.resolve(), primary_ledger.resolve())
 
-    def test_cli_subprocess_exits_2_on_missing_verdict_file(self):
+    def test_cli_subprocess_exits_1_on_missing_verdict_file(self):
         with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            isolated_ledger = tmp_path / "isolated-ledger.jsonl"
+            env = _scrubbed_git_env()
+            env["AESOP_REVIEW_LEDGER"] = str(isolated_ledger)
             proc = subprocess.run(
-                [sys.executable, str(TOOL_PATH), "--verdict-file", str(Path(tmp) / "absent.json")],
-                capture_output=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, timeout=30,
+                [sys.executable, str(TOOL_PATH), "--verdict-file", str(tmp_path / "absent.json")],
+                capture_output=True, encoding="utf-8", errors="replace",
+                stdin=subprocess.DEVNULL, env=env, timeout=30,
             )
-            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertIn("ERROR:", proc.stderr)
+            self.assertFalse(isolated_ledger.exists())
 
     def test_p0_unattested_or_mismatched_diff_verdict_fails_closed(self):
         mod = _load_tool()
@@ -942,6 +960,26 @@ class TestRecordAcrVerdict(unittest.TestCase):
                 ])
                 self.assertEqual(rc_full, 0)
                 self.assertTrue(full_ledger.exists())
+
+    def test_p1_fixture_scrubbed_git_env_drops_object_dirs_and_prefix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            hijack_objs = tmp_path / "hijack-objects"
+            hijack_alt = tmp_path / "hijack-alt-objects"
+            hijack_objs.mkdir()
+            hijack_alt.mkdir()
+            injected = {
+                "GIT_OBJECT_DIRECTORY": str(hijack_objs),
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(hijack_alt),
+                "GIT_PREFIX": "nested/prefix/",
+            }
+            with patch.dict(os.environ, injected, clear=False):
+                scrubbed = _scrubbed_git_env()
+                for key in injected:
+                    self.assertNotIn(key, scrubbed)
+                _init_repo_with_worktree(tmp_path, name="iso-main", wt_name="iso-wt")
+            self.assertEqual(list(hijack_objs.iterdir()), [])
+            self.assertEqual(list(hijack_alt.iterdir()), [])
 
 
 if __name__ == "__main__":
