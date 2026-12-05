@@ -1,15 +1,22 @@
 """Machine-readable facts for wave integration, repair routing, and Git reports."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+from urllib.parse import unquote
 
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
 sys.path.insert(0, str(TOOLS))
 from receipt_common import judge_shard_count
+
+if __package__:
+    from .proc_util import run_shell_bounded
+else:
+    from proc_util import run_shell_bounded
 
 # Only recognize a direct runner invocation. Shell pipelines and wrappers have
 # their own exit semantics and require an explicit shardMode on the item.
@@ -92,6 +99,54 @@ def git_facts(repo, base, head):
             "newCommitCount": count, "oneCommit": count == 1 if count is not None else None}
 
 
+def item_self_check(item, root, run_command=run_shell_bounded):
+    """Execute the manifest command and verify the build report against the write root."""
+    cwd = root / item.get("workDir", ".")
+    files = item.get("filesWritten")
+    missing = []
+    error = None
+    try:
+        code = run_command(item["selfCheckCmd"], cwd=str(cwd)).exit_code
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"exitCode": None, "missingFiles": [], "error": str(exc)}
+    if not isinstance(files, list) or not all(isinstance(f, str) and f for f in files):
+        error = "invalid filesWritten report"
+    else:
+        for name in files:
+            try:
+                path = (root / name).resolve()
+                if not path.is_relative_to(root) or not path.is_file():
+                    missing.append(name)
+            except (OSError, ValueError, RuntimeError):
+                missing.append(name)
+    return {"exitCode": code, "missingFiles": missing, "error": error}
+
+
+def self_check_passed(facts):
+    return facts["exitCode"] == 0 and not facts["missingFiles"] and facts["error"] is None
+
+
+def batch_self_checks(manifest, bash=None):
+    root = Path(manifest["workDir"]).resolve(strict=True)
+    items = manifest["items"]
+    slugs = [item["slug"] for item in items]
+    if (not all(isinstance(s, str) and s for s in slugs) or len(set(slugs)) != len(items)
+            or not all(isinstance(i["selfCheckCmd"], str) and i["selfCheckCmd"].strip() for i in items)):
+        raise ValueError("self-checks require unique manifest slugs and nonempty commands")
+    def run(command, cwd):
+        return run_shell_bounded([bash, "-c", command] if bash else command, cwd=cwd)
+
+    with ThreadPoolExecutor() as pool:
+        futures = {item["slug"]: pool.submit(item_self_check, item, root, run) for item in items}
+        checks = {slug: {"slug": slug, **future.result()} for slug, future in futures.items()}
+    post = manifest.get("postBuild")
+    post_exit = None
+    if post and post.get("cmd") and post.get("afterItems"):
+        if all(slug in checks and self_check_passed(checks[slug]) for slug in post["afterItems"]):
+            post_exit = run(post["cmd"], cwd=str(root)).exit_code
+    return {"checks": checks, "postBuildExit": post_exit}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -108,14 +163,23 @@ def main():
     owners = sub.add_parser("owners")
     owners.add_argument("--log", required=True, type=Path)
     owners.add_argument("--manifest", required=True, type=Path)
+    checks = sub.add_parser("self")
+    checks.add_argument("--manifest", required=True, type=Path)
+    checks.add_argument("--bash", help="use the invoking Workflow Bash executable")
+    checks.add_argument("--url-encoded", action="store_true", help="input is percent-encoded UTF-8 JSON")
     args = parser.parse_args()
     try:
         if args.command == "git":
             value = git_facts(args.repo, args.base, args.head)
-        elif args.command == "owners":
-            manifest = (json.load(sys.stdin) if str(args.manifest) == "-" else
-                        json.loads(args.manifest.read_text(encoding="utf-8")))
-            value = {"failingItems": owner_paths(args.log.read_text(encoding="utf-8", errors="replace"), manifest["items"])}
+        elif args.command in ("owners", "self"):
+            payload = sys.stdin.read() if str(args.manifest) == "-" else args.manifest.read_text(encoding="utf-8")
+            if args.command == "self" and args.url_encoded:
+                payload = unquote(payload, errors="strict")
+            manifest = json.loads(payload)
+            if args.command == "self":
+                value = batch_self_checks(manifest, args.bash)
+            else:
+                value = {"failingItems": owner_paths(args.log.read_text(encoding="utf-8", errors="replace"), manifest["items"])}
         else:
             value = shard_facts(args.log.read_text(encoding="utf-8", errors="replace"),
                                 args.exit_code, args.mode, args.expected)
@@ -123,6 +187,8 @@ def main():
         print(f"wave check failed: {exc}", file=sys.stderr)
         return 2
     print(json.dumps(value))
+    if args.command == "self":
+        return int(not all(self_check_passed(row) for row in value["checks"].values()))
     return 1 if value.get("green") is False else 0
 
 

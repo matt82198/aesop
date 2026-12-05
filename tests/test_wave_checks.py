@@ -88,6 +88,31 @@ class WaveFactsTests(unittest.TestCase):
         self.assertIsNone(result["built"][0]["shard"]["passed"])
         self.assertEqual(result["integration"], {"green":False,"passed":None,"skipped":None,"failed":None})
 
+    def test_native_wave_attributes_self_checks_after_build(self):
+        (self.repo / "probe.py").write_text(
+            "import sys\nfrom pathlib import Path\n"
+            "if sys.argv[1] == 'absent': Path('absent.txt').unlink(missing_ok=True)\n"
+            "raise SystemExit(7 if sys.argv[1] == 'seven' else 0)\n", encoding="utf-8")
+        slugs = ["seven", "absent", "control"]
+        items = [{"slug": slug, "ownsFiles": [slug + ".txt"], "prompt": "Write the file.",
+                  "repo": str(self.repo), "workDir": str(self.repo),
+                  "testCmd": 'python -c "pass"', "selfCheckCmd": "python probe.py " + slug}
+                 for slug in slugs]
+        with patch.dict(os.environ, {"AESOP_STATE_ROOT": str(self.root / "state")}):
+            result = wave_loop_mod.run_wave(
+                self.driver, {"items": items, "pre_dispatch_repro_enabled": False})
+        report = wave_loop_mod.result_to_report(result)
+        self.assertFalse(report["integration"]["green"])
+        by_slug = {item["slug"]: item for item in report["built"]}
+        for slug, code, missing, passed in [("seven", 7, [], False),
+                                            ("absent", 0, ["absent.txt"], False),
+                                            ("control", 0, [], True)]:
+            with self.subTest(slug=slug):
+                self.assertEqual(by_slug[slug]["verified"], passed)
+                self.assertEqual(by_slug[slug]["selfCheck"],
+                                 {"exitCode": code, "missingFiles": missing, "error": None, "passed": passed})
+        self.assertEqual(by_slug["control"]["repairs"], 0)
+
     def test_grader_boundaries(self):
         line = "AESOP_SHARD_COUNT mode=pytest expected=3 ran=2 skipped=1"
         with self.assertRaises(ValueError):

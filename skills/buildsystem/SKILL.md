@@ -78,6 +78,14 @@ The orchestrator monitors:
 
 ### Phase 3: Code Review & Integration (10–30 min)
 
+For each item with `selfCheckCmd`, the existing integration agent relays one batch to
+`aesop wave check self --manifest -`. The host runs each command in the item's
+`workDir` and checks its reported files under the build root. The manifest slug
+binds the exit code and missing paths to the item. A failed or missing receipt blocks
+shipping and targets the item for repair. A gated post-build command runs before
+integration once its named checks pass. With multiple integration commands, the
+first carries the batch before the remaining commands fan out.
+
 For a direct Aesop Python shard, the wave reports passed and skipped tests from the final
 completion record. Unavailable counts are null. Native wave items that wrap a shard command
 can set `shardMode` to `unittest` or `pytest` and optionally supply the independently

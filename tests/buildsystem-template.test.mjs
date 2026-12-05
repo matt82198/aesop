@@ -1,6 +1,6 @@
 // Static structural tests for the vendored one-turn-wave dispatch template.
 // The template is a Workflow script (runs inside the Claude Code harness runtime),
-// so it cannot be executed here — these assert its load-bearing structure as text.
+// exercised below with the public CLI and a controlled agent transport.
 import test from 'node:test';
 import assert from 'node:assert';
 import { readFileSync } from 'node:fs';
@@ -57,12 +57,6 @@ test('testCmds array support implemented', () => {
   assert.ok(src.includes('A.testCmds'), 'testCmds array support missing');
   assert.ok(src.includes('Array.isArray(A.testCmds)'), 'testCmds array check missing');
   assert.ok(src.includes('testCommands.map'), 'testCmds iteration missing');
-});
-
-test('postBuild pipeline action support present', () => {
-  assert.ok(src.includes('A.postBuild'), 'postBuild config missing');
-  assert.ok(src.includes("'PostBuild'"), 'PostBuild phase missing');
-  assert.ok(src.includes('afterItems'), 'postBuild afterItems missing');
 });
 
 test('tail-cap output requirement in verify agents', () => {
@@ -140,11 +134,6 @@ test('FIX 2: timeboxLine() helper function defined (latency fix #2)', () => {
 test('FIX 2: Build phase includes timebox line when agentTimeboxNote set (latency fix #2)', () => {
   const buildSection = src.substring(src.indexOf("phase('Build')"), src.indexOf("phase('Self-Check')"));
   assert.ok(buildSection.includes('timeboxLine()'), 'timeboxLine() call missing from Build phase');
-});
-
-test('FIX 2: SelfCheck phase includes timebox line when agentTimeboxNote set (latency fix #2)', () => {
-  const selfCheckSection = src.substring(src.indexOf("const selfCheckPrompt"), src.indexOf("phase('Integrate')"));
-  assert.ok(selfCheckSection.includes('timeboxLine()'), 'timeboxLine() call missing from SelfCheck phase');
 });
 
 test('FIX 2: Repair phase includes timebox line when agentTimeboxNote set (latency fix #2)', () => {
@@ -450,5 +439,91 @@ test('wave integration grades the CLI receipt and ignores an agent verdict', asy
     assert.deepEqual(report.integration, { green: expected, passed: expected ? 2 : null,
       failed: expected ? 0 : null, skipped: expected ? 1 : null });
     assert.equal(report.mergeReady, expected);
+  }
+});
+
+test('self-checks bind process and filesystem evidence to manifest slugs through integration', async t => {
+  const { mkdtempSync, writeFileSync, existsSync, mkdirSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { spawnSync } = await import('node:child_process');
+  const work = mkdtempSync(join(tmpdir(), 'aesop self checks '));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  mkdirSync(join(work, 'commands'));
+  const cli = join(dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'cli.js');
+  const Workflow = Object.getPrototypeOf(async () => {}).constructor;
+  const run = new Workflow('args', 'agent', 'parallel', 'phase', 'log', 'budget',
+    src.replace('export const meta', 'const meta'));
+  const bash = process.platform === 'win32' ? join(process.env.ProgramFiles, 'Git', 'bin', 'bash.exe') : 'bash';
+  const quotePath = path => "'" + path.replaceAll('\\', '/').replaceAll("'", "'\\''") + "'";
+  const slugs = ['seven', 'absent', 'control'];
+  const outputs = ['seven.txt', "missing file's name.txt", 'control.txt'];
+  const items = slugs.map((slug, i) => ({
+    slug, ownsFiles: [outputs[i]], workDir: join(work, 'commands'), prompt: 'build',
+    selfCheckCmd: i === 0 ? 'node check.cjs' : 'test -f check.cjs',
+  }));
+  const postBuild = { afterItems: ['control'], cmd: 'node -e "require(\'fs\').writeFileSync(\'post-ran\',\'yes\')"' };
+  const args = { workDir: work, items, testCmd: 'node --version', repairCap: 0,
+    requireAdversarialReview: false, git: { branch: 'fixture', expectTopLevel: work }, postBuild };
+  const parallel = jobs => Promise.all(jobs.map(j => j())).then(rows => rows.reverse());
+  for (const mode of ['red', 'repair', 'receipt lost', 'swapped', 'green']) {
+    writeFileSync(join(work, 'commands', 'check.cjs'), 'process.exit(7)');
+    rmSync(join(work, outputs[1]), { force: true });
+    rmSync(join(work, 'post-ran'), { force: true });
+    const calls = [], repaired = [], batches = [];
+    const manifest = { ...args, repairCap: mode === 'repair' ? 1 : 0 };
+    if (mode === 'green') {
+      manifest.testCmds = ['node --version', 'node --version'];
+      manifest.postBuild = { ...postBuild, afterItems: slugs };
+    }
+    else manifest.postBuild = { ...postBuild, afterItems: ['absent', 'control'] };
+    const agent = async (prompt, opts) => {
+      calls.push(opts.label);
+      const slug = opts.label.split(':').at(-1), i = slugs.indexOf(slug);
+      if (opts.phase === 'Build' || opts.label.startsWith('repair:')) {
+        if (opts.phase === 'Repair') repaired.push(slug);
+        if (i !== 1 || mode === 'green' || opts.phase === 'Repair') writeFileSync(join(work, outputs[i]), 'built');
+        if (i === 0 && (mode === 'green' || opts.phase === 'Repair')) {
+          writeFileSync(join(work, 'commands', 'check.cjs'), 'process.exit(0)');
+        }
+        // A wrong model-echoed slug and reversed completion order must not change attribution.
+        return { slug: slugs[(i + 1) % 3], wrote: true, filesWritten: [outputs[i]], note: '' };
+      }
+      if (opts.phase === 'Ship') return { committed: false, pushed: false, note: 'fixture' };
+      assert.ok(['Integrate', 'Repair'].includes(opts.phase), opts.label);
+      const match = /aesop wave check self --manifest - --url-encoded --bash "\$BASH" <<'AESOP_CHECKS'\n[^\n]+\nAESOP_CHECKS/.exec(prompt);
+      if (!match && mode === 'green' && batches.length === 1) {
+        assert.ok(existsSync(join(work, 'post-ran')), 'post-build must precede every integration command');
+        assert.equal(spawnSync(process.execPath, ['--version'], { cwd: work }).status, 0);
+        return { green: true, passed: 1, failed: 0, detail: '', failingItems: [] };
+      }
+      assert.ok(match, 'integration must carry the batch command');
+      const script = `function aesop() { ${quotePath(process.execPath)} ${quotePath(cli)} "$@"; }\n${match[0]}`;
+      const proc = spawnSync(bash, ['-c', script], { cwd: work, encoding: 'utf8' });
+      assert.ok([0, 1].includes(proc.status), JSON.stringify({ status: proc.status, error: proc.error?.message, stderr: proc.stderr, stdout: proc.stdout }));
+      const receipt = JSON.parse(proc.stdout);
+      batches.push(receipt);
+      if (mode === 'swapped') {
+        [receipt.checks.seven, receipt.checks.absent] = [receipt.checks.absent, receipt.checks.seven];
+      }
+      assert.equal(spawnSync(process.execPath, ['--version'], { cwd: work }).status, 0);
+      return { green: true, passed: 1, failed: 0, detail: '', failingItems: [],
+        selfCheckReceipt: mode === 'receipt lost' ? '' : JSON.stringify(receipt) };
+    };
+    const report = await run(manifest, agent, parallel, () => {}, () => {}, { spent: () => 0 });
+    assert.deepEqual(calls.filter(c => c.startsWith('selfcheck:')), []);
+    assert.equal(batches.length, mode === 'repair' ? 2 : 1);
+    assert.equal(report.mergeReady, ['repair', 'green'].includes(mode));
+    assert.equal(calls.includes('ship:batched'), report.mergeReady);
+    if (mode === 'green') assert.equal(calls.filter(x => x.startsWith('verify:integrate')).length, 2);
+    if (mode === 'red') {
+      assert.deepEqual(slugs.map(s => report.selfCheck[s].passed), [false, false, true]);
+      assert.deepEqual(slugs.map(s => report.selfCheck[s].exitCode), [7, 0, 0]);
+      assert.deepEqual(slugs.map(s => report.selfCheck[s].missingFiles), [[], [outputs[1]], []]);
+      assert.deepEqual(calls, ['build:seven', 'build:absent', 'build:control', 'verify:integrate']);
+    }
+    if (mode === 'repair') assert.deepEqual(repaired.sort(), ['absent', 'seven']);
+    if (mode === 'receipt lost') assert.ok(slugs.every(s => !report.selfCheck[s].passed));
+    if (mode === 'swapped') assert.deepEqual(slugs.map(s => report.selfCheck[s].passed), [false, false, true]);
+    assert.equal(existsSync(join(work, 'post-ran')), ['green', 'repair'].includes(mode));
   }
 });

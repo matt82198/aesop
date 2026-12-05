@@ -46,7 +46,7 @@
 //              // recheckBrake: if true and args.brake exists, re-run the brake agent before each
 //              // Repair round (allows .HALT set mid-wave to stop the next phase).
 //              // Absent => unchanged behavior (backward-compatible).
-//   postBuild:  { cmd: string, afterItems: [string] } | null  // optional: run cmd (via agent) as soon as
+//   postBuild:  { cmd: string, afterItems: [string] } | null  // optional: run cmd on the host once
 //                                                               // all named items pass self-check (pipeline semantics)
 //   requireAdversarialReview: boolean | null  // optional: when truthy, after integration green, spawn one Haiku
 //                                              // reviewer per item to refute that it meets its CONTRACT
@@ -215,6 +215,10 @@ if (!WORK || !TEST || !ITEMS.length) {
   log('ABORT: args must include workDir, testCmd, and a non-empty items[].')
   return { aborted: true, reason: 'bad_manifest' }
 }
+if (ITEMS.some(it => !it || typeof it.slug !== 'string' || !it.slug.trim()) ||
+    new Set(ITEMS.map(it => it.slug)).size !== ITEMS.length) {
+  return { aborted: true, reason: 'invalid_item_slug' }
+}
 // Disjoint-file-ownership guard (union-drift prevention).
 const owner = {}
 const conflicts = []
@@ -316,105 +320,62 @@ const built = await parallel(ITEMS.map((it) => () => {
     acceptanceCriteriaSection(it) +
     domainSynopsisSection(it) +
     initialFailedTestOutputSection(it) +
-    `Use the Write tool. Run any quick local self-check you can, but the integration suite is run centrally, not by you. Report which files you wrote.${timeboxLine()}`
+    `Use the Write tool. Configured self-checks and the integration suite run centrally after Build. Report which files you wrote.${timeboxLine()}`
   return agent(buildPrompt, { label: `build:${it.slug}`, phase: 'Build', model: 'haiku', schema: DONE })
+    .then(report => ({ ...report, slug: it.slug }))
 }))
 const buildOut = budget.spent() - buildStart
 log(`Build done: ${built.filter(Boolean).length}/${ITEMS.length} workers reported.`)
 
 // ---------------- Self-Check + File Existence Verification (pipeline) ----------------
 phase('Self-Check')
-const selfCheckResults = {}  // slug -> { passed: boolean, reason: string }
-const selfCheckStart = budget.spent()
+const reports = new Map(built.filter(Boolean).map(b => [b.slug, b]))
+const selfCheckResults = Object.create(null)
+const selfCheckOut = 0 // host checks travel in an existing integration dispatch
+let selfCheckFailed = []
 
-// Deterministic file-existence check (agent-free) for each item's reported filesWritten.
-for (const b of built) {
-  if (!b || !b.slug) continue
-  if (!b.filesWritten || !Array.isArray(b.filesWritten)) {
-    selfCheckResults[b.slug] = { passed: false, reason: 'no filesWritten array in build report' }
-    continue
-  }
-  let filesOk = true
-  const missing = []
-  for (const f of b.filesWritten) {
-    // Use a simple ls check: if the file doesn't exist under WORK, mark it failed.
-    // We defer to the verify agent below to run 'ls -l' for each file.
-    // Here we just track that we need to verify.
-  }
-  // (The actual ls validation happens in the selfCheckCmd agents below.)
+function reportedChecks() {
+  return Object.keys(selfCheckResults).length ? selfCheckResults : null
 }
 
-// Run selfCheckCmd agents in parallel (pipeline semantics: no wait barrier).
-const selfCheckAgents = ITEMS
-  .filter(it => it.selfCheckCmd)
-  .map((it) => () => {
-    const checkDir = it.workDir || WORK
-    const selfCheckPrompt = `SELF-CHECK after Build for item "${it.slug}". Working dir: ${checkDir}.\n` +
-      `Run this command: ${it.selfCheckCmd}\n` +
-      `ALSO validate file existence: for each file listed in the item's build report, run \`ls -L\` to confirm it exists under ${WORK}.\n` +
-      `Exit code: 0 = pass, non-0 = fail. Derive the result from EXIT CODE only (ignore the tail output below).\n` +
-      `Report: passed=true if the command AND file-existence checks both exit 0; passed=false and a reason otherwise.${timeboxLine()}`
-    return agent(selfCheckPrompt, { label: `selfcheck:${it.slug}`, phase: 'Self-Check', model: 'haiku', effort: 'low', schema: {
-      type: 'object', additionalProperties: false,
-      properties: { passed: { type: 'boolean' }, reason: { type: 'string' } },
-      required: ['passed', 'reason'],
-    } })
-  })
+let pendingPostBuild = A.postBuild
 
-if (selfCheckAgents.length > 0) {
-  const selfCheckRes = await parallel(selfCheckAgents)
-  for (const r of selfCheckRes) {
-    if (r && r.slug) {
-      selfCheckResults[r.slug] = { passed: r.passed, reason: r.reason || 'check failed' }
+function checkBatch() {
+  const items = []
+  for (const it of ITEMS) {
+    const filesWritten = reports.get(it.slug)?.filesWritten
+    if (it.selfCheckCmd) {
+      items.push({ slug: it.slug, selfCheckCmd: it.selfCheckCmd, workDir: it.workDir || '.', filesWritten })
+    } else if (!Array.isArray(filesWritten)) {
+      selfCheckResults[it.slug] = { passed: false, reason: 'invalid filesWritten report' }
+    } else {
+      delete selfCheckResults[it.slug]
     }
   }
+  return items.length ? { workDir: WORK, items, postBuild: pendingPostBuild } : null
 }
 
-// Mark items as failed if self-check failed.
-const selfCheckFailed = Object.entries(selfCheckResults)
-  .filter(([_, r]) => !r.passed)
-  .map(([slug, _]) => slug)
-
-// File-existence deterministic check for each build report (agent-free, runs inline).
-const filesMissing = []
-for (const b of built) {
-  if (!b || !b.slug) continue
-  if (!b.filesWritten || !Array.isArray(b.filesWritten)) {
-    if (!selfCheckFailed.includes(b.slug)) {
-      selfCheckFailed.push(b.slug)
-      selfCheckResults[b.slug] = { passed: false, reason: 'filesWritten missing from build report' }
+function acceptChecks(batch, receipt) {
+  let facts
+  try { facts = JSON.parse(receipt) } catch { facts = null }
+  for (const { slug } of batch.items) {
+    const row = facts?.checks && Object.hasOwn(facts.checks, slug) ? facts.checks[slug] : null
+    const valid = row?.slug === slug && Number.isSafeInteger(row.exitCode) && Array.isArray(row.missingFiles) &&
+      row.missingFiles.every(f => typeof f === 'string') && (row.error === null || (typeof row.error === 'string' && row.error.length > 0))
+    if (!valid) {
+      selfCheckResults[slug] = { passed: false, reason: 'missing or invalid self-check receipt' }
+      continue
     }
-    continue
+    const reasons = []
+    if (row.exitCode !== 0) reasons.push(`command exited ${row.exitCode}`)
+    if (row.missingFiles.length) reasons.push(`missing files: ${row.missingFiles.join(', ')}`)
+    if (row.error !== null) reasons.push(row.error)
+    selfCheckResults[slug] = { passed: reasons.length === 0, reason: reasons.join('; '),
+      exitCode: row.exitCode, missingFiles: row.missingFiles }
   }
-  for (const f of b.filesWritten) {
-    // TODO: implement deterministic ls check here (would require fs access in workflow scripts,
-    // which is not available; delegates to selfCheckCmd agents instead).
-  }
-}
-
-const selfCheckOut = budget.spent() - selfCheckStart
-log(`Self-check done: ${Object.keys(selfCheckResults).length} items checked, ${selfCheckFailed.length} failed.`)
-
-// Run postBuild action if specified and named items pass self-check.
-if (A.postBuild && A.postBuild.cmd && A.postBuild.afterItems) {
-  const postBuildItems = A.postBuild.afterItems || []
-  const allItemsOk = postBuildItems.every(slug => selfCheckResults[slug] && selfCheckResults[slug].passed)
-  if (allItemsOk && postBuildItems.length > 0) {
-    phase('PostBuild')
-    const postBuildStart = budget.spent()
-    await agent(
-      `POST-BUILD action after items ${postBuildItems.join(', ')} pass self-check. Working dir: ${WORK}.\n` +
-      `Run: ${A.postBuild.cmd}\n` +
-      `IMPORTANT: All file writes MUST use absolute paths under ${WORK}.`,
-      { label: 'postbuild:action', phase: 'PostBuild', model: 'haiku', schema: {
-        type: 'object', additionalProperties: false,
-        properties: { ok: { type: 'boolean' }, note: { type: 'string' } },
-        required: ['ok', 'note'],
-      } }
-    )
-    const postBuildOut = budget.spent() - postBuildStart
-    log(`PostBuild action completed (tokens spent: ${postBuildOut}).`)
-  }
+  // Retry a skipped action after repair. A lost receipt may hide an executed action.
+  if (batch.postBuild && facts?.postBuildExit !== null) pendingPostBuild = null
+  if (facts?.postBuildExit != null) log(`PostBuild exited ${facts.postBuildExit}`)
 }
 
 // Deterministic counter for unique label generation (workflow-safe, no Date/Math.random).
@@ -422,38 +383,49 @@ let _labelCounter = 0
 function nextLabel(prefix) { return `${prefix}:${++_labelCounter}` }
 
 // ---------------- Integrate + bounded Repair ----------------
-function verify(tag, ph, testCommands) {
+async function verify(tag, ph, testCommands) {
+  const batch = checkBatch()
   const manifest = JSON.stringify({ items: ITEMS.map(({ slug, ownsFiles }) => ({ slug, ownsFiles })) })
-  function run(cmd, label) {
+  async function run(cmd, label, carry = null) {
     const shard = /^(?:python(?:3(?:\.\d+)?)?|py(?: -3)?)\s+(?:\.\/)?tools\/ci_shard_runner\.py\s+\d+\s+\d+(?:\s+[A-Za-z0-9_./=-]+)*$/.test(cmd.trim())
     const report = shard
       ? 'Run aesop wave check shard --log <stdout-log> --exit-code <actual-code> in the same environment. Copy its exact JSON stdout into receipt. If unavailable, return an empty receipt.'
       : 'Derive pass/fail from the actual EXIT CODE and the runner summary. Include exact passed/failed counts when available.'
     const prompt = `Working dir: ${WORK}. Run once: ${cmd}. Save stdout and stderr separately. Capture the EXIT CODE (set -o pipefail if piping). ${report}\n` +
       `On failure, pass the full pytest diagnostic log to aesop wave check owners --log <log> --manifest - with this literal JSON on stdin: ${manifest}. Copy failingItems from its output. If ownership is unresolved return [] and retain the diagnostic in detail. Do not guess owners. Use tail -n 40 only for display, never as the grader input. Do not modify repo files.`
-    if (shard) return agent(prompt, { label, phase: ph, model: 'haiku', schema: SHARD_RECEIPT }).then(unpackShard)
-    return agent(prompt, { label, phase: ph, model: 'haiku', schema: VERIFY })
+    const schema = shard ? SHARD_RECEIPT : VERIFY
+    const prefix = carry ? `Before the integration command, run this exact Git Bash command once. Copy the JSON stdout verbatim into selfCheckReceipt, including on nonzero exit. Exit 1 means red item checks. Always run the integration command next and report its own verdict separately.\naesop wave check self --manifest - --url-encoded --bash "$BASH" <<'AESOP_CHECKS'\n${encodeURIComponent(JSON.stringify(carry))}\nAESOP_CHECKS\n` : ''
+    const response = await agent(prefix + prompt, { label, phase: ph, model: 'haiku',
+      schema: carry ? { ...schema, properties: { ...schema.properties, selfCheckReceipt: { type: 'string' } },
+        required: [...schema.required, 'selfCheckReceipt'] } : schema })
+    if (carry) acceptChecks(carry, response?.selfCheckReceipt)
+    return shard ? unpackShard(response) : response
   }
+  let verdict
   if (testCommands && Array.isArray(testCommands) && testCommands.length > 0) {
-    return parallel(testCommands.map((cmd) => () =>
-      run(cmd, nextLabel(`verify:${tag}`))
-    )).then((results) => {
-      // Merge verdicts: green only if all are green.
-      if (!Array.isArray(results) || results.length === 0) return { passed: 0, failed: 0, green: false, failingItems: [], detail: 'no results' }
-      const total = key => results.every(r => r && Number.isInteger(r[key]))
-        ? results.reduce((sum, r) => sum + r[key], 0) : null
-      const merged = {
-        passed: total('passed'),
-        failed: total('failed'),
-        ...(results.some(r => r && 'skipped' in r) ? { skipped: total('skipped') } : {}),
-        green: results.every(r => r && r.green),
-        failingItems: Array.from(new Set(results.flatMap(r => r?.failingItems || []))),
-        detail: results.map((r, i) => `[${i+1}] ${r && r.detail ? r.detail : 'no detail'}`).join(' | '),
-      }
-      return merged
-    })
+    const jobs = testCommands.map((cmd, i) => () => run(cmd, nextLabel(`verify:${tag}`), i === 0 ? batch : null))
+    // The host checks and conditional postBuild must finish before any sibling integration command.
+    const results = batch ? [await jobs[0](), ...(jobs.length > 1 ? await parallel(jobs.slice(1)) : [])] : await parallel(jobs)
+    // Merge verdicts: green only if all are green.
+    if (!Array.isArray(results) || results.length === 0) return { passed: 0, failed: 0, green: false, failingItems: [], detail: 'no results' }
+    const total = key => results.every(r => r && Number.isInteger(r[key]))
+      ? results.reduce((sum, r) => sum + r[key], 0) : null
+    verdict = {
+      passed: total('passed'),
+      failed: total('failed'),
+      ...(results.some(r => r && 'skipped' in r) ? { skipped: total('skipped') } : {}),
+      green: results.every(r => r && r.green),
+      failingItems: Array.from(new Set(results.flatMap(r => r?.failingItems || []))),
+      detail: results.map((r, i) => `[${i+1}] ${r && r.detail ? r.detail : 'no detail'}`).join(' | '),
+    }
+  } else {
+    verdict = await run(TEST, `verify:${tag}`, batch)
   }
-  return run(TEST, `verify:${tag}`)
+  selfCheckFailed = Object.keys(selfCheckResults).filter(slug => !selfCheckResults[slug].passed)
+  if (!selfCheckFailed.length) return verdict
+  const failures = selfCheckFailed.map(slug => `${slug}: ${selfCheckResults[slug].reason}`).join(' | ')
+  const failingItems = verdict?.green ? [] : (verdict?.failingItems?.length ? verdict.failingItems : ITEMS.map(it => it.slug))
+  return { ...verdict, green: false, failingItems, detail: [verdict?.detail, failures].filter(Boolean).join(' | ') }
 }
 phase('Integrate')
 const testCmds = A.testCmds && Array.isArray(A.testCmds) && A.testCmds.length > 0 ? A.testCmds : null
@@ -483,6 +455,7 @@ while (v && !v.green && round < CAP) {
       return {
         preflight: { items: ITEMS.length, ownedFiles: Object.keys(owner).length, sandbox: setupInfo },
         build: (built || []).filter(Boolean).map(b => ({ slug: b.slug, wrote: b.wrote, files: b.filesWritten })),
+        selfCheck: reportedChecks(),
         integration: v ? { green: v.green, passed: v.passed, failed: v.failed, ...('skipped' in v ? { skipped: v.skipped } : {}) } : { green: false, passed: null, failed: null },
         repairsUsed,
         contractFindings: null,
@@ -516,6 +489,7 @@ while (v && !v.green && round < CAP) {
       return {
         preflight: { items: ITEMS.length, ownedFiles: Object.keys(owner).length, sandbox: setupInfo },
         build: (built || []).filter(Boolean).map(b => ({ slug: b.slug, wrote: b.wrote, files: b.filesWritten })),
+        selfCheck: reportedChecks(),
         integration: v ? { green: v.green, passed: v.passed, failed: v.failed, ...('skipped' in v ? { skipped: v.skipped } : {}) } : { green: false, passed: null, failed: null },
         repairsUsed,
         contractFindings: null,
@@ -572,6 +546,12 @@ while (v && !v.green && round < CAP) {
       `  3. Fix based on that ONE output; multiple runs of the same suite burn wall-clock minutes.\n` +
       `\nFix ONLY your owned files with Edit/Write. Report.${timeboxLine()}`
     return agent(repairPrompt, { label: `repair:${it.slug}`, phase: 'Repair', model: 'haiku', schema: DONE })
+      .then(report => {
+        const previous = reports.get(it.slug)?.filesWritten
+        const filesWritten = Array.isArray(report?.filesWritten)
+          ? [...new Set([...(Array.isArray(previous) ? previous : []), ...report.filesWritten])] : null
+        reports.set(it.slug, { ...report, slug: it.slug, filesWritten })
+      })
   }))
   const rEnd = budget.spent()
   repairOut += rEnd - rStart
@@ -649,6 +629,7 @@ if (ADVERSARIAL_REVIEW && ADVERSARIAL_REVIEW_MODE === 'concurrent-note' && v && 
     return {
       preflight: { items: ITEMS.length, ownedFiles: Object.keys(owner).length, sandbox: setupInfo },
       build: (built || []).filter(Boolean).map(b => ({ slug: b.slug, wrote: b.wrote, files: b.filesWritten })),
+      selfCheck: reportedChecks(),
       integration: v ? { green: v.green, passed: v.passed, failed: v.failed, ...('skipped' in v ? { skipped: v.skipped } : {}) } : { green: false, passed: null, failed: null },
       repairsUsed,
       contractFindings: contractFindings.length > 0 ? contractFindings : null,
@@ -685,6 +666,7 @@ if (A.git && v && v.green) {
       return {
         preflight: { items: ITEMS.length, ownedFiles: Object.keys(owner).length, sandbox: setupInfo },
         build: (built || []).filter(Boolean).map(b => ({ slug: b.slug, wrote: b.wrote, files: b.filesWritten })),
+        selfCheck: reportedChecks(),
         integration: v ? { green: v.green, passed: v.passed, failed: v.failed, ...('skipped' in v ? { skipped: v.skipped } : {}) } : { green: false, passed: null, failed: null },
         repairsUsed, mergeReady: v && v.green, ship: null,
         aborted: true, reason: 'bad_expectTopLevel', badValue: expectTop,
@@ -725,7 +707,7 @@ const totalOut = budget.spent() - buildStart
 const result = {
   preflight: { items: ITEMS.length, ownedFiles: Object.keys(owner).length, sandbox: setupInfo },
   build: (built || []).filter(Boolean).map(b => ({ slug: b.slug, wrote: b.wrote, files: b.filesWritten })),
-  selfCheck: selfCheckResults && Object.keys(selfCheckResults).length > 0 ? selfCheckResults : null,
+  selfCheck: reportedChecks(),
   integration: v ? { green: v.green, passed: v.passed, failed: v.failed, ...('skipped' in v ? { skipped: v.skipped } : {}) } : { green: false, passed: null, failed: null },
   repairsUsed,
   contractFindings: contractFindings.length > 0 ? contractFindings : null,

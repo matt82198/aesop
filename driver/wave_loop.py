@@ -75,7 +75,7 @@ if str(DRIVER_DIR) not in sys.path:
 from agent_driver import AgentDriver, CommandResult
 from proc_util import kill_process_tree, run_shell_bounded
 from wave_bridge import build_manifest_item, dispatch_item
-from wave_checks import git_facts, owner_paths, repo_head, run_item_gate
+from wave_checks import git_facts, item_self_check, owner_paths, repo_head, run_item_gate, self_check_passed
 from verification_policy import verification_policy
 from brief_lint import apply_brief_lint, is_strict
 from repeat_failure import (
@@ -2218,6 +2218,27 @@ def _build_items_parallel(
 # ------------------------------------------------------------------------
 
 
+def _check_built_item(item, built, driver, previous_files=()):
+    """Gate the selected manifest item using its actual build or repair report."""
+    if not item.get("selfCheckCmd"):
+        return
+    files = built.get("filesWritten")
+    if previous_files and isinstance(files, list) and all(isinstance(f, str) for f in [*previous_files, *files]):
+        files = list(dict.fromkeys([*previous_files, *files]))
+        built["filesWritten"] = files
+    if not built.get("verified"):
+        built.pop("selfCheck", None)
+        return
+    root = Path(item.get("workDir", ".")).resolve()
+    facts = item_self_check({"selfCheckCmd": item["selfCheckCmd"], "filesWritten": files},
+                            root, driver.run_command)
+    passed = self_check_passed(facts)
+    built["selfCheck"] = {**facts, "passed": passed}
+    if not passed:
+        built["verified"] = False
+        built["error"] = f"self-check {built['slug']}: {json.dumps(facts)}"
+
+
 def _repair_one_round(
     failed_items: List[Tuple[int, Dict[str, Any], Dict[str, Any]]],
     driver: AgentDriver,
@@ -2308,7 +2329,9 @@ def _repair_one_round(
             item_result["verified"] = dispatch_result.get("verified", False)
             item_result["testExit"] = dispatch_result.get("testExit")
             item_result["error"] = dispatch_result.get("error")
+            previous_files = item_result.get("filesWritten") or []
             item_result["filesWritten"] = dispatch_result.get("filesWritten", [])
+            _check_built_item(item, item_result, driver, previous_files)
             # Refresh captured test output from THIS round so the next repair
             # round's LAST TEST OUTPUT is the latest, not round 0's.
             item_result["testStdout"] = dispatch_result.get("testStdout", "")
@@ -2548,7 +2571,9 @@ def _repair_refuted_item(
         item_result["verified"] = dispatch_result.get("verified", False)
         item_result["testExit"] = dispatch_result.get("testExit")
         item_result["error"] = dispatch_result.get("error")
+        previous_files = item_result.get("filesWritten") or []
         item_result["filesWritten"] = dispatch_result.get("filesWritten", [])
+        _check_built_item(item, item_result, driver, previous_files)
         item_result["repairs"] = item_result.get("repairs", 0) + 1
 
         if state_dir:
@@ -3218,6 +3243,12 @@ def _run_wave_inner(
         pre_dispatch_repro_enabled=pre_dispatch_repro_enabled,
         pre_dispatch_repro_timeout=pre_dispatch_repro_timeout,
     )
+    for entry in built_items:
+        _, item, built = entry
+        if built.get("verified"):
+            _check_built_item(item, built, driver)
+            if not built["verified"] and not built.get("claim_skipped"):
+                failed_items.append(entry)
     result["built"] = [item_result for _, _, item_result in built_items]
 
     # ====================================================================

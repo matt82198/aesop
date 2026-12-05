@@ -64,7 +64,7 @@ require(commandMap[args[0]]); // Load + run; returns immediately after
 aesop lint      encoding|claudemd|commit|deadcode|docstring|filesize|imports|todos|bash
 aesop gate      secret-scan|dispatch|spec-contract|portability|stateapi|subprocess|watcher|metrics
 aesop verify    dashboard|activity-filter|cost-panel|dispatch-panel|failure-drilldown|prboard|scorecards|submit-encoding|wave-telemetry|test-coverage|counts
-aesop wave      preflight|manifest-lint|template|scorecard|resume|check {shard,owners,git}
+aesop wave      preflight|manifest-lint|template|scorecard|resume|check {self,shard,owners,git}
 aesop state     query|rebuild|verify|ensure
 aesop tracker   autoclose|guard|reconcile
 aesop cost      ceiling|projection|forecast|econ
