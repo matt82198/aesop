@@ -116,6 +116,7 @@ const HELP_TEXT = [
   '',
   'Slash commands:',
   '  /help                  list these commands',
+  '  /status [all]          show the status board (first 40 rows, or all)',
   '  /model <prov>/<model>  switch provider and model (transcript is kept)',
   '  /models                list configured providers and models',
   '  /auth                  show credential status (no network call)',
@@ -259,6 +260,7 @@ function runInteractive({ argv, stdin, stdout, env, source }) {
     : {};
   let restored = false;
   const session = new Session({
+    env,
     columns: stdout.columns || 80,
     rows: stdout.rows || 24,
     color: resolveColor({ env, argv, isTTY: true }),
