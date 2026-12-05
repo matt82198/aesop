@@ -6,7 +6,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { makeReport } from '../chat/report.mjs';
+import { makeReport, headlessHaiku } from '../chat/report.mjs';
 
 const why = 'Preserve repeated evidence.';
 const change = { data: { title: 'Café', diff_headers: ['diff --git a/a b/a'],
@@ -55,6 +55,22 @@ test('receipt selection is restricted to eligible IDs on both seats', async t =>
   assert.equal(invalid.status, 'unavailable');
   assert.equal(invalid.result, 'NONE');
   assert.deepEqual(await readFile(invalid.source.path), raw);
+});
+
+test('Haiku reads its structured choice and keeps packet text off the command line', () => {
+  const prompt = 'Eligible receipt: private-choice';
+  const response = envelope => headlessHaiku(prompt, { enum: ['private-choice', 'NONE'] }, (_bin, args, options) => {
+    assert.equal(options.input, prompt);
+    assert.equal(args[args.indexOf('--output-format') + 1], 'json');
+    assert.equal(args[args.indexOf('--tools') + 1], '');
+    assert.ok(!args.join(' ').includes('private-choice'));
+    return { status: 0, stdout: JSON.stringify(envelope) };
+  });
+  assert.deepEqual(response({ is_error: false, structured_output: { index: 0 } }),
+    { text: '"private-choice"' });
+  assert.deepEqual(response({ is_error: false, result: '["private-choice"]' }), { retry: false });
+  assert.deepEqual(response({ is_error: true, structured_output: { index: 0 } }), { retry: false });
+  assert.deepEqual(response({ is_error: false, structured_output: { index: 2 } }), { retry: false });
 });
 
 test('a refusal, abstention, or disabled fallback never sends to Haiku', async t => {

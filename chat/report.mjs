@@ -40,19 +40,30 @@ async function localQwen(prompt, schema) {
   });
   const signal = AbortSignal.timeout(60000);
   let text = '';
-  for await (const chunk of source(prompt, { signal })) text += chunk;
+  for await (const chunk of source(prompt + '\nReturn the selected JSON value.', { signal })) text += chunk;
   if (signal.aborted) return { retry: !text && !failure?.includes(': window:') };
   if (failure) return { retry: /^error: ollama: (connect|timeout|rate-limit|server):/u.test(failure) };
   return { text };
 }
 
-function headlessHaiku(prompt) {
+export function headlessHaiku(prompt, menu, launch = spawnSync) {
+  // A bounded index keeps source text off argv and preserves quoted or multiline IDs.
+  const schema = { type: 'object', required: ['index'], additionalProperties: false,
+    properties: { index: { type: 'integer', minimum: 0, maximum: menu.enum.length - 1 } } };
   const args = ['-p', '--model', 'haiku', '--restricted', '--strict-mcp-config', '--tools', '',
     '--disable-slash-commands', '--no-session-persistence', '--system-prompt',
-    'Select a supplied option. Reply with one JSON value.', '--output-format', 'text'];
-  const proc = spawnSync('claude', args, { input: prompt, encoding: 'utf8', cwd: tmpdir(),
+    'Return the zero-based index of the selected option in the index field.', '--output-format', 'json', '--json-schema', JSON.stringify(schema)];
+  const proc = launch('claude', args, { input: prompt, encoding: 'utf8', cwd: tmpdir(),
     timeout: 60000, windowsHide: true });
-  return proc.status === 0 && !proc.error ? { text: proc.stdout } : { retry: false };
+  if (proc.error || proc.status !== 0) return { retry: false };
+  try {
+    const envelope = JSON.parse(proc.stdout);
+    const index = envelope?.structured_output?.index;
+    if (envelope?.is_error === false && Number.isInteger(index) && index >= 0 && index < menu.enum.length) {
+      return { text: JSON.stringify(menu.enum[index]) };
+    }
+  } catch { /* A malformed CLI envelope cannot supply a choice. */ }
+  return { retry: false };
 }
 
 function prepare(operation, context) {
@@ -60,13 +71,13 @@ function prepare(operation, context) {
     const summary = prepareChangeSummary(context);
     const choices = summary.selection.purposes;
     return { choices, abstain: null,
-      prompt: 'Choose the supplied purpose that best explains the title. Reply with one JSON string, or JSON null to abstain. ' + JSON.stringify(summary.selection),
+      prompt: 'Choose the purpose that best explains this title: ' + JSON.stringify(summary.selection.title),
       render: value => JSON.parse(summary.serialize(value ?? '')) };
   }
   if (operation !== 'proof-receipt') throw new Error(usage);
   const choices = proofReceiptSchema(context).enum.filter(value => value !== 'NONE');
   return { choices, abstain: 'NONE',
-    prompt: 'Choose one eligible proof receipt ID and return it as a JSON string. To abstain, return "NONE". Eligible IDs: ' + JSON.stringify(choices),
+    prompt: 'Select an eligible proof receipt.',
     render: value => value };
 }
 
@@ -76,9 +87,10 @@ export async function makeReport(operation, raw, { root, fallback = false, qwen 
   const result = (backend, status, choice) => ({ operation, source, backend, status, result: spec.render(choice) });
   if (!spec.choices.length) return result('source', 'no-options', spec.abstain);
   const schema = { enum: [...new Set([...spec.choices, spec.abstain])] };
+  const prompt = spec.prompt + '\nOptions in order (last option abstains): ' + JSON.stringify(schema.enum);
   const seats = fallback ? [['qwen', qwen], ['haiku', haiku]] : [['qwen', qwen]];
   for (const [backend, select] of seats) {
-    const reply = await select(spec.prompt, schema);
+    const reply = await select(prompt, schema);
     if (reply.text === undefined) {
       if (reply.retry) continue;
       break;
