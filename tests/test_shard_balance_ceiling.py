@@ -95,6 +95,12 @@ class TestWindowsShardBalanceCeiling(unittest.TestCase):
             f"Windows timing file is missing {len(missing)} tracked module(s): {missing[:10]}",
         )
         self.assertGreaterEqual(self.timing["test_verify_handback"], 50.0)
+        shared = load_timing_data(str(TIMING_PATH))
+        self.assertLess(
+            shared.get("test_verify_handback", 1.0),
+            50.0,
+            "Windows-measured test_verify_handback weight must not appear in shard-timing.json",
+        )
 
     def test_windows_split_assigns_every_module_exactly_once(self):
         self.assertEqual(len(self.buckets), TOTAL_SHARDS, "Windows buckets not built")

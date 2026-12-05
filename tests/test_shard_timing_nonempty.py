@@ -43,13 +43,14 @@ class TestShardTimingNonEmpty(unittest.TestCase):
             self.assertNotIsInstance(value, bool, key)
             self.assertGreaterEqual(value, 0, key)
 
-    def test_verify_handback_has_measured_weight(self):
+    def test_shared_timing_does_not_carry_windows_verify_handback_weight(self):
+        # The Windows-measured figure (~68s) belongs only in shard-timing-windows.json.
+        # The shared map feeds the Ubuntu shards and the local pre-push allocation.
         loaded = load_timing_data(str(TIMING_PATH))
-        self.assertIn("test_verify_handback", loaded)
-        self.assertGreaterEqual(
-            loaded["test_verify_handback"],
+        self.assertLess(
+            loaded.get("test_verify_handback", 1.0),
             50.0,
-            "test_verify_handback must carry its measured duration, not the 1s default",
+            "Windows-measured test_verify_handback weight leaked into the shared shard-timing.json",
         )
 
 
