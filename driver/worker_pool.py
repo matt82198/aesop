@@ -49,6 +49,11 @@ def _locked_append(dest: Path, raw: bytes) -> None:
     finally:
         lock.unlink(missing_ok=True)
 
+def blob_path(sha: str, env: Mapping[str, str]) -> Path:
+    if len(sha) != 64 or any(c not in "0123456789abcdef" for c in sha):
+        raise ValueError("expected a lowercase SHA-256 digest")
+    return Path(env.get("AESOP_CAS_ROOT") or (_home(env) / ".aesop/state/cas")) / "blobs" / sha[:2] / f"{sha}.blob"
+
 def _seal_blob(raw: bytes, env: Mapping[str, str]) -> MemPointer:
     try:
         from driver import cas_store  # type: ignore
@@ -56,7 +61,7 @@ def _seal_blob(raw: bytes, env: Mapping[str, str]) -> MemPointer:
         return res if isinstance(res, MemPointer) else MemPointer(**res)
     except (ImportError, AttributeError): pass
     sha, lines = hashlib.sha256(raw).hexdigest(), (0 if not raw else raw.count(b"\n") + (0 if raw.endswith(b"\n") else 1))
-    dest = Path(env.get("AESOP_CAS_ROOT") or (_home(env) / ".aesop/state/cas")) / "blobs" / sha[:2] / f"{sha}.blob"
+    dest = blob_path(sha, env)
     if not dest.exists(): _atomic_write(dest, raw, link_only=True)
     return MemPointer(dest.as_posix(), sha, len(raw), lines)
 
