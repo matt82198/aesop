@@ -406,14 +406,13 @@ function nextLabel(prefix) { return `${prefix}:${++_labelCounter}` }
 
 // ---------------- Integrate + bounded Repair ----------------
 function verify(tag, ph, testCommands) {
-  const capture = cmd =>
-    `Working dir: ${WORK}. Run once: ${cmd} (PowerShell or Git Bash). Save full output in a unique local log and retain the command's exit code. On failure use aesop wave evidence log <saved-log> for the diagnostic; give Repair the log path in detail. Use the saved log for all counts and failing items, or if the helper is unavailable.\n`
+  const promptFor = cmd =>
+    `In ${WORK}, run once: ${cmd}. Save full output in a unique log. Use EXIT CODE (bash set -o pipefail if piping). Green only on exit 0 with no failures. From the full log report exact passed/failed counts and map every failing test to its owning slug (${ITEMS.map(i => i.slug).join(', ')}). On failure run aesop wave evidence log <saved-log> and give Repair the diagnostic and log path in detail. Do not modify repo files.`
   // If testCommands array provided, run each as a separate agent and merge verdicts.
   if (testCommands && Array.isArray(testCommands) && testCommands.length > 0) {
     return parallel(testCommands.map((cmd) => () =>
       agent(
-        capture(cmd) +
-        `Derive pass/fail from EXIT CODE (use bash set -o pipefail if piping). Report exact passed/failed counts, green=(failed===0), and for each failing test map it to the responsible item slug from this set: ${ITEMS.map(i => i.slug).join(', ')} (infer from the file/module in the traceback; a file is owned by exactly one item). Do not modify files.`,
+        promptFor(cmd),
         { label: nextLabel(`verify:${tag}`), phase: ph, model: 'haiku', schema: VERIFY }
       )
     )).then((results) => {
@@ -431,8 +430,7 @@ function verify(tag, ph, testCommands) {
   } else {
     // Single test command (backward compatible).
     return agent(
-      capture(TEST) +
-      `Derive pass/fail from EXIT CODE (use bash set -o pipefail if piping). Report exact passed/failed counts, green=(failed===0), and for each failing test map it to the responsible item slug from this set: ${ITEMS.map(i => i.slug).join(', ')} (infer from the file/module in the traceback; a file is owned by exactly one item). Do not modify files.`,
+      promptFor(TEST),
       { label: `verify:${tag}`, phase: ph, model: 'haiku', schema: VERIFY }
     )
   }
