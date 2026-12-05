@@ -78,12 +78,21 @@ The orchestrator monitors:
 
 ### Phase 3: Code Review & Integration (10–30 min)
 
-For each item with `selfCheckCmd`, the existing integration agent relays one batch to
+Run the flat template on the local host with `aesop wave flat --manifest wave.json`.
+Supply an operator-authored manifest and a workspace where its test commands may run.
+The host uses the local Claude CLI and its configured tool permissions for workers.
+After every repair barrier it sends the updated manifest directly to the installed
+checker and grades its stdout. Exit 0 means merge-ready, exit 1 a red or aborted
+wave, and exit 2 a launcher error. The JSON report is on stdout, the dispatch
+trace on stderr. An embedded Claude Workflow uses an agent relay for reruns
+because its script has no shell interface.
+
+For each item with `selfCheckCmd`, the initial integration agent relays one batch to
 `aesop wave check self --manifest -`. The host runs each command in the item's
 `workDir` and checks its reported files under the build root. The manifest slug
 binds the exit code and missing paths to the item. A confirmed self-check failure
 targets that item for repair. A gated post-build command runs before
-integration once its named checks pass. One Haiku relay runs the full `testCmds` batch per attempt. The host returns each
+integration once its named checks pass. One Haiku relay runs the initial `testCmds` batch. The host returns each
 command's manifest index, command text and process exit. A nonzero exit or a
 missing or misbound row keeps the wave red. Missing verification evidence alone
 ends the wave with zero code repairs. A surviving failure still routes to its

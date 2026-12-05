@@ -366,6 +366,12 @@ function resolvePythonInterpreter() {
 }
 
 // Check for Python dispatch (namespace pattern; activate for both valid and invalid verbs)
+if (args[0] === 'wave' && args[1] === 'flat') {
+  require('../skills/buildsystem/flat-host.cjs').main(args.slice(2))
+    .then(code => { process.exitCode = code; })
+    .catch(err => { console.error(err.message); process.exitCode = 2; });
+  return;
+}
 const isPythonDispatch = args.length >= 1 && pythonNamespaces[args[0]];
 
 if (isPythonDispatch && args.length >= 1) {
@@ -378,6 +384,7 @@ if (isPythonDispatch && args.length >= 1) {
       const verbs = Object.keys(pythonNamespaces[namespace]);
       console.log(`Usage: aesop ${namespace} <verb> [args...]\n`);
       console.log(`aesop ${namespace} — Available verbs:\n`);
+      if (namespace === 'wave') console.log('  aesop wave flat --manifest <trusted-manifest.json>\n');
       verbs.forEach(v => {
         const scriptPath = pythonNamespaces[namespace][v];
         console.log(`  aesop ${namespace} ${v}`);
@@ -862,7 +869,7 @@ Commands (Python Tools):
     - lint              Code quality linters (encoding, claudemd, commit, deadcode, docstring, filesize, imports, todos, bash)
     - gate              Policy gates (secret-scan, dispatch, spec-contract, portability, stateapi, subprocess, watcher, metrics)
     - verify            Verification & dashboard (dashboard, activity-filter, cost-panel, dispatch-panel, failure-drilldown, prboard, scorecards, submit-encoding, wave-telemetry, test-coverage, counts)
-    - wave              Wave orchestration (check, preflight, manifest-lint, template, scorecard, resume)
+    - wave              Wave orchestration (flat, check, preflight, manifest-lint, template, scorecard, resume)
     - state             State layer (query, rebuild, verify, ensure)
     - tracker           Tracker automation (autoclose, guard, reconcile)
     - cost              Cost analysis (ceiling, projection, forecast, econ)

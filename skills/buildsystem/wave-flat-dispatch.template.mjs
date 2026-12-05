@@ -215,6 +215,12 @@ const RELAY = {
   required: ['selfCheckReceipt'],
 }
 function relayAgent(input, label, ph) {
+  // The Aesop host runs the same checker after the repair barrier. Saved Claude
+  // Workflows have no host binding and continue to use their existing relay.
+  if (ph === 'Repair' && typeof waveHost !== 'undefined') {
+    log(`host ${label}`)
+    return waveHost.check(input)
+  }
   const prompt = `Run this exact Git Bash command ONCE. It runs all item checks, any eligible postBuild action and the integration suite. Return its exact JSON stdout in selfCheckReceipt, including on exit 1. If unavailable return an empty string.\naesop wave check self --manifest - --url-encoded --bash "$BASH" <<'AESOP_CHECKS'\n${encodeURIComponent(JSON.stringify(input))}\nAESOP_CHECKS`
   return agent(prompt, { label, phase: ph, model: 'haiku', schema: RELAY })
 }
@@ -486,7 +492,8 @@ async function verify(tag, ph, testCommands) {
       commands: results,
     }
   } else {
-    verdict = await run(TEST, `verify:${tag}`, batch)
+    const carry = batch || (ph === 'Repair' && typeof waveHost !== 'undefined' ? { workDir: WORK, items: [] } : null)
+    verdict = await run(TEST, `verify:${tag}`, carry)
   }
   selfCheckFailed = Object.keys(selfCheckResults).filter(slug => !selfCheckResults[slug].passed)
   const suiteFailed = testCommands
