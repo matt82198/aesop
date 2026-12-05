@@ -331,11 +331,16 @@ def default_review_ledger_path(checkout_root=None):
     return local
 
 
+def _lexical_path_key(path):
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
 def default_review_ledger_paths(checkout_root=None, home_dir=None):
     """Ordered ACR outcome ledgers: explicit $AESOP_REVIEW_LEDGER (isolated; no fallback),
-    else deduplicated [local checkout ledger, linked-worktree primary checkout ledger,
-    ~/.aesop-review/ledger.jsonl]. Fails closed by raising ReviewLedgerLookupError if
-    the scrubbed git common-dir lookup fails."""
+    else lexically deduplicated [local checkout ledger, linked-worktree primary checkout
+    ledger, ~/.aesop-review/ledger.jsonl]. Candidates are classified before symlink
+    resolution so dangling symlinks cannot be deduplicated away. Fails closed by raising
+    ReviewLedgerLookupError if the scrubbed git common-dir lookup fails."""
     env = os.environ.get(REVIEW_LEDGER_ENV)
     if env:
         return [Path(env)]
@@ -375,10 +380,7 @@ def default_review_ledger_paths(checkout_root=None, home_dir=None):
     paths = []
     seen = set()
     for cand in candidates:
-        try:
-            key = str(cand.resolve())
-        except OSError:
-            key = str(cand)
+        key = _lexical_path_key(cand)
         if key not in seen:
             seen.add(key)
             paths.append(cand)
@@ -388,22 +390,25 @@ def default_review_ledger_paths(checkout_root=None, home_dir=None):
 def _load_review_rows_classified(path):
     """Parse one ACR ledger. Returns (rows, error, is_missing).
 
-    Only a genuinely absent file (FileNotFoundError on a non-symlink path) has
-    is_missing=True. Any unreadable existing file (PermissionError, directory,
-    broken symlink, invalid UTF-8, malformed JSON, non-object JSON) returns
-    is_missing=False so callers fail closed even when other fallback ledgers exist.
+    Only a path confirmed absent by os.lstat raising FileNotFoundError after
+    read_text raises FileNotFoundError has is_missing=True. Any unreadable existing
+    file or symlink race (PermissionError, directory, dangling symlink, lstat
+    succeeding or failing non-ENOENT, invalid UTF-8, malformed JSON, non-object JSON)
+    returns is_missing=False so callers fail closed.
     """
     if path is None:
         return [], "no review ledger path configured", True
     p = Path(path)
     try:
-        is_symlink = p.is_symlink()
-    except OSError:
-        is_symlink = False
-    try:
         text = p.read_text(encoding="utf-8")
     except FileNotFoundError as exc:
-        return [], "review ledger unreadable (%s): %s" % (path, exc), (not is_symlink)
+        try:
+            os.lstat(p)
+        except FileNotFoundError:
+            return [], "review ledger unreadable (%s): %s" % (path, exc), True
+        except OSError:
+            return [], "review ledger unreadable (%s): %s" % (path, exc), False
+        return [], "review ledger unreadable (%s): %s" % (path, exc), False
     except (OSError, UnicodeDecodeError) as exc:
         return [], "review ledger unreadable (%s): %s" % (path, exc), False
     rows = []
@@ -430,39 +435,56 @@ def load_review_rows(path):
     return rows, err
 
 
-def load_review_ledgers(review_ledger):
-    """Load one ledger path, a sequence of paths, or a resolver callable.
-
-    Resolver LookupErrors fail closed. Missing non-symlink ledgers do not block reading
-    later fallback ledgers unless every ledger is missing (fail closed). Any unreadable
-    or corrupt existing ledger fails closed immediately across all ledgers.
-    Returns (ledger_row_lists, error).
-    """
+def _load_review_ledgers_with_paths(review_ledger):
+    """Classify every candidate ledger first, deduplicate readable targets by
+    resolved path afterward, and return (ledger_row_lists, error, examined_paths)."""
     if callable(review_ledger):
         try:
             review_ledger = review_ledger()
         except ReviewLedgerLookupError as exc:
-            return [], str(exc)
+            return [], str(exc), None
     if review_ledger is None:
-        return [], "no review ledger path configured"
+        return [], "no review ledger path configured", None
     paths = (list(review_ledger)
              if isinstance(review_ledger, (list, tuple))
              else [review_ledger])
     if not paths:
-        return [], "no review ledger path configured"
-    loaded_lists = []
+        return [], "no review ledger path configured", paths
+    loaded = []
     missing_errors = []
     for path in paths:
         rows, err, is_missing = _load_review_rows_classified(path)
         if err is None:
-            loaded_lists.append(rows)
+            loaded.append((path, rows))
         elif not is_missing:
-            return [], err
+            return [], err, paths
         else:
             missing_errors.append(err)
-    if not loaded_lists:
-        return [], missing_errors[0]
-    return loaded_lists, None
+    if not loaded:
+        return [], missing_errors[0], paths
+    loaded_lists = []
+    seen_targets = set()
+    for path, rows in loaded:
+        try:
+            key = os.path.normcase(str(Path(path).resolve()))
+        except OSError:
+            key = _lexical_path_key(path)
+        if key not in seen_targets:
+            seen_targets.add(key)
+            loaded_lists.append(rows)
+    return loaded_lists, None, paths
+
+
+def load_review_ledgers(review_ledger):
+    """Load one ledger path, a sequence of paths, or a resolver callable.
+
+    Resolver LookupErrors fail closed. Missing confirmed-absent ledgers do not block
+    reading later fallback ledgers unless every ledger is missing (fail closed). Any
+    unreadable or corrupt existing ledger fails closed immediately across all ledgers.
+    Returns (ledger_row_lists, error).
+    """
+    loaded_lists, err, _paths = _load_review_ledgers_with_paths(review_ledger)
+    return loaded_lists, err
 
 
 def _latest_verdict_for_head(rows, repo, number, head):
@@ -769,16 +791,11 @@ def stacked_action(p, base, trunk, open_by_head):
             "parent": parent, "reason": reason}
 
 
-def _format_review_ledger_label(review_ledger):
-    if callable(review_ledger):
-        try:
-            review_ledger = review_ledger()
-        except ReviewLedgerLookupError:
-            return os.environ.get(REVIEW_LEDGER_ENV) or "(checkout review ledgers)"
-    if isinstance(review_ledger, (list, tuple)):
-        return (", ".join(" ".join(str(p).split()) for p in review_ledger)
+def _format_review_ledger_label(examined_paths):
+    if isinstance(examined_paths, (list, tuple)):
+        return (", ".join(" ".join(str(p).split()) for p in examined_paths)
                 or "(no path configured)")
-    return " ".join(str(review_ledger or "(no path configured)").split())
+    return os.environ.get(REVIEW_LEDGER_ENV) or "(checkout review ledgers)"
 
 
 def build_plan(open_prs, repo, now, queue_path, behind_cap=DEFAULT_BEHIND_CAP,
@@ -799,9 +816,13 @@ def build_plan(open_prs, repo, now, queue_path, behind_cap=DEFAULT_BEHIND_CAP,
     trunk = default_branch(repo)
     open_by_head = {p.get("headRefName"): p["number"] for p in open_prs
                     if p.get("headRefName")}
-    ledger_row_lists, verdict_error = load_review_ledgers(review_ledger)
+    ledger_row_lists, verdict_error, examined_paths = _load_review_ledgers_with_paths(review_ledger)
     if verdict_error:
-        ledger_text = _format_review_ledger_label(review_ledger)
+        if examined_paths is None:
+            ledger_text = (os.environ.get(REVIEW_LEDGER_ENV)
+                           or ("(no path configured)" if review_ledger is None else "(checkout review ledgers)"))
+        else:
+            ledger_text = _format_review_ledger_label(examined_paths)
         print("WARN: review ledger missing or unreadable at %s (%s); set %s to a readable "
               "ledger path. No head has a verdict: nothing is armed and armed PRs are "
               "disarmed." % (ledger_text, " ".join(verdict_error.split()),

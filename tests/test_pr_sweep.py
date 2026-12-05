@@ -1396,11 +1396,11 @@ class TestDualReviewLedgerFallback(PrSweepTestCase):
                 self.assertTrue(any("HOLD #1569" in ln for ln in lines), lines)
                 self.assertIn("AESOP_REVIEW_LEDGER", err)
 
-        with self.subTest(case="PermissionError on existing primary with valid home APPROVED"):
+        with self.subTest(case="IsADirectoryError / directory at primary ledger path with valid home APPROVED"):
             write_ledger(home_ledger, [ledger_row(1569, HEAD_A, "APPROVED", repo="acme/repo")])
             if primary_ledger.exists():
                 primary_ledger.unlink()
-            primary_ledger.mkdir()  # directory at ledger path raises IsADirectoryError / PermissionError on read_text
+            primary_ledger.mkdir()
             try:
                 fake = FakeGh([
                     make_pr(1569, auto_merge=False, head=HEAD_A, now=self.now),
@@ -1414,12 +1414,50 @@ class TestDualReviewLedgerFallback(PrSweepTestCase):
             finally:
                 primary_ledger.rmdir()
 
+        with self.subTest(case="PermissionError reading existing regular primary ledger with valid home APPROVED"):
+            write_ledger(primary_ledger, [ledger_row(1569, HEAD_A, "APPROVED", repo="acme/repo")])
+            write_ledger(home_ledger, [ledger_row(1569, HEAD_A, "APPROVED", repo="acme/repo")])
+            orig_read_text = Path.read_text
+
+            def read_text_eacces(self_p, *args, **kwargs):
+                if self_p == primary_ledger:
+                    raise PermissionError("EACCES: cannot read primary ledger")
+                return orig_read_text(self_p, *args, **kwargs)
+
+            fake = FakeGh([
+                make_pr(1569, auto_merge=False, head=HEAD_A, now=self.now),
+                make_pr(1570, auto_merge=True, head=HEAD_B, now=self.now),
+            ])
+            with patch.object(Path, "read_text", read_text_eacces):
+                _, lines, results, _, err = self._run_with_ledger(fake, paths)
+            self.assertEqual(results["armed"], 0)
+            self.assertEqual(results["disarmed"], 1)
+            self.assertTrue(any("HOLD #1569" in ln for ln in lines), lines)
+            self.assertIn("AESOP_REVIEW_LEDGER", err)
+
         with self.subTest(case="OSError in default_review_ledger_path exists() fails closed without aborting"):
             with patch.dict(os.environ, {}, clear=False), \
                     patch("pathlib.Path.exists", side_effect=PermissionError("stat denied")):
                 os.environ.pop("AESOP_REVIEW_LEDGER", None)
                 path = self.module.default_review_ledger_path(checkout_root=wt_repo)
             self.assertEqual(path, wt_repo / ".aesop-review" / "ledger.jsonl")
+            orig_read_text = Path.read_text
+
+            def read_text_denied(self_p, *args, **kwargs):
+                if self_p == path:
+                    raise PermissionError("read denied")
+                return orig_read_text(self_p, *args, **kwargs)
+
+            fake = FakeGh([
+                make_pr(1569, auto_merge=False, head=HEAD_A, now=self.now),
+                make_pr(1570, auto_merge=True, head=HEAD_B, now=self.now),
+            ])
+            with patch.object(Path, "read_text", read_text_denied):
+                _, lines, results, _, err = self._run_with_ledger(fake, path)
+            self.assertEqual(results["armed"], 0)
+            self.assertEqual(results["disarmed"], 1)
+            self.assertTrue(any("HOLD #1569" in ln for ln in lines), lines)
+            self.assertIn("AESOP_REVIEW_LEDGER", err)
 
     def test_explicit_env_ledger_stays_isolated(self):
         wt_repo = self._init_git_repo("checkout-env")
@@ -1453,6 +1491,112 @@ class TestDualReviewLedgerFallback(PrSweepTestCase):
         self.assertEqual(results["armed"], 0)
         self.assertEqual(results["disarmed"], 1)
         self.assertIn("AESOP_REVIEW_LEDGER", err)
+
+    def test_dangling_home_symlink_to_absent_primary_fails_closed(self):
+        main_repo, wt_repo = self._init_git_repo("main-dangling", wt_name="wt-dangling")
+        fake_home = Path(self._tmp.name) / "home"
+        wt_ledger = wt_repo / ".aesop-review" / "ledger.jsonl"
+        primary_ledger = main_repo / ".aesop-review" / "ledger.jsonl"
+        home_ledger = fake_home / ".aesop-review" / "ledger.jsonl"
+        wt_ledger.parent.mkdir(parents=True, exist_ok=True)
+        home_ledger.parent.mkdir(parents=True, exist_ok=True)
+        write_ledger(wt_ledger, [ledger_row(1569, HEAD_A, "APPROVED", repo="acme/repo")])
+        # Keep primary_ledger absent; make home_ledger a dangling symlink targeting primary_ledger.
+        used_real_symlink = False
+        try:
+            os.symlink(str(primary_ledger), str(home_ledger))
+            used_real_symlink = True
+        except OSError:
+            pass
+
+        orig_resolve = Path.resolve
+        orig_lstat = os.lstat
+
+        def sim_resolve(self_p, strict=False):
+            if self_p == home_ledger:
+                return orig_resolve(primary_ledger, strict=strict)
+            return orig_resolve(self_p, strict=strict)
+
+        def sim_lstat(target, *args, **kwargs):
+            if Path(target) == home_ledger:
+                return orig_lstat(wt_repo)
+            return orig_lstat(target, *args, **kwargs)
+
+        def run_case():
+            paths = self._resolve_paths(wt_repo, fake_home)
+            self.assertIn(home_ledger, paths)
+            fake = FakeGh([
+                make_pr(1569, auto_merge=False, head=HEAD_A, now=self.now),
+                make_pr(1570, auto_merge=True, head=HEAD_B, now=self.now),
+            ])
+            _, lines, results, _, err = self._run_with_ledger(fake, paths)
+            self.assertEqual(results["armed"], 0, lines)
+            self.assertEqual(results["disarmed"], 1, lines)
+            self.assertTrue(any("HOLD #1569" in ln for ln in lines), lines)
+            self.assertIn("AESOP_REVIEW_LEDGER", err)
+
+        if used_real_symlink:
+            run_case()
+        else:
+            with patch.object(Path, "resolve", sim_resolve), \
+                    patch("os.lstat", sim_lstat):
+                run_case()
+
+    def test_file_not_found_race_confirmed_with_lstat_fails_closed(self):
+        wt_repo = self._init_git_repo("checkout-fnfrace")
+        fake_home = Path(self._tmp.name) / "home"
+        primary_ledger = wt_repo / ".aesop-review" / "ledger.jsonl"
+        home_ledger = fake_home / ".aesop-review" / "ledger.jsonl"
+        home_ledger.parent.mkdir(parents=True, exist_ok=True)
+        write_ledger(home_ledger, [ledger_row(1569, HEAD_A, "APPROVED", repo="acme/repo")])
+        paths = self._resolve_paths(wt_repo, fake_home)
+        orig_read_text = Path.read_text
+        orig_lstat = os.lstat
+
+        def read_text_race(self_p, *args, **kwargs):
+            if self_p == primary_ledger:
+                raise FileNotFoundError(2, "No such file or directory", str(primary_ledger))
+            return orig_read_text(self_p, *args, **kwargs)
+
+        race_cases = [
+            ("lstat succeeds after read_text FileNotFoundError (symlink/file race)",
+             lambda p: orig_lstat(wt_repo) if Path(p) == primary_ledger else orig_lstat(p)),
+            ("lstat raises PermissionError after read_text FileNotFoundError",
+             lambda p: (_ for _ in ()).throw(PermissionError("lstat denied"))
+             if Path(p) == primary_ledger else orig_lstat(p)),
+        ]
+        for label, lstat_fn in race_cases:
+            with self.subTest(case=label):
+                fake = FakeGh([
+                    make_pr(1569, auto_merge=False, head=HEAD_A, now=self.now),
+                    make_pr(1570, auto_merge=True, head=HEAD_B, now=self.now),
+                ])
+                with patch.object(Path, "is_symlink", return_value=False), \
+                        patch.object(Path, "read_text", read_text_race), \
+                        patch("os.lstat", lstat_fn):
+                    _, lines, results, _, err = self._run_with_ledger(fake, paths)
+                self.assertEqual(results["armed"], 0, lines)
+                self.assertEqual(results["disarmed"], 1, lines)
+                self.assertTrue(any("HOLD #1569" in ln for ln in lines), lines)
+                self.assertIn("AESOP_REVIEW_LEDGER", err)
+
+    def test_warn_formatter_does_not_reinvoke_resolver(self):
+        wt_repo = self._init_git_repo("checkout-once")
+        fake_home = Path(self._tmp.name) / "home"
+        fake_home.mkdir()
+        orig_paths = self.module.default_review_ledger_paths
+        calls = {"n": 0}
+
+        def counting_resolver():
+            calls["n"] += 1
+            return orig_paths(checkout_root=wt_repo, home_dir=fake_home)
+
+        fake = FakeGh([make_pr(1569, auto_merge=False, head=HEAD_A, now=self.now)])
+        _, _, results, _, err = self._run_with_ledger(fake, counting_resolver)
+        self.assertEqual(calls["n"], 1)
+        self.assertEqual(results["armed"], 0)
+        self.assertIn("AESOP_REVIEW_LEDGER", err)
+        self.assertIn(str((wt_repo / ".aesop-review" / "ledger.jsonl").name), err)
 
 
 if __name__ == "__main__":
