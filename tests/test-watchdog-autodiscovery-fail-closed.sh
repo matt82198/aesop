@@ -258,12 +258,70 @@ EOF
   pass "real timeout -k reaps SIGTERM-ignoring child in ${elapsed}s (<6s)"
 }
 
+test_autodiscovery_mktemp_failure_preserves_blocked_marker() {
+  log "TEST 7: autodiscovery mktemp failure must preserve existing .watchdog-blocked marker"
+  setup_fixture "case_mktemp_marker"
+  local case_dir="$TEST_DIR/case_mktemp_marker"
+  local marker="$case_dir/conductor-fixture/state/.watchdog-blocked"
+  printf 'previously-blocked-repo\n' > "$marker"
+  cat > "$case_dir/bin/mktemp" <<EOF
+#!/usr/bin/env bash
+count_file="$case_dir/mktemp.count"
+n=0
+if [ -f "\$count_file" ]; then
+  n=\$(cat "\$count_file")
+fi
+n=\$((n + 1))
+printf '%s\n' "\$n" > "\$count_file"
+if [ "\$n" -eq 2 ]; then
+  exit 1
+fi
+exec "$REAL_MKTEMP" "\$@"
+EOF
+  chmod +x "$case_dir/bin/mktemp"
+
+  run_watchdog_case "case_mktemp_marker" ""
+
+  if [ "$LAST_RC" -eq 0 ]; then
+    fail "run-watchdog.sh --once exited 0 on discovery_file mktemp failure with existing marker"
+    cat "$LAST_OUT" >&2
+    return 1
+  fi
+  if [ ! -f "$marker" ] || ! grep -qx "previously-blocked-repo" "$marker"; then
+    fail "existing .watchdog-blocked marker was cleared or altered on mktemp failure"
+    return 1
+  fi
+  pass "autodiscovery mktemp failure preserves existing .watchdog-blocked marker"
+}
+
+test_autodiscovery_exit_127_preserves_blocked_marker() {
+  log "TEST 8: autodiscovery exit 127 must preserve existing .watchdog-blocked marker"
+  setup_fixture "case127_marker"
+  local marker="$TEST_DIR/case127_marker/conductor-fixture/state/.watchdog-blocked"
+  printf 'previously-blocked-repo\n' > "$marker"
+
+  run_watchdog_case "case127_marker" "127"
+
+  if [ "$LAST_RC" -eq 0 ]; then
+    fail "run-watchdog.sh --once exited 0 on discover_repos exit 127 with existing marker"
+    cat "$LAST_OUT" >&2
+    return 1
+  fi
+  if [ ! -f "$marker" ] || ! grep -qx "previously-blocked-repo" "$marker"; then
+    fail "existing .watchdog-blocked marker was cleared or altered on discover_repos failure"
+    return 1
+  fi
+  pass "autodiscovery failure preserves existing .watchdog-blocked marker"
+}
+
 test_autodiscovery_exit_127_fails_watchdog_smoke
 test_autodiscovery_timeout_124_fails_watchdog_smoke
 test_autodiscovery_success_still_passes_watchdog_smoke
 test_autodiscovery_mktemp_failure_fails_watchdog_smoke
 test_autodiscovery_timeout_passes_kill_escalation
 test_autodiscovery_real_timeout_reaps_sigterm_ignorer
+test_autodiscovery_mktemp_failure_preserves_blocked_marker
+test_autodiscovery_exit_127_preserves_blocked_marker
 
 echo "Summary: $PASSED passed, $FAILED failed"
 [ "$FAILED" -eq 0 ]

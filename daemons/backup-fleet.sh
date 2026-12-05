@@ -517,8 +517,6 @@ $real_dir"
       mv "$temp_json" "$REPOS_STATUS" || rm -f "$temp_json"
       if [ "$any_blocked" -eq 1 ]; then
         write_blocked_marker "$blocked_names"
-      else
-        clear_blocked_marker
       fi
       log "=== cycle end (FAILED: autodiscovery scratch file creation failed) ==="
       exit 1
@@ -583,8 +581,6 @@ $real_dir"
   if [ "$autodiscovery_failed" -eq 1 ]; then
     if [ "$any_blocked" -eq 1 ]; then
       write_blocked_marker "$blocked_names"
-    else
-      clear_blocked_marker
     fi
     log "=== cycle end (FAILED: autodiscovery exit $autodiscovery_exit) ==="
     exit 1
