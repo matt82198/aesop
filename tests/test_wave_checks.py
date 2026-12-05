@@ -136,6 +136,15 @@ class WaveFactsTests(unittest.TestCase):
             self.assertEqual(suite["passed"], 1 if green else None)
             self.assertEqual(suite["skipped"], 1 if green else None)
 
+    def test_failed_repair_preserves_observed_missing_file(self):
+        missing = {"passed": False, "exitCode": 0, "missingFiles": ["lost.txt"], "error": None}
+        built = {"verified": False, "filesWritten": [], "error": "repair could not read lost.txt",
+                 "selfCheck": missing}
+        wave_loop_mod._check_built_item({"selfCheckCmd": "unused"}, built, self.driver, ["lost.txt"])
+        self.assertEqual(built["selfCheck"], missing)
+        self.assertEqual(built["filesWritten"], ["lost.txt"])
+        self.assertEqual(built["error"], "repair could not read lost.txt")
+
     def test_grader_boundaries(self):
         line = "AESOP_SHARD_COUNT mode=pytest expected=3 ran=2 skipped=1"
         with self.assertRaises(ValueError):

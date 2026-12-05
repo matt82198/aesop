@@ -2227,7 +2227,10 @@ def _check_built_item(item, built, driver, previous_files=()):
         files = list(dict.fromkeys([*previous_files, *files]))
         built["filesWritten"] = files
     if not built.get("verified"):
-        built.pop("selfCheck", None)
+        # A failed repair can leave the output unreadable before a new check runs.
+        # Keep the last observed failure alongside the new dispatch error.
+        if built.get("selfCheck", {}).get("passed"):
+            built.pop("selfCheck")
         return
     root = Path(item.get("workDir", ".")).resolve()
     facts = item_self_check({"selfCheckCmd": item["selfCheckCmd"], "filesWritten": files},
