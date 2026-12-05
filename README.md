@@ -47,7 +47,7 @@ lane in a worktree -> pre-push gates -> run the checks in a throwaway worktree
 - The verifier recomputes the tree hash from its own checkout and never trusts the number in the receipt. It exits 0 for valid, 1 for invalid and 2 when it cannot evaluate (`tools/verify_receipt.py:3`).
 - A passing receipt proves that the key holder ran the named parts on that tree and got those exit codes. It does not prove the parts were run honestly (`tools/verify_receipt.py:5-9`).
 
-The pre-push policy holds 23 checks <!-- count: grep -cE '^check_[a-z_]+\(\)' hooks/pre-push-policy.sh -> 23 -->, one of them the secret scan that blocks a push (`hooks/pre-push-policy.sh:796`).
+The pre-push policy calls 25 distinct check functions <!-- count: 24 called from main plus check_escape_rate from its EXIT trap -->, including the secret scan that can block a push (`hooks/pre-push-policy.sh:4175`).
 
 ### System diagram
 
@@ -59,7 +59,7 @@ Mermaid source: [docs/img/kernel-boundary.mmd](./docs/img/kernel-boundary.mmd)
 
 ## Try it in two minutes, no API keys
 
-You need Node.js 18 or newer (`package.json:54-55`), Python 3.11 or newer (`pyproject.toml:19`) and git.
+You need Node.js 18 or newer (`package.json:57-59`), Python 3.11 or newer (`pyproject.toml:19`) and git.
 
 ```bash
 npx @matt82198/aesop dash --demo
@@ -101,6 +101,13 @@ Every path below exists on the main branch.
 | Example | Scanner template | `scan/fleet-scan.example.mjs` | An IOC scanner to copy and configure. |
 | Example | Lane contract | `LANE-CONTRACT.md` | One project's dispatch contract. Not in the package. |
 | Example | This repo's metrics and tests | `stats.json`, `tests/` | Counts and suites for Aesop itself. Not in the package. |
+
+The source checkout includes these additions since v0.12.1.
+
+- Open the chat TUI with `aesop chat`. Set `AESOP_CHAT_BACKEND=orchestrator` to talk to a listening orchestrator.
+- To run a headless worker, set `seats.worker.backend` to `codex-exec` or `agy-headless`. [Driver configuration](./driver/CLAUDE.md)
+- On Linux, `sh daemons/install-tasks.sh install` schedules the watchdog with a systemd user timer. Add `--cron` to print a crontab entry.
+- Arm squash auto-merge for a specific head with `python tools/auto_merge.py PR --arm --head FULL_SHA --repo OWNER/NAME`.
 
 ## Fill in the gaps
 

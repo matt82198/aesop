@@ -9,7 +9,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-(None yet.)
+### Added
+
+- `aesop chat` can send turns to a listening orchestrator. The TUI adds an `@worker` picker and Ctrl+O to expand pointers. Use `/peers` to see the roster and `/use` to send a task request to the orchestrator (#1430, #1529, #1496).
+- Worker seats can run `codex exec` or `agy -p` in a worktree. `aesop doctor` checks for the CLI selected by `seats.worker.backend` (#1479, #1480).
+- Peer terminals can verify the same passkey approval for a request that names its executor and exact revision (#1520).
+- `aesop report change-summary` and `aesop report proof-receipt` keep a copy of the original input and return a pointer to it. Both support local Qwen selection and an optional Haiku fallback (#1564).
+- Linux users can install a systemd user timer for the watchdog, opt in to the merge queue, or print equivalent crontab entries (#1550).
+- `tools/auto_merge.py --arm` can arm GitHub squash auto-merge for one PR while checks are pending. It requires the repository and full head SHA (#1514).
+- `tools/verify_handback.py` checks a worker's signed receipt, clean worktree, changed paths and test result. `tools/retry_ledger.py` records failed attempts and blocks a task at its retry limit (#1485, #1487).
+- `tools/record_acr_verdict.py` records a whole-PR review verdict in the review ledger (#1569).
+- A read-only fleet probe discovers workers, and a message-bus reader follows peer events. Scripts under `tools/chain/` also provide bounded JSON summaries of PRs, feeds, worktrees and failed checks (#1531, #1483).
+- Contributors can open the repository in an Ubuntu 24.04 dev container (#1538).
+
+### Changed
+
+- The chat TUI reuses wrapped lines and renders only the visible conversation, reducing redraw work as history grows (#1458).
+- The worker pool routes tasks to Qwen, Codex, Agy and Claude and staggers Agy launches (#1532).
+- The PR sweeper arms only the reviewed head and disarms a PR when its current head lacks approval (#1542).
+- Receipt runs on the same machine serialize their test matrices. Shard timeouts now use recorded runtimes (#1526, #1535).
+- The lane contract now has a common floor and separate per-step files in `contract/` (#1423).
+
+### Fixed
+
+- The installer writes hooks where Git actually reads them in linked worktrees and in repositories with a custom hooks path (#1494).
+- Headless Codex workers again use automatic review. Hosted OpenAI-compatible workers check the configured model for structured-output support (#1484, #1419).
+- Ollama warns about dense input, refuses prompts that exceed its window and rejects replies when the reported prompt count fills it. The OpenAI-compatible Ollama route also accounts for the fixed window on `/v1` (#1506, #1510, #1511, #1512).
+- The fleet probe recovers from stalled polls and connects to the loopback address it validated. The bus reader keeps partial lines for the next read and accounts for skipped bytes (#1541, #1543).
+- The Linux pre-push check examines every pushed ref. Its default comparison uses the branch's merge base, and Docker Desktop utility VMs no longer count as WSL test distributions (#1522, #1549, #1486).
+- Gate checks resolve base-checkout files against the remote base. The CLAUDE.md sync check accepts a clean checkout at the remote tip, and headroom reporting identifies conflicted merge previews (#1497, #1509, #1521, #1495, #1491).
+- Receipt runs isolate shard input, reject silent shard exits and give the WSL copy its own worktree. A refused red push leaves a local refusal record, and old flush logs are pruned (#1473, #1544, #1500).
+- `auto_merge.py --loop` waits for pending checks between rounds. The PR sweeper finds review records from linked worktrees and can also read the user's review ledger (#1509, #1565, #1570).
+- Fleet backups discover repositories under a timeout and no longer hang on Git credential prompts. Boot reads the state file selected by `AESOP_LIVE_STATE` (#1566, #1492, #1553).
+- Opening an event store takes the append lock before reading its metadata and retries transient Windows permission errors (#1519, #1508).
+- Windows dashboard clients receive the HTTP error response when the server rejects a request before reading its body (#1552).
+- The agent-prompt hygiene check flags `.env` file references without flagging unrelated text that contains the same characters (#1481).
 
 ## [0.12.1] - 2026-11-23
 
