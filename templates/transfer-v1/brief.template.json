@@ -1,0 +1,9 @@
+{
+  "lines": [
+    "TASK {task}"
+  ],
+  "detail": [
+    "goal",
+    "instructions"
+  ]
+}

@@ -1,0 +1,20 @@
+{
+  "lines": [
+    "TASK {task}",
+    "PURPOSE: {purpose}; status: {purpose_status}",
+    "SENDER {sender}",
+    "RECIPIENT {recipient}",
+    "REPLY-TO {reply_to}",
+    "WORKTREE {worktree}",
+    "BRANCH {branch}",
+    "BASE-SHA {base_sha}",
+    "BRIEF-PATH {brief_path}",
+    "BRIEF-SHA256 {brief_sha256}",
+    "REPORT-PATH {report_path}",
+    "SUBJECT-ROOT {subject_root}",
+    "KIND {kind}"
+  ],
+  "detail": [
+    "text"
+  ]
+}

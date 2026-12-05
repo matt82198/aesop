@@ -1,0 +1,20 @@
+{
+  "argv": [
+    "codex",
+    "exec",
+    "--json",
+    "--output-schema",
+    {
+      "$bind": "schema"
+    },
+    "-o",
+    {
+      "$bind": "output"
+    },
+    "-"
+  ],
+  "stdin": {
+    "$bind": "prompt"
+  },
+  "result": "output-file"
+}
