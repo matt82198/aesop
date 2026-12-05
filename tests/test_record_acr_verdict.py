@@ -173,7 +173,9 @@ def tearDownModule():
 def _write_verdict(path, *, verdict="APPROVED", repo="matt82198/aesop",
                    pr_number=1565, head_sha=None, diff_sha256=None,
                    base_sha=None, declared_intent=None, diff_files=None,
-                   attest=True, state_dir=None, run_id=None):
+                   attest=True, state_dir=None, run_id=None,
+                   seat_kind="cli", raw_bytes=b'{"findings":[]}\n',
+                   review_evidence=None):
     _ensure_fixture_repo()
     if head_sha is None:
         head_sha = HEAD_A
@@ -208,8 +210,22 @@ def _write_verdict(path, *, verdict="APPROVED", repo="matt82198/aesop",
     run_dir = target_state / "runs" / rid
     run_dir.mkdir(parents=True, exist_ok=True)
     seat_raw = run_dir / "seat-1.raw"
-    raw_bytes = b'{"findings":[]}\n'
     seat_raw.write_bytes(raw_bytes)
+    if review_evidence is None:
+        review_evidence = [
+            {
+                "seat_id": "review-codex",
+                "kind": seat_kind,
+                "model_id": "gpt-6.2-astra",
+                "provider": "openai",
+                "status": "completed",
+                "exit_status": 0,
+                "output_bytes": len(raw_bytes),
+                "output_sha256": hashlib.sha256(raw_bytes).hexdigest(),
+                "raw_output_path": str(seat_raw),
+                "findings_count": 0,
+            }
+        ]
 
     payload = {
         "verdict": verdict,
@@ -230,20 +246,7 @@ def _write_verdict(path, *, verdict="APPROVED", repo="matt82198/aesop",
             "skipped_for_size": [],
             "seat_error": None,
         },
-        "review_evidence": [
-            {
-                "seat_id": "review-codex",
-                "kind": "cli",
-                "model_id": "gpt-6.2-astra",
-                "provider": "openai",
-                "status": "completed",
-                "exit_status": 0,
-                "output_bytes": len(raw_bytes),
-                "output_sha256": hashlib.sha256(raw_bytes).hexdigest(),
-                "raw_output_path": str(seat_raw),
-                "findings_count": 0,
-            }
-        ],
+        "review_evidence": review_evidence,
         "review_run_id": rid,
         "verdict_path": str(run_dir / "verdict.json"),
     }
@@ -766,6 +769,57 @@ class TestRecordAcrVerdict(unittest.TestCase):
                 self.assertEqual(rc2, 1)
                 self.assertFalse(ledger2.exists())
 
+    def test_p0_heuristic_only_verdict_without_model_seat_fails_closed(self):
+        mod = _load_tool()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            heur_raw = tmp_path / "seat-0.raw"
+            heur_bytes = b"[]"
+            heur_raw.write_bytes(heur_bytes)
+            vf = _write_verdict(
+                tmp_path / "heur-only.json",
+                review_evidence=[
+                    {
+                        "seat_id": "heuristic-v1",
+                        "kind": "heuristic",
+                        "model_id": None,
+                        "provider": None,
+                        "status": "completed",
+                        "exit_status": None,
+                        "output_bytes": len(heur_bytes),
+                        "output_sha256": hashlib.sha256(heur_bytes).hexdigest(),
+                        "raw_output_path": str(heur_raw),
+                        "findings_count": 0,
+                    },
+                    {
+                        "seat_id": "review-codex",
+                        "kind": "cli",
+                        "model_id": "gpt-6.2-astra",
+                        "provider": "openai",
+                        "status": "not-consulted",
+                        "exit_status": None,
+                        "output_bytes": None,
+                        "output_sha256": None,
+                        "raw_output_path": None,
+                        "findings_count": 0,
+                    },
+                ],
+            )
+            ledger = tmp_path / "heur.jsonl"
+            rc = mod.main(["--verdict-file", str(vf), "--ledger", str(ledger)])
+            self.assertEqual(rc, 1)
+            self.assertFalse(ledger.exists())
+
+    def test_p0_zero_byte_seat_capture_fails_closed(self):
+        mod = _load_tool()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            vf = _write_verdict(tmp_path / "empty-cap.json", raw_bytes=b"")
+            ledger = tmp_path / "empty-cap.jsonl"
+            rc = mod.main(["--verdict-file", str(vf), "--ledger", str(ledger)])
+            self.assertEqual(rc, 1)
+            self.assertFalse(ledger.exists())
+
     def test_p0_hunk_split_tampered_slice_fails_closed(self):
         mod = _load_tool()
         with tempfile.TemporaryDirectory() as tmp:
@@ -811,6 +865,57 @@ class TestRecordAcrVerdict(unittest.TestCase):
                 ])
                 self.assertEqual(rc2, 1)
                 self.assertFalse(ledger2.exists())
+
+    def test_p0_heuristic_only_verdict_without_model_seat_fails_closed(self):
+        mod = _load_tool()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            heur_raw = tmp_path / "seat-0.raw"
+            heur_bytes = b"[]"
+            heur_raw.write_bytes(heur_bytes)
+            vf = _write_verdict(
+                tmp_path / "heur-only.json",
+                review_evidence=[
+                    {
+                        "seat_id": "heuristic-v1",
+                        "kind": "heuristic",
+                        "model_id": None,
+                        "provider": None,
+                        "status": "completed",
+                        "exit_status": None,
+                        "output_bytes": len(heur_bytes),
+                        "output_sha256": hashlib.sha256(heur_bytes).hexdigest(),
+                        "raw_output_path": str(heur_raw),
+                        "findings_count": 0,
+                    },
+                    {
+                        "seat_id": "review-codex",
+                        "kind": "cli",
+                        "model_id": "gpt-6.2-astra",
+                        "provider": "openai",
+                        "status": "not-consulted",
+                        "exit_status": None,
+                        "output_bytes": None,
+                        "output_sha256": None,
+                        "raw_output_path": None,
+                        "findings_count": 0,
+                    },
+                ],
+            )
+            ledger = tmp_path / "heur.jsonl"
+            rc = mod.main(["--verdict-file", str(vf), "--ledger", str(ledger)])
+            self.assertEqual(rc, 1)
+            self.assertFalse(ledger.exists())
+
+    def test_p0_zero_byte_seat_capture_fails_closed(self):
+        mod = _load_tool()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            vf = _write_verdict(tmp_path / "empty-cap.json", raw_bytes=b"")
+            ledger = tmp_path / "empty-cap.jsonl"
+            rc = mod.main(["--verdict-file", str(vf), "--ledger", str(ledger)])
+            self.assertEqual(rc, 1)
+            self.assertFalse(ledger.exists())
 
 
 if __name__ == "__main__":

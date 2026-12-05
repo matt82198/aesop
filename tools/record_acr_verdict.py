@@ -120,43 +120,50 @@ def _normalize_patch_text(text):
     return re.sub(r"(?<!\r)\r\n", "\n", text)
 
 
-def _verify_capture_file(raw_path, size, digest, context):
+def _verify_capture_file(raw_path, size, digest, context, *, require_nonempty=False):
+    min_size = 1 if require_nonempty else 0
     if (
         not isinstance(raw_path, str)
         or not raw_path
         or isinstance(size, bool)
         or not isinstance(size, int)
-        or size < 0
+        or size < min_size
         or not isinstance(digest, str)
         or not _HEX64_RE.fullmatch(digest)
     ):
-        raise VerdictRecordError("%s has malformed capture metadata" % context)
+        raise VerdictRecordError("%s has malformed or empty capture metadata" % context)
     try:
         raw = Path(raw_path).read_bytes()
     except OSError as exc:
         raise VerdictRecordError("%s missing raw capture %s: %s" % (context, raw_path, exc)) from exc
-    if len(raw) != size or hashlib.sha256(raw).hexdigest() != digest:
+    if (require_nonempty and not raw) or len(raw) != size or hashlib.sha256(raw).hexdigest() != digest:
         raise VerdictRecordError("%s capture does not match recorded size/sha256" % context)
 
 
 def _verify_seat_evidence(seats, path_label):
     if not isinstance(seats, list) or not seats:
         raise VerdictRecordError("verdict file %s missing non-empty review_evidence" % path_label)
-    completed_count = 0
+    completed_model_count = 0
     for seat in seats:
-        req = ("seat_id", "status", "raw_output_path", "output_bytes", "output_sha256")
+        req = ("seat_id", "kind", "status", "raw_output_path", "output_bytes", "output_sha256")
         if not isinstance(seat, dict) or any(k not in seat for k in req):
             raise VerdictRecordError("verdict file %s has malformed review_evidence entry" % path_label)
         seat_id = seat["seat_id"]
+        kind = seat["kind"]
         status = seat["status"]
-        if not isinstance(seat_id, str) or not seat_id or status not in (
-            "completed", "failed", "capture-error", "not-consulted", "unavailable"
+        if (
+            not isinstance(seat_id, str)
+            or not seat_id.strip()
+            or not isinstance(kind, str)
+            or not kind.strip()
+            or status not in ("completed", "failed", "capture-error", "not-consulted", "unavailable")
         ):
-            raise VerdictRecordError("verdict file %s has invalid seat status in review_evidence" % path_label)
+            raise VerdictRecordError("verdict file %s has invalid seat metadata in review_evidence" % path_label)
         if status in ("failed", "capture-error"):
             raise VerdictRecordError("verdict file %s seat %s ended in %s" % (path_label, seat_id, status))
-        if status == "completed":
-            completed_count += 1
+        is_heuristic = kind.strip().lower() == "heuristic" or seat_id.strip().lower().startswith("heuristic")
+        if status == "completed" and not is_heuristic:
+            completed_model_count += 1
 
         raw_path = seat["raw_output_path"]
         size = seat["output_bytes"]
@@ -177,6 +184,7 @@ def _verify_seat_evidence(seats, path_label):
                     chunk["output_bytes"],
                     chunk["output_sha256"],
                     "verdict file %s seat %s chunk %s" % (path_label, seat_id, chunk["index"]),
+                    require_nonempty=True,
                 )
             continue
 
@@ -184,10 +192,16 @@ def _verify_seat_evidence(seats, path_label):
             if status == "completed" or size is not None or digest is not None:
                 raise VerdictRecordError("verdict file %s completed seat %s lacks raw capture" % (path_label, seat_id))
             continue
-        _verify_capture_file(raw_path, size, digest, "verdict file %s seat %s" % (path_label, seat_id))
+        _verify_capture_file(
+            raw_path,
+            size,
+            digest,
+            "verdict file %s seat %s" % (path_label, seat_id),
+            require_nonempty=(status == "completed"),
+        )
 
-    if completed_count == 0:
-        raise VerdictRecordError("verdict file %s has no completed review seat" % path_label)
+    if completed_model_count == 0:
+        raise VerdictRecordError("verdict file %s has no completed non-heuristic review seat" % path_label)
 
 
 def _verify_always_review_and_extract_chunks(data, path_label):
@@ -299,6 +313,10 @@ def _verify_pr_check_attestation(data, path_label, state_dir=None):
     decided_by = data.get("decided_by")
     if not isinstance(decided_by, str) or not decided_by.strip():
         raise VerdictRecordError("verdict file %s missing pr-check decided_by" % path_label)
+    if "review_seat" in data:
+        review_seat = data.get("review_seat")
+        if not isinstance(review_seat, str) or not review_seat.strip() or review_seat.strip().lower() == "none":
+            raise VerdictRecordError("verdict file %s ran without a model review_seat" % path_label)
     for gate_key in ("layer1_result", "primitives_result"):
         gate_val = data.get(gate_key)
         if not isinstance(gate_val, dict) or gate_val.get("passed") is not True:
