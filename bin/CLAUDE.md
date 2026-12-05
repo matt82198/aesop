@@ -64,7 +64,7 @@ require(commandMap[args[0]]); // Load + run; returns immediately after
 aesop lint      encoding|claudemd|commit|deadcode|docstring|filesize|imports|todos|bash
 aesop gate      secret-scan|dispatch|spec-contract|portability|stateapi|subprocess|watcher|metrics
 aesop verify    dashboard|activity-filter|cost-panel|dispatch-panel|failure-drilldown|prboard|scorecards|submit-encoding|wave-telemetry|test-coverage|counts
-aesop wave      preflight|manifest-lint|template|scorecard|resume
+aesop wave      preflight|manifest-lint|template|scorecard|resume `aesop wave evidence prepare MANIFEST` produces arguments for flat dispatch. `log FILE` and `diff FILE --failure-log LOG` work independently. Pass `-` for binary stdin. `recover SHA --output FILE` writes the verified original bytes to a new file.
 aesop state     query|rebuild|verify|ensure
 aesop tracker   autoclose|guard|reconcile
 aesop cost      ceiling|projection|forecast|econ

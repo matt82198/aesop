@@ -91,6 +91,8 @@ export const meta = {
 
 let A = args || {}
 if (typeof A === 'string') { try { A = JSON.parse(A) } catch (e) { A = {} } }  // args may arrive as a JSON string
+const preparedEvidence = A.format === 'aesop.wave-evidence.v1'
+if (preparedEvidence) A = A.manifest || {}
 const WORK = A.workDir
 const TEST = A.testCmd
 const ITEMS = Array.isArray(A.items) ? A.items : []
@@ -404,12 +406,13 @@ function nextLabel(prefix) { return `${prefix}:${++_labelCounter}` }
 
 // ---------------- Integrate + bounded Repair ----------------
 function verify(tag, ph, testCommands) {
+  const promptFor = cmd =>
+    `In ${WORK}, run once: ${cmd}. Save full output in a unique log. Use EXIT CODE (bash set -o pipefail if piping). Green only on exit 0 with no failures. From the full log report exact passed/failed counts and map every failing test to its owning slug (${ITEMS.map(i => i.slug).join(', ')}). On failure run aesop wave evidence log <saved-log> and give Repair the diagnostic and log path in detail. Do not modify repo files.`
   // If testCommands array provided, run each as a separate agent and merge verdicts.
   if (testCommands && Array.isArray(testCommands) && testCommands.length > 0) {
     return parallel(testCommands.map((cmd) => () =>
       agent(
-        `Working dir: ${WORK}. Run: ${cmd}  (PowerShell or Git Bash). Output: tail -n 40 to keep context bounded.\n` +
-        `Derive pass/fail from EXIT CODE (use bash set -o pipefail if piping). Report exact passed/failed counts, green=(failed===0), and for each failing test map it to the responsible item slug from this set: ${ITEMS.map(i => i.slug).join(', ')} (infer from the file/module in the traceback; a file is owned by exactly one item). Do not modify files.`,
+        promptFor(cmd),
         { label: nextLabel(`verify:${tag}`), phase: ph, model: 'haiku', schema: VERIFY }
       )
     )).then((results) => {
@@ -427,8 +430,7 @@ function verify(tag, ph, testCommands) {
   } else {
     // Single test command (backward compatible).
     return agent(
-      `Working dir: ${WORK}. Run: ${TEST}  (PowerShell or Git Bash). Output: tail -n 40 to keep context bounded.\n` +
-      `Derive pass/fail from EXIT CODE (use bash set -o pipefail if piping). Report exact passed/failed counts, green=(failed===0), and for each failing test map it to the responsible item slug from this set: ${ITEMS.map(i => i.slug).join(', ')} (infer from the file/module in the traceback; a file is owned by exactly one item). Do not modify files.`,
+      promptFor(TEST),
       { label: `verify:${tag}`, phase: ph, model: 'haiku', schema: VERIFY }
     )
   }
@@ -534,7 +536,8 @@ while (v && !v.green && round < CAP) {
       lastTestOutputSection(it) +
       `\n** SCOPED REPAIR CONTEXT (token discipline — repair cache-read tax fix, measured #1 sink): **\n` +
       `You are given ONLY (a) the failing-suite verdict above and (b) the diff of YOUR OWN files. Do NOT re-read the whole prior build context — re-reading the full build is the measured top token sink.\n` +
-      `To see exactly what you changed, run ONCE: \`git -C ${WORK} diff -- ${(it.ownsFiles || []).join(' ')}\` (your owned files only).\n` +
+      (it.ownsFilesDiff ? 'Use the supplied diff first. Recover its full source if a needed change is outside the excerpt.\n' :
+        'Save the diff once with git diff --output=<local-file> -- <owned paths> in the worktree (your owned files only). Read aesop wave evidence diff <local-file> --failure-log <saved-log> using the verification log if available.\n') +
       ownsFilesDiffSection(it) +
       `You MAY read your OWNED files and the named contract (${HINT}); do NOT read sibling workers' files or dump the whole build.\n` +
       `\n** TARGETED TEST DISCIPLINE (latency fix #1): **\n` +
@@ -545,8 +548,8 @@ while (v && !v.green && round < CAP) {
       `  - Do NOT run the full 'npm test' / 'python -m unittest discover' / 'pytest' suite yourself.\n` +
       `\n** RUN-ONCE-TO-FILE (latency fix #1): **\n` +
       `When running a command that produces verbose output:\n` +
-      `  1. Run it ONCE with full timeout (>= 5 minutes): cmd > /tmp/repair-output.log 2>&1; echo "exit=$?" >> /tmp/repair-output.log\n` +
-      `  2. Read the file to see results (tail, grep, etc) — never re-run the suite to see another slice.\n` +
+      '  1. Run it ONCE with full timeout (>= 5 minutes). Save full output to a unique local log and record the exit code separately.\n' +
+      '  2. For a failing run, read aesop wave evidence log <saved-log> first. Use the full saved output for any missing failures or counts.\n' +
       `  3. Fix based on that ONE output; multiple runs of the same suite burn wall-clock minutes.\n` +
       `\nFix ONLY your owned files with Edit/Write. Report.${timeboxLine()}`
     return agent(repairPrompt, { label: `repair:${it.slug}`, phase: 'Repair', model: 'haiku', schema: DONE })

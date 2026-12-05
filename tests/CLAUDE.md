@@ -8,6 +8,8 @@
 
 ## Test Suite Map & Run Commands
 
+Run `python -m unittest tests.test_context_evidence tests.test_transcript_digest tests.test_wave_evidence` to verify excerpt selection and full-source recovery. Run `node --test tests/buildsystem-template.test.mjs` to verify delivery to Build and Repair.
+
 Suite counts are computed LIVE from `git ls-files` (no stored artifact; `tests/SUITE-COUNTS.json` was removed in #830). Run `python tools/gen_suite_counts.py --json` for the current Node/Shell/Python counts.
 
 **Shell**: Discovered dynamically from `tests/*.test.sh`, `tests/test_*.sh`, `tests/test-*.sh` plus `hooks/pre-push-policy.sh --test`.
@@ -21,8 +23,7 @@ CI failure excerpts: `tests/ci-excerpt.test.mjs` checks the public CLI against t
 Its multi-step fixture resolves GitHub pointers against the original step text and file pointers against the concatenated input. Repeated assertion text at different timestamps makes a wrong landing observable.
 **HOME isolation (GAP fixed 2026-10-06)**: every Node test invocation MUST load `tests/helpers/isolated-env.mjs` via `--import` (wired into `npm run test:node`/`npm test` and `.github/workflows/ci.yml`'s Node steps, both wrapped with `python tools/test_isolation_tripwire.py` for behavioral proof). `tests/isolated-home-tripwire.test.mjs` is the red-first tripwire: it fails under plain `node --test` (no `--import`) and passes only via the wired command -- proving the fixture is actually loaded, not just present on disk (PR #831 shipped the fixture but never wired it into any invocation).
 
-Source-backed report checks run with `node --test tests/chat-report.test.mjs`. Run `python -m unittest tests.test_context_evidence` for context-pack excerpt selection, byte recovery and corruption checks.
-Run `python -m unittest tests.test_transcript_digest` for transcript error selection and full JSONL recovery.
+Source-backed report regression checks run with `node --test tests/chat-report.test.mjs`.
 
 **Python**: Discovered dynamically from `tests/test_*.py`.
 Native ticket qualification and offline receipt labels: `python -m unittest tests.test_native_qualification`.

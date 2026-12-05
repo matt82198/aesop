@@ -114,7 +114,7 @@ Use `aesop ask --split-claudemd-line` for a single line already reported in exce
 | 5 | timeout |
 | 6 | boundary refused (Anthropic host, Claude model id, `cli`/`claude` provider type); no request is sent |
 
-`ask --proof-receipt` takes JSON stdin with `data.sha`, `data.shell` and `data.menu`. Each menu entry supplies a unique string ID, revision (`sha`), shell, scenario, exit code (`exit`) and elapsed seconds.
+`ask --proof-receipt` takes JSON stdin with `data.sha`, `data.shell` and `data.menu`. Each menu entry supplies a unique string ID, revision (`sha`), shell, scenario, exit code (`exit`) and elapsed seconds. The `report proof-receipt` command returns the first eligible ID locally, or `NONE`. See [REPORT.md](REPORT.md) for transcript error selection and recovery.
 The native Ollama request offers IDs proving a successful exit during a held stream on that revision and shell within three seconds, plus `"NONE"`. The pipe buffers the reply until it validates one JSON string from that enum. An invalid reply exits 4 with empty answer text.
 The schema-constrained turn always goes through the native harness (the driver has no `responseSchema`). `--proof-receipt` and `--change-summary` cannot be combined (exit 2).
 
@@ -122,7 +122,7 @@ The schema-constrained turn always goes through the native harness (the driver h
 
 Failure classes come from the engine's `error: <provider>: <class>: <reason>` lines (connect=3, timeout=5, refused=6, else 4). Tests: `tests/chat-ask.test.mjs` (spawns the real CLI against a fake 127.0.0.1 server; unchanged by the move to the driver) and `tests/chat-ask-driver.test.mjs` (the turn goes through the driver, the flag, no process left behind).
 
-Source-backed change summaries, proof receipts and transcript error selection use the commands in [REPORT.md](REPORT.md).
+Source-backed change summaries and proof receipts use the CLI in [REPORT.md](REPORT.md).
 ## Activity feed (`chat/activity_feed.mjs`)
 
 Every `aesop ask` appends JSONL events to ONE per-user file shared by every checkout: `<HOME || USERPROFILE || homedir()>/.aesop/state/chat/activity.jsonl` (override: `AESOP_ACTIVITY_FEED`; `AESOP_STATE_ROOT` is not consulted). The same rule is `driver/activity_feed.py` `feed_path`; keep the two in step. The Python driver (`run_turn`, `OpenAICompatibleDriver`) writes the same schema, with `from` from `AESOP_FROM`: `start {job, ts, from, model, prompt, prompt_bytes, stdin_preview (first 2 KB), stdin_bytes}`, `chunk {job, seq, text}` (split to <=600 chars per line), `error {job, error}` on failure, `end {job, status: ok|error|timeout|refused, exit, elapsed_ms, error?}`. One `appendFileSync` per line, so concurrent askers never interleave within a line. The file rolls to `activity.1.jsonl` at 5 MB. Write failures never change the ask's stdout or exit code (one stderr warning). Caller label: `--from <name>`, else `AESOP_CALLER`, else parent process name (generic shells and node are skipped), else `agent`.

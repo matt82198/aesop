@@ -190,7 +190,7 @@ def build_context_pack(
                   Appended to pack under '[evidence]' section; size-bounded separately.
         evidence_cap: Size limit in bytes for evidence content (default 4KB).
                       Oversize evidence uses a verified source pointer and a bounded excerpt.
-        excerpt_mode: source, qwen or qwen-haiku; defaults to AESOP_CONTEXT_EXCERPT or qwen.
+        excerpt_mode: legacy selector setting. All supported values rank locally.
 
     Returns:
         ContextPack with content dict + evidence dict + manifest.
@@ -270,7 +270,7 @@ def build_context_pack(
 
 
 def _mode(mode):
-    value = mode if mode is not None else os.environ.get("AESOP_CONTEXT_EXCERPT", "qwen")
+    value = mode if mode is not None else os.environ.get("AESOP_CONTEXT_EXCERPT", "source")
     if value not in ("source", "qwen", "qwen-haiku"):
         raise ValueError("unknown context excerpt mode")
     return value
