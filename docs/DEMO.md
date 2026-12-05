@@ -40,6 +40,7 @@ Covered in this demo:
 Before starting, ensure you have:
 
 - **Node.js** v18+ (for scaffolder and CLI)
+- **Python** 3.11+ (for in-place setup and the dashboard)
 - **Git** v2.40+ (for repo setup)
 - **Bash** v4+ (for daemons; Windows: Git Bash)
 - **Claude Code CLI** v0.1+ (for `/power` and `/buildsystem` skills)
@@ -47,6 +48,7 @@ Before starting, ensure you have:
 Check versions:
 ```bash
 node --version
+python3 --version  # or python --version
 git --version
 bash --version
 claude --version
@@ -110,15 +112,21 @@ Run preflight checks to ensure everything is ready.
 npx @matt82198/aesop doctor
 ```
 
-The tool will report which prerequisites are found and their versions. All required tools (Node.js, Git, Bash) will show as available if installation succeeded. Optional tools like Python may be reported as missing, which is fine for the demo.
-
-If you see warnings about missing optional tools (Python, jq), that's OK for this demo. You can install them later.
+Check the interpreter result. Both `init` and `dash` look for `python3` or `python` on PATH. Install Python if it is missing and rerun the check.
 
 ---
 
 ## Step 4: Prime the Orchestrator (/power) (3 min)
 
-Now open Claude Code and invoke the `/power` skill. This reads your configuration and verifies the orchestrator is healthy.
+`init` prepares the toy repository. Claude Code also needs the `/power` and `/buildsystem` skills. If your profile already has them, open Claude Code in `~/my-demo-project`. On a clean profile, set `AESOP_SRC` to the absolute path of the Aesop source checkout from the dashboard example and install the skills first.
+
+```bash
+AESOP_SRC=/path/to/aesop
+mkdir -p ~/.claude/skills
+cp -R "$AESOP_SRC/skills/power" "$AESOP_SRC/skills/buildsystem" ~/.claude/skills/
+```
+
+Start Claude Code in the toy project and invoke `/power`.
 
 ```
 /power
@@ -127,7 +135,7 @@ Now open Claude Code and invoke the `/power` skill. This reads your configuratio
 What `/power` does:
 1. Reads `~/.claude/CLAUDE.md` (your global orchestrator rules)
 2. Reads `aesop.config.json` (your fleet configuration)
-3. Checks `state/STATE.md` (current phase and next steps)
+3. Looks for `STATE.md` in the project root and can create it there on first setup
 4. Validates that daemons are healthy (checks heartbeat files)
 5. Reports a health brief
 
@@ -136,9 +144,7 @@ The skill will report:
 - Daemon health status (may show warnings on first run if heartbeat files don't exist yet)
 - Current phase and next steps
 
-If you see warnings about missing heartbeat files on first run, this is normal—they'll be created after the watchdog starts.
-
-If you see errors about missing CLAUDE.md or heartbeat files, don't worry—they'll be created on first startup. Re-run `/power` after a few seconds.
+The toy repository can show missing daemon heartbeats on first run. Its `init` setup creates the project configuration. Heartbeats come from a running fleet.
 
 ---
 
@@ -190,7 +196,7 @@ The orchestrator will:
 4. Report completed PRs, test results, and merge status
 5. Print a summary with duration, cost, and files changed
 
-Actual output varies based on your backlog size, task complexity, and system performance. Review `state/BUILDLOG.md` for detailed progress and `state/STATE.md` for current phase.
+Actual output varies with your backlog, task complexity and system performance. Review `BUILDLOG.md` for wave progress and `STATE.md` for the current phase.
 
 ---
 
@@ -202,7 +208,7 @@ You just ran a complete Aesop wave cycle:
 2. **Dispatch** (Aesop) → analyzed tasks, assigned agents
 3. **Execution** → 3+ Haiku agents worked in parallel (each in their own worktree)
 4. **Verification** → tests passed, code reviewed, merged
-5. **Checkpoint** → progress saved to `state/STATE.md` and `state/BUILDLOG.md`
+5. **Checkpoint** → progress saved to `STATE.md` and `BUILDLOG.md` in the project root
 
 Each wave is independent. You can run wave 2 with a new backlog, or pause and review results.
 
@@ -214,8 +220,8 @@ Now that you've seen it work, explore:
 
 ### 1. Check the state files
 ```bash
-cat state/STATE.md          # Current phase and next steps
-cat state/BUILDLOG.md       # Append-only progress log
+cat STATE.md                # Current phase and next steps
+cat BUILDLOG.md             # Progress log once a wave has written it
 ```
 
 ### 2. View the dashboard (optional)
@@ -225,13 +231,9 @@ npx @matt82198/aesop dash  # Launches http://localhost:8770
 
 Monitor waves in real-time: see active agents, heartbeats, logs, and costs.
 
-### 3. Check the daemons
-```bash
-ls -la daemons/
-bash daemons/run-watchdog.sh --once  # Run watchdog once (no daemon)
-```
+### 3. Explore the daemons (optional)
 
-The watchdog handles backup, secret scanning, and fleet health checks.
+The daemon scripts ship in the Aesop source checkout and in a full scaffold. From the toy project, you can inspect the [watchdog script](../daemons/run-watchdog.sh). To run a watchdog check in a configured harness, follow the [installation guide](INSTALL.md).
 
 ### 4. Review the configuration
 ```bash
@@ -257,28 +259,14 @@ See [CONFIGURE.md](CONFIGURE.md) and [INSTALL.md](INSTALL.md) for full details.
 
 ## Troubleshooting
 
-**Q: `/power` says "CLAUDE.md not found"**
-- A: Copy the skills to your Claude Code home:
-  ```bash
-  cp -r skills/power ~/.claude/skills/
-  cp -r skills/buildsystem ~/.claude/skills/
-  ```
+**Q: Claude Code does not recognize `/power`**
+- Follow the skill installation in Step 4, then reopen Claude Code in `~/my-demo-project`. If `/power` reports a missing project `CLAUDE.md`, check that Step 2 completed in that directory.
 
 **Q: `aesop doctor` reports missing Python**
-- A: Python is optional for the demo. If you want secret scanning or log rotation, install it:
-  ```bash
-  python3 --version  # Check if installed
-  pip install pyyaml  # If needed
-  ```
-
-**Q: Watchdog fails with "not inside a git repository"**
-- A: Make sure you've run the scaffold from a location with git installed and initialized. Re-run scaffold:
-  ```bash
-  cd ~/my-demo-project && npx @matt82198/aesop init --force
-  ```
+- Install Python 3.11+ and verify that `python3 --version` or `python --version` works in the shell where you run `init`.
 
 **Q: Dashboard won't open (port 8770 in use)**
-- A: The scaffold will use the next available port (8771, 8772, etc). Check `aesop.config.json` for the actual port.
+- In-place `init` sets `dashboard.port` to 8770. Set it to an available port in `aesop.config.json`, then rerun `npx @matt82198/aesop dash` and open the URL it prints.
 
 See [INSTALL.md](INSTALL.md) for more troubleshooting and [CONCEPTS.md](CONCEPTS.md) for deeper understanding.
 
@@ -286,10 +274,7 @@ See [INSTALL.md](INSTALL.md) for more troubleshooting and [CONCEPTS.md](CONCEPTS
 
 ## Next Steps
 
-1. **Run the full test suite** — Verify everything works:
-   ```bash
-   npm run test:all
-   ```
+1. **Run Aesop’s test suite** — In the Aesop source checkout, install the [test prerequisites](reproduce.md#reproducing-from-a-clean-clone) and run `npm run test:all`.
 
 2. **Read [FIRST-WAVE.md](FIRST-WAVE.md)** — Deep dive into the wave cycle
 
