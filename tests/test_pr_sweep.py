@@ -24,6 +24,7 @@ import importlib.util
 import io
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -1021,6 +1022,102 @@ class TestStackedPrFreshReadBeforeEveryDecision(PrSweepTestCase):
         rc, out, _ = self.run_quiet(fake)
         self.assertEqual(fake.calls_matching("pr", "merge"), [], fake.calls)
         self.assertIn("STACKED #983", out)
+
+
+class TestWorktreeReviewLedgerFallback(unittest.TestCase):
+    """When invoked from a linked worktree without its own .aesop-review/ledger.jsonl,
+    default_review_ledger_path() falls back to the primary checkout's ledger."""
+
+    def _init_repo_with_worktree(self, tmp_root):
+        main_repo = Path(tmp_root) / "main-repo"
+        wt_repo = Path(tmp_root) / "wt-repo"
+        main_repo.mkdir()
+        env = dict(os.environ)
+        env.update({
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        })
+        subprocess.run(["git", "-C", str(main_repo), "init", "-b", "main"],
+                       check=True, capture_output=True, encoding="utf-8", errors="replace", env=env)
+        (main_repo / "README.md").write_text("hi\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(main_repo), "add", "README.md"],
+                       check=True, capture_output=True, encoding="utf-8", errors="replace", env=env)
+        subprocess.run(["git", "-C", str(main_repo), "commit", "-m", "init"],
+                       check=True, capture_output=True, encoding="utf-8", errors="replace", env=env)
+        subprocess.run(["git", "-C", str(main_repo), "worktree", "add", "-b", "feat/wt", str(wt_repo)],
+                       check=True, capture_output=True, encoding="utf-8", errors="replace", env=env)
+        return main_repo.resolve(), wt_repo.resolve()
+
+    def test_linked_worktree_falls_back_to_primary_checkout_ledger(self):
+        mod = load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            main_repo, wt_repo = self._init_repo_with_worktree(tmp)
+            primary_ledger = main_repo / ".aesop-review" / "ledger.jsonl"
+            primary_ledger.parent.mkdir(parents=True, exist_ok=True)
+            write_ledger(primary_ledger, [ledger_row(1562, HEAD_A, "APPROVED", repo="acme/repo")])
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("AESOP_REVIEW_LEDGER", None)
+                resolved = mod.default_review_ledger_path(checkout_root=wt_repo)
+            self.assertEqual(resolved.resolve(), primary_ledger.resolve())
+            rows, err = mod.load_review_rows(resolved)
+            self.assertIsNone(err)
+            self.assertTrue(mod.head_has_approving_verdict(rows, "acme/repo", 1562, HEAD_A))
+
+    def test_worktree_local_ledger_wins_over_primary_checkout(self):
+        mod = load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            main_repo, wt_repo = self._init_repo_with_worktree(tmp)
+            main_ledger = main_repo / ".aesop-review" / "ledger.jsonl"
+            main_ledger.parent.mkdir(parents=True, exist_ok=True)
+            write_ledger(main_ledger, [])
+            wt_ledger = wt_repo / ".aesop-review" / "ledger.jsonl"
+            wt_ledger.parent.mkdir(parents=True, exist_ok=True)
+            write_ledger(wt_ledger, [ledger_row(1562, HEAD_A, "APPROVED", repo="acme/repo")])
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("AESOP_REVIEW_LEDGER", None)
+                resolved = mod.default_review_ledger_path(checkout_root=wt_repo)
+            self.assertEqual(resolved.resolve(), wt_ledger.resolve())
+
+    def test_env_var_wins_even_when_missing_on_disk(self):
+        mod = load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            main_repo, wt_repo = self._init_repo_with_worktree(tmp)
+            main_ledger = main_repo / ".aesop-review" / "ledger.jsonl"
+            main_ledger.parent.mkdir(parents=True, exist_ok=True)
+            write_ledger(main_ledger,
+                         [ledger_row(1562, HEAD_A, "APPROVED", repo="acme/repo")])
+            absent_env = Path(tmp) / "explicit-missing.jsonl"
+            with patch.dict(os.environ, {"AESOP_REVIEW_LEDGER": str(absent_env)}):
+                resolved = mod.default_review_ledger_path(checkout_root=wt_repo)
+            self.assertEqual(resolved, absent_env)
+            rows, err = mod.load_review_rows(resolved)
+            self.assertEqual(rows, [])
+            self.assertIsNotNone(err)
+
+    def test_missing_in_both_worktree_and_primary_stays_fail_closed(self):
+        mod = load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            _main_repo, wt_repo = self._init_repo_with_worktree(tmp)
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("AESOP_REVIEW_LEDGER", None)
+                resolved = mod.default_review_ledger_path(checkout_root=wt_repo)
+            self.assertFalse(resolved.exists())
+            rows, err = mod.load_review_rows(resolved)
+            self.assertEqual(rows, [])
+            self.assertIsNotNone(err)
+
+    def test_non_git_dir_stays_fail_closed_without_raising(self):
+        mod = load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            plain = Path(tmp) / "plain-dir"
+            plain.mkdir()
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("AESOP_REVIEW_LEDGER", None)
+                resolved = mod.default_review_ledger_path(checkout_root=plain)
+            self.assertEqual(resolved, plain.resolve() / ".aesop-review" / "ledger.jsonl")
+            self.assertFalse(resolved.exists())
 
 
 if __name__ == "__main__":

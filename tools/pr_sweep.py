@@ -274,14 +274,41 @@ def get_required_checks(pr_number, repo=None):
     raise GhError("pr checks #%s returned unexpected output: %r" % (pr_number, result))
 
 
-def default_review_ledger_path():
+def default_review_ledger_path(checkout_root=None):
     """The ACR outcome ledger: $AESOP_REVIEW_LEDGER, else this checkout's
-    .aesop-review/ledger.jsonl. The file is untracked, so a checkout without it
-    holds every PR (fail closed)."""
+    .aesop-review/ledger.jsonl, else (for a linked worktree) the primary
+    checkout's .aesop-review/ledger.jsonl via git-common-dir. The file is
+    untracked, so a checkout without it holds every PR (fail closed)."""
     env = os.environ.get(REVIEW_LEDGER_ENV)
     if env:
         return Path(env)
-    return Path(__file__).resolve().parent.parent / REVIEW_LEDGER_REL
+    root = (Path(checkout_root).resolve()
+            if checkout_root is not None
+            else Path(__file__).resolve().parent.parent)
+    local = root / REVIEW_LEDGER_REL
+    if local.exists():
+        return local
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--git-common-dir"],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            stdin=subprocess.DEVNULL,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return local
+    if proc.returncode == 0:
+        raw = (proc.stdout or "").strip()
+        if raw:
+            raw_path = Path(raw)
+            common_dir = raw_path.resolve() if raw_path.is_absolute() else (root / raw_path).resolve()
+            if common_dir.name == ".git" and common_dir.parent != root:
+                primary_ledger = common_dir.parent / REVIEW_LEDGER_REL
+                if primary_ledger.exists():
+                    return primary_ledger
+    return local
 
 
 def load_review_rows(path):
