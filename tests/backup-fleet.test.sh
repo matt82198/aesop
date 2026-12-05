@@ -940,6 +940,78 @@ EOFCONFIG
   fi
 }
 
+# ===== HEARTBEAT: written at cycle start before first repo =====
+
+test_heartbeat_written_at_cycle_start() {
+  log "HEARTBEAT: written at cycle start before first repo"
+
+  setup_fixture
+  create_mock_scanner
+
+  # Mark the repo as touched so it will be processed
+  echo "modified content" >> "$REPO_DIR/README.md"
+
+  # Explicit config with one repo
+  cat > "$AESOP_FIXTURE/aesop.config.json" << EOFCONFIG
+{
+  "repos": [
+    {"path": "$REPO_DIR", "name": "repo1"}
+  ]
+}
+EOFCONFIG
+
+  # Ensure heartbeat doesn't exist before the test
+  HEARTBEAT_PATH="$AESOP_FIXTURE/state/.watchdog-heartbeat"
+  rm -f "$HEARTBEAT_PATH"
+
+  # Record start time (current epoch seconds) BEFORE running the cycle
+  local start_time
+  start_time=$(date +%s)
+
+  # Run the cycle with CONDUCTOR_ROOT set to point to our fixture
+  # This cycle may take a few seconds to process the fixture repo
+  AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$AESOP_FIXTURE" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/heartbeat-cycle.log" 2>&1
+  local ec=$?
+
+  # Record end time (after cycle completes)
+  local end_time
+  end_time=$(date +%s)
+
+  # Check that the heartbeat file was created
+  if [ ! -f "$HEARTBEAT_PATH" ]; then
+    fail "HEARTBEAT: heartbeat file was not created at $HEARTBEAT_PATH"
+    return
+  fi
+
+  # Read the heartbeat epoch value
+  local heartbeat_epoch
+  heartbeat_epoch=$(cat "$HEARTBEAT_PATH" 2>/dev/null || echo "0")
+
+  # Verify heartbeat epoch is a valid number
+  if ! [[ "$heartbeat_epoch" =~ ^[0-9]+$ ]]; then
+    fail "HEARTBEAT: heartbeat epoch is not a valid number (got: '$heartbeat_epoch')"
+    return
+  fi
+
+  # Calculate time difference between cycle start and heartbeat write
+  local time_diff
+  time_diff=$((heartbeat_epoch - start_time))
+
+  # On CURRENT CODE: heartbeat is written at cycle END, so time_diff will be
+  # close to (end_time - start_time), which is several seconds or more.
+  # On FIXED CODE: heartbeat is written at cycle START, so time_diff will be
+  # close to 0 (within 1-2 seconds due to clock resolution).
+  #
+  # We assert that time_diff <= 5 seconds, which indicates cycle-start writing.
+  # If heartbeat is written at cycle end, time_diff will typically be >= 2 seconds
+  # and this test will FAIL, proving the bug.
+  if [ "$time_diff" -le 5 ]; then
+    pass "HEARTBEAT: written at cycle start (time_diff=${time_diff}s, start=$start_time, hb=$heartbeat_epoch, end=$end_time)"
+  else
+    fail "HEARTBEAT: written too late, not at cycle start (time_diff=${time_diff}s >= 5s, start=$start_time, hb=$heartbeat_epoch, end=$end_time)"
+  fi
+}
+
 # ===== Run all tests =====
 
 echo "=================================================="
@@ -1006,6 +1078,10 @@ echo ""
 log "Running FIX #5 tests (blocked-cycle exit code contract)..."
 test_fix5_blocked_cycle_exit_code
 test_fix5_clean_cycle_exit_code
+echo ""
+
+log "Running HEARTBEAT test (written at cycle start before first repo)..."
+test_heartbeat_written_at_cycle_start
 echo ""
 
 echo "=================================================="
