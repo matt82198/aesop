@@ -82,12 +82,6 @@ test('deterministic label counter used instead of random', () => {
   assert.ok(!src.includes('Math.random()'), 'Math.random() should not appear');
 });
 
-test('selfCheckFailed items included in repair targets', () => {
-  assert.ok(src.includes('selfCheckFailed'), 'selfCheckFailed tracking missing');
-  assert.ok(src.includes('allFailingItems'), 'combined failing items tracking missing');
-  assert.ok(src.includes('[...failingSlugs, ...selfCheckFailed]'), 'self-check failures not merged with integration failures');
-});
-
 test('existing backward compatibility: single testCmd still works', () => {
   assert.ok(src.includes('testCmd:'), 'single testCmd support removed');
   assert.ok(src.includes('verify('), 'verify function still exists');
@@ -434,6 +428,17 @@ test('wave integration grades the CLI receipt and ignores an agent verdict', asy
       failed: expected ? 0 : null, skipped: expected ? 1 : null });
     assert.equal(report.mergeReady, expected);
   }
+  for (const receipt of ['', '{"exitCode":0}']) {
+    const calls = [];
+    const report = await run({ ...args, repairCap: 1 }, async (_, opts) => {
+      calls.push(opts.label);
+      if (opts.phase === 'Build') return { slug: 'a', filesWritten: [], wrote: false };
+      return { receipt, failingItems: ['a'], detail: 'unconfirmed owner' };
+    }, jobs => Promise.all(jobs.map(j => j())), () => {}, () => {}, { spent: () => 0 });
+    assert.equal(report.mergeReady, false);
+    assert.equal(report.repairsUsed, 0);
+    assert.deepEqual(calls, ['build:a', 'verify:integrate']);
+  }
 });
 
 test('self-checks bind process and filesystem evidence to manifest slugs through integration', async t => {
@@ -459,12 +464,12 @@ test('self-checks bind process and filesystem evidence to manifest slugs through
   const args = { workDir: work, items, testCmd: 'node --version', repairCap: 0,
     requireAdversarialReview: false, git: { branch: 'fixture', expectTopLevel: work }, postBuild };
   const parallel = jobs => Promise.all(jobs.map(j => j())).then(rows => rows.reverse());
-  for (const mode of ['red', 'repair', 'receipt lost', 'swapped', 'green']) {
+  for (const mode of ['red', 'repair', 'receipt lost', 'partial receipt', 'swapped', 'green']) {
     writeFileSync(join(work, 'commands', 'check.cjs'), 'process.exit(7)');
     rmSync(join(work, outputs[1]), { force: true });
     rmSync(join(work, 'post-ran'), { force: true });
     const calls = [], repaired = [], batches = [];
-    const manifest = { ...args, repairCap: mode === 'repair' ? 1 : 0 };
+    const manifest = { ...args, repairCap: ['repair','partial receipt','receipt lost'].includes(mode) ? 1 : 0 };
     if (mode === 'green') {
       manifest.testCmds = [
         `node -e "const fs=require('fs'); fs.readFileSync('post-ran'); fs.writeFileSync('first-suite','ok')"`,
@@ -510,13 +515,17 @@ test('self-checks bind process and filesystem evidence to manifest slugs through
         }
       });
       assert.deepEqual(opts.schema.required, ['selfCheckReceipt']);
+      if (mode === 'partial receipt') {
+        delete receipt.checks.absent;
+        delete receipt.integration;
+      }
       // A relay's free-form verdict is irrelevant, including for repair targeting.
       return { green: false, passed: 999, failed: 7, failingItems: ['control'],
         selfCheckReceipt: mode === 'receipt lost' ? '' : JSON.stringify(receipt) };
     };
     const report = await run(manifest, agent, parallel, () => {}, () => {}, { spent: () => 0 });
     assert.deepEqual(calls.filter(c => c.startsWith('selfcheck:')), []);
-    assert.equal(batches.length, mode === 'repair' ? 2 : 1);
+    assert.equal(batches.length, ['repair','partial receipt'].includes(mode) ? 2 : 1);
     assert.equal(report.mergeReady, ['repair', 'green'].includes(mode));
     assert.equal(calls.includes('ship:batched'), report.mergeReady);
     if (mode === 'green') assert.equal(calls.filter(x => x.startsWith('verify:integrate')).length, 1, 'testCmds batch is one relay, not one agent per command');
@@ -527,6 +536,8 @@ test('self-checks bind process and filesystem evidence to manifest slugs through
       assert.deepEqual(calls, ['build:seven', 'build:absent', 'build:control', 'verify:integrate']);
     }
     if (mode === 'repair') assert.deepEqual(repaired.sort(), ['absent', 'seven']);
+    if (mode === 'partial receipt') assert.deepEqual(repaired, ['seven']);
+    if (mode === 'receipt lost') assert.equal(report.repairsUsed, 0);
     if (mode === 'receipt lost') assert.ok(slugs.every(s => !report.selfCheck[s].passed));
     if (mode === 'swapped') assert.deepEqual(slugs.map(s => report.selfCheck[s].passed), [false, false, true]);
     assert.equal(existsSync(join(work, 'post-ran')), ['green', 'repair'].includes(mode));
@@ -552,36 +563,52 @@ test('integration gate: one relay runs three real commands; index-bound rows fai
     "const output = 'all done\\n';",
     "fs.appendFileSync('calls-' + process.argv[2], output);",
     "process.stdout.write(output);",
+    "if (process.argv[4] && Number(process.argv[3])) {",
+    "  if (fs.existsSync('fixed')) process.exit(0);",
+    "  console.error('FAILED t_b.py::test_example');",
+    "}",
     'process.exit(Number(process.argv[3]));',
   ].join('\n'));
   const scenarios = [
     { name: '0,7,0 stays red and never ships, even when the relay claims green', codes: [0, 7, 0], expectGreen: false },
-    { name: 'missing row fails closed', codes: [0, 0, 0], tamper: r => { r.integrations.splice(1, 1); }, expectGreen: false },
-    { name: 'swapped rows fail closed', codes: [0, 0, 0],
+    { name: 'missing row stays red without code repair', codes: [0, 0, 0], cap: 1,
+      tamper: r => { r.integrations.splice(1, 1); }, expectGreen: false },
+    { name: 'owned exit 7 repairs only b', codes: [0, 7, 0], cap: 1, repairB: true, expectGreen: true },
+    { name: 'missing sibling preserves owned exit 7', codes: [0, 7, 0], cap: 2, repairB: true,
+      tamper: r => { r.integrations.splice(0, 1); }, expectGreen: false },
+    { name: 'swapped rows fail closed', codes: [0, 0, 0], cap: 1,
       tamper: r => { [r.integrations[0], r.integrations[1]] = [r.integrations[1], r.integrations[0]]; }, expectGreen: false },
     { name: 'control 0,0,0 passes and ships', codes: [0, 0, 0], expectGreen: true },
   ];
   for (const sc of scenarios) {
+    rmSync(join(work, 'fixed'), { force: true });
     for (let i = 0; i < sc.codes.length; i++) rmSync(join(work, 'calls-' + i), { force: true });
-    const cmds = sc.codes.map((code, i) => `node ${quotePath(gateScript)} ${i} ${code}`);
-    const items = [{ slug: 'gate', ownsFiles: ['gate-out.txt'], prompt: 'build' }];
-    const args = { workDir: work, items, testCmds: cmds, repairCap: 0,
+    const cmds = sc.codes.map((code, i) => `node ${quotePath(gateScript)} ${i} ${code}${sc.repairB ? ' owned' : ''}`);
+    const items = ['a', 'b'].map(slug => ({ slug, ownsFiles: [`t_${slug}.py`], prompt: 'build' }));
+    const args = { workDir: work, items, testCmds: cmds, repairCap: sc.cap ?? 0,
       requireAdversarialReview: false, git: { branch: 'fixture', expectTopLevel: work } };
     const calls = [], relays = [];
     const agent = async (prompt, opts) => {
       calls.push(opts.label);
-      if (opts.phase === 'Build') return { slug: 'gate', wrote: true, filesWritten: [], note: '' };
+      if (opts.phase === 'Build') return { slug: opts.label.slice(6), wrote: true, filesWritten: [], note: '' };
+      if (opts.label.startsWith('repair:')) {
+        assert.equal(opts.label, 'repair:b', sc.name);
+        assert.equal(sc.repairB, true, sc.name);
+        writeFileSync(join(work, 'fixed'), 'yes');
+        return { slug: 'b', wrote: true, filesWritten: [], note: '' };
+      }
       if (opts.phase === 'Ship') return { committed: false, pushed: false, sha: '', receipt: '', note: 'fixture' };
-      assert.equal(opts.phase, 'Integrate', `${sc.name}: unexpected phase ${opts.phase}`);
+      assert.ok(opts.label.startsWith('verify:'), opts.label);
       relays.push(prompt);
       const match = /aesop wave check self --manifest - --url-encoded --bash "\$BASH" <<'AESOP_CHECKS'\n[^\n]+\nAESOP_CHECKS/.exec(prompt);
       assert.ok(match, `${sc.name}: integration must carry the batch command`);
       const script = `function aesop() { ${quotePath(process.execPath)} ${quotePath(cli)} "$@"; }\n${match[0]}`;
       const proc = spawnSync(bash, ['-c', script], { cwd: work, encoding: 'utf8' });
-      assert.equal(proc.status, sc.codes.every(code => code === 0) ? 0 : 1, proc.stderr);
+      const codes = relays.length === 1 ? sc.codes : [0, 0, 0];
+      assert.equal(proc.status, codes.every(code => code === 0) ? 0 : 1, proc.stderr);
       const receipt = JSON.parse(proc.stdout);
       assert.deepEqual(receipt.integrations.map(({ index, command, exitCode }) => ({ index, command, exitCode })),
-        sc.codes.map((exitCode, index) => ({ index, command: cmds[index], exitCode })),
+        codes.map((exitCode, index) => ({ index, command: cmds[index], exitCode })),
         `${sc.name}: CLI must emit one zero-based row per integrationCmds entry`);
       sc.tamper?.(receipt);
       // The relay's own free-form verdict is always green here; grading must come from the receipt only.
@@ -589,11 +616,13 @@ test('integration gate: one relay runs three real commands; index-bound rows fai
         selfCheckReceipt: JSON.stringify(receipt) };
     };
     const report = await run(args, agent, jobs => Promise.all(jobs.map(j => j())), () => {}, () => {}, { spent: () => 0 });
-    assert.equal(relays.length, 1, `${sc.name}: exactly one integration relay per attempt`);
+    assert.deepEqual(calls.filter(label => label.startsWith('repair:')), sc.repairB ? ['repair:b'] : [], sc.name);
+    assert.equal(report.repairsUsed, sc.repairB ? 1 : 0, sc.name);
+    assert.equal(relays.length, sc.repairB ? 2 : 1, sc.name);
     for (let i = 0; i < cmds.length; i++) {
-      assert.equal(readFileSync(join(work, 'calls-' + i), 'utf8'), 'all done\n', `${sc.name}: command ${i}`);
+      assert.equal(readFileSync(join(work, 'calls-' + i), 'utf8'), 'all done\n'.repeat(relays.length), `${sc.name}: command ${i}`);
     }
-    if (!sc.tamper) assert.deepEqual(report.integration.commands.map(r => r.exitCode), sc.codes);
+    if (!sc.tamper) assert.deepEqual(report.integration.commands.map(r => r.exitCode), sc.repairB ? [0, 0, 0] : sc.codes);
     assert.equal(report.integration.green, sc.expectGreen, sc.name);
     assert.equal(report.mergeReady, sc.expectGreen, sc.name);
     assert.equal(calls.includes('ship:batched'), sc.expectGreen, `${sc.name}: Ship dispatch must track integration green`);

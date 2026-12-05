@@ -198,6 +198,8 @@ function unpackShard(result) {
     Number.isSafeInteger(facts.skipped) && facts.skipped >= 0
   return { green, passed: green ? facts.passed : null, skipped: green ? facts.skipped : null,
     failed: green ? 0 : null, failingItems: result?.failingItems || [],
+    ...(!Number.isSafeInteger(facts?.exitCode) || (facts.exitCode === 0 && !green && facts.green !== false)
+      ? { missingReceipt: true } : {}),
     detail: result?.detail || facts?.reason || 'missing shard receipt' }
 }
 
@@ -221,9 +223,20 @@ function relayAgent(input, label, ph) {
 // binding, raw exit or shape mismatch. Relay-reported green is ignored: green is re-derived from the raw
 // exit code, and shard counts are graded by unpackShard.
 function acceptIntegrations(cmds, facts) {
-  const rows = Array.isArray(facts?.integrations) && facts.integrations.length === cmds.length ? facts.integrations : null
+  let rows = Array.isArray(facts?.integrations) ? facts.integrations : []
+  if (rows.length !== cmds.length) {
+    // A shorter, ordered receipt can still prove the outcome of its surviving commands.
+    const orderedSubset = rows.length < cmds.length && rows.every((row, pos) =>
+      Number.isSafeInteger(row?.index) && row.index >= 0 && row.index < cmds.length &&
+      (pos === 0 || row.index > rows[pos - 1].index))
+    const indexed = []
+    if (orderedSubset) {
+      for (const row of rows) indexed[row.index] = row
+    }
+    rows = indexed
+  }
   return cmds.map((cmd, i) => {
-    const row = rows ? rows[i] : null
+    const row = rows[i]
     const valid = row && typeof row === 'object' && row.index === i && row.command === cmd &&
       Number.isSafeInteger(row.exitCode) && Array.isArray(row.failingItems) &&
       row.failingItems.every(s => typeof s === 'string') && typeof row.detail === 'string'
@@ -404,7 +417,7 @@ function acceptChecks(batch, receipt) {
     const valid = row?.slug === slug && Number.isSafeInteger(row.exitCode) && Array.isArray(row.missingFiles) &&
       row.missingFiles.every(f => typeof f === 'string') && (row.error === null || (typeof row.error === 'string' && row.error.length > 0))
     if (!valid) {
-      selfCheckResults[slug] = { passed: false, reason: 'missing or invalid self-check receipt' }
+      selfCheckResults[slug] = { passed: false, missingReceipt: true, reason: 'missing or invalid self-check receipt' }
       continue
     }
     const reasons = []
@@ -440,7 +453,7 @@ async function verify(tag, ph, testCommands) {
       const reply = await relayAgent({ ...carry, integrationCmd: cmd, owners }, label, ph)
       const suite = acceptChecks(carry, reply?.selfCheckReceipt)?.integration
       if (!suite || !Number.isSafeInteger(suite.exitCode) || !Array.isArray(suite.failingItems)) {
-        return { green: false, passed: null, failed: null, failingItems: [], detail: 'missing integration receipt' }
+        return { green: false, passed: null, failed: null, missingReceipt: true, failingItems: [], detail: 'missing integration receipt' }
       }
       if (shard) return unpackShard({ receipt: JSON.stringify(suite), failingItems: suite.failingItems, detail: suite.detail })
       return { green: suite.exitCode === 0, passed: null, failed: null, failingItems: suite.failingItems, detail: suite.detail }
@@ -468,7 +481,7 @@ async function verify(tag, ph, testCommands) {
       failed: sum('failed'),
       ...(results.some(r => 'skipped' in r) ? { skipped: sum('skipped') } : {}),
       green: results.every(r => r.green),
-      failingItems: Array.from(new Set(results.filter(r => !r.green).flatMap(r => r.failingItems))),
+      failingItems: Array.from(new Set(results.filter(r => !r.green && !r.missingReceipt).flatMap(r => r.failingItems))),
       detail: results.map(r => `[${r.index + 1}] exit ${r.exitCode ?? 'unknown'}: ${r.detail}`).join(' | '),
       commands: results,
     }
@@ -476,10 +489,17 @@ async function verify(tag, ph, testCommands) {
     verdict = await run(TEST, `verify:${tag}`, batch)
   }
   selfCheckFailed = Object.keys(selfCheckResults).filter(slug => !selfCheckResults[slug].passed)
-  if (!selfCheckFailed.length) return verdict
+  const suiteFailed = testCommands
+    ? verdict.commands.some(row => !row.green && row.exitCode !== null && !row.missingReceipt)
+    : verdict?.green === false && !verdict.missingReceipt
+  const ownersOfFailures = suiteFailed && Array.isArray(verdict.failingItems)
+    ? verdict.failingItems.filter(s => ITEMS.some(it => it.slug === s)) : []
+  const suiteTargets = suiteFailed && !ownersOfFailures.length ? ITEMS.map(it => it.slug) : ownersOfFailures
+  const confirmedChecks = selfCheckFailed.filter(slug => !selfCheckResults[slug].missingReceipt)
+  const repairSlugs = new Set([...suiteTargets, ...confirmedChecks])
   const failures = selfCheckFailed.map(slug => `${slug}: ${selfCheckResults[slug].reason}`).join(' | ')
-  const failingItems = verdict?.green ? [] : (verdict?.failingItems?.length ? verdict.failingItems : ITEMS.map(it => it.slug))
-  return { ...verdict, green: false, failingItems, detail: [verdict?.detail, failures].filter(Boolean).join(' | ') }
+  return { passed: null, failed: null, ...verdict, green: verdict?.green === true && !selfCheckFailed.length, repairSlugs,
+    detail: [verdict?.detail, failures].filter(Boolean).join(' | ') }
 }
 phase('Integrate')
 let v = await verify('integrate', 'Integrate', testCmds)
@@ -496,7 +516,7 @@ let contractFindings = []
 let adversarialReviewOut = 0
 let adversarialReviewPending = false
 let round = 0
-while (v && !v.green && round < CAP) {
+while (v && !v.green && v.repairSlugs.size && round < CAP) {
   round++
 
   // Check ceiling before starting a repair round.
@@ -557,9 +577,7 @@ while (v && !v.green && round < CAP) {
   }
 
   // Include both integration-failing items AND self-check-failing items in repair targets.
-  const failingSlugs = (v.failingItems || []).filter(s => ITEMS.some(i => i.slug === s))
-  const allFailingItems = Array.from(new Set([...failingSlugs, ...selfCheckFailed]))
-  let targets = allFailingItems.length ? ITEMS.filter(i => allFailingItems.includes(i.slug)) : ITEMS
+  let targets = ITEMS.filter(it => v.repairSlugs.has(it.slug))
 
   // FIX 2: Cap repair targets to top 3 worst failing items when timebox is set (latency fix #2).
   // Rest are deferred to the orchestrator tail (logged but not in this round).
