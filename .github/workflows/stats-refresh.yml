@@ -55,6 +55,9 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
+          # Persist STATS_REFRESH_PR_TOKEN into git config so Push branch pushes
+          # as the PAT owner and synchronize updates trigger pull_request checks.
+          token: ${{ secrets.STATS_REFRESH_PR_TOKEN }}
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7

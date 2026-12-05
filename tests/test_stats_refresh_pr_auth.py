@@ -1,14 +1,16 @@
-"""stats-refresh opens its PR with STATS_REFRESH_PR_TOKEN, never GITHUB_TOKEN.
+"""stats-refresh pushes, opens, edits, and arms its PR with STATS_REFRESH_PR_TOKEN.
 
-A PR opened with the Actions GITHUB_TOKEN is authored by github-actions[bot].
-GitHub holds the pull_request workflow runs of such a PR in action_required
-with zero jobs, so the PR never receives its required checks (PR #1560). The
-refresh must open and edit its PR with a repository secret token, and must
-fail before anything is pushed when that secret is unset, naming the secret
-and its scopes, instead of falling back to GITHUB_TOKEN quietly.
+A PR opened or updated with the Actions GITHUB_TOKEN does not trigger
+pull_request workflow runs: PRs opened by github-actions[bot] sit in
+action_required with zero jobs (PR #1560), and a synchronize push by
+GITHUB_TOKEN to an existing open refresh PR starts no workflow runs at all.
+The refresh must authenticate checkout/push, PR creation/edits, and auto-merge
+arming with STATS_REFRESH_PR_TOKEN, and must fail before checkout or push when
+that secret is unset.
 
 Behavioural: the preflight step's run script is executed under bash with the
-secret set and unset, and the PR step's env is read from the parsed workflow.
+secret set and unset, and checkout/push/PR step credentials are checked against
+the parsed workflow.
 
 Run: python -m unittest tests.test_stats_refresh_pr_auth -v
 """
@@ -28,10 +30,13 @@ from test_stats_refresh_pr_footer import _resolve_bash  # noqa: E402
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "stats-refresh.yml"
 PREFLIGHT_STEP = "Require STATS_REFRESH_PR_TOKEN"
+CHECKOUT_STEP = "Checkout main branch"
 PR_STEP = "Create or update pull request"
 AUTO_MERGE_STEP = "Enable auto-merge on PR"
 PUSH_STEP = "Push branch"
 TOKEN_VALUE = "${{ secrets.STATS_REFRESH_PR_TOKEN }}"
+PUSH_AND_PR_STEPS = (CHECKOUT_STEP, PUSH_STEP, PR_STEP, AUTO_MERGE_STEP)
+PUSH_AND_PR_COMMANDS = ("git push", "gh pr create", "gh pr edit", "gh pr merge")
 
 
 def _steps():
@@ -45,6 +50,23 @@ def _step(name):
     if len(matches) != 1:
         raise AssertionError(f"expected one step named {name!r}, found {len(matches)}")
     return matches[0]
+
+
+def _step_reads_default_github_token(step):
+    default_tokens = ("secrets.GITHUB_TOKEN", "github.token")
+    for mapping_key in ("env", "with"):
+        mapping = step.get(mapping_key) or {}
+        for value in mapping.values():
+            text = str(value)
+            if any(tok in text for tok in default_tokens):
+                return True
+    run_script = step.get("run") or ""
+    for line in run_script.splitlines():
+        if line.lstrip().startswith("#"):
+            continue
+        if any(tok in line for tok in default_tokens):
+            return True
+    return False
 
 
 class StatsRefreshPrTokenTest(unittest.TestCase):
@@ -98,6 +120,42 @@ class StatsRefreshPrTokenTest(unittest.TestCase):
     def test_auto_merge_step_uses_refresh_token(self):
         env = _step(AUTO_MERGE_STEP).get("env", {})
         self.assertEqual(env.get("GH_TOKEN"), TOKEN_VALUE, env)
+
+    def test_branch_push_uses_refresh_token_and_no_push_or_pr_step_reads_github_token(
+        self,
+    ):
+        names = [step.get("name") for step in _steps()]
+        self.assertLess(names.index(PREFLIGHT_STEP), names.index(CHECKOUT_STEP))
+        self.assertLess(names.index(CHECKOUT_STEP), names.index(PUSH_STEP))
+
+        checkout_with = _step(CHECKOUT_STEP).get("with", {})
+        self.assertEqual(checkout_with.get("token"), TOKEN_VALUE, checkout_with)
+        self.assertIsNot(
+            checkout_with.get("persist-credentials"), False, checkout_with
+        )
+        self.assertNotEqual(
+            str(checkout_with.get("persist-credentials", "")).lower(),
+            "false",
+            checkout_with,
+        )
+
+        guarded_steps = {name: _step(name) for name in PUSH_AND_PR_STEPS}
+        for step in _steps():
+            run_lines = [
+                line
+                for line in (step.get("run") or "").splitlines()
+                if not line.lstrip().startswith("#")
+            ]
+            run_body = "\n".join(run_lines)
+            if any(cmd in run_body for cmd in PUSH_AND_PR_COMMANDS):
+                guarded_steps[step.get("name", "<unnamed>")] = step
+
+        offending = [
+            name
+            for name, step in guarded_steps.items()
+            if _step_reads_default_github_token(step)
+        ]
+        self.assertEqual(offending, [], guarded_steps)
 
 
 if __name__ == "__main__":
