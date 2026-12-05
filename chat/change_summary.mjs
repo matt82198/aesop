@@ -46,9 +46,11 @@ export function prepareChangeSummary(context) {
     paths: data.diff_headers.map(destination),
     counts: data.evidence.filter(line => /^# (?:pass|fail) [0-9]+$/u.test(line)),
   };
+  const selection = { title: facts.title, purposes: options };
   return {
+    selection,
     prompt: 'Choose the single supplied purpose that best explains the title. Copy it verbatim, or answer NONE if none fits. '
-      + JSON.stringify({ title: facts.title, purposes: options }),
+      + JSON.stringify(selection),
     serialize(reply) {
       const why = reply.trim();
       return JSON.stringify(options.includes(why) ? { ...facts, why } : facts);
