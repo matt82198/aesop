@@ -454,6 +454,7 @@ export function renderFrame(state, opts = {}) {
   const rows = Math.max(1, Math.trunc(opts.rows ?? 24));
   const color = opts.color === true;
   const unicode = opts.unicode === true;
+  // renderClaudeAgyFrame in chat/chrome.mjs renders state.pendingApprovals via renderApprovalLines.
   if (state.chrome === 'claude-agy') return renderClaudeAgyFrame(state, { columns, rows, color, unicode, version: VERSION });
   const status = state.status ?? {};
   const divider = (unicode ? '─' : '-').repeat(columns);

@@ -16,15 +16,18 @@
  * @module chat/agy_approval_hook
  */
 
-import { existsSync, mkdirSync, readFileSync, rmSync, watch } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, watch } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   answersDirOf,
   appendAuditEntry,
   approvalDir,
+  classifyApprovalScope,
   DEFAULT_APPROVAL_TIMEOUT_MS,
   enqueueApprovalRequest,
+  isHeadlessAgyCommandLine,
   normalizeHookPayload,
   removePendingRequest,
   sanitizeApprovalText,
@@ -69,12 +72,14 @@ function waitForAnswer({ answerFile, answersDir, deadlineMs, pollMs, now }) {
     };
 
     const check = () => {
+      if (now() >= deadlineMs) {
+        finish({ timedOut: true });
+        return;
+      }
       const read = readAnswerFile(answerFile);
       if (read !== null) {
         finish(read);
-        return;
       }
-      if (now() >= deadlineMs) finish({ timedOut: true });
     };
 
     try {
@@ -87,12 +92,71 @@ function waitForAnswer({ answerFile, answersDir, deadlineMs, pollMs, now }) {
 
     const remaining = Math.max(0, deadlineMs - now());
     deadlineTimer = setTimeout(() => {
-      check();
       finish({ timedOut: true });
     }, remaining);
     pollTimer = setInterval(check, Math.max(15, pollMs));
     check();
   });
+}
+
+function defaultDetectParentCommandLine() {
+  try {
+    if (process.platform === 'linux') {
+      const lines = [];
+      let pid = process.ppid;
+      for (let i = 0; i < 6 && pid > 1; i += 1) {
+        const rawCmd = readFileSync(`/proc/${pid}/cmdline`);
+        const text = rawCmd.toString('utf8').replace(/\0+/g, ' ').trim();
+        if (text) lines.push(text);
+        const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+        const rparen = stat.lastIndexOf(')');
+        const fields = rparen >= 0 ? stat.slice(rparen + 2).split(' ') : [];
+        const nextPid = Number(fields[1]);
+        if (!Number.isInteger(nextPid) || nextPid <= 1 || nextPid === pid) break;
+        pid = nextPid;
+      }
+      return lines.join('\n');
+    }
+    if (process.platform === 'darwin') {
+      const lines = [];
+      let pid = process.ppid;
+      for (let i = 0; i < 6 && pid > 1; i += 1) {
+        const out = execFileSync('ps', ['-o', 'ppid=,args=', '-p', String(pid)], {
+          encoding: 'utf8',
+          timeout: 1500,
+        }).trim();
+        const m = out.match(/^(\d+)\s+(.*)$/s);
+        if (!m) break;
+        lines.push(m[2].trim());
+        const nextPid = Number(m[1]);
+        if (!Number.isInteger(nextPid) || nextPid <= 1 || nextPid === pid) break;
+        pid = nextPid;
+      }
+      return lines.join('\n');
+    }
+    if (process.platform === 'win32') {
+      const script = [
+        `$p = ${process.ppid};`,
+        '$out = @();',
+        'for ($i = 0; $i -lt 6 -and $p -gt 0; $i++) {',
+        '  $pr = Get-CimInstance Win32_Process -Filter "ProcessId=$p" -ErrorAction SilentlyContinue;',
+        '  if (-not $pr) { break };',
+        '  if ($pr.CommandLine) { $out += $pr.CommandLine };',
+        '  if ($pr.ParentProcessId -eq $p) { break };',
+        '  $p = $pr.ParentProcessId',
+        '};',
+        '$out -join "`n"',
+      ].join(' ');
+      return execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+        encoding: 'utf8',
+        timeout: 2500,
+        windowsHide: true,
+      }).trim();
+    }
+  } catch {
+    // Best-effort ancestor inspection never fails open when another error occurs.
+  }
+  return '';
 }
 
 function bestEffortAudit(record, env) {
@@ -105,14 +169,18 @@ function bestEffortAudit(record, env) {
 
 /**
  * Core hook logic (importable for unit tests and invoked by the CLI entrypoint).
- * Always resolves to `{decision: 'allow' | 'deny', reason: string}` and never throws.
- * @param {{stdinText: string, env?: Record<string, string|undefined>, now?: () => number, pid?: number}} opts
+ * Returns `{}` (pass-through) for headless `agy -p` runs or interactive calls that agy would not
+ * prompt for; otherwise queues for TUI approval and always resolves to `{decision: 'allow'|'deny', reason}`.
+ * @param {{stdinText: string, env?: Record<string, string|undefined>, now?: () => number, pid?: number, settings?: object, parentCommandLine?: string, detectParentCommandLine?: () => string}} opts
  */
 export async function runApprovalHook({
   stdinText,
   env = process.env,
   now = Date.now,
   pid = process.pid,
+  settings,
+  parentCommandLine,
+  detectParentCommandLine = defaultDetectParentCommandLine,
 } = {}) {
   const deny = (reason, meta = {}) => {
     const clean = sanitizeApprovalText(reason || 'denied (default deny)', 512);
@@ -132,11 +200,35 @@ export async function runApprovalHook({
     return { decision: 'deny', reason: clean };
   };
 
+  if (
+    /^(?:1|true|yes|on)$/i.test(String(env.AESOP_AGY_APPROVAL_PASSTHROUGH ?? '').trim())
+    || /^(?:1|true|yes|on)$/i.test(String(env.AESOP_AGY_HEADLESS ?? '').trim())
+    || /^(?:1|true|yes|on)$/i.test(String(env.AGY_HEADLESS ?? '').trim())
+    || /^(?:1|true|yes|on)$/i.test(String(env.ANTIGRAVITY_HEADLESS ?? '').trim())
+  ) {
+    return {};
+  }
+
   let payload;
   try {
     payload = JSON.parse(String(stdinText ?? ''));
   } catch {
     return deny('aesop agy approval hook: malformed PreToolUse stdin JSON (default deny)', { source: 'error' });
+  }
+
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload) || !payload.toolCall || typeof payload.toolCall.name !== 'string' || payload.toolCall.name.trim() === '') {
+    return deny('aesop agy approval hook: invalid PreToolUse payload (default deny)', { source: 'error' });
+  }
+
+  const scope = classifyApprovalScope(payload, { env, settings, parentCommandLine });
+  if (!scope.queue) {
+    return {};
+  }
+  if (parentCommandLine === undefined && !env.AESOP_AGY_PARENT_CMDLINE) {
+    const ancestorCmds = detectParentCommandLine();
+    if (ancestorCmds && isHeadlessAgyCommandLine(ancestorCmds)) {
+      return {};
+    }
   }
 
   const timeoutParsed = parsePositiveMs(env.AESOP_AGY_APPROVAL_TIMEOUT_MS, DEFAULT_APPROVAL_TIMEOUT_MS);
@@ -220,16 +312,25 @@ export async function runApprovalHook({
   }
 }
 
-function isMainModule() {
-  if (!process.argv[1]) return false;
-  const self = resolve(fileURLToPath(import.meta.url));
-  const invoked = resolve(process.argv[1]);
-  return process.platform === 'win32'
+function resolveRealPath(p) {
+  const abs = resolve(p);
+  try {
+    return realpathSync(abs);
+  } catch {
+    return abs;
+  }
+}
+
+export function isHookMainModule(metaUrl = import.meta.url, argv1 = process.argv[1], platform = process.platform) {
+  if (!argv1) return false;
+  const self = resolveRealPath(fileURLToPath(metaUrl));
+  const invoked = resolveRealPath(argv1);
+  return platform === 'win32'
     ? self.toLowerCase() === invoked.toLowerCase()
     : self === invoked;
 }
 
-if (isMainModule()) {
+if (isHookMainModule()) {
   let stdinText = '';
   try {
     stdinText = readFileSync(0, 'utf8');

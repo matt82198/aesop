@@ -27,7 +27,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { renderApprovalLines } from './render.mjs';
 
 export { renderApprovalLines };
@@ -41,19 +41,46 @@ const VALID_ID = /^[a-zA-Z0-9_-]{4,128}$/;
 const VALID_DECISIONS = new Set(['allow', 'deny']);
 const ANSI_ESCAPE = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/g;
 
+const PATH_APPROVAL_TOOLS = new Set([
+  'write_file',
+  'edit_file',
+  'write_to_file',
+  'replace_file_content',
+  'multi_replace_file_content',
+]);
+const CMD_APPROVAL_TOOLS = new Set(['run_command', 'run_shell_command', 'shell', 'bash']);
+const SHELL_CHAIN_RE = /(?:&&|\|\||[;|`\r\n><]|\$\()/;
+const AGY_VALUE_FLAGS = new Set([
+  '--add-dir', '--agent', '--conversation', '-r', '--resume', '--effort',
+  '--input-format', '--json-schema', '--log-file', '--mode', '--model',
+  '--output-format', '--print-timeout', '--project', '--prompt-interactive',
+  '-i', '--settings',
+]);
+
 function homeOf(env = process.env) {
   return env.HOME || env.USERPROFILE || homedir();
 }
 
+function isTruthyFlag(val) {
+  return /^(?:1|true|yes|on)$/i.test(String(val ?? '').trim());
+}
+
+function isFullyAbsolute(p, platform = process.platform) {
+  if (platform === 'win32') return /^(?:[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)/.test(p);
+  return isAbsolute(p);
+}
+
 /**
  * Shared machine-wide directory for agy approval requests and answers.
- * Every agy session (interactive and headless, any cwd) uses the same per-user directory.
+ * Relative AESOP_AGY_APPROVAL_DIR overrides resolve under ~/.aesop/state so different cwds share one queue.
  * @param {Record<string, string|undefined>} [env]
  * @returns {string}
  */
 export function approvalDir(env = process.env) {
-  if (env && env.AESOP_AGY_APPROVAL_DIR) return env.AESOP_AGY_APPROVAL_DIR;
-  return join(homeOf(env), '.aesop', 'state', 'agy-approvals');
+  const sharedBase = join(homeOf(env), '.aesop', 'state');
+  const raw = env && typeof env.AESOP_AGY_APPROVAL_DIR === 'string' ? env.AESOP_AGY_APPROVAL_DIR.trim() : '';
+  if (raw) return isFullyAbsolute(raw) ? raw : resolve(sharedBase, raw);
+  return join(sharedBase, 'agy-approvals');
 }
 
 /**
@@ -62,8 +89,241 @@ export function approvalDir(env = process.env) {
  * @returns {string}
  */
 export function approvalLogPath(env = process.env) {
-  if (env && env.AESOP_AGY_APPROVAL_LOG) return env.AESOP_AGY_APPROVAL_LOG;
+  const raw = env && typeof env.AESOP_AGY_APPROVAL_LOG === 'string' ? env.AESOP_AGY_APPROVAL_LOG.trim() : '';
+  if (raw) return isFullyAbsolute(raw) ? raw : resolve(approvalDir(env), raw);
   return join(approvalDir(env), 'audit.jsonl');
+}
+
+export function agySettingsPath(env = process.env) {
+  const raw = env && typeof env.AESOP_AGY_SETTINGS_PATH === 'string' ? env.AESOP_AGY_SETTINGS_PATH.trim() : '';
+  if (raw) return raw;
+  return join(homeOf(env), '.gemini', 'antigravity-cli', 'settings.json');
+}
+
+export function loadAgySettings(env = process.env) {
+  const file = agySettingsPath(env);
+  try {
+    if (!existsSync(file)) return {};
+    const parsed = JSON.parse(readFileSync(file, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+/** Splits a shell/Windows command line while respecting single and double quotes. */
+export function tokenizeCommandLine(cmdline) {
+  const s = String(cmdline ?? '');
+  const tokens = [];
+  let cur = '';
+  let inToken = false;
+  let quote = '';
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (quote) {
+      if (ch === quote) {
+        quote = '';
+      } else if (quote === '"' && ch === '\\' && i + 1 < s.length && (s[i + 1] === '"' || s[i + 1] === '\\')) {
+        cur += s[i + 1];
+        i += 1;
+      } else {
+        cur += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      inToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (inToken) {
+        tokens.push(cur);
+        cur = '';
+        inToken = false;
+      }
+      continue;
+    }
+    cur += ch;
+    inToken = true;
+  }
+  if (inToken) tokens.push(cur);
+  return tokens;
+}
+
+function isHeadlessAgySingleLine(cmdline) {
+  const tokens = tokenizeCommandLine(cmdline);
+  if (tokens.length === 0) return false;
+  if (!/^(?:.*[\\/])?agy(?:\.exe)?$/i.test(tokens[0])) return false;
+  let seenFirstPositional = false;
+  for (let i = 1; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (tok === '--') break;
+    if (tok === '-p' || tok === '--print' || tok === '--prompt' || tok === '--dangerously-skip-permissions') {
+      return true;
+    }
+    if (tok.startsWith('--print=') || tok.startsWith('--prompt=')) return true;
+    if (tok.startsWith('--mode=')) {
+      if (tok.slice('--mode='.length).toLowerCase() === 'auto') return true;
+      continue;
+    }
+    if (tok === '--mode') {
+      const val = tokens[i + 1];
+      if (typeof val === 'string' && val.toLowerCase() === 'auto') return true;
+      if (i + 1 < tokens.length) i += 1;
+      continue;
+    }
+    if (AGY_VALUE_FLAGS.has(tok)) {
+      if (i + 1 < tokens.length) i += 1;
+      continue;
+    }
+    if (tok.startsWith('-')) continue;
+    if (!seenFirstPositional) {
+      seenFirstPositional = true;
+      if (tok.toLowerCase() === 'acp') return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns true when an ancestor command line indicates non-interactive / headless agy execution
+ * (`agy -p`, `--print`, `--prompt`, `--dangerously-skip-permissions`, `--mode auto`, or `agy acp`).
+ */
+export function isHeadlessAgyCommandLine(cmdline) {
+  return String(cmdline ?? '')
+    .split(/\r?\n/)
+    .some((line) => isHeadlessAgySingleLine(line.trim()));
+}
+
+function normalizeScopePath(rawPath, cwd = '') {
+  let p = String(rawPath ?? '').trim().replace(/\\/g, '/');
+  if (!p) return '';
+  if (!/^(?:[A-Za-z]:\/|\/)/.test(p) && cwd) {
+    const base = String(cwd).trim().replace(/\\/g, '/').replace(/\/+$/, '');
+    p = `${base}/${p}`;
+  }
+  const driveMatch = p.match(/^([A-Za-z]:)(\/.*)$/);
+  const prefix = driveMatch ? driveMatch[1].toLowerCase() : '';
+  const body = driveMatch ? driveMatch[2] : p;
+  const parts = [];
+  for (const seg of body.split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (parts.length > 0 && parts[parts.length - 1] !== '..') parts.pop();
+    } else {
+      parts.push(seg);
+    }
+  }
+  const normalized = `${prefix}/${parts.join('/')}`;
+  return (prefix || process.platform === 'win32') ? normalized.toLowerCase() : normalized;
+}
+
+function isPathInsideRoot(targetPath, rootPath) {
+  if (!targetPath || !rootPath) return false;
+  const cleanRoot = rootPath.length > 1 && !/^[a-z]:\/$/.test(rootPath) ? rootPath.replace(/\/+$/, '') : rootPath;
+  if (targetPath === cleanRoot) return true;
+  const sep = cleanRoot.endsWith('/') ? '' : '/';
+  return targetPath.startsWith(`${cleanRoot}${sep}`);
+}
+
+function matchesAllowCommandRule(rule, cmdline) {
+  if (typeof rule !== 'string') return false;
+  const m = rule.trim().match(/^command\((.*)\)$/s);
+  if (!m) return false;
+  const pattern = m[1].trim();
+  const cmd = String(cmdline ?? '').trim();
+  if (!pattern || !cmd) return false;
+  if (pattern.endsWith(':*')) {
+    const prefix = pattern.slice(0, -2).trim();
+    if (!prefix || SHELL_CHAIN_RE.test(cmd)) return false;
+    return cmd === prefix || cmd.startsWith(`${prefix} `) || cmd.startsWith(`${prefix}\t`);
+  }
+  return cmd === pattern;
+}
+
+/**
+ * Classifies whether a PreToolUse invocation would prompt in interactive agy and therefore
+ * belongs in the TUI approval queue, or passes through `{}` untouched.
+ * Headless `agy -p` and non-prompting interactive calls return `{ queue: false, reason }`.
+ */
+export function classifyApprovalScope(payload, { env = process.env, settings, parentCommandLine } = {}) {
+  if (
+    isTruthyFlag(env.AESOP_AGY_APPROVAL_PASSTHROUGH)
+    || isTruthyFlag(env.AESOP_AGY_HEADLESS)
+    || isTruthyFlag(env.AGY_HEADLESS)
+    || isTruthyFlag(env.ANTIGRAVITY_HEADLESS)
+  ) {
+    return { queue: false, reason: 'headless-env' };
+  }
+  const p = payload && typeof payload === 'object' ? payload : {};
+  const modeStr = String(p.mode ?? p.executionMode ?? '').trim();
+  const approvalModeStr = String(p.approvalMode ?? '').trim();
+  if (
+    p.headless === true
+    || p.nonInteractive === true
+    || p.printMode === true
+    || p.dangerouslySkipPermissions === true
+    || /^(?:print|headless|non[-_]?interactive|auto|yolo)$/i.test(modeStr)
+    || /^(?:auto|bypass|never|skip)$/i.test(approvalModeStr)
+  ) {
+    return { queue: false, reason: 'headless-payload' };
+  }
+  const parentCmd = parentCommandLine !== undefined ? parentCommandLine : env.AESOP_AGY_PARENT_CMDLINE;
+  if (parentCmd && isHeadlessAgyCommandLine(parentCmd)) {
+    return { queue: false, reason: 'headless-parent-argv' };
+  }
+
+  const tc = p.toolCall && typeof p.toolCall === 'object' ? p.toolCall : {};
+  const toolName = String(tc.name ?? '').trim().toLowerCase();
+  const args = tc.args && typeof tc.args === 'object' && !Array.isArray(tc.args) ? tc.args : {};
+  const cfg = settings && typeof settings === 'object' ? settings : loadAgySettings(env);
+
+  if (CMD_APPROVAL_TOOLS.has(toolName)) {
+    const needsPrompt = args.BypassSandbox === true || args.SafeToAutoRun === false;
+    if (!needsPrompt) return { queue: false, reason: 'sandboxed-command' };
+    const rawCmd = args.CommandLine ?? args.command ?? args.cmd ?? '';
+    const allowList = Array.isArray(cfg.permissions?.allow) ? cfg.permissions.allow : [];
+    if (allowList.some((rule) => matchesAllowCommandRule(rule, rawCmd))) {
+      return { queue: false, reason: 'settings-allow' };
+    }
+    return { queue: true, reason: 'elevated-command' };
+  }
+
+  if (PATH_APPROVAL_TOOLS.has(toolName)) {
+    if (cfg.allowNonWorkspaceAccess === true) {
+      return { queue: false, reason: 'allow-non-workspace-access' };
+    }
+    const targetRaw = args.Path ?? args.TargetFile ?? args.AbsolutePath ?? args.path ?? args.file_path ?? '';
+    if (typeof targetRaw !== 'string' || targetRaw.trim() === '') {
+      return { queue: true, reason: 'missing-target-path' };
+    }
+    const cwd = typeof p.cwd === 'string' ? p.cwd : '';
+    const targetNorm = normalizeScopePath(targetRaw, cwd);
+    const rootsRaw = [];
+    if (Array.isArray(p.workspacePaths) && p.workspacePaths.length > 0) {
+      for (const wp of p.workspacePaths) {
+        if (typeof wp === 'string' && wp.trim() !== '') rootsRaw.push(wp);
+      }
+    } else if (cwd.trim() !== '') {
+      rootsRaw.push(cwd);
+    }
+    if (Array.isArray(cfg.trustedWorkspaces)) {
+      for (const tw of cfg.trustedWorkspaces) {
+        if (typeof tw === 'string' && tw.trim() !== '') rootsRaw.push(tw);
+      }
+    }
+    const allowedRoots = rootsRaw.map((r) => normalizeScopePath(r)).filter(Boolean);
+    if (allowedRoots.some((root) => isPathInsideRoot(targetNorm, root))) {
+      return { queue: false, reason: 'in-workspace-edit' };
+    }
+    return { queue: true, reason: 'outside-workspace-edit' };
+  }
+
+  if (args.BypassSandbox === true || args.requiresApproval === true) {
+    return { queue: true, reason: 'explicit-approval-tool' };
+  }
+  return { queue: false, reason: 'non-prompting-tool' };
 }
 
 export function pendingDirOf(dir) {
@@ -159,9 +419,12 @@ export function normalizeHookPayload(payload, {
   );
   const rootSession = sanitizeApprovalText(payload.rootConversationId || session, 128);
   const tool = sanitizeApprovalText(tc.name, 128);
-  const command = typeof args.CommandLine === 'string'
-    ? sanitizeApprovalText(args.CommandLine, 512)
-    : (typeof args.command === 'string' ? sanitizeApprovalText(args.command, 512) : null);
+  const rawCommand = typeof args.CommandLine === 'string'
+    ? args.CommandLine
+    : (typeof args.command === 'string'
+      ? args.command
+      : (typeof args.cmd === 'string' ? args.cmd : null));
+  const command = rawCommand !== null ? sanitizeApprovalText(rawCommand, 512) : null;
   const createdAtMs = Math.trunc(nowMs);
   const expiresAtMs = createdAtMs + Math.max(1, Math.trunc(timeoutMs));
   return {
@@ -296,6 +559,7 @@ export function resolveApprovalRequest({
   idOrIndex = '',
   decision,
   reason = '',
+  displayedIds,
   env = process.env,
   dir,
   logFile,
@@ -311,10 +575,36 @@ export function resolveApprovalRequest({
     return { ok: false, error: 'approvals: no pending agy requests' };
   }
   const key = String(idOrIndex ?? '').trim();
+  const hasDisplayed = Array.isArray(displayedIds);
   let target = null;
   let rowIndex = -1;
   if (key === '') {
-    if (pending.length === 1) {
+    if (hasDisplayed) {
+      if (displayedIds.length === 1) {
+        const expectedId = displayedIds[0];
+        const foundIdx = pending.findIndex((r) => r.id === expectedId);
+        if (foundIdx === -1) {
+          return { ok: false, error: `approvals: displayed request (${expectedId}) is no longer pending; run /approvals to refresh` };
+        }
+        target = pending[foundIdx];
+        rowIndex = foundIdx + 1;
+      } else if (displayedIds.length > 1) {
+        const verb = decision === 'allow' ? '/approve' : '/deny';
+        return {
+          ok: false,
+          error: `approvals: multiple pending requests (${displayedIds.length}); specify ${verb} <#|id>`,
+        };
+      } else if (pending.length === 1) {
+        target = pending[0];
+        rowIndex = 1;
+      } else {
+        const verb = decision === 'allow' ? '/approve' : '/deny';
+        return {
+          ok: false,
+          error: `approvals: multiple pending requests (${pending.length}); specify ${verb} <#|id>`,
+        };
+      }
+    } else if (pending.length === 1) {
       target = pending[0];
       rowIndex = 1;
     } else {
@@ -326,7 +616,18 @@ export function resolveApprovalRequest({
     }
   } else if (/^\d+$/.test(key)) {
     const idx = Number(key);
-    if (idx >= 1 && idx <= pending.length) {
+    if (hasDisplayed && displayedIds.length > 0) {
+      if (idx < 1 || idx > displayedIds.length) {
+        return { ok: false, error: `approvals: row #${idx} out of range (1..${displayedIds.length})` };
+      }
+      const expectedId = displayedIds[idx - 1];
+      const foundIdx = pending.findIndex((r) => r.id === expectedId);
+      if (foundIdx === -1) {
+        return { ok: false, error: `approvals: row #${idx} (${expectedId}) is no longer pending; run /approvals to refresh` };
+      }
+      target = pending[foundIdx];
+      rowIndex = idx;
+    } else if (idx >= 1 && idx <= pending.length) {
       target = pending[idx - 1];
       rowIndex = idx;
     } else {
@@ -340,7 +641,7 @@ export function resolveApprovalRequest({
     } else {
       const prefixMatches = pending
         .map((r, i) => ({ r, i }))
-        .filter(({ r }) => r.id.startsWith(key) || r.session.startsWith(key));
+        .filter(({ r }) => r.id.startsWith(key) || (typeof r.session === 'string' && r.session.startsWith(key)));
       if (prefixMatches.length === 1) {
         target = prefixMatches[0].r;
         rowIndex = prefixMatches[0].i + 1;
@@ -380,7 +681,7 @@ export function resolveApprovalRequest({
       answer: decision,
       reason: finalReason,
       source: 'tui',
-    }, { env, dir: root, logFile });
+    }, { env, dir, logFile });
   } catch (err) {
     logError = err && err.message ? err.message : String(err);
   }
@@ -465,8 +766,12 @@ export function recommendedHooksConfig({
   hookScriptPath,
   matcher = DEFAULT_HOOK_MATCHER,
   timeoutSec = DEFAULT_HOOK_TIMEOUT_SEC,
+  platform = process.platform,
 }) {
-  const posixPath = String(hookScriptPath).replace(/\\/g, '/');
+  const raw = String(hookScriptPath);
+  const command = platform === 'win32'
+    ? `node "${raw.replace(/\\/g, '/').replace(/"/g, '\\"')}"`
+    : `node '${raw.replace(/'/g, `'\\''`)}'`;
   return {
     'aesop-tui-approvals': {
       PreToolUse: [
@@ -475,7 +780,7 @@ export function recommendedHooksConfig({
           hooks: [
             {
               type: 'command',
-              command: `node "${posixPath}"`,
+              command,
               timeout: timeoutSec,
             },
           ],
