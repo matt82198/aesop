@@ -51,7 +51,7 @@ class VerdictRecordError(ValueError):
 
 def resolve_ledger_path(ledger_arg=None, checkout_root=None):
     """Resolve target ledger path: --ledger > $AESOP_REVIEW_LEDGER > primary checkout
-    via scrubbed git rev-parse --git-common-dir > local .aesop-review/ledger.jsonl."""
+    via scrubbed git rev-parse --git-common-dir (fail-closed on git failure)."""
     if ledger_arg:
         return Path(ledger_arg)
     env = os.environ.get(REVIEW_LEDGER_ENV)
@@ -60,9 +60,6 @@ def resolve_ledger_path(ledger_arg=None, checkout_root=None):
     root = (Path(checkout_root).resolve()
             if checkout_root is not None
             else Path(__file__).resolve().parent.parent)
-    local = root / REVIEW_LEDGER_REL
-    if local.exists():
-        return local
     git_env = {k: v for k, v in os.environ.items() if k not in _GIT_SCRUB_ENV_VARS}
     try:
         proc = subprocess.run(
@@ -74,16 +71,24 @@ def resolve_ledger_path(ledger_arg=None, checkout_root=None):
             env=git_env,
             timeout=10,
         )
-    except (OSError, subprocess.TimeoutExpired):
-        return local
-    if proc.returncode == 0:
-        raw = (proc.stdout or "").strip()
-        if raw:
-            raw_path = Path(raw)
-            common_dir = raw_path.resolve() if raw_path.is_absolute() else (root / raw_path).resolve()
-            if common_dir.name == ".git" and common_dir.parent != root:
-                return common_dir.parent / REVIEW_LEDGER_REL
-    return local
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise VerdictRecordError(
+            "cannot locate authoritative review ledger via git in %s: %s" % (root, exc)
+        ) from exc
+    raw = (proc.stdout or "").strip()
+    if proc.returncode != 0 or not raw:
+        detail = " ".join((proc.stderr or "").split()) or "empty git-common-dir"
+        raise VerdictRecordError(
+            "cannot locate authoritative review ledger via git in %s (exit %d): %s"
+            % (root, proc.returncode, detail)
+        )
+    raw_path = Path(raw)
+    common_dir = raw_path.resolve() if raw_path.is_absolute() else (root / raw_path).resolve()
+    if common_dir.name == ".git":
+        return common_dir.parent / REVIEW_LEDGER_REL
+    raise VerdictRecordError(
+        "cannot locate primary checkout from git common dir %s" % common_dir
+    )
 
 
 def _resolve_review_state_dir(state_dir=None):
@@ -563,9 +568,12 @@ def _read_existing_ledger_tail(ledger_path):
     if not p.is_file():
         raise VerdictRecordError("existing ledger path %s is not a regular file" % p)
     try:
-        text = p.read_text(encoding="utf-8")
+        raw_bytes = p.read_bytes()
+        text = raw_bytes.decode("utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise VerdictRecordError("cannot read existing ledger %s: %s" % (p, exc)) from exc
+    if raw_bytes and not raw_bytes.endswith(b"\n"):
+        raise VerdictRecordError("existing ledger %s does not end in a newline" % p)
 
     expected_seq = 1
     expected_prev = _GENESIS_HASH
@@ -700,11 +708,12 @@ def main(argv=None):
                         help="Ledger actor field (default: aesop-review).")
     args = parser.parse_args(argv)
 
-    ledger_path = resolve_ledger_path(ledger_arg=args.ledger, checkout_root=args.repo_root)
     try:
+        ledger_path = resolve_ledger_path(ledger_arg=args.ledger, checkout_root=args.repo_root)
         row = append_review_run(args.verdict_file, ledger_path, actor=args.actor, repo_root=args.repo_root)
     except (VerdictRecordError, OSError) as exc:
-        print("ERROR: %s" % exc, file=sys.stderr)
+        msg = " ".join(str(exc).splitlines()).strip()
+        print("ERROR: %s" % msg, file=sys.stderr)
         return 1
 
     pl = row["payload"]

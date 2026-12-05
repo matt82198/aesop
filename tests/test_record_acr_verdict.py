@@ -6,6 +6,7 @@ aesop-review pr-check verdict JSON files (never from comments or hand-typed
 verdict flags), hash-chaining, linked-worktree ledger resolution, and GIT_* env
 scrubbing.
 """
+import io
 import hashlib
 import importlib.util
 import json
@@ -526,6 +527,67 @@ class TestRecordAcrVerdict(unittest.TestCase):
                     store_mod._unlock(fd)
             finally:
                 os.close(fd)
+
+    def test_p1_linked_worktree_resolves_primary_ledger_even_when_local_copy_exists(self):
+        mod = _load_tool()
+        with tempfile.TemporaryDirectory() as tmp:
+            main_repo, wt_repo = _init_repo_with_worktree(tmp, name="main-repo", wt_name="wt-repo")
+            primary_ledger = main_repo / ".aesop-review" / "ledger.jsonl"
+            primary_ledger.parent.mkdir(parents=True, exist_ok=True)
+            primary_ledger.write_text("", encoding="utf-8")
+            wt_ledger = wt_repo / ".aesop-review" / "ledger.jsonl"
+            wt_ledger.parent.mkdir(parents=True, exist_ok=True)
+            wt_ledger.write_text("", encoding="utf-8")
+
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("AESOP_REVIEW_LEDGER", None)
+                resolved = mod.resolve_ledger_path(checkout_root=wt_repo)
+            self.assertEqual(resolved.resolve(), primary_ledger.resolve())
+
+    def test_p1_git_failure_or_timeout_resolving_ledger_fails_closed(self):
+        mod = _load_tool()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            vf = _write_verdict(tmp_path / "v.json", pr_number=301, head_sha=HEAD_A, diff_sha256=DIFF_1)
+            clone_dir = tmp_path / "clone-wt"
+            subprocess.run(
+                ["git", "clone", "--quiet", str(_FIXTURE_REPO), str(clone_dir)],
+                check=True, capture_output=True, encoding="utf-8", errors="replace",
+                stdin=subprocess.DEVNULL, env=_scrubbed_git_env(), timeout=15,
+            )
+            real_run = subprocess.run
+
+            def _timeout_common_dir(cmd, *args, **kwargs):
+                if isinstance(cmd, list) and "--git-common-dir" in cmd:
+                    raise subprocess.TimeoutExpired(cmd=cmd, timeout=10)
+                return real_run(cmd, *args, **kwargs)
+
+            err_buf = io.StringIO()
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("AESOP_REVIEW_LEDGER", None)
+                with patch.object(subprocess, "run", side_effect=_timeout_common_dir):
+                    with patch.object(sys, "stderr", err_buf):
+                        rc = mod.main(["--verdict-file", str(vf), "--repo-root", str(clone_dir)])
+            self.assertEqual(rc, 1)
+            err_lines = [ln for ln in err_buf.getvalue().splitlines() if ln.strip()]
+            self.assertEqual(len(err_lines), 1)
+            self.assertFalse((clone_dir / ".aesop-review" / "ledger.jsonl").exists())
+
+    def test_p1_unterminated_last_ledger_line_fails_closed(self):
+        mod = _load_tool()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            vf1 = _write_verdict(tmp_path / "v1.json", pr_number=401, head_sha=HEAD_A, diff_sha256=DIFF_1)
+            vf2 = _write_verdict(tmp_path / "v2.json", pr_number=402, head_sha=HEAD_B, diff_sha256=DIFF_2)
+            ledger = tmp_path / "unterminated.jsonl"
+            self.assertEqual(mod.main(["--verdict-file", str(vf1), "--ledger", str(ledger)]), 0)
+
+            unterminated = ledger.read_text(encoding="utf-8").rstrip("\r\n")
+            ledger.write_bytes(unterminated.encode("utf-8"))
+
+            rc = mod.main(["--verdict-file", str(vf2), "--ledger", str(ledger)])
+            self.assertEqual(rc, 1)
+            self.assertEqual(ledger.read_text(encoding="utf-8"), unterminated)
 
 
 if __name__ == "__main__":
