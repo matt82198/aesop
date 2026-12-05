@@ -131,17 +131,17 @@ class TestSeatedAdjudication(unittest.TestCase):
         canned_responses = [
             {
                 "verdict": "false_positive",
-                "evidence": ["This is the reasoning for verdict 1"],
+                "evidence": ["FINDING: Test finding"],
                 "confidence": 0.95,
             },
             {
                 "verdict": "false_positive",
-                "evidence": ["This is the reasoning for verdict 2"],
+                "evidence": ["FINDING: Test finding"],
                 "confidence": 0.90,
             },
             {
                 "verdict": "real_defect",
-                "evidence": ["This is the reasoning for verdict 3"],
+                "evidence": ["FINDING: Test finding"],
                 "confidence": 0.85,
             },
         ]
@@ -170,7 +170,7 @@ class TestSeatedAdjudication(unittest.TestCase):
 
         # Verify result has reasoning.
         self.assertIsNotNone(result.challenger_reasoning)
-        self.assertIn("reasoning", result.challenger_reasoning.lower())
+        self.assertIn("FINDING: Test finding", result.challenger_reasoning)
         self.assertEqual(result.challenger_classification, "false_positive")
 
     def test_schema_valid_set(self):
