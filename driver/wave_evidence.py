@@ -34,7 +34,7 @@ class Hunk(NamedTuple):
     focus: int
 
 
-def diff_view(raw, hint, budget, mode):
+def diff_view(raw, hint, budget):
     """Rank unified diff hunks using local overlap with the failed test."""
     diagnostic_lines = _DIAGNOSTIC.findall(hint)
     terms = set(_IDENT.findall((b"\n".join(diagnostic_lines) if diagnostic_lines else hint).lower())) - _STOP
@@ -67,13 +67,8 @@ def diff_view(raw, hint, budget, mode):
         text, span = evidence._slice(raw, 0, min(len(raw), budget), budget)
         return text, {"backend": "source", "status": "no-hunks", "ranges": [span]}
 
-    ranked = sorted(hunks, key=lambda h: (-h.shared, -h.strongest, -h.edits, h.start))[:8]
-    menu = sorted((h for h in ranked if h.shared), key=lambda h: h.start)
-    choices = [f"hunk at byte {h.start}, shared identifiers {h.shared}, strongest line overlap {h.strongest}, edited lines {h.edits}"
-               for h in menu]
-    # An unconditioned menu contains no evidence about which hunk caused the failure.
-    index, backend, status = evidence.select_index(choices, mode, "repair-diff")
-    _, _, _, start, body, end, file_start, focus = ranked[0] if index is None else menu[index]
+    best = min(hunks, key=lambda h: (-h.shared, -h.strongest, -h.edits, h.start))
+    start, body, end, file_start, focus = best.start, best.body, best.end, best.file_start, best.focus
     parts, ranges = [], []
     for a, b in ((file_start, start), (start, body)):
         if a is not None and a < b:
@@ -85,10 +80,10 @@ def diff_view(raw, hint, budget, mode):
     remaining = budget - sum(len(text.encode()) for text in parts) - 2 * len(parts)
     a = max(body, min(focus - remaining // 4, end - remaining))
     text, span = evidence._slice(raw, a, min(end, a + remaining), remaining)
-    return "\n".join([*parts, text]), {"backend": backend, "status": status, "ranges": [*ranges, span]}
+    return "\n".join([*parts, text]), {"backend": "source", "status": "deterministic", "ranges": [*ranges, span]}
 
 
-def focus(raw, kind, hint, mode):
+def focus(raw, kind, hint):
     ref = evidence.seal(raw)
     source = {"sha256": ref["sha256"], "bytes": len(raw)}
     if len(raw) <= INLINE_BYTES:
@@ -97,13 +92,13 @@ def focus(raw, kind, hint, mode):
     footer = "\nFull source: aesop wave evidence recover " + source["sha256"]
     budget = VIEW_BYTES - len(footer)
     if kind == "diff":
-        text, selection = diff_view(raw, hint, budget, mode)
+        text, selection = diff_view(raw, hint, budget)
     else:
-        text, selection = evidence.excerpt(raw, budget, mode)
+        text, selection = evidence.excerpt(raw, budget)
     return {"text": text + footer, "source": source, **selection}
 
 
-def prepare(raw, mode):
+def prepare(raw):
     manifest = json.loads(raw)
     if not isinstance(manifest, dict) or not isinstance(manifest.get("items"), list):
         raise ValueError("expected a wave manifest with an items array")
@@ -125,7 +120,7 @@ def prepare(raw, mode):
             diagnostic = hint.encode() if kind == "diff" and isinstance(hint, str) else b""
             key = (kind, data, diagnostic)
             if key not in cache:
-                cache[key] = focus(data, kind, diagnostic, mode)
+                cache[key] = focus(data, kind, diagnostic)
             result = cache[key]
             item[field] = result["text"]
             selections.append({"item": number, "field": field, **{k: v for k, v in result.items() if k != "text"}})
@@ -139,12 +134,6 @@ def main():
     for name in ("prepare", "log", "diff"):
         cmd = cmds.add_parser(name)
         cmd.add_argument("file", help="input file or - for binary stdin")
-        selection = cmd.add_mutually_exclusive_group()
-        selection.add_argument("--haiku-fallback", dest="mode", action="store_const", const="qwen-haiku",
-                               help="allow tool-free Haiku on Qwen failure")
-        selection.add_argument("--source-only", dest="mode", action="store_const", const="source",
-                               help="use deterministic ranking without a model call")
-        cmd.set_defaults(mode="qwen")
         if name == "diff":
             cmd.add_argument("--failure-log", type=Path, help="local test output used to score changed hunks")
     cmd = cmds.add_parser("recover")
@@ -157,12 +146,12 @@ def main():
             return
         data = sys.stdin.buffer.read() if args.file == "-" else Path(args.file).read_bytes()
         if args.command == "prepare":
-            result = prepare(data, args.mode)
+            result = prepare(data)
         else:
             hint_file = getattr(args, "failure_log", None)
             hint = hint_file.read_bytes() if hint_file else b""
             hint_ref = evidence.seal(hint) if hint_file else None
-            result = focus(data, args.command, hint, args.mode)
+            result = focus(data, args.command, hint)
             if hint_ref:
                 result["failure_source"] = {"sha256": hint_ref["sha256"], "bytes": hint_ref["bytes"]}
         print(json.dumps(result, separators=(",", ":")))
