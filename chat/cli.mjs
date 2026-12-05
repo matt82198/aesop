@@ -26,6 +26,7 @@ import { detectMode } from '../stdio/tty.mjs';
 import { PASTE_IDLE_MS, applyKey, createInputState, parseSlash } from './input.mjs';
 import { driverSource } from './driver_source.mjs';
 import { applyFeedEvent, feedPath, lastJobs, tailFeed } from './activity_feed.mjs';
+import { approvalDir, approvalLogPath, listPendingApprovals, resolveApprovalRequest, watchPendingApprovals } from './agy_approvals.mjs';
 import { PEER_COMMANDS, runPeerCommand, useReceiptLine } from './peer_bus.mjs';
 import { applyDefaultProvider, authLines, detectLines, harnessSource, listModelLines, loadRegistry, matchRoute, probeProvider, resolveSelection } from './harness.mjs';
 // Stdlib-only history store. A missing, unreadable or malformed file starts with empty history.
@@ -127,6 +128,9 @@ const HELP_TEXT = [
   '  /agy <msg>             send one printable ASCII line to the agy CLI pid from peers config',
   '  /use <kind> <task>     request a roster worker kind from the orchestrator inbox (sender "matt" is an unverified label)',
   '  /peers                 worker roster, peer-bus commands, peers config, and last peer status',
+  '  /approvals             list pending agy approval requests across all sessions',
+  '  /approve [#|id]        approve a pending agy approval request',
+  '  /deny [#|id] [reason]  deny a pending agy approval request',
   '  /exit, /quit           leave chat (ctrl-c twice also quits)',
   '',
   'Keys: enter submits; end a line with a backslash then enter to continue it;',
@@ -301,6 +305,9 @@ function runInteractive({ argv, stdin, stdout, env, source }) {
     if (!selection) session.state.transcript.push({ role: 'system', text: 'no provider configured (see /help)' });
   }
 
+  const initialPendingApprovals = listPendingApprovals({ env });
+  session.state.pendingApprovals = initialPendingApprovals;
+
   return new Promise((resolve) => {
     let input = { ...createInputState(), history, historyIndex: history.length };
     let chain = Promise.resolve();
@@ -334,6 +341,47 @@ function runInteractive({ argv, stdin, stdout, env, source }) {
     };
     let feedTail = tailFeed({ file: feedFile, onEvent: feedEvent });
     const stopFeed = () => { stopPeerTick(); if (feedTail) { feedTail.stop(); feedTail = null; } };
+    // Cross-session agy PreToolUse approvals (chat/agy_approvals.mjs): live updates without restarting the TUI.
+    let approvalWatcher = watchPendingApprovals({
+      env,
+      initial: initialPendingApprovals,
+      onChange: (list) => {
+        if (!restored) session.setPendingApprovals(list);
+      },
+    });
+    const stopApprovals = () => { if (approvalWatcher) { approvalWatcher.stop(); approvalWatcher = null; } };
+    const approvalCommand = (slash) => {
+      const sys = (text) => session.state.transcript.push({ role: 'system', text });
+      if (slash.command === 'approvals') {
+        const list = listPendingApprovals({ env });
+        session.state.pendingApprovals = list;
+        if (list.length === 0) {
+          sys(`approvals: no pending agy requests (queue: ${approvalDir(env)}, log: ${approvalLogPath(env)})`);
+        } else {
+          sys(`approvals: ${list.length} pending agy request${list.length === 1 ? '' : 's'} (log: ${approvalLogPath(env)})`);
+          list.forEach((r, idx) => {
+            sys(`  [${idx + 1}] id=${r.id} session=${r.session} dir=${r.cwd} | ${r.request}`);
+          });
+        }
+        session.emit();
+        return;
+      }
+      const rawArg = String(slash.arg ?? '').trim();
+      const sp = rawArg.search(/\s/);
+      const idOrIndex = sp === -1 ? rawArg : rawArg.slice(0, sp);
+      const reason = sp === -1 ? '' : rawArg.slice(sp + 1).trim();
+      const decision = slash.command === 'approve' ? 'allow' : 'deny';
+      const res = resolveApprovalRequest({ idOrIndex, decision, reason, env });
+      session.state.pendingApprovals = listPendingApprovals({ env });
+      if (!res.ok) {
+        sys(res.error);
+      } else {
+        const verb = res.decision === 'allow' ? 'approved' : 'denied';
+        const suffix = res.logError ? ` (audit log error: ${res.logError})` : '';
+        sys(`${verb} agy [${res.rowIndex}] session=${res.entry.session} dir=${res.entry.cwd} | ${res.entry.request}${suffix}`);
+      }
+      session.emit();
+    };
     // Peer slash commands run without blocking the turn queue: a codex task can take hours.
     const peerCommand = (slash) => {
       const notifyPeer = (text) => { session.state.transcript.push({ role: 'system', text }); session.emit(); };
@@ -372,6 +420,7 @@ function runInteractive({ argv, stdin, stdout, env, source }) {
       // The driver backend owns a child process; end it on every exit path. Other backends have no close.
       try { backend.source.close?.(); } catch { /* best effort: never changes the exit code */ }
       stopFeed();
+      stopApprovals();
       clearPasteFlush();
       stdin.removeListener('keypress', onKeypress);
       if (typeof stdout.removeListener === 'function') stdout.removeListener('resize', onResize);
@@ -431,6 +480,15 @@ function runInteractive({ argv, stdin, stdout, env, source }) {
         if (history[history.length - 1] !== line) history.push(line);
         const failure = saveHistory(historyFile, line);
         if (failure) notice = `history not saved: ${failure}`;
+      }
+      // Agy approval commands run immediately (never queued behind a slow LLM turn or sent to backend.source).
+      if (slash && !slash.error && (slash.command === 'approvals' || slash.command === 'approve' || slash.command === 'deny')) {
+        approvalCommand(slash);
+        if (notice) {
+          session.state.transcript.push({ role: 'system', text: notice });
+          session.emit();
+        }
+        return;
       }
       chain = chain.then(async () => {
         if (/^\/feed(\s|$)/.test(line.trim())) {

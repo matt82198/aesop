@@ -14,7 +14,7 @@ import { INPUT_PREFIX } from './render.mjs';
 
 export const SLASH_COMMANDS = [
   'help', 'model', 'models', 'auth', 'detect', 'clear', 'exit', 'quit', 'codex', 'codex-app', 'agy', 'peers', 'use',
-  'feed', 'workers', 'roster', 'pool', 'bus', 'filter', 'ptr', 'open', 'raw', 'ptrs', 'dispatch', 'approve', 'deny',
+  'feed', 'workers', 'roster', 'pool', 'bus', 'filter', 'ptr', 'open', 'raw', 'ptrs', 'dispatch', 'approvals', 'approve', 'deny',
 ];
 
 const HISTORY_LIMIT = 500;
