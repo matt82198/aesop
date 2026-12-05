@@ -429,6 +429,8 @@ main() {
   #       means or the block-decision logic -- BLOCKED still just means
   #       process_repo's scan_tracked_files/scan_unpushed_commits gate failed.
   any_blocked=0
+  autodiscovery_failed=0
+  autodiscovery_exit=0
 
   # AUDIT FIX 1: Check if aesop.config.json exists and has repos array
   repos_to_scan=""
@@ -516,6 +518,8 @@ $real_dir"
     }
     timeout "$AUTODISCOVERY_TIMEOUT" discover_repos "$processed_paths" "$discovery_file" 2>&1 || {
       local disc_exit=$?
+      autodiscovery_failed=1
+      autodiscovery_exit=$disc_exit
       if [ "$disc_exit" -eq 124 ]; then
         log "WARN: autodiscovery timed out after ${AUTODISCOVERY_TIMEOUT}s; processing discovered repos"
       else
@@ -569,6 +573,16 @@ $real_dir"
   # DID complete work (other repos were snapshotted, .watchdog-repos.json written).
   # A BLOCKED cycle additionally records the blocked repo names in
   # .watchdog-blocked so consumers can tell healthy from healthy-with-blocked.
+  if [ "$autodiscovery_failed" -eq 1 ]; then
+    if [ "$any_blocked" -eq 1 ]; then
+      write_blocked_marker "$blocked_names"
+    else
+      clear_blocked_marker
+    fi
+    log "=== cycle end (FAILED: autodiscovery exit $autodiscovery_exit) ==="
+    exit 1
+  fi
+
   if [ "$any_blocked" -eq 1 ]; then
     log "=== cycle end (BLOCKED: >=1 repo blocked by secret-scan gate; exit 3) ==="
     write_blocked_marker "$blocked_names"
