@@ -546,10 +546,16 @@ $real_dir"
           fi
           sleep 0.1
         done
+        local reap_deadline=\$((SECONDS + 2))
         while kill -0 -- -\"\$target\" 2>/dev/null || kill -0 \"\$target\" 2>/dev/null; do
+          if [ \"\$SECONDS\" -ge \"\$reap_deadline\" ]; then
+            break
+          fi
           sleep 0.05
         done
-        wait \"\$target\" 2>/dev/null || true
+        if ! kill -0 -- -\"\$target\" 2>/dev/null && ! kill -0 \"\$target\" 2>/dev/null; then
+          wait \"\$target\" 2>/dev/null || true
+        fi
       }
       trap 'interrupted=1; [ -n \"\${child_pid:-\$!}\" ] && kill_pg_and_wait \"\$3\"; exit 124' TERM INT
       set -m

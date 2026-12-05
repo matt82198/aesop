@@ -28,7 +28,8 @@
         "tests/test-backup-fleet-blocked-heartbeat.sh",
         "tests/backup-fleet.test.sh",
         "tests/test-backup-fleet-autodiscovery.sh",
-        "tests/test-watchdog-autodiscovery-fail-closed.sh"
+        "tests/test-watchdog-autodiscovery-fail-closed.sh",
+        "tests/test-watchdog-autodiscovery-timeout.sh"
       ]
     },
     {
