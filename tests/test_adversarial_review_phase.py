@@ -59,6 +59,16 @@ def tearDownModule():
 
 
 class TestTransferIdentity(unittest.TestCase):
+    def test_checkout_changed_during_review_cannot_ship(self):
+        import wave_loop
+        from unittest.mock import patch
+        result = {"verified": True}
+        with patch.object(wave_loop, "_review_head", side_effect=["a" * 40, "b" * 40]), \
+                patch("wave_bridge.dispatch_item", return_value={"verified": True}):
+            wave_loop._dispatch_adversarial_review(FakeReviewDriver(), {"slug": "same"}, result)
+        self.assertFalse(result["verified"])
+        self.assertEqual(result["adversarial_review"], "review_failed")
+
     def test_changed_acceptance_forces_dispatch(self):
         import wave_loop
         original = {"slug": "same", "acceptanceCriteria": ["old"]}

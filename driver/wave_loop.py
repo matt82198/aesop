@@ -1209,6 +1209,10 @@ def _dispatch_adversarial_review(
     reviewed_head = _review_head(driver, workdir)
     if reviewed_head is None:
         item_result.update(verified=False, adversarial_review="review_failed", review_error="cannot identify reviewed head")
+        if state_dir:
+            _write_journal_entry(state_dir, slug, "adversarial_failed", {
+                "verified": False, "error": item_result["review_error"],
+            }, repo=item.get("repo"))
         return False
 
     # Build a review prompt: ask reviewer to refute the change
@@ -1232,6 +1236,8 @@ def _dispatch_adversarial_review(
         from wave_bridge import dispatch_item
 
         review_result = dispatch_item(driver, manifest_item, workdir=workdir)
+        if _review_head(driver, workdir) != reviewed_head:
+            raise ValueError("checkout changed during review; fresh review required")
 
         # Refuted = reviewer found issues (ok=False), approved = no issues found (ok=True)
         refuted = not review_result.get("verified", False)
@@ -1261,6 +1267,7 @@ def _dispatch_adversarial_review(
 
     except Exception as exc:
         # Review dispatch failed; conservative: mark as requiring attention
+        item_result["verified"] = False
         item_result["adversarial_review"] = "review_failed"
         item_result["review_error"] = str(exc)
         if state_dir:
