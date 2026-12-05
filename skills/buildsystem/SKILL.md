@@ -84,7 +84,9 @@ For each item with `selfCheckCmd`, the existing integration agent relays one bat
 binds the exit code and missing paths to the item. A failed or missing receipt blocks
 shipping and targets the item for repair. A gated post-build command runs before
 integration once its named checks pass. With multiple integration commands, the
-first carries the batch before the remaining commands fan out.
+first runs in the host batch before the remaining commands fan out. Its process exit
+and any shard counts are recorded independently of the item results. Plain commands
+without a count receipt report null counts.
 
 For a direct Aesop Python shard, the wave reports passed and skipped tests from the final
 completion record. Unavailable counts are null. Native wave items that wrap a shard command

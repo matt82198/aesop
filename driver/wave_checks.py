@@ -144,7 +144,21 @@ def batch_self_checks(manifest, bash=None):
     if post and post.get("cmd") and post.get("afterItems"):
         if all(slug in checks and self_check_passed(checks[slug]) for slug in post["afterItems"]):
             post_exit = run(post["cmd"], cwd=str(root)).exit_code
-    return {"checks": checks, "postBuildExit": post_exit}
+    result = {"checks": checks, "postBuildExit": post_exit}
+    command = manifest.get("integrationCmd")
+    if command:
+        process = run(command, cwd=str(root))
+        output = "\n".join((process.stdout, process.stderr))
+        if SHARD_COMMAND.fullmatch(command.strip()):
+            mode = "pytest" if "PYTEST_TIMEOUT" in os.environ else "unittest"
+            suite = shard_facts(process.stdout, process.exit_code, mode)
+        else:
+            suite = {"green": process.exit_code == 0, "exitCode": process.exit_code,
+                     "passed": None, "failed": None}
+        suite["failingItems"] = [] if suite["green"] else owner_paths(output, manifest["owners"])
+        suite["detail"] = "" if suite["green"] else (suite.get("reason") or output[-2000:])
+        result["integration"] = suite
+    return result
 
 
 def main():
@@ -188,7 +202,8 @@ def main():
         return 2
     print(json.dumps(value))
     if args.command == "self":
-        return int(not all(self_check_passed(row) for row in value["checks"].values()))
+        return int(not all(self_check_passed(row) for row in value["checks"].values())
+                   or value.get("integration", {}).get("green") is False)
     return 1 if value.get("green") is False else 0
 
 

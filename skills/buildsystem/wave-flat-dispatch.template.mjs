@@ -376,6 +376,7 @@ function acceptChecks(batch, receipt) {
   // Retry a skipped action after repair. A lost receipt may hide an executed action.
   if (batch.postBuild && facts?.postBuildExit !== null) pendingPostBuild = null
   if (facts?.postBuildExit != null) log(`PostBuild exited ${facts.postBuildExit}`)
+  return facts?.integration
 }
 
 // Deterministic counter for unique label generation (workflow-safe, no Date/Math.random).
@@ -388,17 +389,27 @@ async function verify(tag, ph, testCommands) {
   const manifest = JSON.stringify({ items: ITEMS.map(({ slug, ownsFiles }) => ({ slug, ownsFiles })) })
   async function run(cmd, label, carry = null) {
     const shard = /^(?:python(?:3(?:\.\d+)?)?|py(?: -3)?)\s+(?:\.\/)?tools\/ci_shard_runner\.py\s+\d+\s+\d+(?:\s+[A-Za-z0-9_./=-]+)*$/.test(cmd.trim())
+    if (carry) {
+      const input = { ...carry, integrationCmd: cmd, owners: JSON.parse(manifest).items }
+      const prompt = `Run this exact Git Bash command ONCE. It runs all item checks, any eligible postBuild action and the integration command. Return its exact JSON stdout in selfCheckReceipt, including on exit 1. If unavailable return an empty string.\naesop wave check self --manifest - --url-encoded --bash "$BASH" <<'AESOP_CHECKS'\n${encodeURIComponent(JSON.stringify(input))}\nAESOP_CHECKS`
+      const reply = await agent(prompt, { label, phase: ph, model: 'haiku', schema: {
+        type: 'object', additionalProperties: false, properties: { selfCheckReceipt: { type: 'string' } },
+        required: ['selfCheckReceipt'],
+      } })
+      const suite = acceptChecks(carry, reply?.selfCheckReceipt)
+      if (!suite || !Number.isSafeInteger(suite.exitCode) || !Array.isArray(suite.failingItems)) {
+        return { green: false, passed: null, failed: null, failingItems: [], detail: 'missing integration receipt' }
+      }
+      if (shard) return unpackShard({ receipt: JSON.stringify(suite), failingItems: suite.failingItems, detail: suite.detail })
+      return { green: suite.exitCode === 0, passed: null, failed: null, failingItems: suite.failingItems, detail: suite.detail }
+    }
     const report = shard
       ? 'Run aesop wave check shard --log <stdout-log> --exit-code <actual-code> in the same environment. Copy its exact JSON stdout into receipt. If unavailable, return an empty receipt.'
       : 'Derive pass/fail from the actual EXIT CODE and the runner summary. Include exact passed/failed counts when available.'
     const prompt = `Working dir: ${WORK}. Run once: ${cmd}. Save stdout and stderr separately. Capture the EXIT CODE (set -o pipefail if piping). ${report}\n` +
       `On failure, pass the full pytest diagnostic log to aesop wave check owners --log <log> --manifest - with this literal JSON on stdin: ${manifest}. Copy failingItems from its output. If ownership is unresolved return [] and retain the diagnostic in detail. Do not guess owners. Use tail -n 40 only for display, never as the grader input. Do not modify repo files.`
     const schema = shard ? SHARD_RECEIPT : VERIFY
-    const prefix = carry ? `Before the integration command, run this exact Git Bash command once. Copy the JSON stdout verbatim into selfCheckReceipt, including on nonzero exit. Exit 1 means red item checks. Always run the integration command next and report its own verdict separately.\naesop wave check self --manifest - --url-encoded --bash "$BASH" <<'AESOP_CHECKS'\n${encodeURIComponent(JSON.stringify(carry))}\nAESOP_CHECKS\n` : ''
-    const response = await agent(prefix + prompt, { label, phase: ph, model: 'haiku',
-      schema: carry ? { ...schema, properties: { ...schema.properties, selfCheckReceipt: { type: 'string' } },
-        required: [...schema.required, 'selfCheckReceipt'] } : schema })
-    if (carry) acceptChecks(carry, response?.selfCheckReceipt)
+    const response = await agent(prompt, { label, phase: ph, model: 'haiku', schema })
     return shard ? unpackShard(response) : response
   }
   let verdict

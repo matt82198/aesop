@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from tests.test_wave_loop_cli import FakeDriver, wave_loop_mod, WorkerResult
 from driver.claude_code_driver import ClaudeCodeDriver
-from driver.wave_checks import git_facts, owner_paths, shard_facts
+from driver.wave_checks import batch_self_checks, git_facts, owner_paths, shard_facts
 
 
 class FixtureWorker(FakeDriver):
@@ -112,6 +112,29 @@ class WaveFactsTests(unittest.TestCase):
                 self.assertEqual(by_slug[slug]["selfCheck"],
                                  {"exitCode": code, "missingFiles": missing, "error": None, "passed": passed})
         self.assertEqual(by_slug["control"]["repairs"], 0)
+
+    def test_batch_keeps_shard_and_item_receipts_independent(self):
+        tools_dir = self.repo / "tools"
+        tools_dir.mkdir()
+        runner = tools_dir / "ci_shard_runner.py"
+        packet = {"workDir": str(self.repo),
+                  "items": [{"slug": "one", "selfCheckCmd": 'python -c "pass"', "filesWritten": []}],
+                  "owners": [{"slug": "another", "ownsFiles": ["tests/test_example.py"]}],
+                  "integrationCmd": "python tools/ci_shard_runner.py 0 1"}
+        for expected, green in [(2, True), (3, False)]:
+            runner.write_text(
+                "print('FAILED tests/test_example.py::test_example')\n"
+                f"print('AESOP_SHARD_COUNT mode=unittest expected={expected} ran=1 skipped=1')\n",
+                encoding="utf-8")
+            with patch.dict(os.environ):
+                os.environ.pop("PYTEST_TIMEOUT", None)
+                batch = batch_self_checks(packet)
+            self.assertEqual(batch["checks"]["one"]["exitCode"], 0)
+            suite = batch["integration"]
+            self.assertEqual((suite["green"], suite["exitCode"]), (green, 0))
+            self.assertEqual(suite["failingItems"], [] if green else ["another"])
+            self.assertEqual(suite["passed"], 1 if green else None)
+            self.assertEqual(suite["skipped"], 1 if green else None)
 
     def test_grader_boundaries(self):
         line = "AESOP_SHARD_COUNT mode=pytest expected=3 ran=2 skipped=1"

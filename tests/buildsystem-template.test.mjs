@@ -505,8 +505,10 @@ test('self-checks bind process and filesystem evidence to manifest slugs through
       if (mode === 'swapped') {
         [receipt.checks.seven, receipt.checks.absent] = [receipt.checks.absent, receipt.checks.seven];
       }
-      assert.equal(spawnSync(process.execPath, ['--version'], { cwd: work }).status, 0);
-      return { green: true, passed: 1, failed: 0, detail: '', failingItems: [],
+      assert.equal(receipt.integration.exitCode, 0);
+      assert.deepEqual(opts.schema.required, ['selfCheckReceipt']);
+      // A relay's free-form verdict is irrelevant, including for repair targeting.
+      return { green: false, passed: 999, failed: 7, failingItems: ['control'],
         selfCheckReceipt: mode === 'receipt lost' ? '' : JSON.stringify(receipt) };
     };
     const report = await run(manifest, agent, parallel, () => {}, () => {}, { spent: () => 0 });
