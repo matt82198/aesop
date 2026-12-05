@@ -589,7 +589,10 @@ def _parse_single_file_unified_diff(norm_text, label):
 
 
 def _git_diff_norm(root, env, diff_range, paths, label):
-    cmd = ["git", "-C", str(root), "diff", "--binary", diff_range]
+    cmd = [
+        "git", "--literal-pathspecs", "-C", str(root),
+        "diff", "--ignore-submodules=none", "--binary", diff_range,
+    ]
     if paths is not None:
         cmd.append("--")
         cmd.extend(paths)
@@ -702,7 +705,10 @@ def _recompute_and_verify_diffs(records, repo_root=None, chunk_diffs=None):
     diff_range = "%s...%s" % (base_sha, head_sha)
     try:
         names_proc = subprocess.run(
-            ["git", "-C", str(root), "diff", "--name-only", diff_range],
+            [
+                "git", "--literal-pathspecs", "-C", str(root),
+                "diff", "--ignore-submodules=none", "--name-only", "-z", diff_range,
+            ],
             capture_output=True,
             encoding="utf-8",
             errors="replace",
@@ -716,7 +722,7 @@ def _recompute_and_verify_diffs(records, repo_root=None, chunk_diffs=None):
         raise VerdictRecordError(
             "git diff --name-only %s failed (rc=%d)" % (diff_range, names_proc.returncode)
         )
-    changed_files = [ln.strip() for ln in (names_proc.stdout or "").splitlines() if ln.strip()]
+    changed_files = [entry for entry in (names_proc.stdout or "").split("\x00") if entry]
     if not changed_files:
         raise VerdictRecordError("diff range %s has no changed files" % diff_range)
 

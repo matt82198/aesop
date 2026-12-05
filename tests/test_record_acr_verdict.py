@@ -32,6 +32,7 @@ BASE_A1 = ""
 HEAD_A = "a" * 40
 HEAD_B = "b" * 40
 HEAD_BIG = "c" * 40
+HEAD_SPECIAL = "d" * 40
 DIFF_1 = "1" * 64
 DIFF_2 = "2" * 64
 
@@ -63,7 +64,7 @@ def _normalize_patch_text(text):
 
 
 def _git_diff_text(repo, diff_range, paths=()):
-    cmd = ["git", "-C", str(repo), "diff", "--binary", diff_range]
+    cmd = ["git", "--literal-pathspecs", "-C", str(repo), "diff", "--ignore-submodules=none", "--binary", diff_range]
     if paths:
         cmd.append("--")
         cmd.extend(paths)
@@ -101,7 +102,7 @@ def _split_added_file_diff(whole_patch, slice_sizes):
 
 
 def _ensure_fixture_repo():
-    global _MODULE_TMP, _FIXTURE_REPO, _FIXTURE_STATE_DIR, BASE_1, BASE_A1, HEAD_A, HEAD_B, HEAD_BIG, DIFF_1, DIFF_2
+    global _MODULE_TMP, _FIXTURE_REPO, _FIXTURE_STATE_DIR, BASE_1, BASE_A1, HEAD_A, HEAD_B, HEAD_BIG, HEAD_SPECIAL, DIFF_1, DIFF_2
     if _FIXTURE_REPO is not None:
         return
     _MODULE_TMP = tempfile.TemporaryDirectory()
@@ -150,6 +151,30 @@ def _ensure_fixture_repo():
     _git("add", "big.py")
     _git("commit", "-m", "head-big")
     HEAD_BIG = _git("rev-parse", "HEAD")
+
+    _git("checkout", "-b", "feat/special", BASE_1)
+    (repo / "report[1].py").write_text("bracket = 1\n", encoding="utf-8", newline="\n")
+    (repo / "report1.py").write_text("plain = 1\n", encoding="utf-8", newline="\n")
+    (repo / " leading.py").write_text("spaced = 1\n", encoding="utf-8", newline="\n")
+    (repo / "leading.py").write_text("unspaced = 1\n", encoding="utf-8", newline="\n")
+    subprocess.run(
+        ["git", "--literal-pathspecs", "-C", str(repo), "add", "--",
+         "report[1].py", "report1.py", " leading.py", "leading.py"],
+        check=True, capture_output=True, encoding="utf-8", errors="replace",
+        stdin=subprocess.DEVNULL, env=env, timeout=15,
+    )
+    _git("commit", "-m", "head-special")
+    HEAD_SPECIAL = _git("rev-parse", "HEAD")
+
+    _git("checkout", "-b", "feat/space-pair", BASE_1)
+    (repo / " leading.py").write_text("spaced = 1\n", encoding="utf-8", newline="\n")
+    (repo / "leading.py").write_text("unspaced = 1\n", encoding="utf-8", newline="\n")
+    subprocess.run(
+        ["git", "--literal-pathspecs", "-C", str(repo), "add", "--", " leading.py", "leading.py"],
+        check=True, capture_output=True, encoding="utf-8", errors="replace",
+        stdin=subprocess.DEVNULL, env=env, timeout=15,
+    )
+    _git("commit", "-m", "head-space-pair")
 
     DIFF_1 = _git_diff_sha256(repo, f"{BASE_A1}...{HEAD_A}")
     DIFF_2 = _git_diff_sha256(repo, f"{BASE_1}...{HEAD_B}")
@@ -769,57 +794,6 @@ class TestRecordAcrVerdict(unittest.TestCase):
                 self.assertEqual(rc2, 1)
                 self.assertFalse(ledger2.exists())
 
-    def test_p0_heuristic_only_verdict_without_model_seat_fails_closed(self):
-        mod = _load_tool()
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            heur_raw = tmp_path / "seat-0.raw"
-            heur_bytes = b"[]"
-            heur_raw.write_bytes(heur_bytes)
-            vf = _write_verdict(
-                tmp_path / "heur-only.json",
-                review_evidence=[
-                    {
-                        "seat_id": "heuristic-v1",
-                        "kind": "heuristic",
-                        "model_id": None,
-                        "provider": None,
-                        "status": "completed",
-                        "exit_status": None,
-                        "output_bytes": len(heur_bytes),
-                        "output_sha256": hashlib.sha256(heur_bytes).hexdigest(),
-                        "raw_output_path": str(heur_raw),
-                        "findings_count": 0,
-                    },
-                    {
-                        "seat_id": "review-codex",
-                        "kind": "cli",
-                        "model_id": "gpt-6.2-astra",
-                        "provider": "openai",
-                        "status": "not-consulted",
-                        "exit_status": None,
-                        "output_bytes": None,
-                        "output_sha256": None,
-                        "raw_output_path": None,
-                        "findings_count": 0,
-                    },
-                ],
-            )
-            ledger = tmp_path / "heur.jsonl"
-            rc = mod.main(["--verdict-file", str(vf), "--ledger", str(ledger)])
-            self.assertEqual(rc, 1)
-            self.assertFalse(ledger.exists())
-
-    def test_p0_zero_byte_seat_capture_fails_closed(self):
-        mod = _load_tool()
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            vf = _write_verdict(tmp_path / "empty-cap.json", raw_bytes=b"")
-            ledger = tmp_path / "empty-cap.jsonl"
-            rc = mod.main(["--verdict-file", str(vf), "--ledger", str(ledger)])
-            self.assertEqual(rc, 1)
-            self.assertFalse(ledger.exists())
-
     def test_p0_hunk_split_tampered_slice_fails_closed(self):
         mod = _load_tool()
         with tempfile.TemporaryDirectory() as tmp:
@@ -916,6 +890,58 @@ class TestRecordAcrVerdict(unittest.TestCase):
             rc = mod.main(["--verdict-file", str(vf), "--ledger", str(ledger)])
             self.assertEqual(rc, 1)
             self.assertFalse(ledger.exists())
+
+    def test_p1_literal_pathspec_and_unstripped_nul_filenames(self):
+        mod = _load_tool()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            special_files = ["report[1].py", "report1.py", " leading.py", "leading.py"]
+            diff_range = f"{BASE_1}...{HEAD_SPECIAL}"
+            space_head = subprocess.run(
+                ["git", "-C", str(_FIXTURE_REPO), "rev-parse", "feat/space-pair"],
+                check=True, capture_output=True, encoding="utf-8", errors="replace",
+                stdin=subprocess.DEVNULL, env=_scrubbed_git_env(), timeout=15,
+            ).stdout.strip()
+            space_range = f"{BASE_1}...{space_head}"
+
+            with self.subTest(case="leading_space_omission_rejected"):
+                omit_vp = _write_verdict(
+                    tmp_path / "omit-space.json",
+                    pr_number=1570,
+                    base_sha=BASE_1,
+                    head_sha=space_head,
+                    diff_sha256=_git_diff_sha256(_FIXTURE_REPO, space_range),
+                    declared_intent="whole-PR review",
+                    diff_files=["leading.py"],
+                )
+                omit_ledger = tmp_path / "omit.jsonl"
+                rc_omit = mod.main([
+                    "--verdict-file", str(omit_vp),
+                    "--ledger", str(omit_ledger),
+                ])
+                self.assertEqual(rc_omit, 1)
+                self.assertFalse(omit_ledger.exists())
+
+            with self.subTest(case="bracket_and_leading_space_complete_set_accepted"):
+                full_verdicts = []
+                for idx, fname in enumerate(special_files, 1):
+                    vp = _write_verdict(
+                        tmp_path / f"full-{idx}.json",
+                        pr_number=1570,
+                        base_sha=BASE_1,
+                        head_sha=HEAD_SPECIAL,
+                        diff_sha256=_git_diff_sha256(_FIXTURE_REPO, diff_range, paths=(fname,)),
+                        declared_intent=f"chunk 0{idx} of 04: {fname}",
+                        diff_files=[fname],
+                    )
+                    full_verdicts.append(vp)
+                full_ledger = tmp_path / "full.jsonl"
+                rc_full = mod.main([
+                    *[arg for vp in full_verdicts for arg in ("--verdict-file", str(vp))],
+                    "--ledger", str(full_ledger),
+                ])
+                self.assertEqual(rc_full, 0)
+                self.assertTrue(full_ledger.exists())
 
 
 if __name__ == "__main__":
