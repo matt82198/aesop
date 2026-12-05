@@ -369,6 +369,7 @@
   "tests/test_ui_wave_audit_tail.py": 0.062,
   "tests/test_ui_wave_context.py": 0.016,
   "tests/test_verify_gates_wired.py": 1.375,
+  "tests/test_verify_handback.py": 68.3,
   "tests/test_verify_no_lint_evasion.py": 9.375,
   "tests/test_verify_receipt.py": 36.25,
   "tests/test_verify_receipt_base_trust.py": 7.0,

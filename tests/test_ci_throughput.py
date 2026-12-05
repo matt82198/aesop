@@ -427,6 +427,121 @@ class CIThroughputTests(unittest.TestCase):
             self.assertEqual(tmp_steps[0].get("shell"), "bash")
             self.assertNotIn("Out-File", tmp_steps[0].get("run", ""))
 
+    def test_windows_node_runs_in_dedicated_job_not_in_windows_shard(self):
+        """Windows Node tests run in windows-node job, not serially inside windows-shard 0."""
+        jobs = self.ci_workflow.get("jobs", {})
+        self.assertIn("windows-node", jobs, "ci.yml missing dedicated windows-node job")
+
+        win_node = jobs["windows-node"]
+        self.assertEqual(win_node.get("runs-on"), "windows-latest")
+
+        needs = win_node.get("needs", [])
+        if isinstance(needs, str):
+            needs = [needs]
+        self.assertIn("windows-sensitive-paths", needs)
+        self.assertIn("docs-only-gate", needs)
+
+        if_cond = win_node.get("if", "")
+        self.assertIn("always()", if_cond)
+        self.assertIn("windows_touched", if_cond)
+        self.assertIn("is_docs_only", if_cond)
+        self.assertIn("pull_request", if_cond)
+
+        steps = win_node.get("steps", [])
+        checkout = next(
+            (s for s in steps if (s.get("uses") or "").startswith("actions/checkout")),
+            None,
+        )
+        self.assertIsNotNone(checkout, "windows-node must check out repository")
+        self.assertIn("head.sha", (checkout.get("with") or {}).get("ref", ""))
+
+        runs = [s.get("run") or "" for s in steps]
+        self.assertTrue(
+            any("pip install -r requirements-ci.txt" in r for r in runs),
+            "windows-node must install requirements-ci.txt (scaffold tests invoke pyflakes_gate)",
+        )
+        self.assertTrue(
+            any(
+                "tools/test_isolation_tripwire.py --" in r
+                and "--import ./tests/helpers/isolated-env.mjs" in r
+                and "tests/*.test.mjs" in r
+                for r in runs
+            ),
+            "windows-node must run tests/*.test.mjs under isolation tripwire and isolated-env.mjs",
+        )
+
+        shard_runs = [s.get("run") or "" for s in jobs.get("windows-shard", {}).get("steps", [])]
+        self.assertFalse(
+            any("tests/*.test.mjs" in r or "test:node" in r for r in shard_runs),
+            "windows-shard must not run Node tests in series with Python shards",
+        )
+
+        agg_needs = jobs.get("windows", {}).get("needs", [])
+        if isinstance(agg_needs, str):
+            agg_needs = [agg_needs]
+        self.assertIn("windows-node", agg_needs, "windows aggregator must depend on windows-node")
+
+    def test_windows_shard_uses_windows_timing_file(self):
+        """windows-shard uses .github/shard-timing-windows.json; ubuntu ci keeps shard-timing.json."""
+        jobs = self.ci_workflow.get("jobs", {})
+        win_runs = [s.get("run") or "" for s in jobs.get("windows-shard", {}).get("steps", [])]
+        ci_runs = [s.get("run") or "" for s in jobs.get("ci", {}).get("steps", [])]
+        self.assertTrue(
+            any("--timing-file .github/shard-timing-windows.json" in r for r in win_runs),
+            "windows-shard must pass --timing-file .github/shard-timing-windows.json",
+        )
+        self.assertTrue(
+            any("--timing-file .github/shard-timing.json" in r for r in ci_runs),
+            "ubuntu ci job must continue passing --timing-file .github/shard-timing.json",
+        )
+        pattern = self._windows_detector_pattern()
+        self.assertIsNotNone(
+            re.search(pattern, ".github/shard-timing-windows.json"),
+            ".github/shard-timing-windows.json changes must trigger Windows CI on PRs",
+        )
+
+    def test_main_full_splits_windows_node_and_uses_windows_weights(self):
+        """main-full.yml runs Windows Node in main-full-windows-node and Windows weights on Windows."""
+        jobs = self.main_full_workflow.get("jobs", {})
+        self.assertIn(
+            "main-full-windows-node",
+            jobs,
+            "main-full.yml missing dedicated main-full-windows-node job",
+        )
+        win_node = jobs["main-full-windows-node"]
+        self.assertEqual(win_node.get("runs-on"), "windows-latest")
+        win_node_runs = [s.get("run") or "" for s in win_node.get("steps", [])]
+        self.assertTrue(
+            any("pip install -r requirements-ci.txt" in r for r in win_node_runs),
+            "main-full-windows-node must install requirements-ci.txt",
+        )
+        self.assertTrue(
+            any(
+                "tools/test_isolation_tripwire.py --" in r
+                and "--import ./tests/helpers/isolated-env.mjs" in r
+                and "tests/*.test.mjs" in r
+                for r in win_node_runs
+            ),
+            "main-full-windows-node must run wired Node suite",
+        )
+
+        verify_steps = jobs.get("main-full-verify", {}).get("steps", [])
+        node_steps = [s for s in verify_steps if "tests/*.test.mjs" in (s.get("run") or "")]
+        self.assertEqual(len(node_steps), 1, "main-full-verify must keep one Linux Node step")
+        node_if = node_steps[0].get("if") or ""
+        self.assertIn(
+            "runner.os == 'Linux'",
+            node_if,
+            "main-full-verify Node step must be restricted to Linux so Windows job 0 is Python-only",
+        )
+        self.assertIn("matrix.python-shard == 0", node_if)
+
+        py_steps = [s for s in verify_steps if "ci_shard_runner.py" in (s.get("run") or "")]
+        self.assertEqual(len(py_steps), 1)
+        py_run = py_steps[0].get("run") or ""
+        self.assertIn(".github/shard-timing-windows.json", py_run)
+        self.assertIn(".github/shard-timing.json", py_run)
+
 
 if __name__ == "__main__":
     unittest.main()
