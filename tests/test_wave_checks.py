@@ -56,11 +56,14 @@ class WaveFactsTests(unittest.TestCase):
                                             git={"expectTopLevel": str(self.repo)} if ship else None)
         return wave_loop_mod.result_to_report(result)
 
-    def test_build_verify_ship(self):
+    def _init_repo(self):
         self.git("init", "-b", "fixture")
         self.git("config", "user.name", "Fixture")
         self.git("config", "user.email", "fixture@example.invalid")
         self.git("commit", "--allow-empty", "-m", "baseline")
+
+    def test_build_verify_ship(self):
+        self._init_repo()
         base = self.git("rev-parse", "HEAD")
         remote = self.root / "remote.git"
         self.git("init", "--bare", str(remote))
