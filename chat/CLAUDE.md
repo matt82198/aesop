@@ -122,6 +122,12 @@ The schema-constrained turn always goes through the native harness (the driver h
 
 Failure classes come from the engine's `error: <provider>: <class>: <reason>` lines (connect=3, timeout=5, refused=6, else 4). Tests: `tests/chat-ask.test.mjs` (spawns the real CLI against a fake 127.0.0.1 server; unchanged by the move to the driver) and `tests/chat-ask-driver.test.mjs` (the turn goes through the driver, the flag, no process left behind).
 
+## Source-backed reports
+
+Pipe the UTF-8 JSON packet used by `ask --change-summary` or `ask --proof-receipt` to `aesop report change-summary` or `aesop report proof-receipt`. Add `--haiku-fallback` to let headless Haiku receive the title and supplied purposes, or the eligible receipt IDs, if local Qwen is unavailable or returns an invalid choice. Each seat has a 60-second timeout. A window refusal or interrupted response ends selection. An empty menu skips inference.
+
+The JSON output records the backend, status, result and source pointer. Read `source.path` for the original packet, including unknown fields, whitespace and repeated evidence. Its byte count and SHA-256 identify the snapshot under `AESOP_CAS_ROOT` (default `~/.aesop/state/cas`). If both seats fail, status `unavailable` accompanies the deterministic summary or receipt ID `NONE`. Status `abstained` records an explicit model choice. Invalid packets and corrupt storage exit 2.
+
 ## Activity feed (`chat/activity_feed.mjs`)
 
 Every `aesop ask` appends JSONL events to ONE per-user file shared by every checkout: `<HOME || USERPROFILE || homedir()>/.aesop/state/chat/activity.jsonl` (override: `AESOP_ACTIVITY_FEED`; `AESOP_STATE_ROOT` is not consulted). The same rule is `driver/activity_feed.py` `feed_path`; keep the two in step. The Python driver (`run_turn`, `OpenAICompatibleDriver`) writes the same schema, with `from` from `AESOP_FROM`: `start {job, ts, from, model, prompt, prompt_bytes, stdin_preview (first 2 KB), stdin_bytes}`, `chunk {job, seq, text}` (split to <=600 chars per line), `error {job, error}` on failure, `end {job, status: ok|error|timeout|refused, exit, elapsed_ms, error?}`. One `appendFileSync` per line, so concurrent askers never interleave within a line. The file rolls to `activity.1.jsonl` at 5 MB. Write failures never change the ask's stdout or exit code (one stderr warning). Caller label: `--from <name>`, else `AESOP_CALLER`, else parent process name (generic shells and node are skipped), else `agent`.
