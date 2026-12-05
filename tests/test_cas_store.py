@@ -72,3 +72,41 @@ class TestCasStore(unittest.TestCase):
         forged = _put_cas(self.root, "envelopes", "json", json.dumps(forged_env, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8"))
         with self.assertRaises(CasIntegrityError): slice_ptr(forged, offset=131072, limit=4096, cas_root=self.root)
         self.assertEqual(slice_ptr(big["ptr_id"], offset=131072, limit=4096, cas_root=self.root)["bytes"], 4096)
+
+    def test_put_cas_exdev_fallback_publishes_via_shard_tmp_and_replace(self):
+        import errno
+        from driver import cas_store
+        direct_targets, shard_tmps = [], []
+        orig_write = cas_store._write_excl_fsync
+        def spy_write(path, data):
+            if Path(path).suffix != ".tmp": direct_targets.append(str(path))
+            else: shard_tmps.append(str(path))
+            return orig_write(path, data)
+        with mock.patch("driver.cas_store.os.link", side_effect=OSError(errno.EXDEV, "cross-device")), \
+             mock.patch("driver.cas_store._write_excl_fsync", side_effect=spy_write):
+            res = pin_envelope({"body": "exdev-py-fallback", "created_utc": "2026-12-05T00:00:00Z"}, cas_root=self.root)
+        self.assertEqual(direct_targets, [])
+        self.assertTrue(any((self.root / "blobs") in Path(p).parents for p in shard_tmps))
+        self.assertEqual(raw_bytes(res["ptr_id"], cas_root=self.root), b"exdev-py-fallback")
+
+    def test_swapped_full_size_chunks_detected_against_blob_sha256(self):
+        from driver.cas_store import CHUNK_BYTES, _put_cas
+        payload = (b"A" * CHUNK_BYTES) + (b"B" * CHUNK_BYTES) + (b"C" * CHUNK_BYTES) + (b"D" * CHUNK_BYTES) + b"TAIL"
+        big = pin_envelope({"body": payload, "created_utc": "2026-12-05T00:00:00Z"}, cas_root=self.root)
+        env_path = self.root / "envelopes" / big["ptr_id"][:2] / f"{big['ptr_id']}.json"
+        forged_env = json.loads(env_path.read_text(encoding="utf-8"))
+        forged_env["fields"]["body"]["chunks"][0], forged_env["fields"]["body"]["chunks"][1] = (
+            forged_env["fields"]["body"]["chunks"][1],
+            forged_env["fields"]["body"]["chunks"][0],
+        )
+        forged = _put_cas(self.root, "envelopes", "json", json.dumps(forged_env, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+        with self.assertRaises(CasIntegrityError):
+            slice_ptr(forged, offset=0, limit=64, cas_root=self.root)
+
+    def test_search_ptr_rejects_backtracking_regex_and_honors_timeout(self):
+        pid = pin_envelope({"body": ("a" * 24) + "!\nsecond line\n", "created_utc": "2026-12-05T00:00:00Z"}, cas_root=self.root)["ptr_id"]
+        with self.assertRaises(ValueError):
+            search_ptr(pid, "(a+)+b", regex=True, cas_root=self.root)
+        with mock.patch("driver.cas_store.time.monotonic", side_effect=[0.0, 5.0]):
+            with self.assertRaises(TimeoutError):
+                search_ptr(pid, "second line", cas_root=self.root)

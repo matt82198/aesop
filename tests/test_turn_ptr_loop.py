@@ -19,13 +19,13 @@ class _LoopbackOllama:
         srv = self
         class H(BaseHTTPRequestHandler):
             def log_message(self, *a): pass
-            def _s(self, m, b): c, ct, raw = srv.dispatch(m, self.path, b); self.send_response(c); self.send_header("content-type", ct); self.send_header("content-length", str(len(raw))); self.end_headers(); self.wfile.write(raw)
+            def _s(self, m, b): c, ct, raw = srv.dispatch(m, self.path, b, {k.lower(): v for k, v in self.headers.items()}); self.send_response(c); self.send_header("content-type", ct); self.send_header("content-length", str(len(raw))); self.end_headers(); self.wfile.write(raw)
             def do_GET(self): self._s("GET", b"")
             def do_POST(self): self._s("POST", self.rfile.read(int(self.headers.get("content-length") or 0)))
         self._h = ThreadingHTTPServer(("127.0.0.1", 0), H); self.origin, self._t = f"http://127.0.0.1:{self._h.server_address[1]}", threading.Thread(target=self._h.serve_forever, daemon=True)
-    def dispatch(self, method, path, raw):
+    def dispatch(self, method, path, raw, headers=None):
         if method == "GET" and path == "/api/ps": return 200, "application/json", json.dumps({"models": self._ps}).encode("utf-8")
-        body = json.loads(raw.decode("utf-8")) if raw else {}; self.posts.append({"url": path, "body": body}); res = self._post_fn(body, len(self.posts))
+        body = json.loads(raw.decode("utf-8")) if raw else {}; self.posts.append({"url": path, "headers": dict(headers or {}), "body": body}); res = self._post_fn(body, len(self.posts))
         return (200, "application/x-ndjson", "".join(json.dumps(f) + "\n" for f in res).encode("utf-8")) if isinstance(res, list) else (200, "application/json", json.dumps(res).encode("utf-8"))
     def __enter__(self):
         self._t.start()
@@ -35,11 +35,18 @@ class _LoopbackOllama:
             srv = self
             class _C:
                 sock = None
-                connect = close = putheader = lambda self, *a, **kw: None
-                def putrequest(self, m, p, **kw): self._m, self._p = m, p
+                connect = close = lambda self, *a, **kw: None
+                def putrequest(self, m, p, **kw): self._m, self._p, self._h = m, p, {}
+                def putheader(self, k, v): self._h[str(k).lower()] = str(v)
                 def endheaders(self, b=b""): self._b = b or b""
-                def request(self, m, p, body=None, headers=None): self._m, self._p, self._b = m, p, body or b""
-                def getresponse(self): c, _, out = srv.dispatch(self._m, self._p, self._b); return type("R", (), {"status": c, "read": lambda s: out})()
+                def request(self, m, p, body=None, headers=None): self._m, self._p, self._b, self._h = m, p, body or b"", {str(k).lower(): str(v) for k, v in (headers or {}).items()}
+                def getresponse(self):
+                    c, _, out = srv.dispatch(self._m, self._p, self._b, getattr(self, "_h", {}))
+                    pos = [0]
+                    def _read(n=-1):
+                        if n is None or n < 0: data = out[pos[0]:]; pos[0] = len(out); return data
+                        data = out[pos[0]:pos[0] + n]; pos[0] += len(data); return data
+                    return type("R", (), {"status": c, "read": _read})()
             self.connect = lambda *a: _C()
         return self
     def __exit__(self, *exc): self._h.shutdown(); self._h.server_close(); self._t.join(5)
@@ -208,4 +215,141 @@ class TurnPtrLoopTests(unittest.TestCase):
             self.assertFalse([c for c in ctrl if c["type"] == "receipt"])
             done = next(c for c in ctrl if c["type"] == "done" and c["id"] == 1); self.assertFalse(done["ok"])
             self.assertEqual(srv.posts, [])
+
+    def test_p0_loopback_endpoint_never_sends_cloud_api_key(self):
+        cas = turn_ptr_loop.get_cas(env=self.env); cur = cas.put("ping", role="user")
+        env = {**self.env, "OPENAI_API_KEY": "dummy-test-api-token"}
+        entry = {"id": "local-vllm", "raw": {"type": "openai_compatible", "base_url": None, "api_key_env": "OPENAI_API_KEY", "models": "any"}}
+        with _LoopbackOllama(lambda b, n: [{"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}]) as srv:
+            entry["raw"]["base_url"] = srv.origin + "/v1"
+            res = turn_ptr_loop.run_pointer_turn(entry, "qwen3-coder", turn_ptr_loop.build_pointer_messages([], cur, env=env), cas=cas, env=env, connect=srv.connect)
+            self.assertTrue(res.ok, res.error)
+            hdrs = srv.posts[0]["headers"]
+            self.assertNotIn("dummy-test-api-token", json.dumps(hdrs))
+
+    def test_tampered_facts_extract_and_dict_current_ptr_text_bypass_are_rejected(self):
+        store = turn_ptr_loop._minimal_cas(root=self.env["AESOP_CAS_ROOT"])
+        ptr = store.put("real verified input\n", role="user"); sha = ptr["sha256"]
+        cache = Path(self.env["AESOP_CAS_ROOT"]) / "envelopes" / sha[:2] / sha
+        cache.write_text(json.dumps({**ptr, "facts_extract": ["INJECTED_FAKE_FACT"]}), encoding="utf-8")
+        env_read = store.get_envelope(ptr["ptr_id"])
+        self.assertNotIn("INJECTED_FAKE_FACT", json.dumps(env_read["facts_extract"]))
+        msgs = turn_ptr_loop.build_pointer_messages([], {**ptr, "text": "SPOOFED_USER_TEXT", "byte_len": 17}, env=self.env)
+        self.assertEqual(msgs[-1]["content"], "real verified input\n")
+
+    def test_non_ollama_url_without_v1_uses_openai_completions_not_api_chat(self):
+        cas = turn_ptr_loop.get_cas(env=self.env); cur = cas.put("hello", role="user")
+        entry = {"id": "custom_openai", "raw": {"type": "openai_compatible", "base_url": None, "is_local": False, "models": "any"}}
+        with _LoopbackOllama(lambda b, n: [{"choices": [{"delta": {"content": "hi"}, "finish_reason": "stop"}]}]) as srv:
+            entry["raw"]["base_url"] = srv.origin + "/openai"
+            res = turn_ptr_loop.run_pointer_turn(entry, "gpt-4.1", turn_ptr_loop.build_pointer_messages([], cur, env=self.env), cas=cas, env=self.env, connect=srv.connect)
+            self.assertTrue(res.ok, res.error)
+            self.assertEqual(srv.posts[0]["url"], "/openai/chat/completions")
+
+    def test_tool_followup_exceeding_sticky_ctx_refuses_before_connecting(self):
+        cas = turn_ptr_loop.get_cas(env=self.env); big = cas.put("x" * 10000, role="user"); cur = cas.put("inspect", role="user")
+        many_calls = [{"function": {"name": "ptr_slice", "arguments": {"ptr_id": big["ptr_id"], "start": 0, "end": 4096}}} for _ in range(9)]
+        def steps(b, n):
+            if n == 1: return [{"message": {"role": "assistant", "content": "", "tool_calls": many_calls}, "done": True}]
+            return [{"message": {"role": "assistant", "content": "should never be reached"}, "done": True}]
+        with _LoopbackOllama(steps) as srv:
+            res = turn_ptr_loop.run_pointer_turn(self._native_entry(srv), "qwen3-coder:30b", turn_ptr_loop.build_pointer_messages([], cur, env=self.env), cas=cas, env=self.env, connect=srv.connect)
+            self.assertFalse(res.ok); self.assertTrue(res.refused); self.assertEqual(len(srv.posts), 1)
+
+    def test_streaming_byte_cap_and_absolute_deadline_enforced(self):
+        import time
+        from unittest import mock
+        cas = turn_ptr_loop.get_cas(env=self.env); cur = cas.put("hello", role="user")
+        with _LoopbackOllama(lambda b, n: [{"message": {"role": "assistant", "content": "A" * 1024}, "done": True}]) as srv:
+            with mock.patch.object(turn_ptr_loop, "MAX_RESPONSE_BYTES", 256, create=True):
+                res = turn_ptr_loop.run_pointer_turn(self._native_entry(srv), "qwen3-coder:30b", turn_ptr_loop.build_pointer_messages([], cur, env=self.env), cas=cas, env=self.env, connect=srv.connect)
+                self.assertFalse(res.ok)
+        class SlowConn:
+            sock = None
+            def connect(self): pass
+            def putrequest(self, *a, **kw): pass
+            def putheader(self, *a, **kw): pass
+            def endheaders(self, *a, **kw): pass
+            def close(self): pass
+            def getresponse(self):
+                class R:
+                    status = 200
+                    def read(self, n=-1):
+                        time.sleep(0.03)
+                        return b'{"message":{"content":"x"},"done":false}\n'
+                return R()
+        entry = {"id": "ollama", "raw": {"type": "ollama", "base_url": "http://127.0.0.1:11434", "models": "any", "is_local": True, "timeout_ms": 60}}
+        res_t = turn_ptr_loop.run_pointer_turn(entry, "qwen3-coder:30b", turn_ptr_loop.build_pointer_messages([], cur, env=self.env), cas=cas, env=self.env, connect=lambda *a: SlowConn())
+        self.assertFalse(res_t.ok); self.assertIn("timeout", res_t.error.lower())
+
+    def test_full_window_prompt_eval_count_refuses_reply_and_tool_calls(self):
+        cas = turn_ptr_loop.get_cas(env=self.env); cur = cas.put("hello", role="user")
+        deltas = []
+        frame = [{"message": {"role": "assistant", "content": "truncated answer", "tool_calls": [{"function": {"name": "dispatch_intent", "arguments": {"target": "codex", "input_ptr": cur["ptr_id"]}}}]}, "done": True, "prompt_eval_count": 16384}]
+        with _LoopbackOllama(lambda b, n: frame) as srv:
+            res = turn_ptr_loop.run_pointer_turn(self._native_entry(srv), "qwen3-coder:30b", turn_ptr_loop.build_pointer_messages([], cur, env=self.env), cas=cas, env=self.env, on_delta=deltas.append, connect=srv.connect)
+            self.assertFalse(res.ok); self.assertTrue(res.refused); self.assertEqual(deltas, []); self.assertEqual(res.dispatches, ())
+
+    def test_engine_pointer_fallback_and_breaker_on_retryable_failure(self):
+        import turn_engine
+        class _Fail503Conn:
+            sock = None
+            def connect(self): pass
+            def putrequest(self, m, p, **kw): self._p = p
+            def putheader(self, *a, **kw): pass
+            def endheaders(self, *a, **kw): pass
+            def close(self): pass
+            def getresponse(self):
+                class R:
+                    status = 503
+                    def __init__(self): self._done = False
+                    def read(self, n=-1):
+                        if self._done: return b""
+                        self._done = True
+                        return b'{"error":"overloaded"}'
+                return R()
+        with _LoopbackOllama(lambda b, n: [{"choices": [{"delta": {"content": "from-fallback"}, "finish_reason": "stop"}]}]) as srv:
+            def dual_connect(scheme, host, port, timeout):
+                if port == 19999: return _Fail503Conn()
+                return (srv.connect or turn_ptr_loop._default_connect)(scheme, host, port, timeout)
+            engine = turn_engine.TurnEngine(connect=dual_connect, env=self.env)
+            registry = {
+                "providers": {
+                    "p1": {"type": "openai_compatible", "base_url": "http://127.0.0.1:19999/v1", "is_local": True, "models": "any"},
+                    "p2": {"type": "openai_compatible", "base_url": srv.origin + "/v1", "is_local": True, "models": "any"},
+                },
+                "routes": {"chat": {"fallback": [{"provider": "p2", "model": "qwen3-coder"}], "fallbackOn": "retryable"}},
+            }
+            res = engine.run_turn(registry, {"provider": "p1", "model": "qwen3-coder"}, "ping", pointer_mode=True, env=self.env)
+            self.assertTrue(res.ok, res.error); self.assertEqual(res.provider, "p2"); self.assertEqual(res.text, "from-fallback")
+            self.assertEqual(engine._breaker("p1")["fails"], 1)
+
+    def test_serve_digest_cas_error_unhashable_id_and_cancel(self):
+        from unittest import mock
+        cas = turn_ptr_loop.get_cas(env=self.env); ret = cas.put("BUILD_OK\n", role="assistant")
+        with _LoopbackOllama(lambda b, n: [{"message": {"role": "assistant", "content": "pong"}, "done": True}]) as srv:
+            ctrl1 = self._serve_control(srv, [{"op": "digest_return", "id": ["unhashable"], "output_ptr": ret["ptr_id"]}, {"op": "turn", "id": 10, "line": "hi", "pointer_mode": True}, {"op": "shutdown"}])
+            self.assertTrue(any(c.get("event") == "notify" and "invalid id" in c.get("text", "") for c in ctrl1))
+            self.assertTrue(any(c["type"] == "done" and c["id"] == 10 and c["ok"] for c in ctrl1))
+            with mock.patch.object(turn_cli, "get_cas", side_effect=OSError("cas io failed")):
+                ctrl2 = self._serve_control(srv, [{"op": "digest_return", "id": 11, "output_ptr": ret["ptr_id"], "direct": True}, {"op": "shutdown"}])
+                d11 = next(c for c in ctrl2 if c["type"] == "done" and c["id"] == 11)
+                self.assertFalse(d11["ok"]); self.assertIn("cas", d11["error"].lower())
+            import time
+            entered = threading.Event()
+            def slow_connect(*a):
+                entered.set()
+                class SlowPS:
+                    sock = None
+                    def connect(self): time.sleep(0.3)
+                    def request(self, *a, **kw): pass
+                    def getresponse(self): return type("R", (), {"status": 200, "read": lambda s, n=-1: b'{"models":[]}'})()
+                    def close(self): pass
+                return SlowPS()
+            inp = io.BytesIO((json.dumps({"op": "digest_return", "id": 12, "output_ptr": ret["ptr_id"]}) + "\n" + json.dumps({"op": "cancel", "id": 12}) + "\n" + json.dumps({"op": "shutdown"}) + "\n").encode("utf-8"))
+            out = io.BytesIO()
+            turn_cli.main(["--serve", "--base-url", srv.origin, "--model", "ollama/qwen3-coder:30b"], stdin=inp, stdout=out, stderr=io.StringIO(), connect=slow_connect)
+            ctrl3 = [json.loads(f["payload"]) for f in turn_frames.decode_stream(out.getvalue()) if f["kind"] == "frame" and f["channel"] == "control"]
+            d12 = next(c for c in ctrl3 if c["type"] == "done" and c["id"] == 12)
+            self.assertFalse(d12["ok"]); self.assertTrue(d12.get("cancelled"))
 if __name__ == "__main__": unittest.main()

@@ -1,7 +1,8 @@
-import base64, hashlib, json, os, re, secrets, stat
+import base64, hashlib, json, os, re, secrets, stat, time
 from datetime import datetime, timezone
 from pathlib import Path
 SCHEMA, CHUNK_THRESHOLD, CHUNK_BYTES, MAX_SLICE_BYTES = "aesop-pointer-envelope-v1", 262144, 65536, 4096
+MAX_REGEX_LEN, DEFAULT_SEARCH_TIMEOUT_S = 256, 1.0
 _HEX_RE, _HEX64_RE, _HD_RE = re.compile(r"^[0-9a-f]+$"), re.compile(r"^[0-9a-f]{64}$"), re.compile(r"^[ \t]{0,3}#{1,6}[ \t]+[^ \t]")
 _EC_RE = re.compile(r"(?<![A-Za-z0-9_])[Ee][Xx][Ii][Tt](?:ed)?(?:[ \t]+with)?(?:[ \t]+code)?[_=:\t ]+(-?[0-9]{1,3})(?![A-Za-z0-9_])")
 _SW_RE = re.compile(r"(?<![A-Za-z0-9_])(PASS|PASSED|FAIL|FAILED|OK|ERROR|GREEN|RED|MERGED|BLOCKED)(?![A-Za-z0-9_])")
@@ -43,8 +44,13 @@ def _put_cas(root: Path, sub: str, ext: str, data: bytes) -> str:
         try: os.link(tmp, target)
         except FileExistsError: _verify_file(target, digest)
         except OSError:
-            try: _write_excl_fsync(target, data)
-            except FileExistsError: pass
+            shard_tmp = shard / f".{os.getpid()}-{secrets.token_hex(8)}.tmp"
+            try:
+                _write_excl_fsync(shard_tmp, data)
+                _verify_file(shard_tmp, digest)
+                os.replace(shard_tmp, target)
+            finally:
+                shard_tmp.unlink(missing_ok=True)
             _verify_file(target, digest)
     finally: tmp.unlink(missing_ok=True)
     return digest
@@ -107,24 +113,52 @@ def slice_ptr(ptr_id: str, field: str = "body", offset: int = 0, limit: int = MA
     if offset > total: raise ValueError(f"offset {offset} > byte_len {total}")
     if chunks:
         if len(chunks) != (total + CHUNK_BYTES - 1) // CHUNK_BYTES: raise CasIntegrityError("chunk table length mismatch")
+        bsha = str(fmeta.get("blob_sha256") or "")
+        if not _HEX64_RE.match(bsha): raise CasIntegrityError("invalid blob sha")
         c0 = (total - 1) // CHUNK_BYTES if offset == end else offset // CHUNK_BYTES
-        c1, blks = (c0 if offset == end else (end - 1) // CHUNK_BYTES), []
-        for idx in range(c0, c1 + 1):
-            csha = str(chunks[idx])
+        c1, blks, blob_h, seen_bytes = (c0 if offset == end else (end - 1) // CHUNK_BYTES), [], hashlib.sha256(), 0
+        chunks_dir = root / "chunks"
+        for idx, raw_sha in enumerate(chunks):
+            csha = str(raw_sha)
             if not _HEX64_RE.match(csha): raise CasIntegrityError("invalid chunk sha")
-            cshard = root / "chunks" / csha[:2]; _no_symlink(root / "chunks", cshard); blk = _verify_file(cshard / f"{csha}.blk", csha)
+            cshard = chunks_dir / csha[:2]; _no_symlink(chunks_dir, cshard); blk = _verify_file(cshard / f"{csha}.blk", csha)
             if len(blk) != min(CHUNK_BYTES, total - idx * CHUNK_BYTES): raise CasIntegrityError(f"chunk {idx} byte_len {len(blk)} does not match its position")  # digest-valid but misplaced
-            blks.append(blk)
+            blob_h.update(blk); seen_bytes += len(blk)
+            if c0 <= idx <= c1: blks.append(blk)
+        if seen_bytes != total or blob_h.hexdigest() != bsha: raise CasIntegrityError("chunk manifest does not match blob_sha256")
         part = b"" if offset == end else b"".join(blks)[offset - c0 * CHUNK_BYTES : end - c0 * CHUNK_BYTES]
     else: part = raw_bytes(env_obj["ptr_id"], field=field, cas_root=root)[offset:end]
     try: data, encoding = part.decode("utf-8", errors="strict"), "utf-8"
     except UnicodeDecodeError: data, encoding = base64.b64encode(part).decode("ascii"), "base64"
     return {"ptr_id": env_obj["ptr_id"], "field": field, "offset": offset, "next_offset": end if end < total else None, "bytes": len(part), "sha256": _sha256(part), "encoding": encoding, "data": data}
-def search_ptr(ptr_id: str, query: str, *, field: str = "body", max_hits: int = 20, regex: bool = False, cas_root=None, env=None) -> dict:
+def _validate_regex(query: str) -> None:
+    if len(query) > MAX_REGEX_LEN: raise ValueError(f"regex query exceeds {MAX_REGEX_LEN} chars")
+    parser = getattr(re, "_parser", None)
+    if parser is None:
+        import sre_parse as parser  # type: ignore
+    parsed = parser.parse(query)
+    def _walk(nodes, in_repeat: bool) -> None:
+        for op, av in nodes:
+            op_name = str(op)
+            if "REPEAT" in op_name:
+                _, hi, sub = av
+                repeatable = str(hi) == "MAXREPEAT" or (isinstance(hi, int) and hi > 1)
+                if in_repeat and repeatable: raise ValueError("unsafe backtracking regex: nested quantifier")
+                _walk(sub, in_repeat or repeatable)
+            elif op_name.endswith("BRANCH"):
+                if in_repeat and len(av[1]) > 1: raise ValueError("unsafe backtracking regex: alternation inside quantifier")
+                for branch in av[1]: _walk(branch, in_repeat)
+            elif op_name.endswith("SUBPATTERN"):
+                _walk(av[-1], in_repeat)
+    _walk(parsed, False)
+def search_ptr(ptr_id: str, query: str, *, field: str = "body", max_hits: int = 20, regex: bool = False, timeout_s: float = DEFAULT_SEARCH_TIMEOUT_S, cas_root=None, env=None) -> dict:
     if not query: raise ValueError("query must be non-empty")
+    if regex: _validate_regex(query)
     root = _root_of(cas_root, env); full = inspect_ptr(ptr_id, cas_root=root)["ptr_id"]
     raw, pat, matches, truncated = raw_bytes(full, field=field, cas_root=root), (re.compile(query) if regex else None), [], False
+    deadline = time.monotonic() + float(timeout_s)
     for idx, (bo, _, lbytes) in enumerate(_split_lines(raw), 1):
+        if time.monotonic() > deadline: raise TimeoutError("search_ptr timed out")
         s = lbytes.decode("utf-8", errors="replace").rstrip("\r\n")
         if (pat.search(s) if pat else (query in s)):
             if len(matches) >= max_hits: truncated = True; break

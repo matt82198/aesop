@@ -30,7 +30,23 @@ function putCas(root, sub, ext, buf) {
   try {
     const fd = fs.openSync(tmp, 'wx', 0o644); try { fs.writeFileSync(fd, buf); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
     verifyFile(tmp, digest);
-    try { fs.linkSync(tmp, target); } catch (e) { if (e.code !== 'EEXIST') { try { fs.copyFileSync(tmp, target, fs.constants.COPYFILE_EXCL); } catch (e2) { if (e2.code !== 'EEXIST') throw e2; } } verifyFile(target, digest); }
+    try {
+      fs.linkSync(tmp, target);
+    } catch (e) {
+      if (e.code !== 'EEXIST') {
+        const shardTmp = path.join(shard, `.${process.pid}-${randomBytes(8).toString('hex')}.tmp`);
+        try {
+          fs.copyFileSync(tmp, shardTmp, fs.constants.COPYFILE_EXCL);
+          const sfd = fs.openSync(shardTmp, 'r+');
+          try { fs.fsyncSync(sfd); } finally { fs.closeSync(sfd); }
+          verifyFile(shardTmp, digest);
+          try { fs.renameSync(shardTmp, target); } catch (e2) { if (e2.code !== 'EEXIST') throw e2; }
+        } finally {
+          fs.rmSync(shardTmp, { force: true });
+        }
+      }
+      verifyFile(target, digest);
+    }
   } finally { fs.rmSync(tmp, { force: true }); }
   return digest;
 }

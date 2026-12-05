@@ -42,6 +42,7 @@ if str(DRIVER_DIR) not in sys.path:
 from backend_config import validate_base_url  # noqa: E402
 from turn_backend import (  # noqa: E402
     EXIT_OK,
+    EXIT_PROVIDER,
     EXIT_REFUSED,
     EXIT_TIMEOUT,
     EXIT_USAGE,
@@ -51,11 +52,11 @@ from turn_backend import (  # noqa: E402
     TurnResult,
 )
 from turn_engine import EngineError, TurnEngine  # noqa: E402
-from fact_guard import DigestRefused, summarize_return_lossless  # noqa: E402
+from fact_guard import DigestCancelled, DigestRefused, summarize_return_lossless  # noqa: E402
 from turn_frames import FrameWriter  # noqa: E402
 from turn_gate import parse_url, refusal_for  # noqa: E402
 from turn_ptr_loop import get_cas  # noqa: E402
-from turn_stream import CancelToken, StreamResult, run_stream_turn  # noqa: E402
+from turn_stream import CancelToken, EXIT_CANCELLED, StreamResult, run_stream_turn  # noqa: E402
 
 PROG = "python -m driver.turn"
 DEFAULT_TIMEOUT_S = 300.0
@@ -426,12 +427,34 @@ def _serve(entry, default_model, stdin, stdout, *, pointer_mode=False, connect=N
         writer.control(done)
 
     def run_digest(request):
-        engine.cas = get_cas(engine.cas); raw = request["raw"]
+        raw = request["raw"]
+        token = request.get("token")
+        if token is not None and token.cancelled:
+            line = f"cancelled: {entry['id']} request aborted"
+            writer.control(_event("notify", request["id"], text=line))
+            writer.control({"type": "done", "id": request["id"], "ok": False, "exit": EXIT_CANCELLED, "output_ptr": request["output_ptr"], "cancelled": True, "error": line, "text": ""})
+            return
         try:
-            digest = summarize_return_lossless(request["output_ptr"], engine.cas, ollama_url=entry["raw"].get("base_url"), model=raw.get("model"), direct=bool(raw.get("direct")), connect=connect, gate=lambda model=None: refusal_for(entry, model))
+            engine.cas = get_cas(engine.cas)
+            digest = summarize_return_lossless(
+                request["output_ptr"], engine.cas,
+                ollama_url=entry["raw"].get("base_url"), model=raw.get("model"),
+                direct=bool(raw.get("direct")), connect=connect,
+                gate=lambda model=None: refusal_for(entry, model), cancel=token,
+            )
+        except DigestCancelled:
+            line = f"cancelled: {entry['id']} request aborted"
+            writer.control(_event("notify", request["id"], text=line))
+            writer.control({"type": "done", "id": request["id"], "ok": False, "exit": EXIT_CANCELLED, "output_ptr": request["output_ptr"], "cancelled": True, "error": line, "text": ""})
+            return
         except DigestRefused as exc:
             line = f"error: {entry['id']}: refused: {exc.reason}"; notify_line = _event("notify", request["id"], text=line); writer.control(notify_line)
             writer.control({"type": "done", "id": request["id"], "ok": False, "exit": EXIT_REFUSED, "output_ptr": request["output_ptr"], "refused": True, "error": line, "text": ""})
+            return
+        except (OSError, ValueError, KeyError) as exc:
+            line = f"error: {entry['id']}: cas: {exc}"
+            writer.control(_event("notify", request["id"], text=line))
+            writer.control({"type": "done", "id": request["id"], "ok": False, "exit": EXIT_PROVIDER, "output_ptr": request["output_ptr"], "error": line, "text": ""})
             return
         writer.control({"type": "done", "id": request["id"], "ok": True, "exit": EXIT_OK, "output_ptr": request["output_ptr"], "model": getattr(digest, "model", None), "text": str(digest)})
 
@@ -439,8 +462,12 @@ def _serve(entry, default_model, stdin, stdout, *, pointer_mode=False, connect=N
         try:
             run_digest(request) if "output_ptr" in request else (run_messages(request) if "messages" in request else run_line(request))
         finally:
-            with tokens_lock:
-                tokens.pop(request["id"], None)
+            if request.get("id") is not None:
+                with tokens_lock:
+                    tokens.pop(request["id"], None)
+
+    def _valid_turn_id(value) -> bool:
+        return value is None or (isinstance(value, (str, int)) and not isinstance(value, bool))
 
     def worker():
         while True:
@@ -461,6 +488,9 @@ def _serve(entry, default_model, stdin, stdout, *, pointer_mode=False, connect=N
         if op == "shutdown":
             graceful = True
             break
+        if not _valid_turn_id(turn_id):
+            bad_request("invalid id", None)
+            continue
         if op == "cancel":
             with tokens_lock:
                 token = tokens.get(turn_id)
@@ -469,7 +499,14 @@ def _serve(entry, default_model, stdin, stdout, *, pointer_mode=False, connect=N
             continue
         if op == "digest_return":
             out_ptr = request.get("output_ptr")
-            pending.put({"id": turn_id, "output_ptr": out_ptr, "raw": request}) if isinstance(out_ptr, str) and out_ptr.strip() else bad_request("digest_return needs output_ptr", turn_id)
+            if not (isinstance(out_ptr, str) and out_ptr.strip()):
+                bad_request("digest_return needs output_ptr", turn_id)
+                continue
+            token = CancelToken()
+            if turn_id is not None:
+                with tokens_lock:
+                    tokens[turn_id] = token
+            pending.put({"id": turn_id, "token": token, "output_ptr": out_ptr, "raw": request})
             continue
         if op != "turn":
             bad_request("unknown op", turn_id)

@@ -47,3 +47,30 @@ test('utf8 mid-codepoint base64, >256KB chunk paging, tamper, and symlink refusa
     assert.throws(() => inspectPtr(u.ptr_id, { casRoot }), CasIntegrityError); m.mock.restore();
   }
 }));
+
+test('putCas EXDEV fallback writes via shard-local temp + rename instead of direct target copy', (t) => withCas((casRoot) => {
+  const realLink = fs.linkSync.bind(fs);
+  const realCopy = fs.copyFileSync.bind(fs);
+  const realRename = fs.renameSync.bind(fs);
+  const directCopies = [];
+  const tempRenames = [];
+  t.mock.method(fs, 'linkSync', () => {
+    const err = new Error('cross-device link');
+    err.code = 'EXDEV';
+    throw err;
+  });
+  t.mock.method(fs, 'copyFileSync', (src, dst, mode) => {
+    if (!String(dst).endsWith('.tmp')) directCopies.push(String(dst));
+    return realCopy(src, dst, mode);
+  });
+  t.mock.method(fs, 'renameSync', (src, dst) => {
+    if (String(src).endsWith('.tmp') && !String(dst).endsWith('.tmp')) tempRenames.push([String(src), String(dst)]);
+    return realRename(src, dst);
+  });
+  const res = pinEnvelope({ body: 'exdev-atomic-fallback-payload', created_utc: '2026-12-05T00:00:00Z' }, { casRoot });
+  t.mock.restoreAll();
+  assert.deepEqual(directCopies, []);
+  assert.ok(tempRenames.length >= 2);
+  assert.deepEqual(rawBytes(res.ptr_id, { casRoot }), Buffer.from('exdev-atomic-fallback-payload', 'utf8'));
+  void realLink;
+}));

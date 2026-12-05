@@ -59,5 +59,26 @@ class FactGuardTests(unittest.TestCase):
         for out in (fact_guard.summarize_return_lossless(env_obj["ptr_id"], cas, direct=True), fact_guard.summarize_return_lossless(env_obj["ptr_id"], cas, ollama_url=f"http://127.0.0.1:{closed_port()}")):
             self.assertIn(env_obj["ptr_id"], out); self.assertIn("BUILD_OK driver/turn.py", out); self.assertIn("MODEL_UNAVAILABLE: Qwen digest omitted", out)
 
+    def test_lowercase_status_and_windows_paths_and_cross_file_pair_are_enforced(self):
+        cas = turn_ptr_loop.get_cas(env=self.env)
+        c1 = fact_guard.build_allowed_corpus("", cas.put("tests FAILED\n", role="assistant"), [])
+        self.assertEqual(fact_guard.filter_grounded_lines(["SUMMARY: tests passed", "SUMMARY: tests failed"], c1), (["SUMMARY: tests failed"], 1))
+        c2 = fact_guard.build_allowed_corpus("", cas.put("src\\config.py PASS\n", role="assistant"), [])
+        self.assertEqual(fact_guard.filter_grounded_lines(["SUMMARY: backup\\config.py PASS", "SUMMARY: src\\config.py PASS"], c2), (["SUMMARY: src\\config.py PASS"], 1))
+        c3 = fact_guard.build_allowed_corpus("", cas.put("lint.py PASS\ntests.py FAIL\n", role="assistant"), [])
+        self.assertEqual(fact_guard.filter_grounded_lines(["SUMMARY: tests.py PASS", "SUMMARY: tests.py FAIL"], c3), (["SUMMARY: tests.py FAIL"], 1))
+
+    def test_empty_chat_reply_degrades_to_fallback(self):
+        cas = turn_ptr_loop.get_cas(env=self.env)
+        env_obj = cas.put("BUILD_OK driver/turn.py\n", role="assistant")
+        with _LoopbackOllama(lambda b, n: {}, ps_models=[{"name": "qwen2.5-coder:14b"}]) as srv:
+            out = fact_guard.summarize_return_lossless(env_obj["ptr_id"], cas, ollama_url=srv.origin, connect=srv.connect)
+            self.assertTrue(out.degraded)
+            self.assertIn(fact_guard.MODEL_UNAVAILABLE_LINE, out)
+        with _LoopbackOllama(lambda b, n: {"message": {"role": "assistant", "content": "   "}, "done": True}, ps_models=[{"name": "qwen2.5-coder:14b"}]) as srv2:
+            out2 = fact_guard.summarize_return_lossless(env_obj["ptr_id"], cas, ollama_url=srv2.origin, connect=srv2.connect)
+            self.assertTrue(out2.degraded)
+            self.assertIn(fact_guard.MODEL_UNAVAILABLE_LINE, out2)
+
 if __name__ == "__main__":
     unittest.main()

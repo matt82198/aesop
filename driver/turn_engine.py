@@ -270,7 +270,21 @@ class TurnEngine:
                     if preset is None and task == "chat" and po.text != "": self.ptr_ledger.append({"turn": len(self.ptr_ledger), "input_ptr": in_env["ptr_id"], "output_ptr": out_env["ptr_id"], "input_bytes": in_env["byte_len"], "output_bytes": out_env["byte_len"], "user_text": line if in_env["byte_len"] <= 2048 else "", "assistant_text": po.text if out_env["byte_len"] <= 2048 else ""})
                     if po.usage: report_usage(self.usage_of(providers, provider_id, po.usage))
                     return EngineResult(True, po.text, provider_id, candidate.get("model"), EXIT_OK, first_error, False, int((time.monotonic() - started) * 1000), False, in_env["ptr_id"], out_env["ptr_id"], po.dispatches)
-                return EngineResult(False, po.text, provider_id, candidate.get("model"), po.exit_code, po.error, po.cancelled, int((time.monotonic() - started) * 1000), False, in_env["ptr_id"], None, po.dispatches)
+                if cancel.cancelled or po.cancelled:
+                    return EngineResult(False, po.text, provider_id, candidate.get("model"), EXIT_CANCELLED, po.error, True, int((time.monotonic() - started) * 1000), False, in_env["ptr_id"], None, po.dispatches)
+                if po.refused:
+                    return EngineResult(False, po.text, provider_id, candidate.get("model"), po.exit_code, po.error, False, int((time.monotonic() - started) * 1000), True, in_env["ptr_id"], None, po.dispatches)
+                retryable = po.failure_cls in RETRYABLE
+                if retryable:
+                    self._record_failure(provider_id)
+                if first_error is None:
+                    first_error = po.error
+                    first_code = po.exit_code
+                following = ordered[index + 1] if index + 1 < len(ordered) else None
+                if not following or not (retryable or fallback_on == "any"):
+                    return EngineResult(False, po.text, provider_id, candidate.get("model"), first_code, first_error, False, int((time.monotonic() - started) * 1000), False, in_env["ptr_id"], None, po.dispatches)
+                notify(f"falling back: {provider_id} -> {following['provider']} ({po.failure_cls or 'error'})")
+                continue
             if preset is not None:
                 messages = list(preset)
             else:
