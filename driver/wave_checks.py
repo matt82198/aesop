@@ -133,8 +133,8 @@ def batch_self_checks(manifest, bash=None):
     if (not all(isinstance(s, str) and s for s in slugs) or len(set(slugs)) != len(items)
             or not all(isinstance(i["selfCheckCmd"], str) and i["selfCheckCmd"].strip() for i in items)):
         raise ValueError("self-checks require unique manifest slugs and nonempty commands")
-    def run(command, cwd):
-        return run_shell_bounded([bash, "-c", command] if bash else command, cwd=cwd)
+    def run(command, cwd, timeout_s=120):
+        return run_shell_bounded([bash, "-c", command] if bash else command, cwd=cwd, timeout_s=timeout_s)
 
     with ThreadPoolExecutor() as pool:
         futures = {item["slug"]: pool.submit(item_self_check, item, root, run) for item in items}
@@ -143,11 +143,12 @@ def batch_self_checks(manifest, bash=None):
     post_exit = None
     if post and post.get("cmd") and post.get("afterItems"):
         if all(slug in checks and self_check_passed(checks[slug]) for slug in post["afterItems"]):
-            post_exit = run(post["cmd"], cwd=str(root)).exit_code
+            post_exit = run(post["cmd"], cwd=str(root), timeout_s=900).exit_code
     result = {"checks": checks, "postBuildExit": post_exit}
     command = manifest.get("integrationCmd")
     if command:
-        process = run(command, cwd=str(root))
+        # Full integration suites get the receipt matrix's 15-minute part budget.
+        process = run(command, cwd=str(root), timeout_s=900)
         output = "\n".join((process.stdout, process.stderr))
         if SHARD_COMMAND.fullmatch(command.strip()):
             mode = "pytest" if "PYTEST_TIMEOUT" in os.environ else "unittest"
