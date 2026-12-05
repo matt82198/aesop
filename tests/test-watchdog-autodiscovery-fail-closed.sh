@@ -338,6 +338,206 @@ test_autodiscovery_exit_127_preserves_blocked_marker() {
   pass "autodiscovery failure preserves existing .watchdog-blocked marker"
 }
 
+test_autodiscovery_kill_after_leading_zero_decimal() {
+  log "TEST 9: AUTODISCOVERY_KILL_AFTER=08 must be treated as base-10, not invalid octal"
+  setup_fixture "case_octal08"
+  AUTODISCOVERY_KILL_AFTER="08" run_watchdog_case "case_octal08" "0"
+
+  if [ "$LAST_RC" -ne 0 ]; then
+    fail "run-watchdog.sh --once exited $LAST_RC with AUTODISCOVERY_KILL_AFTER=08"
+    cat "$LAST_OUT" >&2
+    return 1
+  fi
+  if ! grep -q "WATCHDOG SMOKE: PASSED" "$LAST_OUT"; then
+    fail "WATCHDOG SMOKE: PASSED missing for AUTODISCOVERY_KILL_AFTER=08"
+    cat "$LAST_OUT" >&2
+    return 1
+  fi
+  if grep -qi "value too great for base" "$LAST_OUT" "$LAST_LOG" 2>/dev/null; then
+    fail "octal arithmetic error appeared for AUTODISCOVERY_KILL_AFTER=08"
+    cat "$LAST_OUT" >&2
+    return 1
+  fi
+  pass "AUTODISCOVERY_KILL_AFTER=08 parsed as decimal 8 without octal crash"
+}
+
+test_autodiscovery_busybox_timeout_without_k_flag() {
+  log "TEST 10: BusyBox-style timeout rejecting -k still runs autodiscovery and reaps TERM-ignoring child"
+  if ! command -v timeout >/dev/null 2>&1; then
+    fail "timeout command prerequisite missing"
+    return 1
+  fi
+  setup_fixture "case_busybox_ok"
+  local ok_dir="$TEST_DIR/case_busybox_ok"
+  cat > "$ok_dir/bin/timeout" <<EOF
+#!/usr/bin/env bash
+for a in "\$@"; do
+  if [ "\$a" = "-k" ]; then
+    echo "timeout: unrecognized option '-k'" >&2
+    exit 1
+  fi
+done
+exec "$REAL_TIMEOUT" "\$@"
+EOF
+  chmod +x "$ok_dir/bin/timeout"
+
+  local ok_rc=0
+  PATH="$ok_dir/bin:$PATH" HOME="$ok_dir/home" AESOP_ROOT="$ok_dir/aesop-fixture" \
+    CONDUCTOR_ROOT="$ok_dir/conductor-fixture" AESOP_STATE_ROOT="$ok_dir/aesop-fixture/state" \
+    AUTODISCOVERY_TIMEOUT=5 AUTODISCOVERY_KILL_AFTER=1 \
+    bash "$ok_dir/aesop-fixture/daemons/run-watchdog.sh" --once > "$ok_dir/watchdog.out" 2>&1 || ok_rc=$?
+  if [ "$ok_rc" -ne 0 ] || ! grep -q "WATCHDOG SMOKE: PASSED" "$ok_dir/watchdog.out"; then
+    fail "clean autodiscovery failed under BusyBox timeout without -k (rc=$ok_rc)"
+    cat "$ok_dir/watchdog.out" >&2
+    return 1
+  fi
+
+  setup_fixture "case_busybox_hang"
+  local hang_dir="$TEST_DIR/case_busybox_hang"
+  local hang_pid_file="$hang_dir/hang.pid"
+  mkdir -p "$hang_dir/home/hang-repo/.git"
+  cat > "$hang_dir/bin/timeout" <<EOF
+#!/usr/bin/env bash
+for a in "\$@"; do
+  if [ "\$a" = "-k" ]; then
+    echo "timeout: unrecognized option '-k'" >&2
+    exit 1
+  fi
+done
+exec "$REAL_TIMEOUT" "\$@"
+EOF
+  chmod +x "$hang_dir/bin/timeout"
+  cat > "$hang_dir/bin/git" <<EOF
+#!/usr/bin/env bash
+if [[ "\${PWD##*/}" = "hang-repo" ]]; then
+  trap '' TERM
+  printf '%s\n' "\$\$" > "$hang_pid_file"
+  exec sleep 8
+fi
+exec "$REAL_GIT" "\$@"
+EOF
+  chmod +x "$hang_dir/bin/git"
+
+  local t0 t1 elapsed rc=0 hang_pid=""
+  t0=$(date +%s)
+  PATH="$hang_dir/bin:$PATH" HOME="$hang_dir/home" AESOP_ROOT="$hang_dir/aesop-fixture" \
+    CONDUCTOR_ROOT="$hang_dir/conductor-fixture" AESOP_STATE_ROOT="$hang_dir/aesop-fixture/state" \
+    AUTODISCOVERY_TIMEOUT=1 AUTODISCOVERY_KILL_AFTER=1 \
+    bash "$hang_dir/aesop-fixture/daemons/run-watchdog.sh" --once > "$hang_dir/watchdog.out" 2>&1 || rc=$?
+  t1=$(date +%s)
+  elapsed=$((t1 - t0))
+
+  if [ ! -s "$hang_pid_file" ]; then
+    fail "SIGTERM-ignoring child never ran under BusyBox timeout ($hang_pid_file missing)"
+    cat "$hang_dir/watchdog.out" >&2
+    return 1
+  fi
+  hang_pid="$(cat "$hang_pid_file")"
+  if kill -0 "$hang_pid" 2>/dev/null; then
+    fail "BusyBox timeout leaked SIGTERM-ignoring child PID $hang_pid"
+    kill -KILL "$hang_pid" 2>/dev/null || true
+    return 1
+  fi
+  if [ "$rc" -eq 0 ] || ! grep -q "WATCHDOG SMOKE: FAILED" "$hang_dir/watchdog.out"; then
+    fail "BusyBox timeout hang did not fail closed (rc=$rc)"
+    cat "$hang_dir/watchdog.out" >&2
+    return 1
+  fi
+  if [ "$elapsed" -ge 6 ]; then
+    fail "BusyBox timeout escalation took too long (elapsed=${elapsed}s >= 6s)"
+    return 1
+  fi
+  pass "BusyBox timeout without -k completes clean pass and reaps hang PID $hang_pid in ${elapsed}s"
+}
+
+test_autodiscovery_early_term_trap_installed_before_fork() {
+  log "TEST 11: TERM/INT trap must be installed before discover_repos background fork"
+  setup_fixture "case_trap_order"
+  run_watchdog_case "case_trap_order" "0"
+
+  if [ ! -f "$LAST_TIMEOUT_LOG" ]; then
+    fail "missing captured timeout command log"
+    return 1
+  fi
+  if ! awk '
+    /trap[[:space:]]/ && !seen_trap { seen_trap=NR }
+    /discover_repos[[:space:]]+"\$1"/ && !seen_fork { seen_fork=NR }
+    END { exit !(seen_trap > 0 && seen_fork > 0 && seen_trap < seen_fork) }
+  ' "$LAST_TIMEOUT_LOG"; then
+    fail "discover_repos & was forked before TERM/INT trap was installed"
+    return 1
+  fi
+
+  local race_dir="$TEST_DIR/case_trap_race"
+  setup_fixture "case_trap_race"
+  local hang_pid_file="$race_dir/hang.pid"
+  mkdir -p "$race_dir/home/hang-repo/.git"
+  cat > "$race_dir/bin/git" <<EOF
+#!/usr/bin/env bash
+if [[ "\${PWD##*/}" = "hang-repo" ]]; then
+  trap '' TERM
+  printf '%s\n' "\$\$" > "$hang_pid_file"
+  exec sleep 8
+fi
+exec "$REAL_GIT" "\$@"
+EOF
+  chmod +x "$race_dir/bin/git"
+  cat > "$race_dir/bin/timeout" <<EOF
+#!/usr/bin/env bash
+while [ \$# -gt 0 ]; do
+  case "\$1" in
+    -k) shift 2 ;;
+    [0-9]*) shift ;;
+    *) break ;;
+  esac
+done
+if [ "\$1" = "bash" ] && [ "\$2" = "-c" ]; then
+  if [[ "\$3" == *discover_repos* ]]; then
+    "\$@" &
+    sub=\$!
+    for _ in \$(seq 1 40); do
+      [ -s "$hang_pid_file" ] && break
+      sleep 0.05
+    done
+    kill -TERM "\$sub" 2>/dev/null || true
+    wait "\$sub" 2>/dev/null
+    exit \$?
+  fi
+fi
+exec "$REAL_TIMEOUT" "\$@"
+EOF
+  chmod +x "$race_dir/bin/timeout"
+
+  local t0 t1 elapsed rc=0 hang_pid=""
+  t0=$(date +%s)
+  PATH="$race_dir/bin:$PATH" HOME="$race_dir/home" AESOP_ROOT="$race_dir/aesop-fixture" \
+    CONDUCTOR_ROOT="$race_dir/conductor-fixture" AESOP_STATE_ROOT="$race_dir/aesop-fixture/state" \
+    AUTODISCOVERY_TIMEOUT=5 AUTODISCOVERY_KILL_AFTER=1 \
+    bash "$race_dir/aesop-fixture/daemons/run-watchdog.sh" --once > "$race_dir/watchdog.out" 2>&1 || rc=$?
+  t1=$(date +%s)
+  elapsed=$((t1 - t0))
+
+  if [ ! -s "$hang_pid_file" ]; then
+    fail "trap race check child never started"
+    return 1
+  fi
+  hang_pid="$(cat "$hang_pid_file")"
+  if kill -0 "$hang_pid" 2>/dev/null; then
+    fail "SIGTERM to supervisor leaked child PID $hang_pid"
+    kill -KILL "$hang_pid" 2>/dev/null || true
+    return 1
+  fi
+  if [ "$rc" -eq 0 ] || ! grep -q "WATCHDOG SMOKE: FAILED" "$race_dir/watchdog.out"; then
+    fail "early TERM race check did not fail closed (rc=$rc)"
+    return 1
+  fi
+  if [ "$elapsed" -ge 6 ]; then
+    fail "early TERM escalation exceeded 6s (${elapsed}s)"
+    return 1
+  fi
+  pass "TERM/INT trap is installed before fork and reaps child PID $hang_pid cleanly"
+}
+
 test_autodiscovery_exit_127_fails_watchdog_smoke
 test_autodiscovery_timeout_124_fails_watchdog_smoke
 test_autodiscovery_success_still_passes_watchdog_smoke
@@ -346,6 +546,9 @@ test_autodiscovery_timeout_passes_kill_escalation
 test_autodiscovery_real_timeout_reaps_sigterm_ignorer
 test_autodiscovery_mktemp_failure_preserves_blocked_marker
 test_autodiscovery_exit_127_preserves_blocked_marker
+test_autodiscovery_kill_after_leading_zero_decimal
+test_autodiscovery_busybox_timeout_without_k_flag
+test_autodiscovery_early_term_trap_installed_before_fork
 
 echo "Summary: $PASSED passed, $FAILED failed"
 [ "$FAILED" -eq 0 ]

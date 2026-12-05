@@ -522,29 +522,43 @@ $real_dir"
       exit 1
     }
     local kill_after="${AUTODISCOVERY_KILL_AFTER:-5}"
-    case "$kill_after" in ''|*[!0-9]*|0) kill_after=5 ;; esac
+    case "$kill_after" in ''|*[!0-9]*) kill_after=5 ;; esac
+    kill_after=$((10#$kill_after))
+    if [ "$kill_after" -le 0 ]; then kill_after=5; fi
     local outer_kill_after=$((kill_after + 2))
-    timeout -k "$outer_kill_after" "$AUTODISCOVERY_TIMEOUT" bash -c "$(declare -f discover_repos is_touched);
-      set -m
-      discover_repos \"\$1\" \"\$2\" &
-      child_pid=\$!
+    local timeout_cmd=(timeout "$AUTODISCOVERY_TIMEOUT")
+    if timeout -k 1 1 true >/dev/null 2>&1; then
+      timeout_cmd=(timeout -k "$outer_kill_after" "$AUTODISCOVERY_TIMEOUT")
+    fi
+    "${timeout_cmd[@]}" bash -c "$(declare -f discover_repos is_touched);
+      child_pid=\"\"
+      interrupted=0
       kill_pg_and_wait() {
         local grace=\"\$1\"
-        kill -TERM -- -\"\$child_pid\" 2>/dev/null || kill -TERM \"\$child_pid\" 2>/dev/null || true
+        local target=\"\${child_pid:-\$!}\"
+        [ -n \"\$target\" ] || return 0
+        kill -TERM -- -\"\$target\" 2>/dev/null || kill -TERM \"\$target\" 2>/dev/null || true
         local deadline=\$((SECONDS + grace))
-        while kill -0 -- -\"\$child_pid\" 2>/dev/null || kill -0 \"\$child_pid\" 2>/dev/null; do
+        while kill -0 -- -\"\$target\" 2>/dev/null || kill -0 \"\$target\" 2>/dev/null; do
           if [ \"\$SECONDS\" -ge \"\$deadline\" ]; then
-            kill -KILL -- -\"\$child_pid\" 2>/dev/null || kill -KILL \"\$child_pid\" 2>/dev/null || true
+            kill -KILL -- -\"\$target\" 2>/dev/null || kill -KILL \"\$target\" 2>/dev/null || true
             break
           fi
           sleep 0.1
         done
-        while kill -0 -- -\"\$child_pid\" 2>/dev/null || kill -0 \"\$child_pid\" 2>/dev/null; do
+        while kill -0 -- -\"\$target\" 2>/dev/null || kill -0 \"\$target\" 2>/dev/null; do
           sleep 0.05
         done
-        wait \"\$child_pid\" 2>/dev/null || true
+        wait \"\$target\" 2>/dev/null || true
       }
-      trap 'kill_pg_and_wait \"\$3\"; exit 124' TERM INT
+      trap 'interrupted=1; [ -n \"\${child_pid:-\$!}\" ] && kill_pg_and_wait \"\$3\"; exit 124' TERM INT
+      set -m
+      discover_repos \"\$1\" \"\$2\" &
+      child_pid=\$!
+      if [ \"\$interrupted\" -eq 1 ]; then
+        kill_pg_and_wait \"\$3\"
+        exit 124
+      fi
       wait \"\$child_pid\"
       rc=\$?
       if kill -0 -- -\"\$child_pid\" 2>/dev/null; then
