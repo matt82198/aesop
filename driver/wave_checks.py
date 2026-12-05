@@ -23,6 +23,8 @@ OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 def shard_facts(stdout, exit_code, mode, expected=None):
     if mode not in ("unittest", "pytest"):
         raise ValueError("unknown shard mode")
+    if expected is not None and (type(expected) is not int or expected < 0):
+        raise ValueError("expectedTests must be a nonnegative integer")
     code, reason, record = judge_shard_count(stdout, mode == "pytest")
     if expected is not None and record and record[1] != expected:
         reason = "completion record disagrees with collection count"

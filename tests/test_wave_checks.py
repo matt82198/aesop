@@ -67,7 +67,7 @@ class WaveFactsTests(unittest.TestCase):
         self.git("remote", "add", "origin", str(remote))
         self.git("push", "-u", "origin", "fixture")
         report = self.wave("AESOP_SHARD_COUNT mode=unittest expected=3 ran=2 skipped=1", ship=True)
-        self.assertTrue(report["integration"]["green"], report)
+        self.assertEqual(report["integration"], {"green":True,"passed":2,"skipped":1,"failed":0}, report)
         self.assertEqual(self.driver.dispatch_count, 1)
         facts = report["built"][0]["shard"]
         self.assertEqual((facts["passed"], facts["skipped"], facts["failed"]), (2,1,0))
@@ -83,9 +83,12 @@ class WaveFactsTests(unittest.TestCase):
         self.assertFalse(result["integration"]["green"], result)
         self.assertEqual(result["built"][0]["testExit"], 0)
         self.assertIsNone(result["built"][0]["shard"]["passed"])
+        self.assertEqual(result["integration"], {"green":False,"passed":None,"skipped":None,"failed":None})
 
     def test_grader_boundaries(self):
         line = "AESOP_SHARD_COUNT mode=pytest expected=3 ran=2 skipped=1"
+        with self.assertRaises(ValueError):
+            shard_facts(line, 0, "pytest", True)
         for log, rc, mode, expected in [(line,3,"pytest",3),(line,0,"unittest",3),
                                          (line,0,"pytest",2),(line+"\nlate",0,"pytest",3)]:
             self.assertFalse(shard_facts(log,rc,mode,expected)["green"])

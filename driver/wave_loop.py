@@ -3268,8 +3268,9 @@ def _run_wave_inner(
     # PHASE 7: Per-repo ship (git operations, if configured)
     # ========================================================================
     for built in result["built"]:
-        if not built.get("verified") and built.get("testStdout"):
-            built["observedOwners"] = owner_paths(built["testStdout"], items)
+        if not built.get("verified") and (built.get("testStdout") or built.get("testStderr")):
+            diagnostic = "\n".join((built.get("testStdout") or "", built.get("testStderr") or ""))
+            built["observedOwners"] = owner_paths(diagnostic, items)
 
     if git is not None:
         if _ship_verified_items_per_repo(git, items, result, driver, claim_ctx):
@@ -3333,6 +3334,10 @@ def result_to_report(wave_result: Dict[str, Any]) -> Dict[str, Any]:
         "aborted": wave_result.get("aborted", False),
     }
 
+    if built_items and all("shard" in item for item in built_items):
+        for metric in ("passed", "skipped", "failed"):
+            counts = [item["shard"][metric] for item in built_items]
+            report["integration"][metric] = sum(counts) if all(n is not None for n in counts) else None
     if "shipped_repos" in wave_result:
         report["shipped_repos"] = wave_result["shipped_repos"]
     return report
