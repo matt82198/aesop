@@ -494,7 +494,9 @@ async function verify(tag, ph, testCommands) {
     : verdict?.green === false && !verdict.missingReceipt
   const ownersOfFailures = suiteFailed && Array.isArray(verdict.failingItems)
     ? verdict.failingItems.filter(s => ITEMS.some(it => it.slug === s)) : []
-  const suiteTargets = suiteFailed && !ownersOfFailures.length ? ITEMS.map(it => it.slug) : ownersOfFailures
+  const suiteTargets = suiteFailed && !ownersOfFailures.length
+    ? ITEMS.filter(it => !Array.isArray(it.ownsFiles) || it.ownsFiles.length > 0).map(it => it.slug)
+    : ownersOfFailures
   const confirmedChecks = selfCheckFailed.filter(slug => !selfCheckResults[slug].missingReceipt)
   const repairSlugs = new Set([...suiteTargets, ...confirmedChecks])
   const failures = selfCheckFailed.map(slug => `${slug}: ${selfCheckResults[slug].reason}`).join(' | ')

@@ -564,8 +564,8 @@ test('integration gate: one relay runs three real commands; index-bound rows fai
     "fs.appendFileSync('calls-' + process.argv[2], output);",
     "process.stdout.write(output);",
     "if (process.argv[4] && Number(process.argv[3])) {",
-    "  if (fs.existsSync('fixed')) process.exit(0);",
-    "  console.error('FAILED t_b.py::test_example');",
+    "  if (fs.readFileSync('t_b.py', 'utf8') === 'READY = True') process.exit(0);",
+    "  if (process.argv[4] === 'owned') console.error('FAILED t_b.py::test_example');",
     "}",
     'process.exit(Number(process.argv[3]));',
   ].join('\n'));
@@ -574,6 +574,12 @@ test('integration gate: one relay runs three real commands; index-bound rows fai
     { name: 'missing row stays red without code repair', codes: [0, 0, 0], cap: 1,
       tamper: r => { r.integrations.splice(1, 1); }, expectGreen: false },
     { name: 'owned exit 7 repairs only b', codes: [0, 7, 0], cap: 1, repairB: true, expectGreen: true },
+    { name: 'unattributed exit 7 skips explicitly empty a and b repairs its file', codes: [0, 7, 0],
+      cap: 1, fallbackFiles: [[], ['t_b.py']], repairB: true, expectGreen: true },
+    { name: 'unattributed exit 7 keeps omitted ownership eligible', codes: [0, 7, 0],
+      cap: 1, fallbackFiles: [undefined, ['t_b.py']], repairA: true, repairB: true, expectGreen: true },
+    { name: 'unattributed exit 7 with all ownership explicitly empty stays red', codes: [0, 7, 0],
+      cap: 2, fallbackFiles: [[], []], expectGreen: false },
     { name: 'missing sibling preserves owned exit 7', codes: [0, 7, 0], cap: 2, repairB: true,
       tamper: r => { r.integrations.splice(0, 1); }, expectGreen: false },
     { name: 'swapped rows fail closed', codes: [0, 0, 0], cap: 1,
@@ -581,10 +587,14 @@ test('integration gate: one relay runs three real commands; index-bound rows fai
     { name: 'control 0,0,0 passes and ships', codes: [0, 0, 0], expectGreen: true },
   ];
   for (const sc of scenarios) {
-    rmSync(join(work, 'fixed'), { force: true });
+    writeFileSync(join(work, 't_b.py'), 'READY = False');
     for (let i = 0; i < sc.codes.length; i++) rmSync(join(work, 'calls-' + i), { force: true });
-    const cmds = sc.codes.map((code, i) => `node ${quotePath(gateScript)} ${i} ${code}${sc.repairB ? ' owned' : ''}`);
-    const items = ['a', 'b'].map(slug => ({ slug, ownsFiles: [`t_${slug}.py`], prompt: 'build' }));
+    const diagnosis = sc.fallbackFiles ? ' unattributed' : sc.repairB ? ' owned' : '';
+    const cmds = sc.codes.map((code, i) => `node ${quotePath(gateScript)} ${i} ${code}${diagnosis}`);
+    const items = ['a', 'b'].map((slug, i) => {
+      const files = sc.fallbackFiles ? sc.fallbackFiles[i] : [`t_${slug}.py`];
+      return { slug, prompt: 'build', ...(files === undefined ? {} : { ownsFiles: files }) };
+    });
     const args = { workDir: work, items, testCmds: cmds, repairCap: sc.cap ?? 0,
       requireAdversarialReview: false, git: { branch: 'fixture', expectTopLevel: work } };
     const calls = [], relays = [];
@@ -592,10 +602,11 @@ test('integration gate: one relay runs three real commands; index-bound rows fai
       calls.push(opts.label);
       if (opts.phase === 'Build') return { slug: opts.label.slice(6), wrote: true, filesWritten: [], note: '' };
       if (opts.label.startsWith('repair:')) {
+        if (sc.repairA && opts.label === 'repair:a') return { slug: 'a', wrote: false, filesWritten: [], note: '' };
         assert.equal(opts.label, 'repair:b', sc.name);
         assert.equal(sc.repairB, true, sc.name);
-        writeFileSync(join(work, 'fixed'), 'yes');
-        return { slug: 'b', wrote: true, filesWritten: [], note: '' };
+        writeFileSync(join(work, 't_b.py'), 'READY = True');
+        return { slug: 'b', wrote: true, filesWritten: ['t_b.py'], note: '' };
       }
       if (opts.phase === 'Ship') return { committed: false, pushed: false, sha: '', receipt: '', note: 'fixture' };
       assert.ok(opts.label.startsWith('verify:'), opts.label);
@@ -607,6 +618,7 @@ test('integration gate: one relay runs three real commands; index-bound rows fai
       const codes = relays.length === 1 ? sc.codes : [0, 0, 0];
       assert.equal(proc.status, codes.every(code => code === 0) ? 0 : 1, proc.stderr);
       const receipt = JSON.parse(proc.stdout);
+      if (sc.fallbackFiles && relays.length === 1) assert.deepEqual(receipt.integrations[1].failingItems, [], sc.name);
       assert.deepEqual(receipt.integrations.map(({ index, command, exitCode }) => ({ index, command, exitCode })),
         codes.map((exitCode, index) => ({ index, command: cmds[index], exitCode })),
         `${sc.name}: CLI must emit one zero-based row per integrationCmds entry`);
@@ -616,8 +628,9 @@ test('integration gate: one relay runs three real commands; index-bound rows fai
         selfCheckReceipt: JSON.stringify(receipt) };
     };
     const report = await run(args, agent, jobs => Promise.all(jobs.map(j => j())), () => {}, () => {}, { spent: () => 0 });
-    assert.deepEqual(calls.filter(label => label.startsWith('repair:')), sc.repairB ? ['repair:b'] : [], sc.name);
-    assert.equal(report.repairsUsed, sc.repairB ? 1 : 0, sc.name);
+    const expectedRepairs = [...(sc.repairA ? ['repair:a'] : []), ...(sc.repairB ? ['repair:b'] : [])];
+    assert.deepEqual(calls.filter(label => label.startsWith('repair:')), expectedRepairs, sc.name);
+    assert.equal(report.repairsUsed, expectedRepairs.length, sc.name);
     assert.equal(relays.length, sc.repairB ? 2 : 1, sc.name);
     for (let i = 0; i < cmds.length; i++) {
       assert.equal(readFileSync(join(work, 'calls-' + i), 'utf8'), 'all done\n'.repeat(relays.length), `${sc.name}: command ${i}`);

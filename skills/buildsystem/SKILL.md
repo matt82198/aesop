@@ -87,7 +87,9 @@ integration once its named checks pass. One Haiku relay runs the full `testCmds`
 command's manifest index, command text and process exit. A nonzero exit or a
 missing or misbound row keeps the wave red. Missing verification evidence alone
 ends the wave with zero code repairs. A surviving failure still routes to its
-owner, including when another command's row is missing. With item self-checks, the first
+owner, including when another command's row is missing. When a suite failure has
+no known owner, fallback repair skips items with an explicitly empty `ownsFiles`
+array. Items that omit the field remain eligible. With item self-checks, the first
 suite finishes before the others start. Plain commands report null test counts.
 
 For a direct Aesop Python shard, the wave reports passed and skipped tests from the final
