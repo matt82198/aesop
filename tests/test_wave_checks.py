@@ -8,8 +8,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from tests.test_wave_loop_cli import FakeDriver, wave_loop_mod, WorkerResult
-from claude_code_driver import ClaudeCodeDriver
-from wave_checks import git_facts, owner_paths, shard_facts
+from driver.claude_code_driver import ClaudeCodeDriver
+from driver.wave_checks import git_facts, owner_paths, shard_facts
 
 
 class FixtureWorker(FakeDriver):
