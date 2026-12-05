@@ -958,3 +958,41 @@ test('a probe that says alive and early is NOT enough on its own: the owner hand
   assert.equal(outcome.identity, 'unconfirmed');
   assert.equal(outcome.reason, 'owner-gone');
 });
+
+test('Windows coarse Date.now lagging behind precise GetProcessTimes within one 15.625ms tick still confirms live own child', async () => {
+  const jc = await load();
+  assert.equal(typeof jc.preciseWallNow, 'function', 'preciseWallNow helper must be exported');
+  assert.equal(jc.preciseWallNow({ coarseNow: () => T0, preciseNow: () => T0 + 14.2, platform: 'win32' }), T0 + 15);
+  assert.equal(jc.preciseWallNow({ coarseNow: () => T0, preciseNow: () => T0 + 5000, platform: 'win32' }), T0);
+  assert.equal(jc.preciseWallNow({ coarseNow: () => T0, preciseNow: () => T0 + 14.2, platform: 'linux' }), T0);
+
+  const file = join(tmp(), 'jobs.jsonl');
+  const job = jc.registerPending(
+    { pid: 4242, kind: 'agy', logFile: 'x', startedAt: T0, title: 'skew-ok' },
+    { file, now: () => jc.preciseWallNow({ coarseNow: () => T0, preciseNow: () => T0 + 14.2, platform: 'win32' }) },
+  );
+  const withinQuantum = await jc.confirm(job.id, { file, probeAll: batch(alive(isoAt(T0 + 12))), now: NOW, stillOwned: owned });
+  assert.equal(withinQuantum.identity, 'confirmed');
+
+  const file2 = join(tmp(), 'jobs2.jsonl');
+  const job2 = jc.registerPending(
+    { pid: 4243, kind: 'agy', logFile: 'x', startedAt: T0, title: 'skew-too-far' },
+    { file: file2, now: () => jc.preciseWallNow({ coarseNow: () => T0, preciseNow: () => T0 + 14.2, platform: 'win32' }) },
+  );
+  const beyondQuantum = await jc.confirm(job2.id, { file: file2, probeAll: batch(alive(isoAt(T0 + 50))), now: NOW, stillOwned: owned });
+  assert.deepEqual([beyondQuantum.identity, beyondQuantum.reason], ['unconfirmed', 'started-after-registration']);
+});
+
+test('Windows real-probe clockSkewMs confirms owned child within skew and rejects beyond skew or owner-gone', async () => {
+  const jc = await load();
+  assert.equal(typeof jc.WINDOWS_CLOCK_SKEW_MS, 'number');
+  assert.equal(jc.resolveConfirmClockSkewMs({ probeAll: jc.defaultProbeAll, platform: 'win32' }), jc.WINDOWS_CLOCK_SKEW_MS);
+  assert.equal(jc.resolveConfirmClockSkewMs({ probeAll: () => {}, platform: 'win32' }), 0);
+
+  const ok = jc.decideIdentity(alive(isoAt(T0 + 12))(), { began: T0, owned, clockSkewMs: jc.WINDOWS_CLOCK_SKEW_MS });
+  assert.equal(ok.identity, 'confirmed');
+  const tooLate = jc.decideIdentity(alive(isoAt(T0 + jc.WINDOWS_CLOCK_SKEW_MS + 1))(), { began: T0, owned, clockSkewMs: jc.WINDOWS_CLOCK_SKEW_MS });
+  assert.deepEqual([tooLate.identity, tooLate.reason], ['unconfirmed', 'started-after-registration']);
+  const reused = jc.decideIdentity(alive(isoAt(T0 + 12))(), { began: T0, owned: () => false, clockSkewMs: jc.WINDOWS_CLOCK_SKEW_MS });
+  assert.deepEqual([reused.identity, reused.reason], ['unconfirmed', 'owner-gone']);
+});
