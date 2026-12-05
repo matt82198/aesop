@@ -8,12 +8,20 @@ set -uo pipefail
 # prints "WATCHDOG SMOKE: FAILED", never "WATCHDOG SMOKE: PASSED".
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-TEST_DIR="$(mktemp -d "${TMPDIR:-/tmp}/aesop-wd-disc-fc-XXXXXX")"
+TEST_DIR="$(mktemp -d "${TMPDIR:-/tmp}/aesop-wd-disc-fc-XXXXXX")" || {
+  echo "FATAL: mktemp -d failed for TEST_DIR" >&2
+  exit 2
+}
+[ -n "$TEST_DIR" ] && [ -d "$TEST_DIR" ] || {
+  echo "FATAL: TEST_DIR is empty or not a directory" >&2
+  exit 2
+}
 PASSED=0
 FAILED=0
 
 guard_fixture_path() {
   local p="$1"
+  [ -n "${TEST_DIR:-}" ] || { echo "GUARD: TEST_DIR is empty" >&2; exit 2; }
   case "$p" in
     "$TEST_DIR"/*) ;;
     *) echo "GUARD: fixture path escaped TEST_DIR ($TEST_DIR): $p" >&2; exit 2 ;;
@@ -25,7 +33,7 @@ guard_fixture_path() {
 }
 
 cleanup() {
-  rm -rf "$TEST_DIR" 2>/dev/null || true
+  [ -n "${TEST_DIR:-}" ] && rm -rf "$TEST_DIR" 2>/dev/null || true
 }
 trap cleanup EXIT
 
