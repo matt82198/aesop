@@ -1,0 +1,116 @@
+{
+  "original_path": "examples/first-wave-baseline/README.md",
+  "base_commit": "54adcbf40f84846aeb64dc75cb260a36e7a609e5",
+  "original_sha256": "55589b0c13274a017229969253ecd228c98ddc79ba555e856662bbc640772903",
+  "leaves": [
+    {
+      "file": "overview.md",
+      "original_lines": [
+        1,
+        9
+      ]
+    },
+    {
+      "file": "demonstration.md",
+      "original_lines": [
+        10,
+        16
+      ]
+    },
+    {
+      "file": "prerequisites.md",
+      "original_lines": [
+        17,
+        23
+      ]
+    },
+    {
+      "file": "quick-start.md",
+      "original_lines": [
+        24,
+        205
+      ]
+    },
+    {
+      "file": "duration.md",
+      "original_lines": [
+        206,
+        219
+      ]
+    },
+    {
+      "file": "kit-files.md",
+      "original_lines": [
+        220,
+        227
+      ]
+    },
+    {
+      "file": "using-the-kit.md",
+      "original_lines": [
+        228,
+        268
+      ]
+    },
+    {
+      "file": "troubleshooting.md",
+      "original_lines": [
+        269,
+        292
+      ]
+    },
+    {
+      "file": "next-steps.md",
+      "original_lines": [
+        293,
+        306
+      ]
+    },
+    {
+      "file": "questions.md",
+      "original_lines": [
+        307,
+        314
+      ]
+    }
+  ],
+  "root_duplicates": [
+    {
+      "original_line": 1,
+      "root_line": 1
+    },
+    {
+      "original_line": 202,
+      "root_line": 8
+    },
+    {
+      "original_line": 203,
+      "root_line": 9
+    },
+    {
+      "original_line": 204,
+      "root_line": 10
+    },
+    {
+      "original_line": 279,
+      "root_line": 17
+    },
+    {
+      "original_line": 280,
+      "root_line": 18
+    },
+    {
+      "original_line": 281,
+      "root_line": 19
+    }
+  ],
+  "references": [
+    "wave-manifest.json",
+    "sample-backlog.md",
+    "verify-testcmds.sh",
+    "../../tools/wave_manifest_lint.py",
+    "../../tools/wave_templates.py",
+    "../../docs/ARCHITECTURE.md",
+    "../../driver/wave_loop.py"
+  ]
+}

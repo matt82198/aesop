@@ -358,8 +358,35 @@ def snapshot_defects(snapshot: Any, label: str) -> List[str]:
     return defects
 
 
+def authoritative_defects(regenerated: Any) -> List[str]:
+    """Refuse a regenerated object that is not gh-api sourced with a human author (f-d5d15b01).
+
+    Under --require-authoritative the regenerated value must be authoritative on
+    its own terms, whatever the committed snapshot says: a degraded prior
+    (git-log, 0 humans) must not excuse a degraded refresh. Assumes the object
+    already passed snapshot_defects.
+    """
+    new_git = regenerated["git"]
+    errors: List[str] = []
+    if new_git["merged_prs_source"] != "gh-api":
+        errors.append(
+            f"merged_prs source is {new_git['merged_prs_source']!r}, not 'gh-api': "
+            "--require-authoritative needs the GitHub count. Set GH_TOKEN so gh-api succeeds."
+        )
+    if new_git["authors_human"] < 1:
+        errors.append(
+            "authors_human is 0: --require-authoritative needs a human identity. "
+            "Set AESOP_HUMAN_EMAILS (or git user.email) before regenerating."
+        )
+    return errors
+
+
 def regression_guard(
-    prior: Any, regenerated: Any, *, prior_present: bool = True
+    prior: Any,
+    regenerated: Any,
+    *,
+    prior_present: bool = True,
+    require_authoritative: bool = False,
 ) -> List[str]:
     """Refuse a regenerate that would publish a regressed value over the committed snapshot.
 
@@ -376,18 +403,26 @@ def regression_guard(
       1. Any downgrade of merged_prs_source from 'gh-api' to a non-gh-api source
          is refused, whatever the count (an equal count is not a free pass).
       2. authors_human decreases relative to the committed snapshot.
+      3. require_authoritative (--require-authoritative): the regenerated object
+         must be merged_prs_source 'gh-api' with authors_human >= 1, whatever
+         the prior says. Applies to the bootstrap path too (f-d5d15b01).
     """
     if not prior_present:
-        return snapshot_defects(regenerated, "regenerated object")
-
-    defects = snapshot_defects(prior, "committed snapshot")
-    defects += snapshot_defects(regenerated, "regenerated object")
+        defects = snapshot_defects(regenerated, "regenerated object")
+    else:
+        defects = snapshot_defects(prior, "committed snapshot")
+        defects += snapshot_defects(regenerated, "regenerated object")
     if defects:
         return defects
 
+    errors: List[str] = []
+    if require_authoritative:
+        errors += authoritative_defects(regenerated)
+    if not prior_present:
+        return errors
+
     prior_git = prior["git"]
     new_git = regenerated["git"]
-    errors: List[str] = []
 
     if (prior_git["merged_prs_source"] == "gh-api"
             and new_git["merged_prs_source"] != "gh-api"):
@@ -1401,8 +1436,16 @@ def main():
         action="store_true",
         help="Check if README's marked block matches current stats.json (exit 0=match, 1=mismatch)"
     )
+    parser.add_argument(
+        "--require-authoritative",
+        action="store_true",
+        help="With --regenerate: refuse unless merged_prs_source is gh-api and authors_human >= 1, "
+             "even on bootstrap or when the committed snapshot is already degraded"
+    )
 
     args = parser.parse_args()
+    if args.require_authoritative and not args.regenerate:
+        parser.error("--require-authoritative is only valid with --regenerate")
 
     counter = StatsCounter(repo_root=args.repo, data_file=args.data_file)
 
@@ -1426,7 +1469,12 @@ def main():
         if prior_error is not None:
             refusals = [prior_error]
         else:
-            refusals = regression_guard(prior, regenerated, prior_present=prior_present)
+            refusals = regression_guard(
+                prior,
+                regenerated,
+                prior_present=prior_present,
+                require_authoritative=args.require_authoritative,
+            )
         if refusals:
             for err in refusals:
                 sys.stderr.write(f"REFUSED: {err}\n")
