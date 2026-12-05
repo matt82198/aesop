@@ -1,5 +1,9 @@
 """Offline conformance examples for the Aesop transfer contract."""
 import json
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
 
 from jsonschema import Draft7Validator, ValidationError
 from transfer_v1 import digest, load, manifest, prepare_transport, read_rendered, render, validator, verify_delivery
@@ -58,6 +62,24 @@ def main():
         adapter = prepare_transport(name, pointer, raw, objects, pointer["root"], "worker",
                                     output="fresh.json", thread="91cbe310-cc41-49f4-a44f-fac442ca520c")
         assert (adapter["argv"] + [adapter["stdin"]]).count(prompt) == 1
+    with TemporaryDirectory() as staging:
+        archive = Path(staging)
+        for name, data in {**objects, pointer["manifest"]: raw}.items():
+            path = archive / name
+            path.parent.mkdir(exist_ok=True, parents=True)
+            path.write_bytes(data)
+        pointer_file = archive / "dispatch-pointer.json"
+        pointer_file.write_text(json.dumps(pointer), encoding="utf-8")
+        common = ["--pointer", str(pointer_file), "--objects-root", staging, "--expected-root", pointer["root"],
+                  "--recipient", "worker", "--output", str(archive / "final.json"),
+                  "--thread", "91cbe310-cc41-49f4-a44f-fac442ca520c"]
+        cli = [sys.executable, str(Path(__file__).with_name("transfer_v1.py"))]
+        for profile in ("codex-app", "codex-exec", "agy-print"):
+            spec = json.loads(subprocess.check_output([*cli, profile, *common]))
+            assert (spec["argv"] + [spec["stdin"]]).count(prompt) == 1
+        (archive / pointer["body"]).write_bytes(body + b"changed")
+        attempt = subprocess.run([*cli, "agy-print", *common], capture_output=True)
+        assert attempt.returncode == 1 and not attempt.stdout
     response = dict(route, sender="worker", recipient="owner", dispatch_root=pointer["root"],
                     status="PARTIAL", head_sha="2" * 40,
                     ls_remote="2" * 40 + "\trefs/heads/feature/example",
@@ -105,7 +127,7 @@ def main():
     assert read_rendered("handback", render("handback", typed, validator("handback")), validator("handback")) == typed
     rejects(lambda: render("handback", dict(typed, findings=[finding, finding]), validator("handback")))
     rejects(lambda: render("handback", dict(typed, findings=[dict(finding, evidence=["unknown"])]), validator("handback")))
-    print("Dispatch, handback, note, receipt, pointer and 3 adapters passed; 22 rejection cases passed.")
+    print("Dispatch, handback, note, receipt, pointer and 3 adapters passed; 23 rejection cases passed.")
     print("Example dispatch manifest SHA-256:", pointer["root"])
 
 

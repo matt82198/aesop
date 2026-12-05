@@ -1,13 +1,15 @@
 """Canonical Aesop v1 wire encoder and verifier. Requires jsonschema 4.18+."""
 
+import argparse
 import hashlib
 import json
 import re
+import sys
 from pathlib import Path
 from string import Formatter
 from uuid import UUID
 
-from jsonschema import Draft7Validator
+from jsonschema import Draft7Validator, ValidationError
 from referencing import Registry, Resource
 
 HERE = Path(__file__).resolve().parent
@@ -196,7 +198,6 @@ def bind(template, values):
     return template
 
 
-
 def validator(kind):
     if kind in {"manifest", "pointer", "handback"}:
         return Draft7Validator(load(kind + ".schema.json"))
@@ -206,3 +207,62 @@ def validator(kind):
     if kind not in {variant["$ref"].split("/")[-1] for variant in records["oneOf"]}:
         raise ValueError("unknown record kind")
     return Draft7Validator({**records, "oneOf": [{"$ref": "#/definitions/" + kind}]}, registry=registry)
+
+
+def read_archive(pointer_path, expected_root, directory):
+    """Read and verify each bounded object from the registered archive."""
+    directory = Path(directory).resolve(strict=True)
+
+    def bounded(path, size):
+        with path.open("rb") as stream:
+            raw = stream.read(size + 1)
+        if len(raw) > size:
+            raise ValueError("oversized transfer object")
+        return raw
+
+    def read(name, size):
+        check_path(name)
+        path = (directory / name).resolve(strict=True)
+        if not path.is_relative_to(directory) or not path.is_file():
+            raise ValueError("object outside the archive")
+        return bounded(path, size)
+
+    pointer = json.loads(bounded(Path(pointer_path), 131072))
+    validator("pointer").validate(pointer)
+    if pointer["root"] != expected_root:
+        raise ValueError("unexpected transfer root")
+    raw = read(pointer["manifest"], 131072)
+    if digest(raw) != expected_root:
+        raise ValueError("unexpected manifest bytes")
+    leaves = json.loads(raw)
+    validator("manifest").validate(leaves)
+    if sum(item["bytes"] for item in leaves) > 67108864:
+        raise ValueError("transfer exceeds reader budget")
+    objects = {item["path"]: read(item["path"], item["bytes"]) for item in leaves}
+    verify_delivery(pointer, raw, objects)
+    return pointer, raw, objects
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Verify a frozen assignment and emit the selected transport's argv/stdin as JSON.")
+    parser.add_argument("profile", choices=("agy-print", "codex-exec", "codex-app"))
+    parser.add_argument("--pointer", type=Path, required=True)
+    parser.add_argument("--objects-root", type=Path, required=True)
+    parser.add_argument("--expected-root", required=True)
+    parser.add_argument("--recipient", required=True)
+    parser.add_argument("--thread", help="registered App target UUID")
+    parser.add_argument("--output", help="fresh Codex exec output file")
+    args = parser.parse_args(argv)
+    try:
+        pointer, raw, objects = read_archive(args.pointer, args.expected_root, args.objects_root)
+        invocation = prepare_transport(args.profile, pointer, raw, objects, args.expected_root, args.recipient,
+                                       output=args.output, thread=args.thread)
+        print(json.dumps(invocation, allow_nan=False))
+        return 0
+    except (ValueError, OSError, KeyError, ValidationError) as exc:
+        print(f"transfer-v1: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -36,6 +36,12 @@ The worker or local adapter writes the rendered report at REPORT-PATH **inside t
 | `codex-exec.template.json` | Write the prompt as UTF-8 bytes on stdin to `codex exec … -`. Supply the local handback schema and a fresh per-attempt output file. | Read the final object from `-o` after process success. Keep JSONL stdout as transport evidence. Reject an empty, stale or invalid final file. |
 | `codex-app.template.json` | Use the App's local daemon executable and `queue --thread <registered-UUID> --message <prompt>` as separate argv entries. | Bind the native queue ID to the intended thread. On the returning turn, validate the handback read from REPORT-PATH or the exact structured reply, and correlate its dispatch root and recipient. |
 
+Prepare an invocation from a frozen archive using the recipient and root recorded by its owner. The command verifies the inventory and returns JSON containing argv, stdin and the native result channel. Pass argv directly to the launcher. For Codex exec, reserve a fresh output path with `--output`. For the App pass the registered target UUID with `--thread`.
+
+```text
+python transfer_v1.py agy-print --pointer JOB/dispatch-pointer.json --objects-root JOB --expected-root DISPATCH_ROOT --recipient worker
+```
+
 The adapter specifications contain typed `$bind` slots. Resolve each once from trusted runtime values. Prompt data is never evaluated by a shell. The renderer accepts only the fields selected by the local schema. The model's routing values must match the assignment, including the expected reversal of sender and recipient, before its report may be written or ingested. Derive output paths and authorized targets from the assignment, never from unverified model text.
 
 Aesop's current `driver/headless_cli_driver.py` already passes Codex prompts on stdin and reads a last-message file. Its agy text parser accepts raw stdout as fallback. A v1 adapter must reject that fallback on the structured route. Stage a checked copy of the brief/attachments where the recipient can read them, including on Ubuntu. Test actual read access from the worker's permission profile before sending. If a CLI build rejects the native schema or returns an unrecognized wrapper, fail the attempt and retain its diagnostics. The protected worker queue uses the Codex exec profile with a supervisor-owned output file. The agy and App profiles have offline binding tests. Live delivery for those profiles still depends on the installed client's structured-output or queue acknowledgement.
