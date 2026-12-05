@@ -188,6 +188,13 @@ if (args.some((arg) => arg === '--control' || arg.startsWith('--control='))) {
   runAuthChild(args);
 }
 
+if (args[0] === 'report') {
+  import('../chat/report.mjs').then(mod => mod.runReport(args.slice(1)))
+    .then(code => { process.exitCode = code; })
+    .catch(err => { console.error(err.message); process.exitCode = 2; });
+  return;
+}
+
 if (args[0] === 'excerpt') {
   return require('./excerpt').run(args.slice(1));
 }
@@ -842,6 +849,7 @@ Commands (Node.js):
   peers                   Worker roster and peer-bus routing: aesop peers [--json] | aesop peers use <kind> "<task>"
   post                    Peer-bus message: aesop post --from <name> "<text>" | aesop post --to orchestrator [--from <name>] "<text>"
                           (--from is an unverified label, not proof of sender; for the orchestrator it is matt or a roster kind id) (chat/CLAUDE.md)
+  report                  Source-backed change-summary or proof-receipt, with optional --haiku-fallback
   ask                     One-shot prompt to a local open-weight model, no TTY needed (chat/CLAUDE.md):
                           aesop ask [--model p/m] [--system t] [--json] [--timeout s] "<prompt>"; piped stdin is appended
   chat                    Interactive chat TUI on a terminal (chat/CLAUDE.md); --chat-default or AESOP_DEFAULT=chat makes bare aesop open it
