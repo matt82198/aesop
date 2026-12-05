@@ -429,6 +429,8 @@ main() {
   #       means or the block-decision logic -- BLOCKED still just means
   #       process_repo's scan_tracked_files/scan_unpushed_commits gate failed.
   any_blocked=0
+  autodiscovery_failed=0
+  autodiscovery_exit=0
 
   # AUDIT FIX 1: Check if aesop.config.json exists and has repos array
   repos_to_scan=""
@@ -509,13 +511,70 @@ $real_dir"
     log "No repos configured, using autodiscovery"
     local discovery_file
     discovery_file=$(mktemp) || {
-      log "ERROR: cannot create autodiscovery scratch file; skipping autodiscovery"
+      log "ERROR: cannot create autodiscovery scratch file; failing closed"
+      echo "" >> "$temp_json"
       echo "]" >> "$temp_json"
-      mv "$temp_json" "$REPOS_STATUS"
-      exit 0
+      mv "$temp_json" "$REPOS_STATUS" || rm -f "$temp_json"
+      if [ "$any_blocked" -eq 1 ]; then
+        write_blocked_marker "$blocked_names"
+      fi
+      log "=== cycle end (FAILED: autodiscovery scratch file creation failed) ==="
+      exit 1
     }
-    timeout "$AUTODISCOVERY_TIMEOUT" bash -c "$(declare -f discover_repos is_touched); discover_repos \"\$1\" \"\$2\"" _ "$processed_paths" "$discovery_file" 2>&1 || {
+    local kill_after="${AUTODISCOVERY_KILL_AFTER:-5}"
+    case "$kill_after" in ''|*[!0-9]*) kill_after=5 ;; esac
+    kill_after=$((10#$kill_after))
+    if [ "$kill_after" -le 0 ]; then kill_after=5; fi
+    local outer_kill_after=$((kill_after + 2))
+    local timeout_cmd=(timeout "$AUTODISCOVERY_TIMEOUT")
+    if timeout -k 1 1 true >/dev/null 2>&1; then
+      timeout_cmd=(timeout -k "$outer_kill_after" "$AUTODISCOVERY_TIMEOUT")
+    fi
+    "${timeout_cmd[@]}" bash -c "$(declare -f discover_repos is_touched);
+      child_pid=\"\"
+      interrupted=0
+      kill_pg_and_wait() {
+        local grace=\"\$1\"
+        local target=\"\${child_pid:-\$!}\"
+        [ -n \"\$target\" ] || return 0
+        kill -TERM -- -\"\$target\" 2>/dev/null || kill -TERM \"\$target\" 2>/dev/null || true
+        local deadline=\$((SECONDS + grace))
+        while kill -0 -- -\"\$target\" 2>/dev/null || kill -0 \"\$target\" 2>/dev/null; do
+          if [ \"\$SECONDS\" -ge \"\$deadline\" ]; then
+            kill -KILL -- -\"\$target\" 2>/dev/null || kill -KILL \"\$target\" 2>/dev/null || true
+            break
+          fi
+          sleep 0.1
+        done
+        local reap_deadline=\$((SECONDS + 2))
+        while kill -0 -- -\"\$target\" 2>/dev/null || kill -0 \"\$target\" 2>/dev/null; do
+          if [ \"\$SECONDS\" -ge \"\$reap_deadline\" ]; then
+            break
+          fi
+          sleep 0.05
+        done
+        if ! kill -0 -- -\"\$target\" 2>/dev/null && ! kill -0 \"\$target\" 2>/dev/null; then
+          wait \"\$target\" 2>/dev/null || true
+        fi
+      }
+      trap 'interrupted=1; [ -n \"\${child_pid:-\$!}\" ] && kill_pg_and_wait \"\$3\"; exit 124' TERM INT
+      set -m
+      discover_repos \"\$1\" \"\$2\" &
+      child_pid=\$!
+      if [ \"\$interrupted\" -eq 1 ]; then
+        kill_pg_and_wait \"\$3\"
+        exit 124
+      fi
+      wait \"\$child_pid\"
+      rc=\$?
+      if kill -0 -- -\"\$child_pid\" 2>/dev/null; then
+        kill_pg_and_wait \"\$3\"
+      fi
+      exit \"\$rc\"
+    " _ "$processed_paths" "$discovery_file" "$kill_after" 2>&1 || {
       local disc_exit=$?
+      autodiscovery_failed=1
+      autodiscovery_exit=$disc_exit
       if [ "$disc_exit" -eq 124 ]; then
         log "WARN: autodiscovery timed out after ${AUTODISCOVERY_TIMEOUT}s; processing discovered repos"
       else
@@ -569,6 +628,14 @@ $real_dir"
   # DID complete work (other repos were snapshotted, .watchdog-repos.json written).
   # A BLOCKED cycle additionally records the blocked repo names in
   # .watchdog-blocked so consumers can tell healthy from healthy-with-blocked.
+  if [ "$autodiscovery_failed" -eq 1 ]; then
+    if [ "$any_blocked" -eq 1 ]; then
+      write_blocked_marker "$blocked_names"
+    fi
+    log "=== cycle end (FAILED: autodiscovery exit $autodiscovery_exit) ==="
+    exit 1
+  fi
+
   if [ "$any_blocked" -eq 1 ]; then
     log "=== cycle end (BLOCKED: >=1 repo blocked by secret-scan gate; exit 3) ==="
     write_blocked_marker "$blocked_names"
