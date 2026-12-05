@@ -231,21 +231,26 @@ test_autodiscovery_timeout_passes_kill_escalation() {
 
 test_autodiscovery_real_timeout_reaps_sigterm_ignorer() {
   log "TEST 6: real timeout -k reaps SIGTERM-ignoring discovery child before 8s sleep completes"
+  if ! command -v timeout >/dev/null 2>&1; then
+    fail "timeout command prerequisite missing"
+    return 1
+  fi
   setup_fixture "case_real_kill"
   local case_dir="$TEST_DIR/case_real_kill"
+  local hang_pid_file="$case_dir/hang.pid"
   mkdir -p "$case_dir/home/hang-repo/.git"
   cat > "$case_dir/bin/git" <<EOF
 #!/usr/bin/env bash
 if [[ "\${PWD##*/}" = "hang-repo" ]]; then
   trap '' TERM
-  sleep 8
-  exit 0
+  printf '%s\n' "\$\$" > "$hang_pid_file"
+  exec sleep 8
 fi
 exec "$REAL_GIT" "\$@"
 EOF
   chmod +x "$case_dir/bin/git"
 
-  local t0 t1 elapsed rc=0
+  local t0 t1 elapsed rc=0 hang_pid=""
   t0=$(date +%s)
   PATH="$case_dir/bin:$PATH" HOME="$case_dir/home" AESOP_ROOT="$case_dir/aesop-fixture" \
     CONDUCTOR_ROOT="$case_dir/conductor-fixture" AESOP_STATE_ROOT="$case_dir/aesop-fixture/state" \
@@ -254,6 +259,17 @@ EOF
   t1=$(date +%s)
   elapsed=$((t1 - t0))
 
+  if [ ! -s "$hang_pid_file" ]; then
+    fail "SIGTERM-ignoring child never started ($hang_pid_file missing or empty)"
+    cat "$case_dir/watchdog.out" >&2
+    return 1
+  fi
+  hang_pid="$(cat "$hang_pid_file")"
+  if kill -0 "$hang_pid" 2>/dev/null; then
+    fail "SIGTERM-ignoring child PID $hang_pid still alive after watchdog returned"
+    kill -KILL "$hang_pid" 2>/dev/null || true
+    return 1
+  fi
   if [ "$rc" -eq 0 ] || ! grep -q "WATCHDOG SMOKE: FAILED" "$case_dir/watchdog.out"; then
     fail "real timeout did not fail closed (rc=$rc)"
     cat "$case_dir/watchdog.out" >&2
@@ -263,7 +279,7 @@ EOF
     fail "timeout did not kill SIGTERM-ignoring child promptly (elapsed=${elapsed}s >= 6s)"
     return 1
   fi
-  pass "real timeout -k reaps SIGTERM-ignoring child in ${elapsed}s (<6s)"
+  pass "real timeout -k reaps SIGTERM-ignoring child PID $hang_pid in ${elapsed}s (<6s)"
 }
 
 test_autodiscovery_mktemp_failure_preserves_blocked_marker() {

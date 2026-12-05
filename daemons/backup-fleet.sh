@@ -521,7 +521,37 @@ $real_dir"
       log "=== cycle end (FAILED: autodiscovery scratch file creation failed) ==="
       exit 1
     }
-    timeout -k "${AUTODISCOVERY_KILL_AFTER:-5}" "$AUTODISCOVERY_TIMEOUT" bash -c "$(declare -f discover_repos is_touched); discover_repos \"\$1\" \"\$2\"" _ "$processed_paths" "$discovery_file" 2>&1 || {
+    local kill_after="${AUTODISCOVERY_KILL_AFTER:-5}"
+    case "$kill_after" in ''|*[!0-9]*|0) kill_after=5 ;; esac
+    local outer_kill_after=$((kill_after + 2))
+    timeout -k "$outer_kill_after" "$AUTODISCOVERY_TIMEOUT" bash -c "$(declare -f discover_repos is_touched);
+      set -m
+      discover_repos \"\$1\" \"\$2\" &
+      child_pid=\$!
+      kill_pg_and_wait() {
+        local grace=\"\$1\"
+        kill -TERM -- -\"\$child_pid\" 2>/dev/null || kill -TERM \"\$child_pid\" 2>/dev/null || true
+        local deadline=\$((SECONDS + grace))
+        while kill -0 -- -\"\$child_pid\" 2>/dev/null || kill -0 \"\$child_pid\" 2>/dev/null; do
+          if [ \"\$SECONDS\" -ge \"\$deadline\" ]; then
+            kill -KILL -- -\"\$child_pid\" 2>/dev/null || kill -KILL \"\$child_pid\" 2>/dev/null || true
+            break
+          fi
+          sleep 0.1
+        done
+        while kill -0 -- -\"\$child_pid\" 2>/dev/null || kill -0 \"\$child_pid\" 2>/dev/null; do
+          sleep 0.05
+        done
+        wait \"\$child_pid\" 2>/dev/null || true
+      }
+      trap 'kill_pg_and_wait \"\$3\"; exit 124' TERM INT
+      wait \"\$child_pid\"
+      rc=\$?
+      if kill -0 -- -\"\$child_pid\" 2>/dev/null; then
+        kill_pg_and_wait \"\$3\"
+      fi
+      exit \"\$rc\"
+    " _ "$processed_paths" "$discovery_file" "$kill_after" 2>&1 || {
       local disc_exit=$?
       autodiscovery_failed=1
       autodiscovery_exit=$disc_exit
