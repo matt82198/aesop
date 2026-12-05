@@ -22,6 +22,7 @@ Its multi-step fixture resolves GitHub pointers against the original step text a
 **HOME isolation (GAP fixed 2026-10-06)**: every Node test invocation MUST load `tests/helpers/isolated-env.mjs` via `--import` (wired into `npm run test:node`/`npm test` and `.github/workflows/ci.yml`'s Node steps, both wrapped with `python tools/test_isolation_tripwire.py` for behavioral proof). `tests/isolated-home-tripwire.test.mjs` is the red-first tripwire: it fails under plain `node --test` (no `--import`) and passes only via the wired command -- proving the fixture is actually loaded, not just present on disk (PR #831 shipped the fixture but never wired it into any invocation).
 
 Source-backed report checks run with `node --test tests/chat-report.test.mjs`. Run `python -m unittest tests.test_context_evidence` for context-pack excerpt selection, byte recovery and corruption checks.
+Run `python -m unittest tests.test_transcript_digest` for transcript error selection and full JSONL recovery.
 
 **Python**: Discovered dynamically from `tests/test_*.py`.
 Native ticket qualification and offline receipt labels: `python -m unittest tests.test_native_qualification`.

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 transcript_digest.py — Digest agent transcripts into compact briefs.
-INDEX: Digest agent-*.jsonl transcripts into compact redacted per-agent briefs (state/ledger/transcripts-brief.jsonl; deterministic, idempotent, strips paths/emails/tokens)
+INDEX: Digest agent-*.jsonl into redacted ledger briefs, or use --select-error FILE [--haiku-fallback] for a source-backed diagnostic and a SHA-256 recovery pointer.
 
 Reads agent-*.jsonl transcripts from a session subagents directory and appends
 compact ~200-byte per-agent briefs to state/ledger/transcripts-brief.jsonl.
@@ -26,6 +26,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Set, Tuple
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from driver.context_evidence import seal, select_index
+
 
 # Redaction patterns (derived from secret_scan.py)
 REDACTION_PATTERNS = {  # secretscan: allow-pattern-docs
@@ -35,7 +38,10 @@ REDACTION_PATTERNS = {  # secretscan: allow-pattern-docs
     "github_token": (r"(ghp_|gho_|ghu_|ghs_|ghr_|github_pat_)[A-Za-z0-9_]{20,}", 0),
     "slack_token": (r"xox[baprs]-[A-Za-z0-9-]{10,}", 0),
     "openai_anthropic_key": (r"sk-[A-Za-z0-9_\-]{20,}", 0),
-    "connection_string": (r"://[^:]+:[^@/\s]+@(?!localhost|127\.|example|test)[^\s]+", 0),
+    "connection_string": (
+        r"://[^:]+:"                        # scheme delimiter and username
+        r"[^@/\s]+@"                        # password and authority separator
+        r"(?!localhost|127\.|example|test)[^\s]+", 0),
 }
 
 # Patterns to redact by category
@@ -139,6 +145,14 @@ def extract_tool_calls(messages: List[Dict]) -> Tuple[List[str], int]:
     return top_tools, total_calls
 
 
+def error_text(block):
+    content = block.get("content", "Unknown error")
+    if isinstance(content, list):
+        return "\n".join(part["text"] for part in content
+                         if isinstance(part, dict) and isinstance(part.get("text"), str))
+    return content if isinstance(content, str) else "Unknown error"
+
+
 def extract_errors(messages: List[Dict]) -> List[Dict]:
     """Extract error messages with timestamps."""
     errors = []
@@ -148,7 +162,7 @@ def extract_errors(messages: List[Dict]) -> List[Dict]:
 
     for i, msg in enumerate(messages):
         if msg.get("type") == "tool_result" and msg.get("is_error"):
-            error_msg = msg.get("content", "Unknown error")
+            error_msg = error_text(msg)
             # Redact sensitive data from error messages
             error_msg = redact_text(error_msg)
             # Truncate to ~100 chars
@@ -241,7 +255,8 @@ def create_brief(
     wave: str,
     agent_id: str,
     metadata: Dict,
-    messages: List[Dict]
+    messages: List[Dict],
+    *, errors=None,
 ) -> Dict:
     """Create a brief dict from transcript data."""
     start_time = metadata.get("start_time", datetime.now(timezone.utc).isoformat())
@@ -257,7 +272,8 @@ def create_brief(
 
     tool_calls, tool_count = extract_tool_calls(messages)
     files_created, files_modified = extract_files_from_calls(messages)
-    errors = extract_errors(messages)
+    if errors is None:
+        errors = extract_errors(messages)
     outcome = infer_outcome(messages, errors)
     token_usage = extract_token_usage(metadata)
     brief_text = generate_brief(messages, tool_calls, files_created, files_modified, errors)
@@ -272,7 +288,7 @@ def create_brief(
         "top_tool_calls": tool_calls,
         "files_created": sorted(list(files_created)),
         "files_modified": sorted(list(files_modified)),
-        "errors": errors,
+        "errors": errors[:3],
         "token_usage": token_usage,
         "brief": brief_text,
         "brief_schema_version": 1
@@ -320,17 +336,77 @@ def append_briefs(ledger_path: Path, briefs: List[Dict]) -> int:
         return 0
 
 
+ERROR_CATEGORIES = (
+    ("assertion", re.compile(r"\b(?:assertion(?:error)?|assert(?:ed)?|expected\b.*\bactual)\b", re.I)),
+    ("exception", re.compile(r"\b(?:traceback|exception|\w+Exception)\b", re.I)),
+    ("timeout", re.compile(r"\b(?:timeout|timed out|deadline exceeded)\b", re.I)),
+    ("permission", re.compile(r"\b(?:permission denied|access denied|forbidden)\b", re.I)),
+    ("missing file", re.compile(r"\b(?:missing file|no such file|file not found|ENOENT)\b", re.I)),
+)
+
+
+def focused_error_digest(raw, agent_id, wave, mode):
+    """Build a digest and select a representative error from the whole source."""
+    ref = seal(raw)
+    metadata, messages, errors, latest, counts = {}, [], [], {}, {}
+    for line, data in enumerate(raw.split(b"\n"), 1):
+        try:
+            row = json.loads(data)
+        except (ValueError, UnicodeError):
+            continue
+        if not isinstance(row, dict):
+            continue
+        if row.get("type") == "metadata":
+            metadata = row
+            continue
+        messages.append(row)
+        if row.get("type") == "tool_result":
+            blocks = [(None, row)]
+        else:
+            message = row.get("message")
+            content = (message if isinstance(message, dict) else row).get("content")
+            blocks = enumerate(content) if isinstance(content, list) else ()
+        for block_index, block in blocks:
+            if not isinstance(block, dict) or block.get("type") != "tool_result" or block.get("is_error") is not True:
+                continue
+            text = error_text(block)
+            kind = next((name for name, regex in ERROR_CATEGORIES if regex.search(text)), "other")
+            event = {"line": line, "block": block_index, "category": kind,
+                     "message": redact_text(text)[:100]}
+            errors.append(event)
+            counts[kind] = counts.get(kind, 0) + 1
+            latest[kind] = event
+
+    brief = create_brief(wave, agent_id, metadata, messages, errors=errors)
+    # Only class labels, frequencies and physical line numbers cross the model boundary.
+    kinds = sorted(latest, key=lambda kind: (latest[kind]["line"], latest[kind]["block"] or 0))
+    menu = [f"{kind}, occurrences {counts[kind]}, line {latest[kind]['line']}" for kind in kinds]
+    index, backend, status = select_index(menu, mode, "transcript-error")
+    # If no model decides, retain the digest's chronological first-error convention.
+    if len(kinds) == 1:
+        index = 0
+    selected = latest[kinds[index]] if index is not None else next(iter(errors), None)
+    if selected:
+        brief["errors"] = [selected, *(error for error in errors[:3] if error is not selected)][:3]
+    return {**brief, "source": {"sha256": ref["sha256"], "bytes": ref["bytes"]},
+            "backend": backend, "status": status if kinds else "no-options", "selected_error": selected}
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument(
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument(
         "--transcripts-dir",
         type=Path,
-        required=True,
         help="Directory containing agent-*.jsonl files"
     )
+    inputs.add_argument("--select-error", type=Path, metavar="TRANSCRIPT",
+                        help="print a source-backed digest of one JSONL file with a Qwen-selected error")
+    parser.add_argument("--haiku-fallback", action="store_true",
+                        help="allow Haiku to select an error when Qwen cannot")
     parser.add_argument(
         "--wave",
         default="unknown",
@@ -344,6 +420,18 @@ def main():
     )
 
     args = parser.parse_args()
+
+    if args.select_error:
+        path = args.select_error
+        try:
+            report = focused_error_digest(path.read_bytes(), path.stem.removeprefix("agent-"), args.wave,
+                                          "qwen-haiku" if args.haiku_fallback else "qwen")
+        except (OSError, ValueError) as exc:
+            parser.exit(2, f"error digesting transcript: {exc}\n")
+        print(json.dumps(report))
+        return
+    if args.haiku_fallback:
+        parser.error("--haiku-fallback requires --select-error")
 
     # Resolve paths
     transcripts_dir = args.transcripts_dir.resolve()

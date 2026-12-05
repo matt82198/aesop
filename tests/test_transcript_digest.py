@@ -428,5 +428,83 @@ class TestSensitiveDataRedaction(unittest.TestCase):
             self.assertGreater(len(brief["brief"]), 0)
 
 
+class TestFocusedError(unittest.TestCase):
+    def test_late_nested_error_and_exact_source(self):
+        import os
+        from unittest.mock import patch
+        from driver.context_evidence import recover
+        from tools import transcript_digest as digest
+        noise = b'{"type":"tool_result","is_error":true,"content":"missing file private-detail"}\r\n'
+        raw = (noise * 4 + b'not-json\xff\r\n\r\n' +
+               b'{"type":"user","message":{"content":[{"type":"text","text":"unrelated"},'
+               b'{"type":"tool_result","is_error":true,"content":[{"type":"text","text":"AssertionError: private-detail"}]}]}}')
+        def pick(choices, mode, operation):
+            self.assertEqual((mode, operation), ("qwen-haiku", "transcript-error"))
+            self.assertNotIn("private-detail", str(choices))
+            self.assertEqual(len(choices), 2)
+            return next(i for i, c in enumerate(choices) if "assertion" in c), "haiku", "selected"
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"AESOP_CAS_ROOT": root}):
+            with patch.object(digest, "select_index", side_effect=pick):
+                report = digest.focused_error_digest(raw, "a", "test", "qwen-haiku")
+            self.assertEqual(report["selected_error"]["line"], 7)
+            self.assertEqual(report["selected_error"]["block"], 1)
+            self.assertEqual(report["selected_error"]["message"], "AssertionError: private-detail")
+            self.assertEqual(report["errors"][0], report["selected_error"])
+            self.assertEqual(report["outcome"], "stalled")
+            self.assertIn("5 error(s)", report["brief"])
+            self.assertEqual(report["backend"], "haiku")
+            self.assertEqual(report["source"]["bytes"], len(raw))
+            self.assertEqual(recover(report["source"]["sha256"]), raw)
+            self.assertNotIn("path", report["source"])
+
+    def test_unavailable_single_empty_and_corrupt_sources(self):
+        import os
+        from unittest.mock import patch
+        from driver import context_evidence
+        from tools import transcript_digest as digest
+        rows = [b'{"type":"tool_result","is_error":true,"content":"permission denied for a@example.org"}',
+                b'{"type":"tool_result","is_error":true,"content":"timeout"}']
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"AESOP_CAS_ROOT": root}):
+            with patch.object(context_evidence.subprocess, "run", side_effect=FileNotFoundError) as launch:
+                raw = b"\n".join(rows)
+                failed = digest.focused_error_digest(raw, "a", "test", "qwen")
+                self.assertEqual((failed["status"], failed["selected_error"]["line"]), ("unavailable", 1))
+                self.assertEqual(failed["outcome"], "timeout")
+                self.assertNotIn("a@example.org", str(failed))
+                self.assertEqual(context_evidence.recover(failed["source"]["sha256"]), raw)
+                single = digest.focused_error_digest(rows[0], "a", "test", "qwen")
+                self.assertEqual((single["status"], single["selected_error"]["line"]), ("deterministic", 1))
+                empty = digest.focused_error_digest(b"invalid\xff", "a", "test", "qwen")
+                self.assertEqual((empty["status"], empty["selected_error"]), ("no-options", None))
+                self.assertEqual(launch.call_count, 1)
+                pointer = failed["source"]["sha256"]
+                context_evidence.blob_path(pointer, os.environ).write_bytes(b"damaged")
+                with self.assertRaisesRegex(ValueError, "integrity"):
+                    digest.focused_error_digest(raw, "a", "test", "qwen")
+                self.assertEqual(launch.call_count, 1)
+
+
+    def test_public_digest_recovers_after_input_is_removed(self):
+        import os
+        import subprocess
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            env = {**os.environ, "AESOP_CAS_ROOT": str(root / "cas")}
+            source = root / "agent-run.jsonl"
+            row = b'{"type":"tool_result","is_error":true,"content":"assertion failed"}'
+            raw = row + b'\r\n\r\n' + row + b'\n{"type":"tool_result","is_error":"false","content":"timeout"}'
+            source.write_bytes(raw)
+            repo = Path(__file__).resolve().parents[1]
+            output = subprocess.check_output(["node", str(repo / "bin/cli.js"), "transcript", "digest",
+                                              "--select-error", str(source)], cwd=root, env=env, timeout=30)
+            report = json.loads(output)
+            self.assertEqual(report["status"], "deterministic")
+            self.assertEqual(report["selected_error"]["line"], 3)
+            source.unlink()
+            recovered = subprocess.check_output([sys.executable, "-m", "driver.context_evidence", "recover",
+                                                 report["source"]["sha256"]], cwd=repo, env=env, timeout=30)
+            self.assertEqual(recovered, raw)
+
+
 if __name__ == "__main__":
     unittest.main()
