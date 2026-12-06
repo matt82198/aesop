@@ -479,7 +479,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.ref }}
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
 
       - name: Point origin/HEAD at the default branch (gate-runability base resolution)
@@ -546,7 +546,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           # On pull_request, check out the PR HEAD commit (not the merge commit).
-          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.ref }}
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
           # Full history: tests/test_ci_gate_runability.py runs the gate over the real workflows, and
           # the gate resolves the PR base branch and base sha locally (fail closed when absent). A
           # depth-1 checkout has neither, which turned main and PR runs red (2026-11-29).

@@ -299,6 +299,38 @@ class CIThroughputTests(unittest.TestCase):
             "windows-shard checkout ref must use github.event.pull_request.head.sha for PR"
         )
 
+    def test_windows_jobs_checkout_ref_exact_pr_head_or_event_sha(self):
+        """windows-node and windows-shard check out PR head.sha on pull_request, else github.sha.
+
+        The non-PR fallback must be the event commit (github.sha), not the moving github.ref:
+        a branch ref can advance between trigger and checkout, so the Windows jobs must test
+        exactly the commit that triggered the run. Pinned exactly for both jobs.
+        """
+        expected_ref = (
+            "${{ github.event_name == 'pull_request' && "
+            "github.event.pull_request.head.sha || github.sha }}"
+        )
+        for job_name in ("windows-node", "windows-shard"):
+            with self.subTest(job=job_name):
+                steps = self.ci_workflow.get("jobs", {}).get(job_name, {}).get("steps", [])
+                checkout = next(
+                    (s for s in steps if (s.get("uses") or "").startswith("actions/checkout")),
+                    None,
+                )
+                self.assertIsNotNone(checkout, f"{job_name} must have a checkout step")
+                ref = (checkout.get("with") or {}).get("ref", "")
+                self.assertEqual(
+                    ref,
+                    expected_ref,
+                    f"{job_name} checkout ref must be PR head.sha on pull_request, "
+                    "with github.sha (not github.ref) as the non-PR fallback",
+                )
+                self.assertNotIn(
+                    "github.ref",
+                    ref.replace("github.event.pull_request.head.sha", "").replace("github.event_name", ""),
+                    f"{job_name} checkout ref must not fall back to moving github.ref",
+                )
+
     def test_windows_aggregator_exists(self):
         """windows aggregator job must exist in ci.yml."""
         jobs = self.ci_workflow.get("jobs", {})
