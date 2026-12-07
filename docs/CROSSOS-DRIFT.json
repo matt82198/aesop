@@ -1,12 +1,14 @@
 {
-  "ubuntu_pass_rate": 1.0,
-  "windows_pass_rate": 0.95,
+  "ubuntu_pass_rate": 0.75,
+  "windows_pass_rate": 0.75,
   "total_runs_analyzed": 20,
   "ubuntu_total": 20,
   "windows_total": 20,
   "windows_not_present": 0,
   "divergences": [
-    30465679570
+    46434782952,
+    46261327447,
+    45824163792
   ],
   "top_windows_failures": {}
 }
