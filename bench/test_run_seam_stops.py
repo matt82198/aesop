@@ -22,6 +22,7 @@ for _p in (str(BENCH_DIR), str(DRIVER_DIR)):
 
 from agent_driver import DriverCapabilities  # noqa: E402
 from anthropic_driver import AnthropicDriver  # noqa: E402
+from backend_config import build_driver  # noqa: E402
 import anthropic_transport  # noqa: E402
 import run_seam_s  # noqa: E402
 
@@ -102,7 +103,7 @@ def _read_jsonl(path: Path) -> List[dict]:
 
 
 def test_api_key_env_uses_exact_variable_no_fallback_and_refuses_when_unset(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, capsys
 ):
     tasks_dir = tmp_path / "tasks"
     _make_task_dir(tasks_dir, task_id="st_key")
@@ -140,6 +141,7 @@ def test_api_key_env_uses_exact_variable_no_fallback_and_refuses_when_unset(
         ])
 
     assert exc_a.value.code == 14
+    assert capsys.readouterr().err.strip() == "ERROR: the environment variable named by --api-key-env is not set"
     assert build_calls["n"] == 0
     assert dispatch_calls["n"] == 0
 
@@ -267,6 +269,16 @@ def test_invalid_key_selection_stops_before_dispatch(tmp_path, monkeypatch, tier
     assert dispatched == []
     assert built == []
     assert not output_dir.exists()
+
+
+@pytest.mark.parametrize(
+    ("options", "expected_key_env"),
+    [({}, _ANTH_KEY_VAR), ({"api_key_env": _CUSTOM_KEY_VAR}, _CUSTOM_KEY_VAR)],
+    ids=["default", "configured"],
+)
+def test_build_anthropic_driver_selects_key_env(options, expected_key_env):
+    driver = build_driver({"backend": "anthropic", **options})
+    assert driver.api_key_env == expected_key_env
 
 
 def test_anthropic_driver_rejects_explicit_empty_key_name(monkeypatch):

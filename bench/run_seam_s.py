@@ -1296,7 +1296,7 @@ def main(argv: Optional[List[str]] = None):
         sys.exit(EXIT_MISSING_API_KEY)
     if not key_env or not os.environ.get(key_env):
         print(
-            f"ERROR: required API key environment variable {key_env!r} is not set",
+            "ERROR: the environment variable named by --api-key-env is not set",
             file=sys.stderr,
         )
         sys.exit(EXIT_MISSING_API_KEY)
