@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -58,6 +59,8 @@ def _secret():
 
 
 REQUIRED = ["py-shard-0", "py-shard-1"]
+# Schema v3 receipts must name a valid actor (kind, id) and a lane. Applied only around build_receipt calls.
+ACTOR_ENV = {"AESOP_ACTOR_KIND": "haiku", "AESOP_ACTOR_ID": "verify-test-worker", "AESOP_LANE": "verify-receipt-test"}
 
 
 def _good_parts():
@@ -82,8 +85,9 @@ class VerifyBase(unittest.TestCase):
     def envelope(self, parts=None, **overrides):
         # profile="full": these fixtures test signature/tree/freshness/parts, not shard scoping
         # (the scoped recomputation has its own class, TestScopedRequiredShards).
-        receipt = emit.build_receipt(self.repo, parts if parts is not None else _good_parts(), skipped=[],
-                                     slug="o/r", profile="full")
+        with unittest.mock.patch.dict(os.environ, ACTOR_ENV):
+            receipt = emit.build_receipt(self.repo, parts if parts is not None else _good_parts(), skipped=[],
+                                         slug="o/r", profile="full")
         receipt.update(overrides)
         sig = rc.sign(rc.canonical_json(receipt), scheme="hmac-sha256", hmac_secret=_secret())
         return {"receipt": receipt, "sig": sig}
@@ -169,12 +173,12 @@ class TestVerify(VerifyBase):
         self.assertEqual(self.run_verify({"receipt": {"schema": 2}, "sig": {}})[0], 2)
 
     def test_receipt_with_schema_version_field(self):
-        """A receipt emitted now carries schema_version=2 (runner parts bind command) inside the signed payload."""
+        """A receipt emitted now carries schema_version=3 (signed actor) inside the signed payload."""
         env = self.envelope()
-        # emit_receipt.build_receipt includes schema_version=2 (command binding); 1 still verifies.
+        # emit_receipt.build_receipt includes schema_version=3 (actor binding); 2 and 1 still verify.
         receipt = env["receipt"]
         self.assertIn("schema_version", receipt, "receipt must include schema_version field")
-        self.assertEqual(receipt["schema_version"], 2, "schema_version must be 2")
+        self.assertEqual(receipt["schema_version"], 3, "schema_version must be 3")
         # Verify the signature is over the entire receipt including schema_version
         code, reasons = self.run_verify(env)
         self.assertEqual((code, reasons), (0, []), f"receipt with schema_version=2 must verify (reasons: {reasons})")
@@ -563,8 +567,9 @@ class TestDefaultMainRefResolvesLikeEmitter(unittest.TestCase):
         self.tmp.cleanup()
 
     def _write_receipt(self, main_ref):
-        receipt = emit.build_receipt(self.repo, _good_parts(), skipped=[], slug="o/r", main_ref=main_ref,
-                                     profile="full")
+        with unittest.mock.patch.dict(os.environ, ACTOR_ENV):
+            receipt = emit.build_receipt(self.repo, _good_parts(), skipped=[], slug="o/r", main_ref=main_ref,
+                                         profile="full")
         sig = rc.sign(rc.canonical_json(receipt), scheme="hmac-sha256", hmac_secret=_secret())
         self.receipt_path.write_text(json.dumps({"receipt": receipt, "sig": sig}), encoding="utf-8")
 
@@ -625,7 +630,8 @@ class TestScopedRequiredShards(unittest.TestCase):
         return [{"name": n, "exit_code": 0, "test_count": 3, "duration_s": 1.0} for n in names]
 
     def _verify(self, parts, profile="scoped"):
-        receipt = emit.build_receipt(self.repo, parts, skipped=[], slug="o/r", profile=profile)
+        with unittest.mock.patch.dict(os.environ, ACTOR_ENV):
+            receipt = emit.build_receipt(self.repo, parts, skipped=[], slug="o/r", profile=profile)
         sig = rc.sign(rc.canonical_json(receipt), scheme="hmac-sha256", hmac_secret=_secret())
         return vr.verify({"receipt": receipt, "sig": sig}, repo=self.repo, head=receipt["head_sha"],
                          main_ref="origin/main", max_behind=50, required=self.CALLER_REQUIRED,

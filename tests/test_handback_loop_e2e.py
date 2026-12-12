@@ -34,6 +34,8 @@ _GIT_IDENTITY_ENV = {
 }
 
 _PART_OUTPUT = "Ran 3 tests in 0.001s\n\nOK\nAESOP_SHARD_COUNT mode=unittest expected=3 ran=3 skipped=0\n"
+# Schema v3 receipts must name a valid actor and the lane this hand-back claims. Applied only around build_receipt.
+_ACTOR_ENV = {"AESOP_ACTOR_KIND": "haiku", "AESOP_ACTOR_ID": "loop-test-worker", "AESOP_LANE": "loop"}
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -108,10 +110,11 @@ class HandbackLoopEndToEndTest(unittest.TestCase):
         )
 
         self.part = emit.run_part(self.repo, "py-shard-0", _OneSmallRunnerPart())
-        receipt = emit.build_receipt(
-            self.repo, [self.part], skipped=[], slug="owner/repo",
-            main_ref="origin/main", profile="full",
-        )
+        with unittest.mock.patch.dict(os.environ, _ACTOR_ENV):
+            receipt = emit.build_receipt(
+                self.repo, [self.part], skipped=[], slug="owner/repo",
+                main_ref="origin/main", profile="full",
+            )
         sig = rc.sign(rc.canonical_json(receipt), scheme="ed25519", private_key_path=self.priv)
         self.envelope = {"receipt": receipt, "sig": sig}
         # The honest worker derives the command text from the argv it ran, with the shared function.

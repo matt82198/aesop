@@ -34,6 +34,9 @@ _GIT_IDENTITY_ENV = {
 }
 
 REQUIRED_PARTS = ["py-shard-0", "py-shard-1"]
+# Schema v3 receipts must name a valid actor (kind, id) and the lane this hand-back claims.
+# Applied only around build_receipt calls, so it never leaks into other tests.
+HANDBACK_ACTOR_ENV = {"AESOP_ACTOR_KIND": "haiku", "AESOP_ACTOR_ID": "handback-test-worker", "AESOP_LANE": "handback-verifier"}
 DISPATCHED_SCOPE = ["tools/*.py", "tests/test_*.py"]
 TEST_COMMAND = "python -m unittest tests.test_new_gate -v"
 _UNSET = object()
@@ -170,14 +173,15 @@ class HandbackFixtureBase(unittest.TestCase):
         **overrides,
     ) -> dict:
         """Create a signed receipt envelope (Ed25519 by default) for the fixture checkout."""
-        receipt = emit.build_receipt(
-            self.repo,
-            parts if parts is not None else _good_parts(),
-            skipped=[],
-            slug="owner/repo",
-            main_ref=main_ref,
-            profile=profile,
-        )
+        with patch.dict(os.environ, HANDBACK_ACTOR_ENV):
+            receipt = emit.build_receipt(
+                self.repo,
+                parts if parts is not None else _good_parts(),
+                skipped=[],
+                slug="owner/repo",
+                main_ref=main_ref,
+                profile=profile,
+            )
         receipt.update(overrides)
         key_path = self.privkey_path if private_key_path is _UNSET else private_key_path
         sig = rc.sign(
@@ -260,12 +264,18 @@ class TestVerifyHandbackAccept(HandbackFixtureBase):
             self.assertIs(verdict["ok"], True)
             self.assertEqual(verdict["verdict"], "ACCEPT")
 
-    def test_accepts_none_lane_when_omitted(self):
-        hb = self.make_handback()
-        hb.pop("lane")
-        verdict = self.verify(handback=hb)
-        self.assertIs(verdict["ok"], True)
-        self.assertIsNone(verdict["lane"])
+    def test_rejects_handback_with_missing_or_blank_lane(self):
+        """A hand-back with no lane, or a blank one, is REJECTED: its lane must equal the receipt's actor.lane."""
+        for lane_value in (_UNSET, "", "   "):
+            hb = self.make_handback()
+            if lane_value is _UNSET:
+                hb.pop("lane")
+            else:
+                hb["lane"] = lane_value
+            verdict = self.verify(handback=hb)
+            self.assertIs(verdict["ok"], False, repr(lane_value))
+            self.assertEqual(verdict["verdict"], "REJECT", repr(lane_value))
+            self.assertTrue(any("lane" in r for r in verdict["reasons"]), verdict["reasons"])
 
 
 class TestCheck1Receipt(HandbackFixtureBase):
@@ -1069,9 +1079,10 @@ class TestAcceptanceContractAudit(HandbackFixtureBase):
         _git(self.repo, "worktree", "add", "-q", "-b", "feat/other-lane", str(other_wt), "origin/main")
         self.addCleanup(lambda: subprocess.run(["git", "-C", str(self.repo), "worktree", "remove", "--force", str(other_wt)], capture_output=True, encoding="utf-8", errors="replace"))
         _commit_files(other_wt, {"tools/other.py": "X = 2\n"}, "other lane commit")
-        other_receipt = emit.build_receipt(
-            other_wt, _good_parts(), skipped=[], slug="owner/repo", main_ref="origin/main", profile="full"
-        )
+        with patch.dict(os.environ, {**HANDBACK_ACTOR_ENV, "AESOP_LANE": "other-lane"}):
+            other_receipt = emit.build_receipt(
+                other_wt, _good_parts(), skipped=[], slug="owner/repo", main_ref="origin/main", profile="full"
+            )
         other_sig = rc.sign(
             rc.canonical_json(other_receipt), scheme="ed25519", private_key_path=self.privkey_path
         )

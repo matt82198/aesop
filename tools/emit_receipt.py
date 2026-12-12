@@ -227,6 +227,8 @@ SCRUBBED_ENV_VARS = (
     # secret (or key path) would let that code forge an accepted receipt. Only the parent
     # signing call in main() reads these; matrix parts never do.
     "AESOP_RECEIPT_KEY", "AESOP_RECEIPT_HMAC_SECRET",
+    # Harness actor dispatch variables: read by the parent emitter, never test children.
+    "AESOP_ACTOR_KIND", "AESOP_ACTOR_ID", "AESOP_LANE", "AESOP_DISPATCH_SHA256",
     # ci_shard_runner._arm_isolation_tripwire() returns without running the isolation tripwire when
     # this is set, so an inherited value would run the receipt matrix with the tripwire disabled.
     "AESOP_CI_SHARD_TRIPWIRE_ARMED",
@@ -1047,19 +1049,43 @@ def non_github_remote(repo):
     return {"skipped": "non-github-remote", "remote": remote}
 
 
-def build_receipt(repo, parts, skipped, slug=None, main_ref=None, profile="scoped"):
+ACTOR_KINDS = (
+    "orchestrator", "haiku", "agy-headless", "agy-interactive",
+    "codex-cli", "codex-app", "ci-bot", "autoflush",
+)
+
+
+def _actor_from_env(environ):
+    raw_kind = environ.get("AESOP_ACTOR_KIND")
+    raw_id = environ.get("AESOP_ACTOR_ID")
+    if isinstance(raw_kind, str) and raw_kind in ACTOR_KINDS and isinstance(raw_id, str) and raw_id.strip():
+        kind, actor_id = raw_kind, raw_id
+    else:
+        kind, actor_id = "unknown", None
+    raw_lane = environ.get("AESOP_LANE")
+    lane = raw_lane if isinstance(raw_lane, str) and raw_lane.strip() else None
+    raw_dispatch = environ.get("AESOP_DISPATCH_SHA256")
+    dispatch = raw_dispatch if isinstance(raw_dispatch, str) and raw_dispatch.strip() else None
+    return {"kind": kind, "id": actor_id, "lane": lane, "dispatch_sha256": dispatch}
+
+
+# Note: `actor` NAMES the acting agent from harness dispatch variables; it does not
+# authenticate it, because every local agent kind can still read the same box key (audit F-2).
+def build_receipt(repo, parts, skipped, slug=None, main_ref=None, profile="scoped", environ=None):
+    source_env = os.environ if environ is None else environ
     repo = Path(repo)
     head = _git(repo, "rev-parse", "HEAD")
     trunk = resolve_trunk(repo, main_ref)
     return {
         "schema": 1,
-        "schema_version": 2,
+        "schema_version": 3,
         "profile": profile,
         "repo": slug or repo_slug(repo) or "unknown",
         "head_sha": head,
         "base_sha": _git(repo, "merge-base", head, trunk),
         "trunk_ref": trunk,
         "tree_hash": _git(repo, "rev-parse", head + "^{tree}"),
+        "actor": _actor_from_env(source_env),
         "parts": parts,
         "skipped": skipped,
         "host": {
@@ -1067,7 +1093,7 @@ def build_receipt(repo, parts, skipped, slug=None, main_ref=None, profile="scope
             "python": platform.python_version(),
             "hostname_hash": hashlib.sha256(socket.gethostname().encode("utf-8")).hexdigest()[:16],
         },
-        "env": {"scrubbed": scrub_child_env(os.environ)[1]},  # names only: what the parts did not see
+        "env": {"scrubbed": scrub_child_env(source_env)[1]},  # names only: what the parts did not see
         "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
 
@@ -1297,7 +1323,7 @@ def main(argv=None, registry=None, gh_runner=None, environ=None):
         with matrix_lock(default_matrix_lock_dir(environ), wait_s=matrix_lock_wait_seconds(environ)):
             parts, skipped = run_matrix(repo, names, registry=registry, jobs=args.jobs)
         skipped = skipped + scope_skips
-        receipt = build_receipt(repo, parts, skipped, slug=args.slug, main_ref=trunk, profile=profile)
+        receipt = build_receipt(repo, parts, skipped, slug=args.slug, main_ref=trunk, profile=profile, environ=environ)
         if args.post:
             # Recorded before signing: "not posted, and why" is part of the signed record.
             not_posted = non_github_remote(repo)

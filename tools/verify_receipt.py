@@ -143,6 +143,32 @@ def _check_shape(envelope):
         raise CannotEvaluate("receipt.parts must be a list")
 
 
+ACTOR_KINDS = (
+    "orchestrator", "haiku", "agy-headless", "agy-interactive",
+    "codex-cli", "codex-app", "ci-bot", "autoflush",
+)
+
+
+def _actor_reasons(receipt):
+    if "actor" not in receipt or receipt.get("actor") is None:
+        return ["actor: missing required field actor"]
+    actor = receipt.get("actor")
+    if not isinstance(actor, dict):
+        return ["actor: field actor must be an object (missing actor.kind and actor.id)"]
+    reasons = []
+    kind = actor.get("kind")
+    if "kind" not in actor or kind is None or (isinstance(kind, str) and not kind.strip()):
+        reasons.append("actor.kind: missing required field actor.kind")
+    elif not isinstance(kind, str) or kind not in ACTOR_KINDS:
+        reasons.append("actor.kind: invalid actor.kind %r (expected one of %s)" % (kind, ", ".join(ACTOR_KINDS)))
+    actor_id = actor.get("id")
+    if "id" not in actor or actor_id is None or (isinstance(actor_id, str) and not actor_id.strip()):
+        reasons.append("actor.id: missing required non-empty string field actor.id")
+    elif not isinstance(actor_id, str):
+        reasons.append("actor.id: field actor.id must be a non-empty string")
+    return reasons
+
+
 def _signature_ok(canonical, sig, pubkey_path, hmac_secret, keyring=None):
     """Ed25519 resolves by key_id across the keyring; HMAC keeps its single-secret check."""
     if sig.get("scheme") == "ed25519":
@@ -192,7 +218,7 @@ def effective_required(repo, receipt, required):
 
 
 def verify(envelope, repo, head, main_ref, max_behind, required, pubkey_path, hmac_secret,
-           keyring=None, allow_no_required=False):
+           keyring=None, allow_no_required=False, require_actor=False):
     """Return (exit_code, reasons). 0 valid / 1 invalid / 2 cannot evaluate.
 
     `keyring` is the registered-keys directory to trust (the CI gate passes the BASE tree's).
@@ -207,8 +233,10 @@ def verify(envelope, repo, head, main_ref, max_behind, required, pubkey_path, hm
         scheme = sig.get("scheme")
         reasons = []
         schema_version = receipt.get("schema_version")
-        if schema_version is not None and schema_version not in (1, 2):
-            reasons.append("schema_version: unsupported version %r (expected 1, 2 or absent)" % (schema_version,))
+        if schema_version is not None and (isinstance(schema_version, bool) or schema_version not in (1, 2, 3)):
+            reasons.append("schema_version: unsupported version %r (expected 1, 2, 3 or absent)" % (schema_version,))
+        if require_actor or (not isinstance(schema_version, bool) and schema_version == 3):
+            reasons.extend(_actor_reasons(receipt))
         if scheme not in rc.SCHEMES:
             reasons.append("signature: unknown scheme %r" % (scheme,))
         elif not rc.has_key_material(scheme, pubkey_path=pubkey_path, hmac_secret=hmac_secret):
@@ -377,6 +405,8 @@ def build_parser():
                         "The CI gate points this at the BASE tree (origin/main), never the PR head.")
     p.add_argument("--allow-no-required-parts", action="store_true",
                    help="accept an empty --required list (refused by default; CI never passes this)")
+    p.add_argument("--require-actor", action="store_true",
+                   help="reject any receipt without a valid named actor, whatever its schema_version")
     p.add_argument("--extract", choices=("check-runs", "comments"), default=None,
                    help="treat --receipt as a GitHub API payload and extract the newest receipt first")
     p.add_argument("--fetch-for-head", metavar="SHA", default=None,
@@ -458,11 +488,16 @@ def main(argv=None, environ=None):
     main_ref = args.main_ref if args.main_ref is not None else emit.resolve_trunk(repo)
     code, reasons = verify(envelope, repo=repo, head=args.head, main_ref=main_ref, max_behind=args.max_behind,
                            required=required, pubkey_path=pubkey, hmac_secret=environ.get(rc.HMAC_ENV),
-                           keyring=keyring, allow_no_required=args.allow_no_required_parts)
+                           keyring=keyring, allow_no_required=args.allow_no_required_parts,
+                           require_actor=args.require_actor)
     label = {0: "VALID", 1: "INVALID", 2: "CANNOT EVALUATE"}[code]
-    print("receipt %s (head=%s scheme=%s parts=%d)" % (
-        label, str(envelope.get("receipt", {}).get("head_sha", "?"))[:12],
-        envelope.get("sig", {}).get("scheme"), len(envelope.get("receipt", {}).get("parts", []) or [])))
+    receipt_obj = envelope.get("receipt", {}) if isinstance(envelope.get("receipt"), dict) else {}
+    sv = receipt_obj.get("schema_version")
+    legacy_schema = sv is None or (not isinstance(sv, bool) and sv in (1, 2))
+    actor_note = " actor ABSENT (legacy schema)" if (code == 0 and legacy_schema and _actor_reasons(receipt_obj)) else ""
+    print("receipt %s (head=%s scheme=%s parts=%d)%s" % (
+        label, str(receipt_obj.get("head_sha", "?"))[:12],
+        envelope.get("sig", {}).get("scheme"), len(receipt_obj.get("parts", []) or []), actor_note))
     for r in reasons:
         print("  - " + r)
     return code
