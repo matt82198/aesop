@@ -51,6 +51,7 @@
   "tests/test_ci_job_execution_verifier.py": 0.538,
   "tests/test_ci_merge_wait.py": 1.245,
   "tests/test_ci_needs_skip_guard.py": 0.113,
+  "tests/test_ci_receipt_issuer.py": 0.927,
   "tests/test_ci_receipt_statement.py": 0.002,
   "tests/test_ci_shard_runner.py": 0.882,
   "tests/test_ci_templates.py": 13.629,
