@@ -34,8 +34,10 @@ USAGE
 """
 
 import argparse
+from datetime import datetime, timezone
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -44,6 +46,8 @@ import time
 from dataclasses import dataclass, asdict, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+
+LITERAL_FEEDBACK_MAX_CHARS = 8000
 
 # Add driver to path.
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -126,17 +130,295 @@ def load_task(task_dir: Path) -> TaskFixture:
     )
 
 
-def run_bounded_repair(
+@dataclass
+class _RepairOutcome:
+    """Internal outcome of a bounded repair run."""
+    ok: bool
+    worker_verdict: str
+    retries_used: int
+    tokens_spent: Optional[int]
+    is_infra_error: bool = False
+    pending_winning_log: Optional[dict] = None
+    pending_rule_store: Optional[Tuple[str, str]] = None
+
+
+def _utc_now_iso() -> str:
+    """Return current UTC timestamp in ISO-8601 format with trailing Z."""
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _load_rule_cache_module():
+    """Import rule_cache lazily (only when --rules cache is active)."""
+    try:
+        import rule_cache
+        return rule_cache
+    except ImportError:
+        try:
+            from bench import rule_cache
+            return rule_cache
+        except ImportError:
+            bench_dir = str(Path(__file__).resolve().parent)
+            if bench_dir not in sys.path:
+                sys.path.insert(0, bench_dir)
+            import rule_cache
+            return rule_cache
+
+
+def _split_cmd(cmd: str) -> List[str]:
+    """Split a command string into argv tokens safely on Windows and POSIX."""
+    if os.name == "nt":
+        raw_tokens = shlex.split(cmd, posix=False)
+        cleaned: List[str] = []
+        for tok in raw_tokens:
+            if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'"):
+                cleaned.append(tok[1:-1])
+            else:
+                cleaned.append(tok)
+        return cleaned
+    return shlex.split(cmd, posix=True)
+
+
+def _build_oracle_argv(oracle_cmd: Optional[str]) -> List[str]:
+    """Build argv for oracle execution, honouring task oracle_cmd when set."""
+    if not oracle_cmd or not oracle_cmd.strip():
+        return [sys.executable, "-m", "pytest", "oracle", "-q"]
+    tokens = _split_cmd(oracle_cmd)
+    if not tokens:
+        return [sys.executable, "-m", "pytest", "oracle", "-q"]
+    if tokens[0] in ("python", "python3"):
+        tokens[0] = sys.executable
+    return tokens
+
+
+def _discover_visible_test_snapshots(task: TaskFixture) -> Dict[str, bytes]:
+    """Snapshot original bytes of visible test files in task.repo_path."""
+    snapshots: Dict[str, bytes] = {}
+    repo_root = task.repo_path
+    if not repo_root.exists():
+        return snapshots
+
+    repo_resolved = repo_root.resolve()
+    if task.visible_test_cmd:
+        for tok in _split_cmd(task.visible_test_cmd):
+            if not tok or tok.startswith("-") or tok in ("python", "python3", "pytest", "py.test", "m", "."):
+                continue
+            candidate = repo_root / tok
+            try:
+                cand_resolved = candidate.resolve()
+            except OSError:
+                continue
+            if cand_resolved == repo_resolved:
+                continue
+            if candidate.is_file():
+                try:
+                    rel = candidate.relative_to(repo_root).as_posix()
+                    snapshots[rel] = candidate.read_bytes()
+                except (ValueError, OSError):
+                    pass
+            elif candidate.is_dir():
+                for child in candidate.rglob("*"):
+                    if child.is_file() and "__pycache__" not in child.parts:
+                        try:
+                            rel = child.relative_to(repo_root).as_posix()
+                            snapshots[rel] = child.read_bytes()
+                        except (ValueError, OSError):
+                            pass
+
+    for py_file in repo_root.rglob("*.py"):
+        if "__pycache__" in py_file.parts:
+            continue
+        name = py_file.name
+        if name.startswith("test_") or name.endswith("_test.py"):
+            try:
+                rel = py_file.relative_to(repo_root).as_posix()
+                if rel not in snapshots:
+                    snapshots[rel] = py_file.read_bytes()
+            except (ValueError, OSError):
+                pass
+
+    return snapshots
+
+
+def _check_and_restore_visible_tests(
+    sandbox_repo_dir: Path,
+    snapshots: Dict[str, bytes],
+) -> Optional[str]:
+    """Verify visible test files are intact; restore and explain if missing or changed."""
+    reason: Optional[str] = None
+    for rel_path in sorted(snapshots.keys()):
+        expected = snapshots[rel_path]
+        target = sandbox_repo_dir / rel_path
+        if not target.exists():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(expected)
+            if reason is None:
+                reason = f"visible test missing: {rel_path} was deleted"
+            continue
+        actual = target.read_bytes()
+        if actual != expected:
+            target.write_bytes(expected)
+            if reason is None:
+                detail = "emptied" if len(actual) == 0 else "modified"
+                reason = f"visible test changed: {rel_path} was {detail}"
+    return reason
+
+
+def _combine_test_output(stdout: str, stderr: str) -> str:
+    """Combine visible test stdout and stderr verbatim."""
+    s_out = stdout or ""
+    s_err = stderr or ""
+    if s_out and s_err:
+        return s_out + ("" if s_out.endswith("\n") else "\n") + s_err
+    return s_out or s_err
+
+
+def _format_literal_feedback(
+    stdout: str,
+    stderr: str,
+    limit: int = LITERAL_FEEDBACK_MAX_CHARS,
+) -> str:
+    """Format verbatim test output bounded to the last `limit` chars with marker when cut."""
+    combined = _combine_test_output(stdout, stderr)
+    if len(combined) > limit:
+        return (
+            f"[... output truncated ({len(combined)} chars total, showing last {limit} chars) ...]\n"
+            + combined[-limit:]
+        )
+    return combined
+
+
+def _snapshot_repo_files(repo_dir: Path) -> Dict[str, bytes]:
+    """Capture regular repo file bytes (ignoring cache dirs) to detect changed files."""
+    files: Dict[str, bytes] = {}
+    if not repo_dir.exists():
+        return files
+    for path in repo_dir.rglob("*"):
+        if not path.is_file():
+            continue
+        if "__pycache__" in path.parts or ".pytest_cache" in path.parts:
+            continue
+        try:
+            files[path.relative_to(repo_dir).as_posix()] = path.read_bytes()
+        except OSError:
+            pass
+    return files
+
+
+def _detect_changed_files(
+    before: Dict[str, bytes],
+    repo_dir: Path,
+    reported_written: List[str],
+    visible_test_paths: set,
+) -> List[str]:
+    """Return sorted relative names of files changed during a passing attempt."""
+    after = _snapshot_repo_files(repo_dir)
+    changed = {
+        rel for rel, content in after.items()
+        if before.get(rel) != content and rel not in visible_test_paths
+    }
+    if not changed and reported_written:
+        changed = {
+            Path(p).as_posix()
+            for p in reported_written
+            if Path(p).as_posix() not in visible_test_paths
+        }
+    return sorted(changed)
+
+
+def _append_attempt_log(attempt_log_path: Optional[Path], row: dict) -> None:
+    """Append one JSONL attempt record when an attempt log path is configured."""
+    if attempt_log_path is None:
+        return
+    attempt_log_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(attempt_log_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(row) + "\n")
+
+
+def _classify_dispatch_outcome(
+    ok: bool,
+    test_exit: Optional[int],
+    files_written: List[str],
+    error: str,
+    visible_test_ran_and_failed: bool,
+    tamper_reason: Optional[str],
+) -> Tuple[str, bool]:
+    """Classify one dispatch result into (outcome, is_infra_error)."""
+    if tamper_reason is not None:
+        return "fail", False
+
+    err_lower = (error or "").lower()
+    if test_exit is None and not ok:
+        if "refus" in err_lower:
+            return "refusal", False
+        if "timeout" in err_lower or "timed out" in err_lower:
+            return "timeout", False
+        infra_markers = (
+            "dispatch_item internal error",
+            "dispatch_worker internal error",
+            "transport",
+            "network error",
+            "api error",
+            "no api key",
+            "write_failed",
+            "failed to read owned file",
+        )
+        if any(marker in err_lower for marker in infra_markers):
+            return "infra_error", True
+        return "fail", False
+
+    if test_exit == 124 or (not ok and ("timeout" in err_lower or "timed out" in err_lower)):
+        return "timeout", False
+
+    if ok or (files_written and not visible_test_ran_and_failed):
+        return "pass", False
+
+    if not files_written:
+        if "refus" in err_lower or not visible_test_ran_and_failed:
+            return "refusal", False
+        return "fail", False
+
+    return "fail", False
+
+
+def _as_real_int(value) -> Optional[int]:
+    """Return value only when its exact runtime type is int (not bool, not Mock)."""
+    return value if type(value) is int else None
+
+
+def _driver_has_token_attr(driver, attr_name: str) -> bool:
+    """Return True when driver exposes a non-None token attribute/getter; never raises."""
+    try:
+        return getattr(driver, attr_name, None) is not None
+    except Exception:
+        return False
+
+
+def _read_driver_token_int(driver, attr_name: str) -> Optional[int]:
+    """Read or call an optional token attribute on driver as a real int; never raises."""
+    try:
+        attr = getattr(driver, attr_name, None)
+        raw = attr() if callable(attr) else attr
+    except Exception:
+        return None
+    return _as_real_int(raw)
+
+
+def _run_bounded_repair(
     driver,
     task: TaskFixture,
     sandbox_dir: Path,
     repair_cap: int,
-) -> Tuple[bool, str, int, Optional[int]]:
-    """Run bounded repair loop (from wave_loop.py Phase 5 pattern).
-
-    Returns:
-        (ok, worker_verdict, retries_used, tokens_spent)
-    """
+    *,
+    arm: str = "S",
+    feedback: str = "exitcode",
+    rules: str = "none",
+    rule_cache=None,
+    failure_signature_fn=None,
+    attempt_log: Optional[Path] = None,
+    run_id: str = "",
+    defer_winning_log: bool = False,
+) -> _RepairOutcome:
+    """Run bounded repair loop with optional literal feedback, rule cache, and attempt log."""
     # Get owned files from task context_files.
     owned_files = tuple(task.context_files)
     if not owned_files:
@@ -145,6 +427,8 @@ def run_bounded_repair(
             for f in task.repo_path.glob("**/*")
             if f.is_file()
         )[:5]
+
+    model_id = driver.resolve_model(ROLE_WORKER)
 
     # Build initial dispatch item (from aesop backlog item).
     dispatch_item_dict = {
@@ -157,14 +441,23 @@ def run_bounded_repair(
         # collecting whatever tests are in the repo (exit 5 / no-tests keeps the
         # arm single-pass, per the seated-single-pass note).
         "testCmd": task.visible_test_cmd or "python -m pytest . -q",
-        "model": driver.resolve_model(ROLE_WORKER),
+        "model": model_id,
     }
 
     # Build manifest item (gets model, tier, policy knobs).
     try:
         manifest_item = build_manifest_item(driver, dispatch_item_dict)
     except Exception as exc:
-        return False, f"build_manifest failed: {exc}", 0, None
+        return _RepairOutcome(
+            ok=False,
+            worker_verdict=f"build_manifest failed: {exc}",
+            retries_used=0,
+            tokens_spent=None,
+            is_infra_error=True,
+        )
+
+    visible_snapshots = _discover_visible_test_snapshots(task)
+    visible_paths_set = set(visible_snapshots.keys())
 
     # Bounded repair loop (reuses wave_loop.py Phase 5 logic).
     # repair_cap = number of REPAIRS allowed (not total attempts).
@@ -172,80 +465,353 @@ def run_bounded_repair(
     # retries_used = number of actual repairs that happened (0 = first attempt succeeded).
     retries_used = 0
     total_tokens = 0
+    initial_tokens = _read_driver_token_int(driver, "get_tokens_spent")
+    prev_total_int = initial_tokens if initial_tokens is not None else 0
+
+    has_split_getters = (
+        _driver_has_token_attr(driver, "get_input_tokens_spent")
+        or _driver_has_token_attr(driver, "get_output_tokens_spent")
+    )
+    initial_in = _read_driver_token_int(driver, "get_input_tokens_spent") if has_split_getters else None
+    initial_out = _read_driver_token_int(driver, "get_output_tokens_spent") if has_split_getters else None
+    prev_in_int = initial_in if initial_in is not None else 0
+    prev_out_int = initial_out if initial_out is not None else 0
+
     failed_item = manifest_item
     last_error = ""
     total_attempts = 1 + repair_cap
+    current_rule_ids: List[str] = []
+    first_failure: Optional[Tuple[str, str]] = None
+
+    def _compute_attempt_tokens(dispatch_result: Optional[dict]) -> Tuple[Optional[int], Optional[int]]:
+        nonlocal total_tokens, prev_total_int, prev_in_int, prev_out_int
+        try:
+            if isinstance(dispatch_result, dict):
+                if "input_tokens" in dispatch_result or "output_tokens" in dispatch_result:
+                    in_t = _as_real_int(dispatch_result.get("input_tokens"))
+                    out_t = _as_real_int(dispatch_result.get("output_tokens"))
+                    curr_tot = _read_driver_token_int(driver, "get_tokens_spent")
+                    if curr_tot is not None:
+                        total_tokens = curr_tot
+                        prev_total_int = curr_tot
+                    return in_t, out_t
+                if "inputTokens" in dispatch_result or "outputTokens" in dispatch_result:
+                    in_t = _as_real_int(dispatch_result.get("inputTokens"))
+                    out_t = _as_real_int(dispatch_result.get("outputTokens"))
+                    curr_tot = _read_driver_token_int(driver, "get_tokens_spent")
+                    if curr_tot is not None:
+                        total_tokens = curr_tot
+                        prev_total_int = curr_tot
+                    return in_t, out_t
+
+            if has_split_getters:
+                curr_in = _read_driver_token_int(driver, "get_input_tokens_spent")
+                curr_out = _read_driver_token_int(driver, "get_output_tokens_spent")
+                curr_tot = _read_driver_token_int(driver, "get_tokens_spent")
+                if curr_tot is not None:
+                    total_tokens = curr_tot
+                    prev_total_int = curr_tot
+                if curr_in is None and curr_out is None:
+                    return None, None
+                d_in = (curr_in - prev_in_int) if curr_in is not None else None
+                d_out = (curr_out - prev_out_int) if curr_out is not None else None
+                if curr_in is not None:
+                    prev_in_int = curr_in
+                if curr_out is not None:
+                    prev_out_int = curr_out
+                return d_in, d_out
+
+            curr_tot = _read_driver_token_int(driver, "get_tokens_spent")
+            if curr_tot is None:
+                return None, None
+            total_tokens = curr_tot
+            delta = curr_tot - prev_total_int
+            prev_total_int = curr_tot
+            return delta, None
+        except Exception:
+            return None, None
+
+    def _make_log_row(
+        attempt_idx: int,
+        prompt_bytes: int,
+        in_tokens: Optional[int],
+        out_tokens: Optional[int],
+        visible_exit: Optional[int],
+        outcome: str,
+        rule_ids: List[str],
+        wall_s: float,
+        utc_ts: str,
+    ) -> dict:
+        return {
+            "run_id": run_id,
+            "task_id": task.task_id,
+            "band": task.band,
+            "arm": arm,
+            "feedback": feedback,
+            "rules": rules,
+            "model_id": manifest_item.get("model") or model_id,
+            "attempt": attempt_idx,
+            "prompt_bytes": prompt_bytes,
+            "input_tokens": in_tokens,
+            "output_tokens": out_tokens,
+            "visible_exit": visible_exit,
+            "outcome": outcome,
+            "rule_ids": list(rule_ids),
+            "wall_s": wall_s,
+            "utc_timestamp": utc_ts,
+        }
 
     for attempt in range(total_attempts):
+        attempt_start = time.time()
+        prompt_text = failed_item.get("prompt") or ""
+        prompt_bytes = len(prompt_text.encode("utf-8"))
+        before_files = _snapshot_repo_files(sandbox_dir)
+
         try:
             # Dispatch the (possibly repaired) item.
             result = dispatch_item(driver, failed_item, workdir=str(sandbox_dir))
-
-            # Track tokens if reported.
-            if driver.get_tokens_spent() is not None:
-                total_tokens = driver.get_tokens_spent()
-
-            # Check result.
-            ok = result.get("ok", False)
-            test_exit = result.get("testExit")
-            files_written = result.get("filesWritten") or []
-            error = result.get("error", "")
-
-            # These seam tasks deliberately ship NO visible tests (the grading
-            # oracle is hidden from the worker), so the visible test returns
-            # "no tests collected" (exit 5) rather than pass, and dispatch_item's
-            # ok is never True. Treat a worker that SUBMITTED files as done and
-            # let the hidden oracle be the grader. Only iterate the repair loop
-            # when a visible test actually RAN and FAILED (exit not in {0,5,None})
-            # — i.e. a task that provides its own visible tests. With no such
-            # signal here, the S arm is a seated SINGLE-PASS through the seam
-            # (scoped context + dispatch template + driver), oracle-graded.
-            visible_test_ran_and_failed = test_exit not in (0, 5, None)
-            if ok or (files_written and not visible_test_ran_and_failed):
-                return True, error or "submitted", retries_used, total_tokens
-
-            if not files_written:
-                # Worker produced no submission at all (genuine failure/refusal).
-                last_error = error or "no files written"
-                # fall through to repair/exhaust
-            else:
-                # A real visible-test failure -> feed it back and repair.
-                last_error = error
-
-            if attempt < total_attempts - 1:
-                # Will do another repair attempt.
-                retries_used = attempt + 1  # Increment: we're about to do the (attempt+1)-th repair.
-
-                # Build repair prompt: append test failure to original.
-                original_prompt = dispatch_item_dict["prompt"]
-                test_output = f"\n\nTest failed with exit code {test_exit}.\n"
-                if error:
-                    test_output += f"Error: {error}\n"
-                repair_prompt = original_prompt + test_output
-
-                # Create repair item for next attempt.
-                repair_item = dict(manifest_item)
-                repair_item["prompt"] = repair_prompt
-                failed_item = repair_item
-
         except Exception as exc:
-            return False, f"dispatch attempt {attempt} failed: {exc}", retries_used, total_tokens
+            wall_s = time.time() - attempt_start
+            attempt_utc = _utc_now_iso()
+            in_tok, out_tok = _compute_attempt_tokens(None)
+            row = _make_log_row(
+                attempt + 1,
+                prompt_bytes,
+                in_tok,
+                out_tok,
+                None,
+                "infra_error",
+                current_rule_ids,
+                wall_s,
+                attempt_utc,
+            )
+            _append_attempt_log(attempt_log, row)
+            return _RepairOutcome(
+                ok=False,
+                worker_verdict=f"dispatch attempt {attempt} failed: {exc}",
+                retries_used=retries_used,
+                tokens_spent=total_tokens,
+                is_infra_error=True,
+            )
+
+        wall_s = time.time() - attempt_start
+        attempt_utc = _utc_now_iso()
+        in_tok, out_tok = _compute_attempt_tokens(result)
+
+        # Check result.
+        ok = result.get("ok", False)
+        test_exit = result.get("testExit")
+        files_written = result.get("filesWritten") or []
+        error = result.get("error") or ""
+        test_stdout = result.get("testStdout") or ""
+        test_stderr = result.get("testStderr") or ""
+
+        # Reject workers that delete, empty, or modify the fixture's visible test.
+        tamper_reason = _check_and_restore_visible_tests(sandbox_dir, visible_snapshots)
+        if tamper_reason is not None:
+            ok = False
+            error = tamper_reason
+            visible_test_ran_and_failed = True
+        else:
+            # These seam tasks may ship no visible tests (exit 5); only iterate
+            # when a visible test actually ran and failed (exit not in {0, 5, None}).
+            visible_test_ran_and_failed = test_exit not in (0, 5, None)
+
+        outcome, is_infra_error = _classify_dispatch_outcome(
+            ok=ok,
+            test_exit=test_exit,
+            files_written=files_written,
+            error=error,
+            visible_test_ran_and_failed=visible_test_ran_and_failed,
+            tamper_reason=tamper_reason,
+        )
+
+        row = _make_log_row(
+            attempt + 1,
+            prompt_bytes,
+            in_tok,
+            out_tok,
+            test_exit,
+            outcome,
+            current_rule_ids,
+            wall_s,
+            attempt_utc,
+        )
+
+        if not tamper_reason and (ok or (files_written and not visible_test_ran_and_failed)):
+            pending_rule_store: Optional[Tuple[str, str]] = None
+            if rules == "cache" and first_failure is not None:
+                changed = _detect_changed_files(
+                    before_files,
+                    sandbox_dir,
+                    files_written,
+                    visible_paths_set,
+                )
+                first_sig, first_out = first_failure
+                tail_20 = "\n".join(first_out.splitlines()[-20:])
+                rule_text = (
+                    f"Changed files: {', '.join(changed)}\n"
+                    f"Failure output (last 20 lines):\n{tail_20}"
+                )
+                pending_rule_store = (first_sig, rule_text)
+
+            if not defer_winning_log:
+                _append_attempt_log(attempt_log, row)
+
+            return _RepairOutcome(
+                ok=True,
+                worker_verdict=error or "submitted",
+                retries_used=retries_used,
+                tokens_spent=total_tokens,
+                is_infra_error=False,
+                pending_winning_log=row if defer_winning_log else None,
+                pending_rule_store=pending_rule_store,
+            )
+
+        # Failed attempt: log immediately.
+        _append_attempt_log(attempt_log, row)
+
+        if is_infra_error:
+            return _RepairOutcome(
+                ok=False,
+                worker_verdict=error or "infra error",
+                retries_used=retries_used,
+                tokens_spent=total_tokens,
+                is_infra_error=True,
+            )
+
+        if not files_written:
+            # Worker produced no submission at all (genuine failure/refusal).
+            last_error = error or "no files written"
+        else:
+            # A real visible-test failure (or tampered visible test) -> feed back and repair.
+            last_error = error
+
+        fail_output = _combine_test_output(test_stdout, test_stderr) or error or ""
+        sig: Optional[str] = None
+        if rules == "cache" and failure_signature_fn is not None:
+            sig_exit = test_exit if (test_exit is not None and test_exit != 0) else 1
+            sig = failure_signature_fn(sig_exit, fail_output)
+            if first_failure is None:
+                first_failure = (sig, fail_output)
+
+        if attempt < total_attempts - 1:
+            # Will do another repair attempt.
+            retries_used = attempt + 1  # Increment: we're about to do the (attempt+1)-th repair.
+
+            # Build repair prompt: append test failure to original.
+            original_prompt = dispatch_item_dict["prompt"]
+            test_output = f"\n\nTest failed with exit code {test_exit}.\n"
+            if error:
+                test_output += f"Error: {error}\n"
+            if feedback == "literal":
+                literal_block = _format_literal_feedback(test_stdout, test_stderr)
+                if literal_block:
+                    test_output += f"Test output:\n{literal_block}"
+                    if not literal_block.endswith("\n"):
+                        test_output += "\n"
+            repair_prompt = original_prompt + test_output
+
+            next_rule_ids: List[str] = []
+            if rules == "cache" and rule_cache is not None and sig is not None:
+                matched_rules = rule_cache.lookup(sig) or []
+                if matched_rules:
+                    rule_lines = ["\nLearned rules for this failure:"]
+                    for rule_entry in matched_rules:
+                        rid = str(rule_entry.get("id", ""))
+                        rtext = rule_entry.get("rule_text", "")
+                        if rid:
+                            next_rule_ids.append(rid)
+                            rule_lines.append(f"- [{rid}] {rtext}")
+                        else:
+                            rule_lines.append(f"- {rtext}")
+                    repair_prompt += "\n".join(rule_lines) + "\n"
+
+            current_rule_ids = next_rule_ids
+
+            # Create repair item for next attempt.
+            repair_item = dict(manifest_item)
+            repair_item["prompt"] = repair_prompt
+            failed_item = repair_item
 
     # All attempts exhausted, last one failed.
-    return False, last_error or "Repair attempts exhausted", retries_used, total_tokens
+    return _RepairOutcome(
+        ok=False,
+        worker_verdict=last_error or "Repair attempts exhausted",
+        retries_used=retries_used,
+        tokens_spent=total_tokens,
+        is_infra_error=False,
+    )
 
 
-def run_oracle(oracle_path: Path, sandbox_dir: Path, timeout_s: int = 120) -> bool:
-    """Run oracle grading in the sandbox. Returns True if oracle passed."""
-    if not oracle_path.exists():
+def run_bounded_repair(
+    driver,
+    task: TaskFixture,
+    sandbox_dir: Path,
+    repair_cap: int,
+    *,
+    arm: str = "S",
+    feedback: str = "exitcode",
+    rules: str = "none",
+    rule_cache=None,
+    failure_signature_fn=None,
+    attempt_log: Optional[Path] = None,
+    run_id: str = "",
+) -> Tuple[bool, str, int, Optional[int]]:
+    """Run bounded repair loop (from wave_loop.py Phase 5 pattern).
+
+    Returns:
+        (ok, worker_verdict, retries_used, tokens_spent)
+    """
+    outcome = _run_bounded_repair(
+        driver,
+        task,
+        sandbox_dir,
+        repair_cap,
+        arm=arm,
+        feedback=feedback,
+        rules=rules,
+        rule_cache=rule_cache,
+        failure_signature_fn=failure_signature_fn,
+        attempt_log=attempt_log,
+        run_id=run_id,
+        defer_winning_log=False,
+    )
+    return (
+        outcome.ok,
+        outcome.worker_verdict,
+        outcome.retries_used,
+        outcome.tokens_spent,
+    )
+
+
+def run_oracle(
+    oracle_path: Path,
+    sandbox_dir: Path,
+    timeout_s: int = 120,
+    oracle_cmd: Optional[str] = None,
+) -> bool:
+    """Run oracle grading in the sandbox. Returns True if oracle passed.
+
+    Honours `oracle_cmd` when provided, else falls back to default pytest oracle.
+    Exceptions while running the oracle propagate so callers record infra_error
+    rather than scoring a silent fail.
+    """
+    uses_default_cmd = (
+        not oracle_cmd
+        or not oracle_cmd.strip()
+        or oracle_cmd.strip() == "python -m pytest oracle -q"
+    )
+    if not oracle_path.exists() and uses_default_cmd:
         # No oracle: cannot grade.
         return False
 
-    # Make oracle available in sandbox (copy it).
-    sandbox_oracle = Path(sandbox_dir) / "oracle"
-    if sandbox_oracle.exists():
-        shutil.rmtree(sandbox_oracle)
-    shutil.copytree(oracle_path, sandbox_oracle)
+    # Make oracle available in sandbox (copy it when present).
+    if oracle_path.exists():
+        sandbox_oracle = Path(sandbox_dir) / "oracle"
+        if sandbox_oracle.exists():
+            shutil.rmtree(sandbox_oracle)
+        shutil.copytree(oracle_path, sandbox_oracle)
 
     # Run oracle_cmd in the sandbox.
     # Use PYTHONPATH to ensure sandbox/repo is on Python's path for oracle imports.
@@ -255,20 +821,17 @@ def run_oracle(oracle_path: Path, sandbox_dir: Path, timeout_s: int = 120) -> bo
     if str(sandbox_repo) not in env.get("PYTHONPATH", ""):
         env["PYTHONPATH"] = str(sandbox_repo)
 
-    try:
-        result = subprocess.run(
-            [sys.executable, "-m", "pytest", "oracle", "-q"],
-            cwd=str(sandbox_dir),
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            env=env,
-        )
-        return result.returncode == 0
-    except subprocess.TimeoutExpired:
-        return False
-    except Exception:
-        return False
+    argv = _build_oracle_argv(oracle_cmd)
+    result = subprocess.run(
+        argv,
+        cwd=str(sandbox_dir),
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout_s,
+        env=env,
+    )
+    return result.returncode == 0
 
 
 def execute_task_run(
@@ -277,6 +840,13 @@ def execute_task_run(
     tier: str,
     repeat: int,
     applied_repair_cap: int,
+    *,
+    arm: str = "S",
+    feedback: str = "exitcode",
+    rules: str = "none",
+    rule_cache_path: Optional[Path] = None,
+    attempt_log: Optional[Path] = None,
+    run_id: Optional[str] = None,
 ) -> Result:
     """Execute one (task, tier, repeat, arm) run with bounded repair.
 
@@ -284,12 +854,21 @@ def execute_task_run(
         applied_repair_cap: explicit repair cap to apply (overrides policy).
     """
     start_time = time.time()
+    effective_run_id = run_id or f"run-{int(start_time * 1000)}"
 
     try:
         # Get policy-recommended cap for recording (but don't use it).
         caps = driver.probe_capabilities()
         policy = verification_policy(caps)
         policy_repair_cap = policy.get("repair_cap", 1)
+
+        rc_inst = None
+        sig_fn = None
+        if rules == "cache":
+            rc_mod = _load_rule_cache_module()
+            sig_fn = rc_mod.failure_signature
+            cache_target = rule_cache_path or Path("bench/results/rule-cache.jsonl")
+            rc_inst = rc_mod.RuleCache(cache_target)
 
         # Create isolated sandbox with proper layout.
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -307,19 +886,69 @@ def execute_task_run(
 
             # Run bounded repair loop with APPLIED cap (uniform across tiers).
             # Worker edits go into sandbox/repo/, visible tests run from there.
-            worker_ok, worker_verdict, retries, tokens = run_bounded_repair(
-                driver, task, sandbox_repo_dir, applied_repair_cap
+            repair_out = _run_bounded_repair(
+                driver,
+                task,
+                sandbox_repo_dir,
+                applied_repair_cap,
+                arm=arm,
+                feedback=feedback,
+                rules=rules,
+                rule_cache=rc_inst,
+                failure_signature_fn=sig_fn,
+                attempt_log=attempt_log,
+                run_id=effective_run_id,
+                defer_winning_log=True,
             )
+
+            worker_ok = repair_out.ok
+            worker_verdict = repair_out.worker_verdict
+            retries = repair_out.retries_used
+            tokens = repair_out.tokens_spent
 
             # Run oracle if worker succeeded.
             oracle_passed = False
+            oracle_error_msg = ""
             if worker_ok:
-                oracle_passed = run_oracle(task.oracle_path, sandbox_dir)
+                try:
+                    oracle_passed = run_oracle(
+                        task.oracle_path,
+                        sandbox_dir,
+                        oracle_cmd=task.oracle_cmd,
+                    )
+                    final_outcome = "pass" if oracle_passed else "fail"
+                except Exception as exc:
+                    oracle_passed = False
+                    oracle_error_msg = f"oracle error: {exc}"
+                    final_outcome = "infra_error"
+
+                if repair_out.pending_winning_log is not None:
+                    winning_row = dict(repair_out.pending_winning_log)
+                    winning_row["outcome"] = final_outcome
+                    _append_attempt_log(attempt_log, winning_row)
+
+                if (
+                    oracle_passed
+                    and rules == "cache"
+                    and rc_inst is not None
+                    and repair_out.pending_rule_store is not None
+                ):
+                    first_sig, rule_text = repair_out.pending_rule_store
+                    rc_inst.store(first_sig, rule_text, task.task_id)
 
             duration = time.time() - start_time
 
             # Determine status and passed flag.
-            if not worker_ok:
+            error_message = ""
+            if repair_out.is_infra_error:
+                status = "infra_error"
+                passed = False
+                error_message = worker_verdict
+            elif oracle_error_msg:
+                status = "infra_error"
+                passed = False
+                error_message = oracle_error_msg
+            elif not worker_ok:
                 status = "transient" if "timeout" in worker_verdict.lower() else "refusal"
                 passed = False
             elif oracle_passed:
@@ -334,7 +963,7 @@ def execute_task_run(
                 band=task.band,
                 tier=tier,
                 repeat=repeat,
-                arm="S",
+                arm=arm,
                 backend=driver.resolve_model(ROLE_WORKER),
                 passed=passed,
                 worker_verdict=worker_verdict,
@@ -342,6 +971,7 @@ def execute_task_run(
                 tokens_spent=tokens,
                 duration_s=duration,
                 status=status,
+                error_message=error_message,
                 policy_repair_cap=policy_repair_cap,
                 applied_repair_cap=applied_repair_cap,
             )
@@ -362,7 +992,7 @@ def execute_task_run(
             band=task.band,
             tier=tier,
             repeat=repeat,
-            arm="S",
+            arm=arm,
             backend="",
             passed=False,
             worker_verdict="",
@@ -403,7 +1033,7 @@ def save_result(checkpoint_path: Path, result: Result) -> None:
         f.write(json.dumps(asdict(result)) + "\n")
 
 
-def main():
+def main(argv: Optional[List[str]] = None):
     parser = argparse.ArgumentParser(
         description="S-arm (seated) dispatcher for seam-discrimination study (with real repair loop)"
     )
@@ -412,6 +1042,12 @@ def main():
         type=Path,
         default=Path("bench/seam_tasks"),
         help="Directory containing task fixtures",
+    )
+    parser.add_argument(
+        "--task-ids",
+        type=str,
+        default=None,
+        help="Comma-separated subset of task IDs to run (e.g. st01,st05)",
     )
     parser.add_argument(
         "--tiers",
@@ -450,8 +1086,38 @@ def main():
         help="Repair budget (number of repairs, not total attempts). "
              "Total attempts = 1 (initial) + repair_cap. Default: 2 (3 total attempts max).",
     )
+    parser.add_argument(
+        "--arm",
+        type=str,
+        default="S",
+        help="Arm label written to result rows and checkpoint key (default: S)",
+    )
+    parser.add_argument(
+        "--feedback",
+        choices=["exitcode", "literal"],
+        default="exitcode",
+        help="Repair prompt feedback mode: exitcode (default) or literal",
+    )
+    parser.add_argument(
+        "--rules",
+        choices=["none", "cache"],
+        default="none",
+        help="Rule cache mode: none (default) or cache",
+    )
+    parser.add_argument(
+        "--rule-cache",
+        type=Path,
+        default=None,
+        help="Path to rule cache file (used when --rules cache)",
+    )
+    parser.add_argument(
+        "--attempt-log",
+        type=Path,
+        default=None,
+        help="Optional JSONL path to append one record per model dispatch",
+    )
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     # Ensure checkpoint directory exists.
     args.checkpoint.parent.mkdir(parents=True, exist_ok=True)
@@ -474,6 +1140,10 @@ def main():
         except Exception as exc:
             print(f"WARNING: failed to load task {task_dir.name}: {exc}")
 
+    if args.task_ids is not None and args.task_ids.strip():
+        wanted_ids = {t.strip() for t in args.task_ids.split(",") if t.strip()}
+        tasks = [t for t in tasks if t.task_id in wanted_ids]
+
     if not tasks:
         print("ERROR: no tasks loaded")
         sys.exit(1)
@@ -483,6 +1153,7 @@ def main():
 
     # Load checkpoint.
     completed = load_checkpoint(args.checkpoint)
+    run_id = f"seam-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{os.getpid()}"
 
     # Build model-to-backend mapping.
     tier_to_backend = {
@@ -501,10 +1172,10 @@ def main():
     for task in tasks:
         for tier in tiers:
             for repeat in range(1, args.repeats + 1):
-                # Check if already done (key now includes arm).
-                key = (task.task_id, tier, repeat, "S")
+                # Check if already done (key includes arm).
+                key = (task.task_id, tier, repeat, args.arm)
                 if key in completed:
-                    print(f"SKIP {task.task_id} {tier} repeat {repeat} arm=S (already completed)")
+                    print(f"SKIP {task.task_id} {tier} repeat {repeat} arm={args.arm} (already completed)")
                     continue
 
                 # Check max-runs limit.
@@ -539,10 +1210,22 @@ def main():
 
                 # Execute run (with REAL bounded repair loop, uniform cap).
                 print(
-                    f"RUN {task.task_id} {tier} repeat {repeat} arm=S "
+                    f"RUN {task.task_id} {tier} repeat {repeat} arm={args.arm} "
                     f"(backend={backend_name}, applied_repair_cap={applied_repair_cap})"
                 )
-                result = execute_task_run(driver, task, tier, repeat, applied_repair_cap)
+                result = execute_task_run(
+                    driver,
+                    task,
+                    tier,
+                    repeat,
+                    applied_repair_cap,
+                    arm=args.arm,
+                    feedback=args.feedback,
+                    rules=args.rules,
+                    rule_cache_path=args.rule_cache,
+                    attempt_log=args.attempt_log,
+                    run_id=run_id,
+                )
 
                 # Save result.
                 save_result(args.checkpoint, result)
