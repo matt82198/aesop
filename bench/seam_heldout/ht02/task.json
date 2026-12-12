@@ -1,0 +1,17 @@
+{
+  "task_id": "ht02",
+  "band": "long",
+  "split": "held",
+  "difficulty": "hard",
+  "statement": "A double-entry accounting ledger tracks balances in integer cents, splits basis-point platform fees on transfers, and supports transaction reversals. Three defects appear together in production: (1) depositing decimal dollar amounts like 19.99 or 0.29 records one cent too little, (2) fee-bearing transfers on odd cent amounts fail the double-entry trial-balance check because net payout plus platform fee does not sum to the debited gross amount, and (3) reversing a fee-bearing transfer leaves a residual balance in the fees account instead of restoring sender, recipient, and fees accounts to their exact pre-transfer values. Fix all modules so conversions are exact, fee splits conserve cents, and reversals restore exact balances.",
+  "context_files": [
+    "conftest.py",
+    "money.py",
+    "fees.py",
+    "ledger.py",
+    "statement.py",
+    "test_repro.py"
+  ],
+  "oracle_cmd": "python -m pytest oracle -q",
+  "visible_test_cmd": "python -m pytest test_repro.py -q"
+}
