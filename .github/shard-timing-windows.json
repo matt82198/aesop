@@ -424,6 +424,7 @@
   "tests/test_wave_manifest_lint.py": 3.842,
   "tests/test_wave_preflight.py": 13.536,
   "tests/test_wave_preflight_p2_defects.py": 2.417,
+  "tests/test_wave_prs.py": 5.439,
   "tests/test_wave_resume.py": 0.345,
   "tests/test_wave_scheduler.py": 0.429,
   "tests/test_wave_scheduler_tracker_writes.py": 0.05,

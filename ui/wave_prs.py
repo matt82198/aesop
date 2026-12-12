@@ -16,7 +16,9 @@ list` hits the network, so we do not want to run it on every dashboard tick.
 """
 import json
 import os
+import re
 import subprocess
+import sys
 import time
 
 import config
@@ -24,9 +26,12 @@ import config
 # gh fields we request. statusCheckRollup carries per-check conclusions; we
 # roll them up into one of passing/failing/pending/none client-agnostic states.
 _GH_FIELDS = (
-    "number,title,headRefName,mergeable,isDraft,url,createdAt,"
+    "number,title,headRefName,headRefOid,mergeable,isDraft,url,createdAt,"
     "reviewDecision,statusCheckRollup"
 )
+_LIFECYCLE_STATES = ("INTAKE", "ACR_SEAT", "FIX_R1", "FIX_R2", "READY_TO_LAND", "HELD_MATT", "SUPERSEDED_CANDIDATE")
+_HEAD_BOUND_STATES = ("ACR_SEAT", "FIX_R1", "FIX_R2", "READY_TO_LAND")
+_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 
 _CACHE_TTL_SECONDS = 5.0
 _SUBPROCESS_TIMEOUT_SECONDS = 12
@@ -43,6 +48,11 @@ def _gh_bin():
     a specific install or a wrapper — read at call time so it stays live.
     """
     return os.environ.get("AESOP_GH_BIN", "gh")
+
+
+def _gh_cmd(*args):
+    gh = _gh_bin()
+    return ([sys.executable, gh] if gh.lower().endswith(".py") else [gh]) + list(args)
 
 
 def _run(cmd):
@@ -112,27 +122,27 @@ def _blocker(ci, mergeable, is_draft, review_decision):
     return None
 
 
-def _collect_prs():
+def _collect_prs(repo_slug=""):
     """Return (available, error, prs). Never raises."""
-    ok, out, err = _run([
-        _gh_bin(), "pr", "list", "--state", "open", "--limit", "50", "--json", _GH_FIELDS,
-    ])
+    cmd = _gh_cmd("pr", "list", "--state", "open", "--limit", "100", "--json", _GH_FIELDS) + (["--repo", repo_slug] if repo_slug else [])
+    ok, out, err = _run(cmd)
     if not ok:
         low = (err or "").lower()
         if "command not found" in low:
-            return False, "GitHub CLI (gh) is not installed.", []
+            return False, (f"{repo_slug}: GitHub CLI (gh) is not installed." if repo_slug else "GitHub CLI (gh) is not installed."), []
         if "auth" in low or "not logged" in low or "gh auth login" in low:
-            return False, "GitHub CLI is not authenticated (run: gh auth login).", []
+            return False, (f"{repo_slug}: GitHub CLI is not authenticated (run: gh auth login)." if repo_slug else "GitHub CLI is not authenticated (run: gh auth login)."), []
         if "not a git" in low or "no git repository" in low:
-            return False, "Not a GitHub repository.", []
+            return False, (f"{repo_slug}: Not a GitHub repository." if repo_slug else "Not a GitHub repository."), []
         # Any other failure: surface a trimmed reason, degrade to empty.
         reason = (err or "gh pr list failed").strip().splitlines()
-        return False, reason[0] if reason else "gh pr list failed", []
+        msg = reason[0] if reason else "gh pr list failed"
+        return False, (f"{repo_slug}: {msg}" if repo_slug else msg), []
 
     try:
         raw = json.loads(out) if out.strip() else []
     except (ValueError, TypeError):
-        return False, "Could not parse gh output.", []
+        return False, (f"{repo_slug}: Could not parse gh output." if repo_slug else "Could not parse gh output."), []
 
     prs = []
     for item in raw:
@@ -140,19 +150,43 @@ def _collect_prs():
         mergeable = item.get("mergeable") or "UNKNOWN"
         is_draft = bool(item.get("isDraft"))
         review = item.get("reviewDecision") or ""
+        head_sha = (item.get("headRefOid") or "").strip().lower() or None
+        state = "READY_TO_LAND" if (not is_draft and ci == "passing" and mergeable.upper() != "CONFLICTING" and review.upper() == "APPROVED") else ("FIX_R1" if review.upper() == "CHANGES_REQUESTED" else "INTAKE")
         prs.append({
-            "number": item.get("number"),
-            "title": item.get("title") or "(untitled)",
-            "branch": item.get("headRefName") or "",
-            "url": item.get("url") or "",
-            "ci": ci,
-            "mergeable": mergeable,
-            "is_draft": is_draft,
-            "review_decision": review,
-            "created_at": item.get("createdAt") or "",
-            "blocker": _blocker(ci, mergeable, is_draft, review),
-            "has_pr": True,
+            "repo": repo_slug, "number": item.get("number"), "title": item.get("title") or "(untitled)",
+            "branch": item.get("headRefName") or "", "head_sha": head_sha, "url": item.get("url") or "",
+            "ci": ci, "mergeable": mergeable, "is_draft": is_draft, "review_decision": review,
+            "created_at": item.get("createdAt") or "", "lifecycle_state": state,
+            "owner": "orchestrator" if state in ("READY_TO_LAND", "INTAKE") else "worker",
+            "next_action": "land" if state == "READY_TO_LAND" else ("fix r1" if state == "FIX_R1" else "seat"),
+            "acr_verdict": "APPROVED" if state == "READY_TO_LAND" else ("CHANGES_REQUESTED" if state == "FIX_R1" else None),
+            "blocker": _blocker(ci, mergeable, is_draft, review), "has_pr": True,
         })
+    return True, None, prs
+
+
+def _read_pr_board(board_path):
+    try: doc = json.loads(board_path.read_bytes().decode("utf-8-sig"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc: return False, f"Invalid fleet pr-board.json: {exc}", []
+    if not isinstance(doc, list): return False, "Invalid fleet pr-board.json: expected list", []
+    seen, prs = set(), []
+    for row in doc:
+        if not isinstance(row, dict): return False, "Invalid fleet pr-board.json: row is not an object", []
+        repo, pr, state, owner, action, raw_sha = row.get("repo"), row.get("pr"), row.get("lifecycle_state"), row.get("owner"), row.get("next_action"), row.get("head_sha")
+        if not config.is_valid_repo_slug(repo) or isinstance(pr, bool) or not isinstance(pr, int) or pr < 1 or (repo.lower(), pr) in seen or "head_sha" not in row:
+            return False, f"Invalid fleet pr-board.json row: {repo!r}#{pr!r}", []
+        seen.add((repo.lower(), pr))
+        if raw_sha is not None and (not isinstance(raw_sha, str) or not _SHA_RE.fullmatch(raw_sha.strip())): return False, f"Invalid head_sha in pr-board.json for {repo}#{pr}", []
+        head_sha = raw_sha.strip().lower() if isinstance(raw_sha, str) else None
+        if state not in _LIFECYCLE_STATES or (head_sha is None and state in _HEAD_BOUND_STATES) or not isinstance(owner, str) or not owner.strip() or not isinstance(action, str) or not action.strip() or (action.strip().lower() == "land" and state != "READY_TO_LAND"):
+            return False, f"Invalid lifecycle fields in pr-board.json for {repo}#{pr}", []
+        raw_ci = str(row.get("ci") or row.get("ci_state") or "").strip().lower()
+        ci = _rollup_ci(row["statusCheckRollup"]) if row.get("statusCheckRollup") is not None else ("passing" if raw_ci in ("passing", "success", "pass", "green") else "failing" if raw_ci in ("failing", "failure", "error", "red") else "pending" if raw_ci in ("pending", "queued", "in_progress", "waiting") else ("passing" if state == "READY_TO_LAND" else "none"))
+        mergeable, is_draft, review = str(row.get("mergeable") or "UNKNOWN"), bool(row.get("is_draft") or row.get("isDraft")), str(row.get("review_decision") or row.get("reviewDecision") or "")
+        blocker = _blocker(ci, mergeable, is_draft, review) or {"READY_TO_LAND": None, "ACR_SEAT": "ACR review in progress", "FIX_R1": "Changes requested (fix r1)", "FIX_R2": "Changes requested (fix r2)", "HELD_MATT": "Held for Matt", "SUPERSEDED_CANDIDATE": "Superseded candidate", "INTAKE": "Awaiting review seat"}.get(state)
+        verdict = row.get("acr_verdict") or ("APPROVED" if state == "READY_TO_LAND" else "CHANGES_REQUESTED" if state in ("FIX_R1", "FIX_R2") else "PENDING" if state == "ACR_SEAT" else None)
+        prs.append({"repo": repo, "number": pr, "title": str(row.get("title") or f"{repo}#{pr}"), "branch": str(row.get("branch") or row.get("headRefName") or (head_sha[:8] if head_sha else "")), "head_sha": head_sha, "url": str(row.get("url") or f"https://github.com/{repo}/pull/{pr}"), "ci": ci, "mergeable": mergeable, "is_draft": is_draft, "review_decision": review, "created_at": str(row.get("created_at") or row.get("createdAt") or ""), "lifecycle_state": state, "owner": owner.strip(), "next_action": action.strip(), "acr_verdict": verdict, "blocker": blocker, "has_pr": True})
+    prs.sort(key=lambda p: (p["repo"].lower(), -(p["number"] or 0)))
     return True, None, prs
 
 
@@ -194,7 +228,7 @@ def _collect_branch_only(pr_branches):
     return rows
 
 
-def get_wave_prs(force=False):
+def get_wave_prs(force=False, repo=None):
     """Snapshot of open PRs + PR-less feat/* branches for the PR board.
 
     Shape:
@@ -213,25 +247,35 @@ def get_wave_prs(force=False):
     # default mode.
     import demo
     if demo.enabled():
-        return demo.get_demo_wave_prs()
+        data = demo.get_demo_wave_prs()
+        return {**data, "prs": [p for p in data["prs"] if (p.get("repo") or "").lower() == repo.lower()]} if repo else data
+    if repo is not None and not config.is_valid_repo_slug(repo):
+        return {"available": False, "error": "Invalid repo parameter (expected owner/repo).", "source": "invalid", "repos": [], "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "prs": []}
 
-    now = time.time()
-    if not force and _cache["payload"] is not None and now < _cache["expires"]:
-        return _cache["payload"]
+    now, board_path = time.time(), config.PR_BOARD_FILE
+    try: st = board_path.stat() if board_path.exists() else None; board_sig = (st.st_mtime_ns, st.st_size) if st else None
+    except OSError: board_sig = "err"
+    sig = (str(config.AESOP_ROOT), str(board_path), board_sig, tuple(config.FLEET_REPOS), _gh_bin())
+    if not force and _cache["payload"] is not None and _cache.get("sig") == sig and now < _cache["expires"]:
+        c = _cache["payload"]; return {**c, "prs": [p for p in c["prs"] if (p.get("repo") or "").lower() == repo.lower()]} if repo else c
 
-    available, error, prs = _collect_prs()
-    if available:
-        pr_branches = {p["branch"] for p in prs if p.get("branch")}
-        prs = prs + _collect_branch_only(pr_branches)
-        # Sort: PRs first (by number desc), then branch-only rows by name.
-        prs.sort(key=lambda p: (p["number"] is None, -(p["number"] or 0), p["branch"]))
+    if board_path.exists():
+        source, (available, error, prs) = "pr-board", _read_pr_board(board_path)
+    elif config.FLEET_REPOS:
+        source, available, error, prs = "gh-repos", True, None, []
+        for slug in config.FLEET_REPOS:
+            ok, err_msg, repo_prs = _collect_prs(slug)
+            if not ok: available, error, prs = False, err_msg, []; break
+            prs.extend(repo_prs)
+        if available: prs.sort(key=lambda p: (p["repo"].lower(), -(p["number"] or 0)))
+    else:
+        source, (available, error, prs) = "gh-local", _collect_prs("")
+        if available:
+            pr_branches = {p["branch"] for p in prs if p.get("branch")}
+            prs = prs + _collect_branch_only(pr_branches)
+            # Sort: PRs first (by number desc), then branch-only rows by name.
+            prs.sort(key=lambda p: (p["number"] is None, -(p["number"] or 0), p["branch"]))
 
-    payload = {
-        "available": available,
-        "error": error,
-        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
-        "prs": prs,
-    }
-    _cache["payload"] = payload
-    _cache["expires"] = now + _CACHE_TTL_SECONDS
-    return payload
+    payload = {"available": available, "error": error, "source": source, "repos": sorted({p["repo"] for p in prs if p.get("repo")}, key=str.lower), "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)), "prs": prs}
+    _cache.update({"payload": payload, "sig": sig, "expires": now + _CACHE_TTL_SECONDS})
+    return {**payload, "prs": [p for p in prs if (p.get("repo") or "").lower() == repo.lower()]} if repo else payload
