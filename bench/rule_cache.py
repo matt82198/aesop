@@ -11,8 +11,14 @@ import json
 import os
 import re
 import tempfile
+import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
+
+DEFAULT_LOCK_TIMEOUT_S = 10.0
+DEFAULT_STALE_LOCK_AGE_S = 60.0
+_LOCK_POLL_INTERVAL_S = 0.005
 
 _TEST_FILE_RE = re.compile(r"(?:test_[A-Za-z0-9_]+|[A-Za-z0-9_]+_test)\.py")
 
@@ -128,34 +134,132 @@ def _is_non_negative_int(value: Any) -> bool:
 
 
 class RuleCache:
-    """JSONL-backed store of failure-keyed rules."""
+    """JSONL-backed store of failure-keyed rules.
 
-    def __init__(self, path: str | os.PathLike[str]) -> None:
+    The backing file on disk is the sole source of truth. Every operation
+    acquires a cross-platform exclusive lock file beside the cache path,
+    reads the current file state fresh from disk, performs any update via a
+    same-directory temporary file and ``os.replace``, and removes the lock
+    file in ``finally``. A lock file older than ``stale_lock_age`` seconds
+    (default 60.0s) is treated as stale and broken automatically.
+    """
+
+    def __init__(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        lock_timeout: float = DEFAULT_LOCK_TIMEOUT_S,
+        stale_lock_age: float = DEFAULT_STALE_LOCK_AGE_S,
+    ) -> None:
+        if lock_timeout <= 0:
+            raise ValueError("lock_timeout must be positive")
+        if stale_lock_age <= 0:
+            raise ValueError("stale_lock_age must be positive")
         self.path = Path(path)
-        self._rules: list[dict[str, Any]] = []
-        self._lookup_seq: int = 0
-        self._corrupt_lines: int = 0
-        self._loaded: bool = False
-        self._last_saved_text: str | None = None
-        if self.path.exists():
-            self._sync_from_disk()
+        self._lock_timeout = float(lock_timeout)
+        self._stale_lock_age = float(stale_lock_age)
 
-    def _sync_from_disk(self) -> None:
+    @property
+    def lock_path(self) -> Path:
+        return self.path.parent / f".{self.path.name}.lock"
+
+    def _try_break_stale_lock(self, lock_file: Path) -> bool:
+        try:
+            st = os.stat(lock_file)
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+
+        if (time.time() - st.st_mtime) < self._stale_lock_age:
+            return False
+
+        try:
+            os.unlink(lock_file)
+            return True
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+
+    @contextmanager
+    def _file_lock(self) -> Iterator[None]:
+        lock_file = self.lock_path
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        deadline = time.monotonic() + self._lock_timeout
+        token = f"{os.getpid()}:{time.monotonic_ns()}:{os.urandom(8).hex()}\n".encode("ascii")
+        fd: int | None = None
+
+        while True:
+            try:
+                fd = os.open(
+                    str(lock_file),
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                    0o600,
+                )
+                try:
+                    os.write(fd, token)
+                except BaseException:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                    try:
+                        os.unlink(lock_file)
+                    except OSError:
+                        pass
+                    raise
+                break
+            except FileExistsError:
+                if self._try_break_stale_lock(lock_file):
+                    continue
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        f"Timed out after {self._lock_timeout:.2f}s waiting for rule cache lock: {lock_file}"
+                    )
+                time.sleep(min(_LOCK_POLL_INTERVAL_S, remaining))
+            except PermissionError:
+                if os.name == "nt" and lock_file.exists():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(
+                            f"Timed out after {self._lock_timeout:.2f}s waiting for rule cache lock: {lock_file}"
+                        )
+                    time.sleep(min(_LOCK_POLL_INTERVAL_S, remaining))
+                    continue
+                raise
+
+        try:
+            yield
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                check_fd = os.open(str(lock_file), os.O_RDONLY)
+                try:
+                    current_token = os.read(check_fd, len(token) + 1)
+                finally:
+                    os.close(check_fd)
+                if current_token == token:
+                    os.unlink(lock_file)
+            except OSError:
+                pass
+
+    def _read_state_unlocked(self) -> tuple[list[dict[str, Any]], int, list[str]]:
         if not self.path.exists():
-            if not self._loaded:
-                self._loaded = True
-            return
+            return [], 0, []
 
         with open(self.path, "r", encoding="utf-8", errors="replace") as fh:
             raw = fh.read()
 
-        if self._loaded and self._last_saved_text is not None and raw == self._last_saved_text:
-            return
-
         parsed_rules: list[dict[str, Any]] = []
         seen_keys: dict[tuple[str, str], int] = {}
-        corrupt_count = 0
-        max_seq = self._lookup_seq
+        corrupt_raw_lines: list[str] = []
+        max_seq = 0
 
         for line in raw.splitlines():
             stripped = line.strip()
@@ -164,27 +268,27 @@ class RuleCache:
             try:
                 obj = json.loads(stripped)
             except json.JSONDecodeError:
-                corrupt_count += 1
+                corrupt_raw_lines.append(stripped)
                 continue
 
             if not isinstance(obj, dict):
-                corrupt_count += 1
+                corrupt_raw_lines.append(stripped)
                 continue
 
             required_strs = ("id", "signature", "rule_text", "source_task")
             if not all(isinstance(obj.get(k), str) for k in required_strs):
-                corrupt_count += 1
+                corrupt_raw_lines.append(stripped)
                 continue
 
             fires = obj.get("fires")
             if not _is_non_negative_int(fires):
-                corrupt_count += 1
+                corrupt_raw_lines.append(stripped)
                 continue
 
             last_active_seq = obj.get("last_active_seq", 0)
             lookup_seq = obj.get("lookup_seq", 0)
             if not _is_non_negative_int(last_active_seq) or not _is_non_negative_int(lookup_seq):
-                corrupt_count += 1
+                corrupt_raw_lines.append(stripped)
                 continue
 
             if lookup_seq > max_seq:
@@ -213,22 +317,17 @@ class RuleCache:
                 }
             )
 
-        self._rules = parsed_rules
-        self._corrupt_lines = corrupt_count
-        self._lookup_seq = max_seq
-        self._loaded = True
-        self._last_saved_text = raw
+        return parsed_rules, max_seq, corrupt_raw_lines
 
-    def _save(
+    def _write_state_unlocked(
         self,
-        rules: list[dict[str, Any]] | None = None,
-        lookup_seq: int | None = None,
+        rules: list[dict[str, Any]],
+        lookup_seq: int,
+        corrupt_raw_lines: list[str] | None = None,
     ) -> None:
-        target_rules = self._rules if rules is None else rules
-        target_seq = self._lookup_seq if lookup_seq is None else lookup_seq
         self.path.parent.mkdir(parents=True, exist_ok=True)
         lines: list[str] = []
-        for rule in target_rules:
+        for rule in rules:
             row = {
                 "id": rule["id"],
                 "signature": rule["signature"],
@@ -236,9 +335,11 @@ class RuleCache:
                 "source_task": rule["source_task"],
                 "fires": rule["fires"],
                 "last_active_seq": rule["last_active_seq"],
-                "lookup_seq": target_seq,
+                "lookup_seq": lookup_seq,
             }
             lines.append(json.dumps(row, ensure_ascii=False))
+        if corrupt_raw_lines:
+            lines.extend(corrupt_raw_lines)
         content = ("\n".join(lines) + "\n") if lines else ""
 
         fd, tmp_name = tempfile.mkstemp(
@@ -267,99 +368,106 @@ class RuleCache:
                 pass
             raise
 
-        self._last_saved_text = content
-
     def store(self, signature: str, rule_text: str, source_task: str) -> str:
         """Store a rule for signature and return its rule id without duplicating."""
-        self._sync_from_disk()
         sig = str(signature)
         text = str(rule_text)
         task = str(source_task)
 
-        for rule in self._rules:
-            if rule["signature"] == sig and rule["rule_text"] == text:
-                if not self.path.exists():
-                    self._save()
-                return rule["id"]
+        with self._file_lock():
+            rules, lookup_seq, corrupt_lines = self._read_state_unlocked()
+            for rule in rules:
+                if rule["signature"] == sig and rule["rule_text"] == text:
+                    return rule["id"]
 
-        digest = hashlib.sha256(f"{sig}\0{text}".encode("utf-8")).hexdigest()[:12]
-        rule_id = f"rule-{digest}"
-        new_rules = [
-            *self._rules,
-            {
-                "id": rule_id,
-                "signature": sig,
-                "rule_text": text,
-                "source_task": task,
-                "fires": 0,
-                "last_active_seq": self._lookup_seq,
-                "lookup_seq": self._lookup_seq,
-            },
-        ]
-        self._save(rules=new_rules, lookup_seq=self._lookup_seq)
-        self._rules = new_rules
-        return rule_id
+            digest = hashlib.sha256(f"{sig}\0{text}".encode("utf-8")).hexdigest()[:12]
+            rule_id = f"rule-{digest}"
+            new_rules = [
+                *rules,
+                {
+                    "id": rule_id,
+                    "signature": sig,
+                    "rule_text": text,
+                    "source_task": task,
+                    "fires": 0,
+                    "last_active_seq": lookup_seq,
+                    "lookup_seq": lookup_seq,
+                },
+            ]
+            self._write_state_unlocked(new_rules, lookup_seq, corrupt_lines)
+            return rule_id
 
     def lookup(self, signature: str) -> list[dict[str, Any]]:
         """Return rules matching signature, incrementing and persisting fire counts."""
-        self._sync_from_disk()
-        next_seq = self._lookup_seq + 1
         sig = str(signature)
 
-        new_rules: list[dict[str, Any]] = []
-        matched: list[dict[str, Any]] = []
-        for rule in self._rules:
-            updated = dict(rule)
-            updated["lookup_seq"] = next_seq
-            if updated["signature"] == sig:
-                updated["fires"] += 1
-                updated["last_active_seq"] = next_seq
-                matched.append(
-                    {
-                        "id": updated["id"],
-                        "signature": updated["signature"],
-                        "rule_text": updated["rule_text"],
-                        "source_task": updated["source_task"],
-                        "fires": updated["fires"],
-                    }
-                )
-            new_rules.append(updated)
+        with self._file_lock():
+            if not self.path.exists():
+                return []
 
-        if self.path.exists() or new_rules:
-            self._save(rules=new_rules, lookup_seq=next_seq)
+            rules, lookup_seq, corrupt_lines = self._read_state_unlocked()
+            if not rules:
+                return []
 
-        self._rules = new_rules
-        self._lookup_seq = next_seq
-        return matched
+            next_seq = lookup_seq + 1
+            new_rules: list[dict[str, Any]] = []
+            matched: list[dict[str, Any]] = []
+            for rule in rules:
+                updated = dict(rule)
+                updated["lookup_seq"] = next_seq
+                if updated["signature"] == sig:
+                    updated["fires"] += 1
+                    updated["last_active_seq"] = next_seq
+                    matched.append(
+                        {
+                            "id": updated["id"],
+                            "signature": updated["signature"],
+                            "rule_text": updated["rule_text"],
+                            "source_task": updated["source_task"],
+                            "fires": updated["fires"],
+                        }
+                    )
+                new_rules.append(updated)
+
+            self._write_state_unlocked(new_rules, next_seq, corrupt_lines)
+            return matched
 
     def expire(self, max_idle_lookups: int) -> list[str]:
         """Drop rules that did not fire in the last max_idle_lookups lookups."""
-        if not isinstance(max_idle_lookups, int) or isinstance(max_idle_lookups, bool) or max_idle_lookups < 0:
+        if (
+            not isinstance(max_idle_lookups, int)
+            or isinstance(max_idle_lookups, bool)
+            or max_idle_lookups < 0
+        ):
             raise ValueError("max_idle_lookups must be a non-negative integer")
 
-        self._sync_from_disk()
-        dropped_ids: list[str] = []
-        kept: list[dict[str, Any]] = []
+        with self._file_lock():
+            if not self.path.exists():
+                return []
 
-        for rule in self._rules:
-            idle = self._lookup_seq - rule["last_active_seq"]
-            if idle >= max_idle_lookups:
-                dropped_ids.append(rule["id"])
-            else:
-                kept.append(rule)
+            rules, lookup_seq, corrupt_lines = self._read_state_unlocked()
+            dropped_ids: list[str] = []
+            kept: list[dict[str, Any]] = []
 
-        if dropped_ids and self.path.exists():
-            self._save(rules=kept, lookup_seq=self._lookup_seq)
+            for rule in rules:
+                idle = lookup_seq - rule["last_active_seq"]
+                if idle >= max_idle_lookups:
+                    dropped_ids.append(rule["id"])
+                else:
+                    kept.append(rule)
 
-        self._rules = kept
-        return dropped_ids
+            if dropped_ids:
+                self._write_state_unlocked(kept, lookup_seq, corrupt_lines)
+
+            return dropped_ids
 
     def stats(self) -> dict[str, Any]:
         """Return summary statistics for cached rules and skipped corrupt lines."""
-        self._sync_from_disk()
-        return {
-            "rule_count": len(self._rules),
-            "total_fires": sum(rule["fires"] for rule in self._rules),
-            "per_rule_fires": {rule["id"]: rule["fires"] for rule in self._rules},
-            "corrupt_lines": self._corrupt_lines,
-        }
+        with self._file_lock():
+            rules, _lookup_seq, corrupt_lines = self._read_state_unlocked()
+            return {
+                "rule_count": len(rules),
+                "total_fires": sum(rule["fires"] for rule in rules),
+                "per_rule_fires": {rule["id"]: rule["fires"] for rule in rules},
+                "corrupt_lines": len(corrupt_lines),
+            }

@@ -4,6 +4,8 @@ import builtins
 import os
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
@@ -14,6 +16,14 @@ if _BENCH_DIR not in sys.path:
     sys.path.insert(0, _BENCH_DIR)
 
 from rule_cache import RuleCache, failure_signature
+
+
+def _posix_work_path(*parts: str) -> str:
+    return "/".join(["", "srv", *parts])
+
+
+def _win_work_path(drive: str, *parts: str) -> str:
+    return "\\".join([drive + ":", *parts])
 
 
 class _MidWriteFailWrapper:
@@ -57,12 +67,22 @@ class RuleCacheTests(unittest.TestCase):
         self.assertNotEqual(sig1, failure_signature(1, "ValueError: boom"))
 
     def test_signature_stability_across_paths_lines_addresses_timings_and_tempdirs(self):
+        root_1 = "/".join(["", "var", "pytest-of-worker1", "pytest-4", "tmp_sandbox_11aa"])
+        p1_parser = _posix_work_path("ci_alpha", "proj", "pkg", "parser.py")
+        p1_helper = _posix_work_path("workspace alpha", "My Projects", "proj", "pkg", "helper.py")
+        p1_test = "/".join(["", "opt", "ci", "build_1", "tests", "test_parser.py"])
+
+        root_2 = _win_work_path("C", "Temp", "pytest-of-worker2", "pytest-87", "tmp_sandbox_22bb")
+        p2_parser = _win_work_path("C", "work_alpha", "My Repo", "pkg", "parser.py")
+        p2_helper = _win_work_path("D", "runner", "build_9", "pkg", "helper.py")
+        p2_test = _win_work_path("D", "work_beta", "proj", "tests", "test_parser.py")
+
         out_1 = (
             "========================= FAILURES =========================\n"
-            "2026-12-12T09:01:02Z rootdir: /tmp/pytest-of-example-user/pytest-4/tmp_sandbox_11aa\n"
-            '  File "/home/example-user/proj/pkg/parser.py", line 42, in parse_payload\n'
-            '  File "/Users/example-user/My Projects/proj/pkg/helper.py", line 11, in check\n'
-            "FAILED /opt/ci/build_1/tests/test_parser.py::test_parse_payload - "
+            f"2026-12-12T09:01:02Z rootdir: {root_1}\n"
+            f'  File "{p1_parser}", line 42, in parse_payload\n'
+            f'  File "{p1_helper}", line 11, in check\n'
+            f"FAILED {p1_test}::test_parse_payload - "
             "ValueError: invalid header on <Parser object at 0x7f8b1c2d3e40> "
             "ref 0xdeadbeef1234 in tmp99abc123\n"
             "pkg/parser.py:42: ValueError\n"
@@ -71,10 +91,10 @@ class RuleCacheTests(unittest.TestCase):
         )
         out_2 = (
             "======================= FAILURES =======================\n"
-            "2026-12-12T11:45:59Z rootdir: C:\\Temp\\pytest-of-example-user\\pytest-87\\tmp_sandbox_22bb\n"
-            '  File "C:\\Program Files\\Work\\repo\\pkg\\parser.py", line 198, in parse_payload\n'
-            '  File "D:\\runner\\build_9\\pkg\\helper.py", line 88, in check\n'
-            "FAILED C:\\Users\\example-user\\proj\\tests\\test_parser.py::test_parse_payload - "
+            f"2026-12-12T11:45:59Z rootdir: {root_2}\n"
+            f'  File "{p2_parser}", line 198, in parse_payload\n'
+            f'  File "{p2_helper}", line 88, in check\n'
+            f"FAILED {p2_test}::test_parse_payload - "
             "ValueError: invalid header on <Parser object at 0x000001A2B3C4D5E6> "
             "ref 0x112233445566 in tmp00def456\n"
             "pkg/parser.py:198:14: ValueError\n"
@@ -83,20 +103,26 @@ class RuleCacheTests(unittest.TestCase):
         )
         self.assertEqual(failure_signature(1, out_1), failure_signature(1, out_2))
 
+        mod_path_posix = _posix_work_path("work_one", "proj", "mod.py")
+        mod_path_win = _win_work_path("D", "work_two", "proj", "mod.py")
+        mod_path_a = os.path.join(str(self.tmpdir), "alpha", "proj", "mod.py")
+        mod_path_b = os.path.join(str(self.tmpdir), "beta", "other", "mod.py")
+
         base = (
-            'File "/home/example-user/proj/mod.py", line 10, in run\n'
+            f'File "{mod_path_posix}", line 10, in run\n'
             "RuntimeError: failed <Obj at 0x7f0011223344> in tmp_abc123 after 0.15s\n"
         )
-        # Path only
+        # Path only (POSIX vs Windows, and two distinct tmpdir paths)
         self.assertEqual(
             failure_signature(1, base),
             failure_signature(
                 1,
-                base.replace(
-                    "/home/example-user/proj/mod.py",
-                    "C:\\Users\\example-user\\proj\\mod.py",
-                ),
+                base.replace(mod_path_posix, mod_path_win),
             ),
+        )
+        self.assertEqual(
+            failure_signature(1, base.replace(mod_path_posix, mod_path_a)),
+            failure_signature(1, base.replace(mod_path_posix, mod_path_b)),
         )
         # Line number only
         self.assertEqual(
@@ -129,8 +155,10 @@ class RuleCacheTests(unittest.TestCase):
         sig_test_b = failure_signature(1, "FAILED tests/test_parser.py::test_parse_float - AssertionError")
         self.assertNotEqual(sig_test_a, sig_test_b)
 
-        sig_file_a = failure_signature(1, "FAILED /tmp/run1/test_one.py - AssertionError")
-        sig_file_b = failure_signature(1, "FAILED /tmp/run1/test_two.py - AssertionError")
+        test_one = os.path.join(str(self.tmpdir), "run1", "test_one.py")
+        test_two = os.path.join(str(self.tmpdir), "run1", "test_two.py")
+        sig_file_a = failure_signature(1, f"FAILED {test_one} - AssertionError")
+        sig_file_b = failure_signature(1, f"FAILED {test_two} - AssertionError")
         self.assertNotEqual(sig_file_a, sig_file_b)
 
         sig_tpl = failure_signature(1, "FAILED tests/test_x.py::test_template_render - TemplateError: bad")
@@ -451,6 +479,142 @@ class RuleCacheTests(unittest.TestCase):
         self.assertEqual(hits[0]["fires"], 2)
         self.assertEqual(RuleCache(cache_path).stats()["per_rule_fires"][id_a], 2)
         self.assertEqual([p.name for p in cache_dir.iterdir()], [cache_path.name])
+
+    def test_deleted_backing_file_returns_empty_and_does_not_recreate(self):
+        cache_path = self.tmpdir / "deleted.jsonl"
+        cache = RuleCache(cache_path)
+
+        rule_id = cache.store("sig-del", "Rule stored before deletion", "task-del")
+        hits = cache.lookup("sig-del")
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["id"], rule_id)
+        self.assertEqual(hits[0]["fires"], 1)
+        self.assertTrue(cache_path.exists())
+
+        cache_path.unlink()
+        self.assertFalse(cache_path.exists())
+
+        self.assertEqual(cache.lookup("sig-del"), [])
+        self.assertFalse(cache_path.exists())
+        self.assertEqual(
+            cache.stats(),
+            {
+                "rule_count": 0,
+                "total_fires": 0,
+                "per_rule_fires": {},
+                "corrupt_lines": 0,
+            },
+        )
+        self.assertEqual(cache.expire(max_idle_lookups=0), [])
+        self.assertFalse(cache_path.exists())
+
+    def test_two_instances_on_one_path_preserve_stores_and_fire_counts(self):
+        cache_path = self.tmpdir / "concurrent_shared.jsonl"
+        cache_a = RuleCache(cache_path)
+        cache_b = RuleCache(cache_path)
+
+        real_mkstemp = tempfile.mkstemp
+
+        def run_pair(fn_a, fn_b):
+            start_gate = threading.Barrier(2)
+            overlap_probe = threading.Barrier(2, timeout=0.05)
+            results = {}
+            errors = []
+
+            def synced_mkstemp(*args, **kwargs):
+                try:
+                    overlap_probe.wait()
+                except threading.BrokenBarrierError:
+                    pass
+                return real_mkstemp(*args, **kwargs)
+
+            def worker(key, fn):
+                try:
+                    start_gate.wait(timeout=5)
+                    results[key] = fn()
+                except BaseException as exc:
+                    errors.append((key, exc))
+
+            t_a = threading.Thread(target=worker, args=("a", fn_a))
+            t_b = threading.Thread(target=worker, args=("b", fn_b))
+            with mock.patch("rule_cache.tempfile.mkstemp", side_effect=synced_mkstemp):
+                t_a.start()
+                t_b.start()
+                try:
+                    t_a.join(timeout=5)
+                    t_b.join(timeout=5)
+                finally:
+                    t_a.join(timeout=5)
+                    t_b.join(timeout=5)
+
+            self.assertFalse(t_a.is_alive())
+            self.assertFalse(t_b.is_alive())
+            self.assertEqual(errors, [])
+            return results["a"], results["b"]
+
+        id_1, id_2 = run_pair(
+            lambda: cache_a.store("sig-shared", "Rule 1 from A", "task-a"),
+            lambda: cache_b.store("sig-shared", "Rule 2 from B", "task-b"),
+        )
+        cache_c = RuleCache(cache_path)
+        stats_after_store = cache_c.stats()
+        self.assertEqual(stats_after_store["rule_count"], 2)
+        self.assertIn(id_1, stats_after_store["per_rule_fires"])
+        self.assertIn(id_2, stats_after_store["per_rule_fires"])
+
+        run_pair(
+            lambda: cache_a.lookup("sig-shared"),
+            lambda: cache_b.lookup("sig-shared"),
+        )
+        cache_d = RuleCache(cache_path)
+        stats_after_lookup = cache_d.stats()
+        self.assertEqual(stats_after_lookup["per_rule_fires"][id_1], 2)
+        self.assertEqual(stats_after_lookup["per_rule_fires"][id_2], 2)
+
+        seq_path = self.tmpdir / "seq_shared.jsonl"
+        seq_a = RuleCache(seq_path)
+        seq_b = RuleCache(seq_path)
+        id_s1 = seq_a.store("sig-seq", "Seq rule 1", "task-1")
+        id_s2 = seq_b.store("sig-other", "Seq rule 2", "task-2")
+        seq_stats = RuleCache(seq_path).stats()
+        self.assertEqual(seq_stats["rule_count"], 2)
+        self.assertIn(id_s1, seq_stats["per_rule_fires"])
+        self.assertIn(id_s2, seq_stats["per_rule_fires"])
+
+        seq_a.lookup("sig-seq")
+        seq_b.lookup("sig-seq")
+        self.assertEqual(RuleCache(seq_path).stats()["per_rule_fires"][id_s1], 2)
+
+    def test_stale_lock_is_broken_and_fresh_lock_times_out_cleanly(self):
+        cache_dir = self.tmpdir / "locks"
+        cache_path = cache_dir / "rules.jsonl"
+        cache = RuleCache(cache_path, lock_timeout=0.5, stale_lock_age=10.0)
+
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cache.lock_path.write_text("stale\n", encoding="utf-8")
+        stale_ts = time.time() - 30.0
+        os.utime(cache.lock_path, (stale_ts, stale_ts))
+
+        rule_id = cache.store("sig-stale", "Recovered after stale lock", "task-s")
+        self.assertFalse(cache.lock_path.exists())
+        hits = cache.lookup("sig-stale")
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["id"], rule_id)
+        self.assertEqual(hits[0]["fires"], 1)
+        self.assertFalse(cache.lock_path.exists())
+
+        cache.lock_path.write_text("active\n", encoding="utf-8")
+        try:
+            short_cache = RuleCache(cache_path, lock_timeout=0.06, stale_lock_age=60.0)
+            with self.assertRaises(TimeoutError):
+                short_cache.store("sig-blocked", "Blocked rule", "task-b")
+        finally:
+            if cache.lock_path.exists():
+                cache.lock_path.unlink()
+
+        stats_after_timeout = RuleCache(cache_path).stats()
+        self.assertEqual(stats_after_timeout["rule_count"], 1)
+        self.assertEqual(stats_after_timeout["per_rule_fires"], {rule_id: 1})
 
 
 if __name__ == "__main__":
