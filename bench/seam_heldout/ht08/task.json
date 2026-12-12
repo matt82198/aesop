@@ -1,0 +1,17 @@
+{
+  "task_id": "ht08",
+  "band": "long",
+  "split": "held",
+  "difficulty": "hard",
+  "statement": "A hierarchical RBAC permission system assigns multiple roles (with parent inheritance) to users. Each role carries allow and deny rules over colon-delimited scopes (such as 'billing:invoices:read' or wildcard 'billing:*'). By policy, any explicit deny across a user's assigned or inherited roles must always override any allow regardless of role order, and a wildcard like 'billing:*' must match only child segments under 'billing:' (never 'billing_audit:view' or bare 'billing'). Currently, users granted 'billing:*' can access explicitly denied sub-scopes, later roles can overwrite inherited deny rules on the same pattern, and wildcard scopes leak across underscore-prefixed namespaces. Fix scope matching, effective rule collection, and permission evaluation.",
+  "context_files": [
+    "conftest.py",
+    "scopes.py",
+    "roles.py",
+    "policy.py",
+    "evaluator.py",
+    "test_repro.py"
+  ],
+  "oracle_cmd": "python -m pytest oracle -q",
+  "visible_test_cmd": "python -m pytest test_repro.py -q"
+}
