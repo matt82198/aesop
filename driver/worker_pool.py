@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Uniform 4-stage CAS pointer worker pool router and AgyPoolGovernor (P5)."""
 
-import argparse, ctypes, hashlib, io, json, math, os, socket, subprocess, sys, tempfile, time, uuid
+import argparse, ctypes, hashlib, io, json, math, os, socket, stat, subprocess, sys, tempfile, time, uuid
 from collections import namedtuple
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -26,19 +26,16 @@ def _pid_state(pid: int) -> tuple:
     if sys.platform == "win32":
         from ctypes import wintypes as w
         k = ctypes.WinDLL("kernel32", use_last_error=True)
-        k.OpenProcess.argtypes, k.OpenProcess.restype = [w.DWORD, w.BOOL, w.DWORD], w.HANDLE
-        k.CloseHandle.argtypes, k.CloseHandle.restype = [w.HANDLE], w.BOOL
-        k.GetExitCodeProcess.argtypes, k.GetExitCodeProcess.restype = [w.HANDLE, ctypes.POINTER(w.DWORD)], w.BOOL
-        k.GetProcessTimes.argtypes, k.GetProcessTimes.restype = [w.HANDLE] + [ctypes.POINTER(w.FILETIME)] * 4, w.BOOL
-        h = k.OpenProcess(0x1000, False, pid)
+        for fn, at, rt in ((k.OpenProcess, [w.DWORD, w.BOOL, w.DWORD], w.HANDLE), (k.CloseHandle, [w.HANDLE], w.BOOL), (k.WaitForSingleObject, [w.HANDLE, w.DWORD], w.DWORD), (k.GetExitCodeProcess, [w.HANDLE, ctypes.POINTER(w.DWORD)], w.BOOL), (k.GetProcessTimes, [w.HANDLE] + [ctypes.POINTER(w.FILETIME)] * 4, w.BOOL)): fn.argtypes, fn.restype = at, rt
+        h, can_sync = k.OpenProcess(0x00101000, False, pid), True
+        if not h and ctypes.get_last_error() == 5: h, can_sync = k.OpenProcess(0x1000, False, pid), False
         if not h: return (False, None) if ctypes.get_last_error() == 87 else (True, None)
         try:
-            code = w.DWORD()
+            if can_sync and k.WaitForSingleObject(h, 0) == 0: return False, None
+            code, ts = w.DWORD(), [w.FILETIME() for _ in range(4)]
             if not k.GetExitCodeProcess(h, ctypes.byref(code)): return True, None
             if code.value != 259: return False, None
-            ts = [w.FILETIME() for _ in range(4)]
-            if not k.GetProcessTimes(h, *(ctypes.byref(t) for t in ts)): return True, None
-            return True, str((ts[0].dwHighDateTime << 32) | ts[0].dwLowDateTime)
+            return (True, str((ts[0].dwHighDateTime << 32) | ts[0].dwLowDateTime)) if k.GetProcessTimes(h, *(ctypes.byref(t) for t in ts)) else (True, None)
         finally: k.CloseHandle(h)
     try: os.kill(pid, 0)
     except ProcessLookupError: return False, None
@@ -47,7 +44,19 @@ def _pid_state(pid: int) -> tuple:
         txt = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
         rp = txt.rfind(")"); fields = txt[rp + 2:].split() if rp != -1 else []
         return (False, None) if (fields and fields[0] == "Z") else (True, (fields[19] if len(fields) > 19 else None))
-    except OSError: return True, None
+    except OSError:
+        try:
+            env = {**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")}, "LC_ALL": "C", "TZ": "UTC"}
+            res = subprocess.run(["ps", "-p", str(pid), "-o", "stat=,lstart="], capture_output=True, encoding="utf-8", errors="replace", timeout=2.0, env=env)
+            out = res.stdout.strip() if res.returncode == 0 else ""
+            if not out:
+                try: os.kill(pid, 0); return True, None
+                except ProcessLookupError: return False, None
+                except OSError: return True, None
+            parts = out.split(None, 1)
+            if parts[0].startswith("Z"): return False, None
+            return True, (str(int.from_bytes(hashlib.sha256(parts[1].strip().encode("utf-8")).digest()[:8], "big")) if (len(parts) > 1 and parts[1].strip()) else None)
+        except (OSError, subprocess.SubprocessError): return True, None
 
 @contextmanager
 def _os_file_lock(target: Path, *, timeout_s: float = 5.0):
@@ -73,9 +82,13 @@ def _os_file_lock(target: Path, *, timeout_s: float = 5.0):
 
 def _atomic_write(dest: Path, raw: bytes, link_only: bool = False) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=str(dest.parent), prefix=f".{dest.name}._wptmp_.", suffix=".tmp")
+    prev_mode = stat.S_IMODE(dest.lstat().st_mode) if (not link_only and dest.exists() and not dest.is_symlink() and dest.is_file()) else None
+    fd, tmp = tempfile.mkstemp(dir=str(dest.parent), prefix=f".{dest.name}._wptmp_.{os.getpid()}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "wb") as fh: fh.write(raw); fh.flush(); os.fsync(fh.fileno())
+        if prev_mode is not None:
+            try: os.chmod(tmp, prev_mode)
+            except OSError: pass
         if link_only:
             try: os.link(tmp, dest); return
             except FileExistsError: return
@@ -89,6 +102,11 @@ def _atomic_write(dest: Path, raw: bytes, link_only: bool = False) -> None:
             dfd = os.open(dest.parent, os.O_RDONLY)
             try: os.fsync(dfd)
             finally: os.close(dfd)
+        for cand in dest.parent.glob(f".{dest.name}._wptmp_*.tmp"):
+            seg = cand.name.split("._wptmp_.", 1)[1].split(".", 1)[0]
+            if seg.isascii() and seg.isdigit() and int(seg) != os.getpid() and (not _is_valid_pid(int(seg)) or not _pid_state(int(seg))[0]):
+                try: cand.unlink(missing_ok=True)
+                except OSError: pass
     finally:
         if os.path.exists(tmp): os.unlink(tmp)
 
@@ -170,7 +188,11 @@ class AgyPoolGovernor:
         try: doc = json.loads(self.state_path.read_bytes().decode("utf-8-sig"))
         except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
             raise PoolRefused(f"refused: corrupt pool state {self.state_path}: {exc}") from exc
-        if not isinstance(doc, dict) or not isinstance(doc.get("active_slots", []), list):
+        if (not isinstance(doc, dict) or not isinstance(doc.get("active_slots", []), list)
+                or not isinstance(doc.get("slot_leases", {}), dict) or not isinstance(doc.get("reclaimed_slots", []), list)
+                or not isinstance(doc.get("queued", []), list)
+                or (doc.get("last_launch_ms") is not None and (isinstance(doc.get("last_launch_ms"), bool)
+                    or not isinstance(doc.get("last_launch_ms"), (int, float)) or not math.isfinite(doc.get("last_launch_ms"))))):
             raise PoolRefused(f"refused: invalid pool state schema in {self.state_path}")
         doc.setdefault("slot_leases", {}); doc.setdefault("reclaimed_slots", []); doc.setdefault("queued", [])
         return doc
@@ -211,16 +233,19 @@ class AgyPoolGovernor:
                 st.setdefault("queued", []).append({"job_id": job_id, "launch_at_ms": launch_at}); self._save(st)
                 return {"ready": False, "status": "staggered", "launch_at_ms": launch_at, "cooldown_ms": max(0, launch_at - now)}
             _, birth = _pid_state(holder_pid)
-            st["slot_leases"][job_id] = {"holder_id": f"agy-slot:{host}:{holder_pid}:{birth or 'nobirth'}:{uuid.uuid4().hex[:8]}",
-                                         "host": host, "pid": holder_pid, "birth": birth,
+            holder_id = f"agy-slot:{host}:{holder_pid}:{birth or 'nobirth'}:{uuid.uuid4().hex[:8]}"
+            st["slot_leases"][job_id] = {"holder_id": holder_id, "host": host, "pid": holder_pid, "birth": birth,
                                          "acquired_ms": now, "expires_ms": now + self.slot_ttl_ms}
             st["active_slots"], st["last_launch_ms"] = slots + [job_id], now; self._save(st)
-            return {"ready": True, "status": "ok", "launch_at_ms": now, "cooldown_ms": 0}
-    def release(self, job_id: str) -> None:
+            return {"ready": True, "status": "ok", "launch_at_ms": now, "cooldown_ms": 0, "holder_id": holder_id}
+    def release(self, job_id: str, *, holder_id: Optional[str] = None) -> None:
         with _os_file_lock(self.state_path, timeout_s=5.0):
             st = self._load()
+            leases = st.get("slot_leases") if isinstance(st.get("slot_leases"), dict) else {}
+            if holder_id is not None and (not isinstance(leases.get(job_id), dict) or leases[job_id].get("holder_id") != holder_id):
+                return
             st["active_slots"] = [s for s in (st.get("active_slots") or []) if s != job_id]
-            if isinstance(st.get("slot_leases"), dict): st["slot_leases"].pop(job_id, None)
+            leases.pop(job_id, None)
             self._save(st)
 
 def _run_hidden(argv: list, *, env: Mapping[str, str], cwd: Optional[str] = None, stdin_text: Optional[str] = None):
@@ -265,15 +290,17 @@ def dispatch(target: str, body: str, *, worktree: Optional[str] = None, branch: 
         else:
             run_art = _home(env) / f".aesop/state/agy-lanes/runs/{job_id}.json"
             base_art = {"job_id": job_id, "target": target, "worktree": str(wt), "input_sha256": in_ptr.sha256, "pid": os.getpid()}
-            _atomic_write(run_art, (json.dumps({**base_art, "status": "in_flight", "started_ms": now}, sort_keys=True, allow_nan=False) + "\n").encode("utf-8"))
-            status = "failed"
+            status, wrote_pre = "failed", False
             try:
+                _atomic_write(run_art, (json.dumps({**base_art, "status": "in_flight", "started_ms": now}, sort_keys=True, allow_nan=False) + "\n").encode("utf-8"))
+                wrote_pre = True
                 proc = _run_hidden([env.get("AESOP_AGY_BIN", AGY_STREAM_ARGV[0]), *AGY_STREAM_ARGV[1:]], env=env, cwd=str(wt), stdin_text=body)
                 status, out_text = ("ok" if proc.returncode == 0 else "failed"), (proc.stdout or proc.stderr)
             finally:
-                try: _atomic_write(run_art, (json.dumps({**base_art, "status": status, "finished_ms": int(time.time() * 1000)}, sort_keys=True, allow_nan=False) + "\n").encode("utf-8"))
-                except OSError: pass
-                gov.release(job_id)
+                if wrote_pre:
+                    try: _atomic_write(run_art, (json.dumps({**base_art, "status": status, "finished_ms": int(time.time() * 1000)}, sort_keys=True, allow_nan=False) + "\n").encode("utf-8"))
+                    except OSError: pass
+                gov.release(job_id, holder_id=slot.get("holder_id"))
     else:
         cond = Path(env.get("CONDUCTOR_ROOT") or env.get("AESOP_CONDUCTOR_HOME") or (_home(env) / "conductor3")) / "state"  # default sibling root
         ip_script = _home(env) / "scripts/inbox_post.py"

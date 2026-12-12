@@ -137,3 +137,49 @@ class TestWorkerPool(unittest.TestCase):
         self.assertEqual(seen_pre, ["in_flight"])
         run_art = self.root / f".aesop/state/agy-lanes/runs/{res['job_id']}.json"
         self.assertEqual(json.loads(run_art.read_text(encoding="utf-8"))["status"], "ok")
+
+    def test_proactive_hardening_schema_fencing_release_darwin_mode_and_tmp_sweep(self):
+        import stat
+        # 1. Fail-closed schema validation on malformed slot_leases and last_launch_ms
+        bad_pool = self.root / "bad-pool.json"
+        for bad_doc in ({"active_slots": [], "slot_leases": ["not-a-dict"]}, {"active_slots": [], "last_launch_ms": True}):
+            bad_pool.write_text(json.dumps(bad_doc), encoding="utf-8")
+            with self.assertRaises(worker_pool.PoolRefused):
+                worker_pool.AgyPoolGovernor(bad_pool).acquire("j", 1000)
+        # 2. Fenced release(job_id, holder_id=...) never drops a slot owned by a newer holder
+        gov = worker_pool.AgyPoolGovernor(self.root / "fence-pool.json", max_slots=1, stagger_ms=0, slot_ttl_ms=100)
+        s1 = gov.acquire("j-same", 1000); self.assertTrue(s1["ready"] and s1.get("holder_id"))
+        s2 = gov.acquire("j-same", 5000); self.assertTrue(s2["ready"] and s2["holder_id"] != s1["holder_id"])
+        gov.release("j-same", holder_id=s1["holder_id"])
+        self.assertEqual(json.loads((self.root / "fence-pool.json").read_text(encoding="utf-8"))["active_slots"], ["j-same"])
+        gov.release("j-same", holder_id=s2["holder_id"])
+        self.assertEqual(json.loads((self.root / "fence-pool.json").read_text(encoding="utf-8"))["active_slots"], [])
+        # 3. Initial in_flight run-artifact OSError still releases the acquired pool slot
+        real_aw = worker_pool._atomic_write
+        def fail_run_art(dest, raw, link_only=False):
+            if "agy-lanes" in str(dest) and "runs" in str(dest): raise OSError("disk full")
+            return real_aw(dest, raw, link_only=link_only)
+        with mock.patch("driver.worker_pool._atomic_write", side_effect=fail_run_art):
+            with self.assertRaises(OSError):
+                worker_pool.dispatch("agy-cli", "brief", worktree=str(self.wt), env=self.env, now_ms=900_000)
+        pool_st = json.loads((self.root / ".aesop/state/agy-lanes/pool-state.json").read_text(encoding="utf-8"))
+        self.assertEqual(pool_st["active_slots"], [])
+        # 4. Mode preservation and dead-PID orphan ._wptmp_. sweep in _atomic_write
+        tgt = self.root / "state.json"; tgt.write_text("old\n", encoding="utf-8")
+        exp_mode, seen_modes, real_chmod = stat.S_IMODE(tgt.lstat().st_mode), [], os.chmod
+        dead_tmp = self.root / ".state.json._wptmp_.99999999.dead.tmp"; dead_tmp.write_text("x", encoding="utf-8")
+        live_tmp = self.root / f".state.json._wptmp_.{os.getpid()}.live.tmp"; live_tmp.write_text("y", encoding="utf-8")
+        with mock.patch("driver.worker_pool.os.chmod", side_effect=lambda p, m: (seen_modes.append(m), real_chmod(p, m))):
+            worker_pool._atomic_write(tgt, b"new\n")
+        self.assertIn(exp_mode, seen_modes); self.assertFalse(dead_tmp.exists()); self.assertTrue(live_tmp.exists())
+        # 5. Darwin ps birth/zombie fallback when /proc is absent
+        ps_out = ["S+ Fri Dec 12 19:00:00 2026\n"]
+        with mock.patch.object(worker_pool.sys, "platform", "darwin"), \
+             mock.patch("driver.worker_pool.os.kill", return_value=None), \
+             mock.patch("driver.worker_pool.Path.read_text", side_effect=FileNotFoundError("no /proc")), \
+             mock.patch("driver.worker_pool.subprocess.run", side_effect=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, stdout=ps_out[0], stderr="")):
+            a1, t1 = worker_pool._pid_state(4242); self.assertTrue(a1 and t1 and t1.isdigit())
+            ps_out[0] = "S+ Fri Dec 12 19:05:00 2026\n"
+            a2, t2 = worker_pool._pid_state(4242); self.assertTrue(a2 and t2 and t2 != t1)
+            ps_out[0] = "Z+ Fri Dec 12 19:05:00 2026\n"
+            self.assertEqual(worker_pool._pid_state(4242), (False, None))
