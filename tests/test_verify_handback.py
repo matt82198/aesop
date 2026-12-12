@@ -36,7 +36,7 @@ _GIT_IDENTITY_ENV = {
 REQUIRED_PARTS = ["py-shard-0", "py-shard-1"]
 # Schema v3 receipts must name a valid actor (kind, id) and the lane this hand-back claims.
 # Applied only around build_receipt calls, so it never leaks into other tests.
-HANDBACK_ACTOR_ENV = {"AESOP_ACTOR_KIND": "haiku", "AESOP_ACTOR_ID": "handback-test-worker", "AESOP_LANE": "handback-verifier"}
+HANDBACK_ACTOR_ENV = {"AESOP_RECEIPT_ACTOR": "1", "AESOP_ACTOR_KIND": "haiku", "AESOP_ACTOR_ID": "handback-test-worker", "AESOP_LANE": "handback-verifier"}
 DISPATCHED_SCOPE = ["tools/*.py", "tests/test_*.py"]
 TEST_COMMAND = "python -m unittest tests.test_new_gate -v"
 _UNSET = object()

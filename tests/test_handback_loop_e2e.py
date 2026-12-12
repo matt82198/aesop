@@ -35,7 +35,7 @@ _GIT_IDENTITY_ENV = {
 
 _PART_OUTPUT = "Ran 3 tests in 0.001s\n\nOK\nAESOP_SHARD_COUNT mode=unittest expected=3 ran=3 skipped=0\n"
 # Schema v3 receipts must name a valid actor and the lane this hand-back claims. Applied only around build_receipt.
-_ACTOR_ENV = {"AESOP_ACTOR_KIND": "haiku", "AESOP_ACTOR_ID": "loop-test-worker", "AESOP_LANE": "loop"}
+_ACTOR_ENV = {"AESOP_RECEIPT_ACTOR": "1", "AESOP_ACTOR_KIND": "haiku", "AESOP_ACTOR_ID": "loop-test-worker", "AESOP_LANE": "loop"}
 
 
 def _git(repo: Path, *args: str) -> str:

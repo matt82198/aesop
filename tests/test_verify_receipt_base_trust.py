@@ -74,7 +74,7 @@ _GIT_ENV = {
 }
 REQUIRED = ["py-shard-0", "py-shard-1"]
 # Schema v3 receipts must name a valid actor (kind, id) and a lane. Applied only around build_receipt calls.
-ACTOR_ENV = {"AESOP_ACTOR_KIND": "haiku", "AESOP_ACTOR_ID": "base-trust-test-worker", "AESOP_LANE": "base-trust-test"}
+ACTOR_ENV = {"AESOP_RECEIPT_ACTOR": "1", "AESOP_ACTOR_KIND": "haiku", "AESOP_ACTOR_ID": "base-trust-test-worker", "AESOP_LANE": "base-trust-test"}
 
 
 def _git(cwd, *args):

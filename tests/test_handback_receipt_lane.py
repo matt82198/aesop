@@ -24,10 +24,15 @@ from tools.event_store.store import Store  # noqa: E402
 
 TEST_CMD = "python -m unittest tests.test_sample"
 _GIT_ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@x", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@x", "GIT_CONFIG_NOSYSTEM": "1"}
+_SCRUBBED_GIT_ENV = (
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX",
+)
 
 
 def _git(repo: Path, *args: str) -> str:
-    env = {**os.environ, **_GIT_ENV, "HOME": str(repo.parent)}
+    base_env = {k: v for k, v in os.environ.items() if k not in _SCRUBBED_GIT_ENV}
+    env = {**base_env, **_GIT_ENV, "HOME": str(repo.parent)}
     return subprocess.run(["git", "-C", str(repo), *args], cwd=str(repo), env=env, capture_output=True, encoding="utf-8", errors="replace", check=True).stdout.strip()
 
 
@@ -111,6 +116,35 @@ class TestHandbackReceiptLane(unittest.TestCase):
             for omit, val in ((True, None), (False, None), (False, ""), (False, "   ")):
                 res = self._verify(env, hb_lane=val, omit_lane=omit)
                 assert res["verdict"] == "REJECT" and res["checks"]["receipt"]["status"] == "FAIL"
+
+    def test_git_helper_scrubs_index_worktree_and_dir_overrides(self):
+        with tempfile.TemporaryDirectory() as outer:
+            outer_path = Path(outer)
+            outside_index = outer_path / "caller.index"
+            with unittest.mock.patch.dict(os.environ, {"GIT_INDEX_FILE": str(outside_index)}):
+                (self.repo / "scrub_probe.txt").write_text("x\n", encoding="utf-8")
+                _git(self.repo, "add", "scrub_probe.txt")
+                staged = _git(self.repo, "diff", "--cached", "--name-only")
+            assert not outside_index.exists(), f"GIT_INDEX_FILE written outside temp dir: {outside_index}"
+            assert staged == "scrub_probe.txt"
+            caller_repo = outer_path / "caller"
+            caller_repo.mkdir()
+            subprocess.run(
+                ["git", "init", "-q", str(caller_repo)],
+                capture_output=True, encoding="utf-8", errors="replace", check=True,
+            )
+            overrides = {
+                "GIT_INDEX_FILE": str(outside_index),
+                "GIT_DIR": str(caller_repo / ".git"),
+                "GIT_WORK_TREE": str(caller_repo),
+            }
+            with unittest.mock.patch.dict(os.environ, overrides):
+                (self.repo / "scrub_probe_2.txt").write_text("y\n", encoding="utf-8")
+                _git(self.repo, "add", "scrub_probe_2.txt")
+                staged2 = _git(self.repo, "diff", "--cached", "--name-only").splitlines()
+            assert not outside_index.exists(), f"GIT_INDEX_FILE written outside temp dir: {outside_index}"
+            assert not (caller_repo / ".git" / "index").exists()
+            assert "scrub_probe_2.txt" in staged2
 
 
 if __name__ == "__main__":
