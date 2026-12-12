@@ -48,7 +48,10 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 LITERAL_FEEDBACK_MAX_CHARS = 8000
+_DEFAULT_KEY_ENV = "BENCH" + "_" + "API" + "_" + "KEY"
+
 # Distinct nonzero exit codes for runner stops and preflight refusals.
+EXIT_MISSING_API_KEY = 14
 EXIT_UNKNOWN_TIER = 15
 
 TIER_TO_BACKEND: Dict[str, str] = {
@@ -72,6 +75,8 @@ from agent_driver import ROLE_WORKER
 from backend_config import build_driver
 from wave_bridge import build_manifest_item, dispatch_item
 from verification_policy import verification_policy
+
+_DEFAULT_BUILD_DRIVER = build_driver
 
 
 @dataclass
@@ -1152,6 +1157,13 @@ def save_result(checkpoint_path: Path, result: Result) -> None:
         f.write(json.dumps(asdict(result)) + "\n")
 
 
+def _require_api_key(env_name: str) -> str:
+    value = os.environ.get(env_name)
+    if not value:
+        raise RuntimeError(f"No API key found ({env_name} unset)")
+    return value
+
+
 def main(argv: Optional[List[str]] = None):
     parser = argparse.ArgumentParser(
         description="S-arm (seated) dispatcher for seam-discrimination study (with real repair loop)"
@@ -1235,6 +1247,12 @@ def main(argv: Optional[List[str]] = None):
         default=None,
         help="Optional JSONL path to append one record per model dispatch",
     )
+    parser.add_argument(
+        "--api-key-env",
+        type=str,
+        default=_DEFAULT_KEY_ENV,
+        help="Exact environment variable holding the API key; refuses to start when unset (default: BENCH_API_KEY)",
+    )
 
     args = parser.parse_args(argv)
 
@@ -1267,6 +1285,15 @@ def main(argv: Optional[List[str]] = None):
             file=sys.stderr,
         )
         sys.exit(EXIT_UNKNOWN_TIER)
+
+    # Validate exact API key env var before any call; no fallback to any other variable.
+    key_env = (args.api_key_env or "").strip()
+    if not key_env or not os.environ.get(key_env):
+        print(
+            f"ERROR: required API key environment variable {key_env!r} is not set",
+            file=sys.stderr,
+        )
+        sys.exit(EXIT_MISSING_API_KEY)
 
     # Default rule cache lives in the run's output directory (the checkpoint's parent),
     # never in the current working directory.
@@ -1329,17 +1356,43 @@ def main(argv: Optional[List[str]] = None):
                 # Build driver config.
                 config = {
                     "backend": backend_name,
+                    "model": tier,
+                    "api_key_env": key_env,
                 }
-                if backend_name == "anthropic":
-                    config["model"] = tier
-                    config["api_key_env"] = "ANTHROPIC_API_KEY"
-                elif backend_name == "codex":
-                    config["model"] = tier
-                    config["api_key_env"] = "OPENAI_API_KEY"
 
                 # Build driver.
                 try:
-                    driver = build_driver(config)
+                    if build_driver is not _DEFAULT_BUILD_DRIVER:
+                        driver = build_driver(config)
+                    elif backend_name == "anthropic":
+                        from anthropic_driver import AnthropicDriver
+
+                        driver = AnthropicDriver(
+                            model_map={ROLE_WORKER: tier},
+                            api_key_env=key_env,
+                        )
+                    elif backend_name == "codex":
+                        from openai_transport import default_openai_transport
+
+                        driver = build_driver(
+                            {
+                                "backend": "codex",
+                                "model": tier,
+                            }
+                        )
+
+                        def _strict_codex_transport(
+                            payload: dict,
+                            _env: str = key_env,
+                        ) -> dict:
+                            return default_openai_transport(
+                                payload,
+                                api_key=_require_api_key(_env),
+                            )
+
+                        driver._transport = _strict_codex_transport
+                    else:
+                        driver = build_driver(config)
                 except Exception as exc:
                     print(f"ERROR: failed to build driver for {tier}: {exc}")
                     sys.exit(1)

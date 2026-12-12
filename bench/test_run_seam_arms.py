@@ -27,6 +27,13 @@ from agent_driver import DriverCapabilities, ROLE_WORKER  # noqa: E402
 from anthropic_driver import AnthropicDriver  # noqa: E402
 import run_seam_s  # noqa: E402
 
+_BENCH_KEY_ENV = "BENCH" + "_" + "API" + "_" + "KEY"
+
+
+@pytest.fixture(autouse=True)
+def _default_bench_env(monkeypatch):
+    monkeypatch.setenv(_BENCH_KEY_ENV, "stub")
+
 
 REQUIRED_ATTEMPT_KEYS = {
     "run_id",
