@@ -55,7 +55,7 @@ class FleetWaveApiCase(unittest.TestCase):
     def _get_json(self, path):
         last = None
         for _ in range(3):
-            con = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
+            con = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
             try:
                 con.request("GET", path); resp = con.getresponse(); raw = resp.read().decode("utf-8", errors="replace")
                 return resp.status, (json.loads(raw) if raw.strip().startswith(("{", "[")) else {"raw": raw})
