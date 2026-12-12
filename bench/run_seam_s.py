@@ -483,59 +483,63 @@ def _run_bounded_repair(
     current_rule_ids: List[str] = []
     first_failure: Optional[Tuple[str, str]] = None
 
-    def _compute_attempt_tokens(dispatch_result: Optional[dict]) -> Tuple[Optional[int], Optional[int]]:
-        nonlocal total_tokens, prev_total_int, prev_in_int, prev_out_int
+    def _read_total_delta() -> Optional[int]:
+        """Advance the running total and return this attempt's total-token delta."""
+        nonlocal total_tokens, prev_total_int
+        curr_tot = _read_driver_token_int(driver, "get_tokens_spent")
+        if curr_tot is None:
+            return None
+        total_tokens = curr_tot
+        delta = curr_tot - prev_total_int
+        prev_total_int = curr_tot
+        return delta
+
+    def _compute_attempt_tokens(
+        dispatch_result: Optional[dict],
+    ) -> Tuple[Optional[int], Optional[int], Optional[int]]:
+        """Return (input_tokens, output_tokens, total_tokens) for one attempt.
+
+        total_tokens is always the per-attempt delta of the driver's total getter.
+        It is never copied into input_tokens or output_tokens: a total labelled as
+        input would corrupt any per-attempt cost computed from the attempt log.
+        """
+        nonlocal prev_in_int, prev_out_int
         try:
             if isinstance(dispatch_result, dict):
                 if "input_tokens" in dispatch_result or "output_tokens" in dispatch_result:
                     in_t = _as_real_int(dispatch_result.get("input_tokens"))
                     out_t = _as_real_int(dispatch_result.get("output_tokens"))
-                    curr_tot = _read_driver_token_int(driver, "get_tokens_spent")
-                    if curr_tot is not None:
-                        total_tokens = curr_tot
-                        prev_total_int = curr_tot
-                    return in_t, out_t
+                    return in_t, out_t, _read_total_delta()
                 if "inputTokens" in dispatch_result or "outputTokens" in dispatch_result:
                     in_t = _as_real_int(dispatch_result.get("inputTokens"))
                     out_t = _as_real_int(dispatch_result.get("outputTokens"))
-                    curr_tot = _read_driver_token_int(driver, "get_tokens_spent")
-                    if curr_tot is not None:
-                        total_tokens = curr_tot
-                        prev_total_int = curr_tot
-                    return in_t, out_t
+                    return in_t, out_t, _read_total_delta()
 
             if has_split_getters:
                 curr_in = _read_driver_token_int(driver, "get_input_tokens_spent")
                 curr_out = _read_driver_token_int(driver, "get_output_tokens_spent")
-                curr_tot = _read_driver_token_int(driver, "get_tokens_spent")
-                if curr_tot is not None:
-                    total_tokens = curr_tot
-                    prev_total_int = curr_tot
+                tot_delta = _read_total_delta()
                 if curr_in is None and curr_out is None:
-                    return None, None
+                    return None, None, tot_delta
                 d_in = (curr_in - prev_in_int) if curr_in is not None else None
                 d_out = (curr_out - prev_out_int) if curr_out is not None else None
                 if curr_in is not None:
                     prev_in_int = curr_in
                 if curr_out is not None:
                     prev_out_int = curr_out
-                return d_in, d_out
+                return d_in, d_out, tot_delta
 
-            curr_tot = _read_driver_token_int(driver, "get_tokens_spent")
-            if curr_tot is None:
-                return None, None
-            total_tokens = curr_tot
-            delta = curr_tot - prev_total_int
-            prev_total_int = curr_tot
-            return delta, None
+            # Total-only driver: the delta is a total, so it goes in total_tokens only.
+            return None, None, _read_total_delta()
         except Exception:
-            return None, None
+            return None, None, None
 
     def _make_log_row(
         attempt_idx: int,
         prompt_bytes: int,
         in_tokens: Optional[int],
         out_tokens: Optional[int],
+        total_tokens_delta: Optional[int],
         visible_exit: Optional[int],
         outcome: str,
         rule_ids: List[str],
@@ -554,6 +558,7 @@ def _run_bounded_repair(
             "prompt_bytes": prompt_bytes,
             "input_tokens": in_tokens,
             "output_tokens": out_tokens,
+            "total_tokens": total_tokens_delta,
             "visible_exit": visible_exit,
             "outcome": outcome,
             "rule_ids": list(rule_ids),
@@ -573,12 +578,13 @@ def _run_bounded_repair(
         except Exception as exc:
             wall_s = time.time() - attempt_start
             attempt_utc = _utc_now_iso()
-            in_tok, out_tok = _compute_attempt_tokens(None)
+            in_tok, out_tok, tot_delta = _compute_attempt_tokens(None)
             row = _make_log_row(
                 attempt + 1,
                 prompt_bytes,
                 in_tok,
                 out_tok,
+                tot_delta,
                 None,
                 "infra_error",
                 current_rule_ids,
@@ -596,143 +602,166 @@ def _run_bounded_repair(
 
         wall_s = time.time() - attempt_start
         attempt_utc = _utc_now_iso()
-        in_tok, out_tok = _compute_attempt_tokens(result)
+        in_tok, out_tok, tot_delta = _compute_attempt_tokens(result)
+        row_written = False
+        try:
 
-        # Check result.
-        ok = result.get("ok", False)
-        test_exit = result.get("testExit")
-        files_written = result.get("filesWritten") or []
-        error = result.get("error") or ""
-        test_stdout = result.get("testStdout") or ""
-        test_stderr = result.get("testStderr") or ""
+            # Check result.
+            ok = result.get("ok", False)
+            test_exit = result.get("testExit")
+            files_written = result.get("filesWritten") or []
+            error = result.get("error") or ""
+            test_stdout = result.get("testStdout") or ""
+            test_stderr = result.get("testStderr") or ""
 
-        # Reject workers that delete, empty, or modify the fixture's visible test.
-        tamper_reason = _check_and_restore_visible_tests(sandbox_dir, visible_snapshots)
-        if tamper_reason is not None:
-            ok = False
-            error = tamper_reason
-            visible_test_ran_and_failed = True
-        else:
-            # These seam tasks may ship no visible tests (exit 5); only iterate
-            # when a visible test actually ran and failed (exit not in {0, 5, None}).
-            visible_test_ran_and_failed = test_exit not in (0, 5, None)
+            # Reject workers that delete, empty, or modify the fixture's visible test.
+            tamper_reason = _check_and_restore_visible_tests(sandbox_dir, visible_snapshots)
+            if tamper_reason is not None:
+                ok = False
+                error = tamper_reason
+                visible_test_ran_and_failed = True
+            else:
+                # These seam tasks may ship no visible tests (exit 5); only iterate
+                # when a visible test actually ran and failed (exit not in {0, 5, None}).
+                visible_test_ran_and_failed = test_exit not in (0, 5, None)
 
-        outcome, is_infra_error = _classify_dispatch_outcome(
-            ok=ok,
-            test_exit=test_exit,
-            files_written=files_written,
-            error=error,
-            visible_test_ran_and_failed=visible_test_ran_and_failed,
-            tamper_reason=tamper_reason,
-        )
-
-        row = _make_log_row(
-            attempt + 1,
-            prompt_bytes,
-            in_tok,
-            out_tok,
-            test_exit,
-            outcome,
-            current_rule_ids,
-            wall_s,
-            attempt_utc,
-        )
-
-        if not tamper_reason and (ok or (files_written and not visible_test_ran_and_failed)):
-            pending_rule_store: Optional[Tuple[str, str]] = None
-            if rules == "cache" and first_failure is not None:
-                changed = _detect_changed_files(
-                    before_files,
-                    sandbox_dir,
-                    files_written,
-                    visible_paths_set,
-                )
-                first_sig, first_out = first_failure
-                tail_20 = "\n".join(first_out.splitlines()[-20:])
-                rule_text = (
-                    f"Changed files: {', '.join(changed)}\n"
-                    f"Failure output (last 20 lines):\n{tail_20}"
-                )
-                pending_rule_store = (first_sig, rule_text)
-
-            if not defer_winning_log:
-                _append_attempt_log(attempt_log, row)
-
-            return _RepairOutcome(
-                ok=True,
-                worker_verdict=error or "submitted",
-                retries_used=retries_used,
-                tokens_spent=total_tokens,
-                is_infra_error=False,
-                pending_winning_log=row if defer_winning_log else None,
-                pending_rule_store=pending_rule_store,
+            outcome, is_infra_error = _classify_dispatch_outcome(
+                ok=ok,
+                test_exit=test_exit,
+                files_written=files_written,
+                error=error,
+                visible_test_ran_and_failed=visible_test_ran_and_failed,
+                tamper_reason=tamper_reason,
             )
 
-        # Failed attempt: log immediately.
-        _append_attempt_log(attempt_log, row)
-
-        if is_infra_error:
-            return _RepairOutcome(
-                ok=False,
-                worker_verdict=error or "infra error",
-                retries_used=retries_used,
-                tokens_spent=total_tokens,
-                is_infra_error=True,
+            row = _make_log_row(
+                attempt + 1,
+                prompt_bytes,
+                in_tok,
+                out_tok,
+                tot_delta,
+                test_exit,
+                outcome,
+                current_rule_ids,
+                wall_s,
+                attempt_utc,
             )
 
-        if not files_written:
-            # Worker produced no submission at all (genuine failure/refusal).
-            last_error = error or "no files written"
-        else:
-            # A real visible-test failure (or tampered visible test) -> feed back and repair.
-            last_error = error
+            if not tamper_reason and (ok or (files_written and not visible_test_ran_and_failed)):
+                pending_rule_store: Optional[Tuple[str, str]] = None
+                if rules == "cache" and first_failure is not None:
+                    changed = _detect_changed_files(
+                        before_files,
+                        sandbox_dir,
+                        files_written,
+                        visible_paths_set,
+                    )
+                    first_sig, first_out = first_failure
+                    tail_20 = "\n".join(first_out.splitlines()[-20:])
+                    rule_text = (
+                        f"Changed files: {', '.join(changed)}\n"
+                        f"Failure output (last 20 lines):\n{tail_20}"
+                    )
+                    pending_rule_store = (first_sig, rule_text)
 
-        fail_output = _combine_test_output(test_stdout, test_stderr) or error or ""
-        sig: Optional[str] = None
-        if rules == "cache" and failure_signature_fn is not None:
-            sig_exit = test_exit if (test_exit is not None and test_exit != 0) else 1
-            sig = failure_signature_fn(sig_exit, fail_output)
-            if first_failure is None:
-                first_failure = (sig, fail_output)
+                if not defer_winning_log:
+                    row_written = True
+                    _append_attempt_log(attempt_log, row)
 
-        if attempt < total_attempts - 1:
-            # Will do another repair attempt.
-            retries_used = attempt + 1  # Increment: we're about to do the (attempt+1)-th repair.
+                return _RepairOutcome(
+                    ok=True,
+                    worker_verdict=error or "submitted",
+                    retries_used=retries_used,
+                    tokens_spent=total_tokens,
+                    is_infra_error=False,
+                    pending_winning_log=row if defer_winning_log else None,
+                    pending_rule_store=pending_rule_store,
+                )
 
-            # Build repair prompt: append test failure to original.
-            original_prompt = dispatch_item_dict["prompt"]
-            test_output = f"\n\nTest failed with exit code {test_exit}.\n"
-            if error:
-                test_output += f"Error: {error}\n"
-            if feedback == "literal":
-                literal_block = _format_literal_feedback(test_stdout, test_stderr)
-                if literal_block:
-                    test_output += f"Test output:\n{literal_block}"
-                    if not literal_block.endswith("\n"):
-                        test_output += "\n"
-            repair_prompt = original_prompt + test_output
+            # Failed attempt: log immediately.
+            row_written = True
+            _append_attempt_log(attempt_log, row)
 
-            next_rule_ids: List[str] = []
-            if rules == "cache" and rule_cache is not None and sig is not None:
-                matched_rules = rule_cache.lookup(sig) or []
-                if matched_rules:
-                    rule_lines = ["\nLearned rules for this failure:"]
-                    for rule_entry in matched_rules:
-                        rid = str(rule_entry.get("id", ""))
-                        rtext = rule_entry.get("rule_text", "")
-                        if rid:
-                            next_rule_ids.append(rid)
-                            rule_lines.append(f"- [{rid}] {rtext}")
-                        else:
-                            rule_lines.append(f"- {rtext}")
-                    repair_prompt += "\n".join(rule_lines) + "\n"
+            if is_infra_error:
+                return _RepairOutcome(
+                    ok=False,
+                    worker_verdict=error or "infra error",
+                    retries_used=retries_used,
+                    tokens_spent=total_tokens,
+                    is_infra_error=True,
+                )
 
-            current_rule_ids = next_rule_ids
+            if not files_written:
+                # Worker produced no submission at all (genuine failure/refusal).
+                last_error = error or "no files written"
+            else:
+                # A real visible-test failure (or tampered visible test) -> feed back and repair.
+                last_error = error
 
-            # Create repair item for next attempt.
-            repair_item = dict(manifest_item)
-            repair_item["prompt"] = repair_prompt
-            failed_item = repair_item
+            fail_output = _combine_test_output(test_stdout, test_stderr) or error or ""
+            sig: Optional[str] = None
+            if rules == "cache" and failure_signature_fn is not None:
+                sig_exit = test_exit if (test_exit is not None and test_exit != 0) else 1
+                sig = failure_signature_fn(sig_exit, fail_output)
+                if first_failure is None:
+                    first_failure = (sig, fail_output)
+
+            if attempt < total_attempts - 1:
+                # Will do another repair attempt.
+                retries_used = attempt + 1  # Increment: we're about to do the (attempt+1)-th repair.
+
+                # Build repair prompt: append test failure to original.
+                original_prompt = dispatch_item_dict["prompt"]
+                test_output = f"\n\nTest failed with exit code {test_exit}.\n"
+                if error:
+                    test_output += f"Error: {error}\n"
+                if feedback == "literal":
+                    literal_block = _format_literal_feedback(test_stdout, test_stderr)
+                    if literal_block:
+                        test_output += f"Test output:\n{literal_block}"
+                        if not literal_block.endswith("\n"):
+                            test_output += "\n"
+                repair_prompt = original_prompt + test_output
+
+                next_rule_ids: List[str] = []
+                if rules == "cache" and rule_cache is not None and sig is not None:
+                    matched_rules = rule_cache.lookup(sig) or []
+                    if matched_rules:
+                        rule_lines = ["\nLearned rules for this failure:"]
+                        for rule_entry in matched_rules:
+                            rid = str(rule_entry.get("id", ""))
+                            rtext = rule_entry.get("rule_text", "")
+                            if rid:
+                                next_rule_ids.append(rid)
+                                rule_lines.append(f"- [{rid}] {rtext}")
+                            else:
+                                rule_lines.append(f"- {rtext}")
+                        repair_prompt += "\n".join(rule_lines) + "\n"
+
+                current_rule_ids = next_rule_ids
+
+                # Create repair item for next attempt.
+                repair_item = dict(manifest_item)
+                repair_item["prompt"] = repair_prompt
+                failed_item = repair_item
+        except Exception:
+            if not row_written:
+                _append_attempt_log(
+                    attempt_log,
+                    _make_log_row(
+                        attempt + 1,
+                        prompt_bytes,
+                        in_tok,
+                        out_tok,
+                        tot_delta,
+                        None,
+                        "error",
+                        current_rule_ids,
+                        wall_s,
+                        attempt_utc,
+                    ),
+                )
+            raise
 
     # All attempts exhausted, last one failed.
     return _RepairOutcome(
@@ -867,8 +896,10 @@ def execute_task_run(
         if rules == "cache":
             rc_mod = _load_rule_cache_module()
             sig_fn = rc_mod.failure_signature
-            cache_target = rule_cache_path or Path("bench/results/rule-cache.jsonl")
-            rc_inst = rc_mod.RuleCache(cache_target)
+            if rule_cache_path is None:
+                # Fail closed: a cwd-relative default would read and write a different cache.
+                raise ValueError("rule_cache_path is required when rules=cache")
+            rc_inst = rc_mod.RuleCache(rule_cache_path)
 
         # Create isolated sandbox with proper layout.
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1118,6 +1149,27 @@ def main(argv: Optional[List[str]] = None):
     )
 
     args = parser.parse_args(argv)
+
+    # Arm definitions (plan f-1c389d65-hardened-pilot-plan.md): the arm label is bound to
+    # its flag set so a mislabelled run cannot be written or skipped as a different arm.
+    arm_definitions = {
+        "S": ("exitcode", "none"),
+        "A": ("literal", "none"),
+        "D": ("literal", "cache"),
+    }
+    if args.arm not in arm_definitions:
+        parser.error(f"unknown --arm {args.arm!r}; defined arms are S, A, D")
+    expected_feedback, expected_rules = arm_definitions[args.arm]
+    if (args.feedback, args.rules) != (expected_feedback, expected_rules):
+        parser.error(
+            f"--arm {args.arm} requires --feedback {expected_feedback} --rules {expected_rules} "
+            f"(got --feedback {args.feedback} --rules {args.rules})"
+        )
+
+    # Default rule cache lives in the run's output directory (the checkpoint's parent),
+    # never in the current working directory.
+    if args.rule_cache is None:
+        args.rule_cache = args.checkpoint.parent / "rule-cache.jsonl"
 
     # Ensure checkpoint directory exists.
     args.checkpoint.parent.mkdir(parents=True, exist_ok=True)

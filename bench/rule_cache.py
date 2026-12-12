@@ -19,6 +19,7 @@ from typing import Any, Iterator
 DEFAULT_LOCK_TIMEOUT_S = 10.0
 DEFAULT_STALE_LOCK_AGE_S = 60.0
 _LOCK_POLL_INTERVAL_S = 0.005
+_IS_WINDOWS = os.name == "nt"
 
 _TEST_FILE_RE = re.compile(r"(?:test_[A-Za-z0-9_]+|[A-Za-z0-9_]+_test)\.py")
 
@@ -40,8 +41,13 @@ _HEX_ADDR_RE = re.compile(r"\b0x[0-9a-fA-F]{6,}\b")
 
 _PYTEST_USER_TMP_RE = re.compile(r"\bpytest-of-[A-Za-z0-9_-]+\b")
 _PYTEST_NUM_TMP_RE = re.compile(r"\bpytest-\d+\b")
-_TMP_DELIM_RE = re.compile(r"\b(?:tmp|temp|tmpdir|tempdir)[_-][A-Za-z0-9_-]+\b", re.IGNORECASE)
-_TMP_SUFFIX_RE = re.compile(r"\btmp[a-z0-9_]{5,}\b", re.IGNORECASE)
+# Temp names are normalized only when they carry a digit and a random-looking tail,
+# so plain identifiers such as temp_dir, temp_file, tmpfiles and tmpdata stay distinct.
+_TMP_DELIM_RE = re.compile(
+    r"\b(?:tmp|temp|tmpdir|tempdir)[_-](?=[A-Za-z0-9_-]*[0-9])[A-Za-z0-9_-]{6,}\b",
+    re.IGNORECASE,
+)
+_TMP_SUFFIX_RE = re.compile(r"\btmp(?=[a-z0-9_]*[0-9])[a-z0-9_]{5,}\b", re.IGNORECASE)
 _TEMP_NUM_RE = re.compile(r"\btemp[0-9][A-Za-z0-9_-]*\b", re.IGNORECASE)
 
 _ISO_TS_RE = re.compile(
@@ -55,7 +61,8 @@ _UNIT_DUR_RE = re.compile(
 _SEC_SHORT_RE = re.compile(r"\b\d+(?:\.\d+)?\s*s\b", re.IGNORECASE)
 
 _LINE_WORD_RE = re.compile(r"\b[Ll]ine\s+\d+\b")
-_COLON_LINE_RE = re.compile(r"(?<=[A-Za-z0-9_>])(?::\d+)+\b")
+# Line numbers only after a file extension (pkg/parser.py:42), so status:500 stays distinct.
+_COLON_LINE_RE = re.compile(r"(\.[A-Za-z][A-Za-z0-9]{0,7}):\d+(?::\d+)*\b")
 
 _BANNER_EQ_RE = re.compile(r"={4,}")
 _BANNER_US_RE = re.compile(r"_{4,}")
@@ -114,7 +121,7 @@ def failure_signature(exit_code: int, output: str) -> str:
     text = _SEC_SHORT_RE.sub("<TIME>", text)
 
     text = _LINE_WORD_RE.sub("line <LINE>", text)
-    text = _COLON_LINE_RE.sub(":<LINE>", text)
+    text = _COLON_LINE_RE.sub(r"\1:<LINE>", text)
 
     text = _BANNER_EQ_RE.sub("===", text)
     text = _BANNER_US_RE.sub("___", text)
@@ -164,6 +171,7 @@ class RuleCache:
         return self.path.parent / f".{self.path.name}.lock"
 
     def _try_break_stale_lock(self, lock_file: Path) -> bool:
+        # Limit: safe for the pilot's single-process use, not for concurrent POSIX writers slower than the stale age.
         try:
             st = os.stat(lock_file)
         except FileNotFoundError:
@@ -220,15 +228,16 @@ class RuleCache:
                     )
                 time.sleep(min(_LOCK_POLL_INTERVAL_S, remaining))
             except PermissionError:
-                if os.name == "nt" and lock_file.exists():
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise TimeoutError(
-                            f"Timed out after {self._lock_timeout:.2f}s waiting for rule cache lock: {lock_file}"
-                        )
-                    time.sleep(min(_LOCK_POLL_INTERVAL_S, remaining))
+                if not (_IS_WINDOWS and lock_file.exists()):
+                    raise
+                if self._try_break_stale_lock(lock_file):
                     continue
-                raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        f"Timed out after {self._lock_timeout:.2f}s waiting for rule cache lock: {lock_file}"
+                    )
+                time.sleep(min(_LOCK_POLL_INTERVAL_S, remaining))
 
         try:
             yield
@@ -261,7 +270,8 @@ class RuleCache:
         corrupt_raw_lines: list[str] = []
         max_seq = 0
 
-        for line in raw.splitlines():
+        # Records are split on "\n" only: str.splitlines() also breaks on U+2028, U+2029 and U+0085.
+        for line in raw.split("\n"):
             stripped = line.strip()
             if not stripped:
                 continue
@@ -337,7 +347,8 @@ class RuleCache:
                 "last_active_seq": rule["last_active_seq"],
                 "lookup_seq": lookup_seq,
             }
-            lines.append(json.dumps(row, ensure_ascii=False))
+            # ensure_ascii=True escapes U+2028, U+2029 and U+0085 so each record stays on one line.
+            lines.append(json.dumps(row, ensure_ascii=True))
         if corrupt_raw_lines:
             lines.extend(corrupt_raw_lines)
         content = ("\n".join(lines) + "\n") if lines else ""

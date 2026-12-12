@@ -6,11 +6,14 @@ no network, API calls, or secret environment variables are touched.
 """
 
 import json
+import subprocess
 import sys
 import types
 from pathlib import Path
 from typing import Dict, List, Optional
 from unittest.mock import MagicMock, Mock
+
+import pytest
 
 BENCH_DIR = Path(__file__).resolve().parent
 REPO_ROOT = BENCH_DIR.parent
@@ -202,6 +205,7 @@ def test_literal_vs_exitcode_feedback(tmp_path, monkeypatch):
             "--repair-cap", "2",
             "--checkpoint", str(ckpt),
             "--feedback", mode,
+            "--arm", "A" if mode == "literal" else "S",
         ])
         return prompts
 
@@ -259,6 +263,7 @@ def test_literal_feedback_truncates_to_last_8000_chars_with_marker(tmp_path, mon
         "--repair-cap", "1",
         "--checkpoint", str(ckpt),
         "--feedback", "literal",
+        "--arm", "A",
     ])
 
     assert len(prompts) == 2
@@ -297,9 +302,10 @@ def test_arm_label_in_row_and_two_arms_share_checkpoint_without_skip(tmp_path, m
         "--checkpoint", str(ckpt),
     ]
     run_seam_s.main(base_args + ["--arm", "S"])
-    run_seam_s.main(base_args + ["--arm", "A"])
+    arm_a_args = ["--arm", "A", "--feedback", "literal"]
+    run_seam_s.main(base_args + arm_a_args)
     # Repeating arm A should skip because (task, tier, repeat, "A") is already recorded.
-    run_seam_s.main(base_args + ["--arm", "A"])
+    run_seam_s.main(base_args + arm_a_args)
 
     assert dispatch_count["n"] == 2
     rows = _read_jsonl(ckpt)
@@ -395,6 +401,7 @@ def test_rules_cache_attempt1_identical_selective_inject_and_store_after_fail_th
         "--checkpoint", str(tmp_path / "ckpt-imm.jsonl"),
         "--rules", "cache",
         "--rule-cache", str(cache_path),
+        "--arm", "D", "--feedback", "literal",
     ])
     assert cache_immediate_prompts[0] == none_prompts[0]
     assert len(store_calls) == 0
@@ -435,6 +442,7 @@ def test_rules_cache_attempt1_identical_selective_inject_and_store_after_fail_th
         "--checkpoint", str(tmp_path / "ckpt-match.jsonl"),
         "--rules", "cache",
         "--rule-cache", str(cache_path),
+        "--arm", "D", "--feedback", "literal",
         "--attempt-log", str(attempt_log_match),
     ])
 
@@ -482,6 +490,7 @@ def test_rules_cache_attempt1_identical_selective_inject_and_store_after_fail_th
         "--checkpoint", str(tmp_path / "ckpt-nomatch.jsonl"),
         "--rules", "cache",
         "--rule-cache", str(cache_path),
+        "--arm", "D", "--feedback", "literal",
         "--attempt-log", str(attempt_log_nomatch),
     ])
 
@@ -592,8 +601,11 @@ def test_attempt_log_keys_and_token_diffs(tmp_path, monkeypatch):
         assert isinstance(row["utc_timestamp"], str) and row["utc_timestamp"].endswith("Z")
 
     assert [r["attempt"] for r in rows] == [1, 2, 3]
-    assert [r["input_tokens"] for r in rows] == [120, 250, 130]
+    # The driver exposes only get_tokens_spent (a TOTAL). The per-attempt delta must
+    # land in total_tokens; input/output stay null so a total is never labelled input.
+    assert [r["input_tokens"] for r in rows] == [None, None, None]
     assert [r["output_tokens"] for r in rows] == [None, None, None]
+    assert [r["total_tokens"] for r in rows] == [120, 250, 130]
     assert [r["visible_exit"] for r in rows] == [1, 1, 0]
     assert [r["outcome"] for r in rows] == ["fail", "fail", "pass"]
 
@@ -1050,3 +1062,161 @@ def test_non_integer_token_attributes_log_null_and_continue(tmp_path, monkeypatc
     assert len(rows_res) == 1
     assert rows_res[0]["input_tokens"] is None
     assert rows_res[0]["output_tokens"] is None
+
+
+def _ok_calc_dispatch(driver, item, workdir=None):
+    _write_fixed_calc(workdir)
+    return {
+        "route": "driver",
+        "ok": True,
+        "testExit": 0,
+        "filesWritten": ["calc.py"],
+        "error": None,
+        "testStdout": "1 passed\n",
+        "testStderr": "",
+    }
+
+
+def test_arm_flags_must_match_arm_definition_before_any_run(tmp_path, monkeypatch, capsys):
+    # Arm definitions (plan f-1c389d65-hardened-pilot-plan.md):
+    #   S = exitcode feedback, rules none; A = literal feedback, rules none;
+    #   D = literal feedback, rules cache. A mismatch must exit non-zero, naming the
+    #   expected flags, before any dispatch or checkpoint write.
+    tasks_dir = tmp_path / "tasks"
+    _make_task_dir(tasks_dir, task_id="st_armchk")
+    dispatch_count = {"n": 0}
+
+    def counting_dispatch(driver, item, workdir=None):
+        dispatch_count["n"] += 1
+        return _ok_calc_dispatch(driver, item, workdir)
+
+    monkeypatch.setattr(run_seam_s, "build_driver", lambda cfg: FakeDriver())
+    monkeypatch.setattr(run_seam_s, "dispatch_item", counting_dispatch)
+
+    bad_combos = [
+        (["--arm", "A"], "--feedback literal"),
+        (["--arm", "A", "--feedback", "literal", "--rules", "cache"], "--rules none"),
+        (["--arm", "S", "--feedback", "literal"], "--feedback exitcode"),
+        (["--arm", "D", "--feedback", "literal"], "--rules cache"),
+        (["--arm", "Z"], "defined arms"),
+    ]
+    for idx, (flags, expected_hint) in enumerate(bad_combos):
+        ckpt = tmp_path / f"ckpt-bad-{idx}.jsonl"
+        with pytest.raises(SystemExit) as exc_info:
+            run_seam_s.main([
+                "--tasks-dir", str(tasks_dir),
+                "--tiers", "fake-haiku",
+                "--repeats", "1",
+                "--checkpoint", str(ckpt),
+            ] + flags)
+        assert exc_info.value.code != 0
+        assert expected_hint in capsys.readouterr().err
+        assert not ckpt.exists()
+    assert dispatch_count["n"] == 0
+
+
+def test_post_dispatch_exception_still_logs_attempt_row(tmp_path, monkeypatch):
+    # A non-dict dispatch result makes result.get() raise after the paid dispatch.
+    # The attempt must still leave one row with outcome error and the tokens measured.
+    tasks_dir = tmp_path / "tasks"
+    _make_task_dir(tasks_dir, task_id="st_nondict")
+    driver = FakeDriver(token_sequence=[77])
+
+    def non_dict_dispatch(drv, item, workdir=None):
+        drv.advance_tokens()
+        return "not-a-dict"
+
+    log = tmp_path / "attempts-nondict.jsonl"
+    ckpt = tmp_path / "ckpt-nondict.jsonl"
+    monkeypatch.setattr(run_seam_s, "build_driver", lambda cfg: driver)
+    monkeypatch.setattr(run_seam_s, "dispatch_item", non_dict_dispatch)
+
+    run_seam_s.main([
+        "--tasks-dir", str(tasks_dir),
+        "--tiers", "fake-haiku",
+        "--repeats", "1",
+        "--checkpoint", str(ckpt),
+        "--attempt-log", str(log),
+    ])
+
+    rows = _read_jsonl(log)
+    assert len(rows) == 1
+    assert rows[0]["outcome"] == "error"
+    assert rows[0]["total_tokens"] == 77
+    results = _read_jsonl(ckpt)
+    assert len(results) == 1
+    assert results[0]["status"] == "error"
+
+
+def test_oracle_timeout_is_infra_error_not_pass_or_fail(tmp_path, monkeypatch):
+    # An oracle timeout is an infrastructure failure: the row must be infra_error and
+    # must not count as a scored pass or fail.
+    tasks_dir = tmp_path / "tasks"
+    _make_task_dir(tasks_dir, task_id="st_orc_timeout")
+
+    def timing_out_run(argv, **kwargs):
+        raise subprocess.TimeoutExpired(cmd=argv, timeout=kwargs.get("timeout"))
+
+    log = tmp_path / "attempts-orc-timeout.jsonl"
+    ckpt = tmp_path / "ckpt-orc-timeout.jsonl"
+    monkeypatch.setattr(run_seam_s, "build_driver", lambda cfg: FakeDriver())
+    monkeypatch.setattr(run_seam_s, "dispatch_item", _ok_calc_dispatch)
+    monkeypatch.setattr(run_seam_s.subprocess, "run", timing_out_run)
+
+    run_seam_s.main([
+        "--tasks-dir", str(tasks_dir),
+        "--tiers", "fake-haiku",
+        "--repeats", "1",
+        "--checkpoint", str(ckpt),
+        "--attempt-log", str(log),
+    ])
+
+    results = _read_jsonl(ckpt)
+    assert len(results) == 1
+    assert results[0]["status"] == "infra_error"
+    assert results[0]["passed"] is False
+    assert "timed out" in results[0]["error_message"].lower()
+    assert [r for r in results if r["status"] == "scored"] == []
+
+    attempts = _read_jsonl(log)
+    assert len(attempts) == 1
+    assert attempts[0]["outcome"] == "infra_error"
+
+
+def test_default_rule_cache_path_follows_checkpoint_dir_not_cwd(tmp_path, monkeypatch):
+    tasks_dir = tmp_path / "tasks"
+    _make_task_dir(tasks_dir, task_id="st_cachepath")
+    opened: List[Path] = []
+
+    class RecordingCache:
+        def __init__(self, path):
+            opened.append(Path(path))
+
+        def lookup(self, signature: str) -> List[dict]:
+            return []
+
+        def store(self, signature: str, rule_text: str, source_task: str) -> str:
+            return "r-unused"
+
+    stub_mod = types.ModuleType("rule_cache")
+    stub_mod.failure_signature = lambda exit_code, output: "sig"
+    stub_mod.RuleCache = RecordingCache
+    monkeypatch.setitem(sys.modules, "rule_cache", stub_mod)
+    monkeypatch.setattr(run_seam_s, "build_driver", lambda cfg: FakeDriver())
+    monkeypatch.setattr(run_seam_s, "dispatch_item", _ok_calc_dispatch)
+
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    out_dir = tmp_path / "out"
+
+    run_seam_s.main([
+        "--tasks-dir", str(tasks_dir),
+        "--tiers", "fake-haiku",
+        "--repeats", "1",
+        "--checkpoint", str(out_dir / "ckpt.jsonl"),
+        "--rules", "cache",
+        "--arm", "D", "--feedback", "literal",
+    ])
+
+    assert opened == [out_dir / "rule-cache.jsonl"]

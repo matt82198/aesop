@@ -1,6 +1,7 @@
 """Behavioral tests for bench/rule_cache.py."""
 
 import builtins
+import contextlib
 import os
 import sys
 import tempfile
@@ -24,6 +25,35 @@ def _posix_work_path(*parts: str) -> str:
 
 def _win_work_path(drive: str, *parts: str) -> str:
     return "\\".join([drive + ":", *parts])
+
+
+def _run_pair(fn_a, fn_b):
+    """Run two callables from one start barrier and return (results, errors).
+
+    No barrier wait is swallowed: a broken or timed-out barrier lands in errors.
+    """
+    start_gate = threading.Barrier(2, timeout=5)
+    results = {}
+    errors = []
+
+    def worker(key, fn):
+        try:
+            start_gate.wait()
+            results[key] = fn()
+        except BaseException as exc:  # recorded; the caller asserts errors is empty
+            errors.append((key, exc))
+
+    threads = [
+        threading.Thread(target=worker, args=("a", fn_a)),
+        threading.Thread(target=worker, args=("b", fn_b)),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    if any(thread.is_alive() for thread in threads):
+        raise AssertionError("worker thread did not finish within 10s")
+    return results, errors
 
 
 class _MidWriteFailWrapper:
@@ -169,6 +199,35 @@ class RuleCacheTests(unittest.TestCase):
             failure_signature(1, "RuntimeError: same output"),
             failure_signature(2, "RuntimeError: same output"),
         )
+
+    def test_signature_keeps_identifiers_and_status_codes_distinct(self):
+        self.assertNotEqual(
+            failure_signature(1, "AssertionError: temp_dir must exist"),
+            failure_signature(1, "AssertionError: temp_file must exist"),
+        )
+        self.assertNotEqual(
+            failure_signature(1, "AssertionError: tmpfiles not cleaned"),
+            failure_signature(1, "AssertionError: tmpdata not cleaned"),
+        )
+        self.assertNotEqual(
+            failure_signature(1, "HTTPError: status:500"),
+            failure_signature(1, "HTTPError: status:404"),
+        )
+
+    def test_rule_text_with_unicode_line_separators_round_trips_as_one_rule(self):
+        cache_path = self.tmpdir / "separators.jsonl"
+        cache = RuleCache(cache_path)
+        text = "Check header then body and\u0085trailer"
+
+        rule_id = cache.store("sig-sep", text, "task-sep")
+        self.assertEqual(cache.store("sig-sep", text, "task-sep"), rule_id)
+
+        hits = cache.lookup("sig-sep")
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["rule_text"], text)
+        stats = RuleCache(cache_path).stats()
+        self.assertEqual(stats["rule_count"], 1)
+        self.assertEqual(stats["corrupt_lines"], 0)
 
     def test_fresh_cache_returns_nothing_and_creates_file_only_on_first_store(self):
         cache_path = self.tmpdir / "nested" / "dir" / "rules.jsonl"
@@ -515,61 +574,53 @@ class RuleCacheTests(unittest.TestCase):
 
         real_mkstemp = tempfile.mkstemp
 
-        def run_pair(fn_a, fn_b):
-            start_gate = threading.Barrier(2)
-            overlap_probe = threading.Barrier(2, timeout=0.05)
-            results = {}
-            errors = []
+        def hold_lock_briefly(*args, **kwargs):
+            # Widen the window so the second writer arrives while the first holds the lock.
+            time.sleep(0.05)
+            return real_mkstemp(*args, **kwargs)
 
-            def synced_mkstemp(*args, **kwargs):
-                try:
-                    overlap_probe.wait()
-                except threading.BrokenBarrierError:
-                    pass
-                return real_mkstemp(*args, **kwargs)
-
-            def worker(key, fn):
-                try:
-                    start_gate.wait(timeout=5)
-                    results[key] = fn()
-                except BaseException as exc:
-                    errors.append((key, exc))
-
-            t_a = threading.Thread(target=worker, args=("a", fn_a))
-            t_b = threading.Thread(target=worker, args=("b", fn_b))
-            with mock.patch("rule_cache.tempfile.mkstemp", side_effect=synced_mkstemp):
-                t_a.start()
-                t_b.start()
-                try:
-                    t_a.join(timeout=5)
-                    t_b.join(timeout=5)
-                finally:
-                    t_a.join(timeout=5)
-                    t_b.join(timeout=5)
-
-            self.assertFalse(t_a.is_alive())
-            self.assertFalse(t_b.is_alive())
-            self.assertEqual(errors, [])
-            return results["a"], results["b"]
-
-        id_1, id_2 = run_pair(
-            lambda: cache_a.store("sig-shared", "Rule 1 from A", "task-a"),
-            lambda: cache_b.store("sig-shared", "Rule 2 from B", "task-b"),
-        )
-        cache_c = RuleCache(cache_path)
-        stats_after_store = cache_c.stats()
+        with mock.patch("rule_cache.tempfile.mkstemp", side_effect=hold_lock_briefly):
+            results, errors = _run_pair(
+                lambda: cache_a.store("sig-shared", "Rule 1 from A", "task-a"),
+                lambda: cache_b.store("sig-shared", "Rule 2 from B", "task-b"),
+            )
+        self.assertEqual(errors, [])
+        id_1, id_2 = results["a"], results["b"]
+        stats_after_store = RuleCache(cache_path).stats()
         self.assertEqual(stats_after_store["rule_count"], 2)
         self.assertIn(id_1, stats_after_store["per_rule_fires"])
         self.assertIn(id_2, stats_after_store["per_rule_fires"])
 
-        run_pair(
-            lambda: cache_a.lookup("sig-shared"),
-            lambda: cache_b.lookup("sig-shared"),
-        )
-        cache_d = RuleCache(cache_path)
-        stats_after_lookup = cache_d.stats()
+        with mock.patch("rule_cache.tempfile.mkstemp", side_effect=hold_lock_briefly):
+            results, errors = _run_pair(
+                lambda: cache_a.lookup("sig-shared"),
+                lambda: cache_b.lookup("sig-shared"),
+            )
+        self.assertEqual(errors, [])
+        stats_after_lookup = RuleCache(cache_path).stats()
         self.assertEqual(stats_after_lookup["per_rule_fires"][id_1], 2)
         self.assertEqual(stats_after_lookup["per_rule_fires"][id_2], 2)
+
+    def test_negative_control_unlocked_cache_loses_a_store(self):
+        cache_path = self.tmpdir / "unlocked.jsonl"
+        cache_a = RuleCache(cache_path)
+        cache_b = RuleCache(cache_path)
+        both_read = threading.Barrier(2, timeout=5)
+        real_mkstemp = tempfile.mkstemp
+
+        def wait_until_both_read(*args, **kwargs):
+            # Both writers have read the file before either one replaces it.
+            both_read.wait()
+            return real_mkstemp(*args, **kwargs)
+
+        with mock.patch.object(RuleCache, "_file_lock", lambda _cache: contextlib.nullcontext()):
+            with mock.patch("rule_cache.tempfile.mkstemp", side_effect=wait_until_both_read):
+                _run_pair(
+                    lambda: cache_a.store("sig-shared", "Rule 1 from A", "task-a"),
+                    lambda: cache_b.store("sig-shared", "Rule 2 from B", "task-b"),
+                )
+        # With the lock patched out, the update is lost: only one of the two rules survives.
+        self.assertEqual(RuleCache(cache_path).stats()["rule_count"], 1)
 
         seq_path = self.tmpdir / "seq_shared.jsonl"
         seq_a = RuleCache(seq_path)
@@ -615,6 +666,36 @@ class RuleCacheTests(unittest.TestCase):
         stats_after_timeout = RuleCache(cache_path).stats()
         self.assertEqual(stats_after_timeout["rule_count"], 1)
         self.assertEqual(stats_after_timeout["per_rule_fires"], {rule_id: 1})
+
+
+    def test_windows_permission_error_breaks_stale_lock(self):
+        cache_dir = self.tmpdir / "winlock"
+        cache_path = cache_dir / "rules.jsonl"
+        cache = RuleCache(cache_path, lock_timeout=0.5, stale_lock_age=10.0)
+
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cache.lock_path.write_text("stale\n", encoding="utf-8")
+        stale_ts = time.time() - 30.0
+        os.utime(cache.lock_path, (stale_ts, stale_ts))
+
+        real_open = os.open
+        lock_str = str(cache.lock_path)
+        raised = []
+
+        def permission_error_while_lock_exists(path, flags, *args, **kwargs):
+            if str(path) == lock_str and (flags & os.O_EXCL) and os.path.exists(lock_str):
+                raised.append(path)
+                raise PermissionError(13, "simulated Windows sharing violation", path)
+            return real_open(path, flags, *args, **kwargs)
+
+        with mock.patch("rule_cache._IS_WINDOWS", True, create=True):
+            with mock.patch("rule_cache.os.open", side_effect=permission_error_while_lock_exists):
+                rule_id = cache.store("sig-winlock", "Rule after Windows lock", "task-w")
+
+        self.assertGreaterEqual(len(raised), 1)
+        self.assertFalse(cache.lock_path.exists())
+        hits = RuleCache(cache_path).lookup("sig-winlock")
+        self.assertEqual([h["id"] for h in hits], [rule_id])
 
 
 if __name__ == "__main__":
