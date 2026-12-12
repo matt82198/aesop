@@ -75,6 +75,7 @@ if str(DRIVER_DIR) not in sys.path:
 from agent_driver import AgentDriver, CommandResult
 from proc_util import kill_process_tree, run_shell_bounded
 from wave_bridge import build_manifest_item, dispatch_item
+from wave_checks import git_facts, item_self_check, owner_paths, repo_head, run_item_gate, self_check_passed
 from verification_policy import verification_policy
 from brief_lint import apply_brief_lint, is_strict
 from repeat_failure import (
@@ -370,6 +371,7 @@ def _item_fingerprint(item: Dict[str, Any]) -> str:
         str: hex sha1 over the canonical identity fields.
     """
     basis = {
+        **{key: item[key] for key in ("shardMode", "expectedTests") if key in item},
         "slug": item.get("slug"),
         "prompt": item.get("prompt"),
         "ownsFiles": sorted(str(f) for f in (item.get("ownsFiles") or [])),
@@ -672,7 +674,7 @@ def _run_and_capture_test_output(
 
     NOTE: This returns the FAILURE tail only (strict no-op when test passes).
     Timeout and exceptions are silent (no-op): we never enrich with speculative
-    output or error noise. Exit 5 is pytest's "no tests collected" — also no-op.
+    output or error noise. Exit 5 is pytest's "no tests collected" â€” also no-op.
     The prompt stays byte-identical to today if the test passes pre-dispatch,
     times out, is absent, or exits with code 5.
     """
@@ -1854,8 +1856,8 @@ def _try_resume_from_journal(
         )
 
     try:
-        test_result = driver.run_command(test_cmd, cwd=workdir)
-        if test_result.exit_code == 0:
+        test_result, facts = run_item_gate(driver, item, workdir)
+        if (facts["green"] if facts is not None else test_result.exit_code == 0):
             return (
                 item_index,
                 {
@@ -1868,6 +1870,7 @@ def _try_resume_from_journal(
                     "filesWritten": journal_files_written,
                     "skipped_from_journal": True,
                     "trust_verified": True,
+                    **({"shard": facts} if facts is not None else {}),
                 },
             )
         with resume_stats_lock:
@@ -1880,7 +1883,8 @@ def _try_resume_from_journal(
                 "verified": False,
                 "testExit": test_result.exit_code,
                 "repairs": 0,
-                "error": "trust-verify test failed (re-run)",
+                "error": facts["reason"] if facts else "trust-verify test failed (re-run)",
+                **({"shard": facts} if facts is not None else {}),
                 "filesWritten": [],
                 "skipped_from_journal": True,
                 "trust_verified": False,
@@ -2032,6 +2036,7 @@ def _dispatch_and_journal(
             "testStdout": dispatch_result.get("testStdout", ""),
             "testStderr": dispatch_result.get("testStderr", ""),
             "reason": dispatch_result.get("reason"),
+            **({"shard": dispatch_result["shard"]} if "shard" in dispatch_result else {}),
             "gateFailures": dispatch_result.get("gateFailures", []),
         }
 
@@ -2213,6 +2218,30 @@ def _build_items_parallel(
 # ------------------------------------------------------------------------
 
 
+def _check_built_item(item, built, driver, previous_files=()):
+    """Gate the selected manifest item using its actual build or repair report."""
+    if not item.get("selfCheckCmd"):
+        return
+    files = built.get("filesWritten")
+    if previous_files and isinstance(files, list) and all(isinstance(f, str) for f in [*previous_files, *files]):
+        files = list(dict.fromkeys([*previous_files, *files]))
+        built["filesWritten"] = files
+    if not built.get("verified"):
+        # A failed repair can leave the output unreadable before a new check runs.
+        # Keep the last observed failure alongside the new dispatch error.
+        if built.get("selfCheck", {}).get("passed"):
+            built.pop("selfCheck")
+        return
+    root = Path(item.get("workDir", ".")).resolve()
+    facts = item_self_check({"selfCheckCmd": item["selfCheckCmd"], "filesWritten": files},
+                            root, driver.run_command)
+    passed = self_check_passed(facts)
+    built["selfCheck"] = {**facts, "passed": passed}
+    if not passed:
+        built["verified"] = False
+        built["error"] = f"self-check {built['slug']}: {json.dumps(facts)}"
+
+
 def _repair_one_round(
     failed_items: List[Tuple[int, Dict[str, Any], Dict[str, Any]]],
     driver: AgentDriver,
@@ -2296,10 +2325,16 @@ def _repair_one_round(
             manifest_item = build_manifest_item(driver, repair_item)
             dispatch_result = dispatch_item(driver, manifest_item, workdir=workdir)
 
+            if "shard" in dispatch_result:
+                item_result["shard"] = dispatch_result["shard"]
+            else:
+                item_result.pop("shard", None)
             item_result["verified"] = dispatch_result.get("verified", False)
             item_result["testExit"] = dispatch_result.get("testExit")
             item_result["error"] = dispatch_result.get("error")
+            previous_files = item_result.get("filesWritten") or []
             item_result["filesWritten"] = dispatch_result.get("filesWritten", [])
+            _check_built_item(item, item_result, driver, previous_files)
             # Refresh captured test output from THIS round so the next repair
             # round's LAST TEST OUTPUT is the latest, not round 0's.
             item_result["testStdout"] = dispatch_result.get("testStdout", "")
@@ -2434,9 +2469,10 @@ def _verify_exact_gate(
             continue
 
         try:
-            rerun_result = driver.run_command(test_cmd, cwd=workdir)
-            # EXACT GATE VERDICT: only exit 0 = true pass.
-            if rerun_result.exit_code != 0:
+            rerun_result, facts = run_item_gate(driver, original_item, workdir)
+            if facts is not None:
+                item_result["shard"] = facts
+            if rerun_result.exit_code != 0 or (facts and not facts["green"]):
                 item_result["verified"] = False
                 item_result["fake_green"] = True
                 item_result["gate_test_exit"] = rerun_result.exit_code
@@ -2531,10 +2567,16 @@ def _repair_refuted_item(
         manifest_item = build_manifest_item(driver, repair_item)
         dispatch_result = dispatch_item(driver, manifest_item, workdir=workdir)
 
+        if "shard" in dispatch_result:
+            item_result["shard"] = dispatch_result["shard"]
+        else:
+            item_result.pop("shard", None)
         item_result["verified"] = dispatch_result.get("verified", False)
         item_result["testExit"] = dispatch_result.get("testExit")
         item_result["error"] = dispatch_result.get("error")
+        previous_files = item_result.get("filesWritten") or []
         item_result["filesWritten"] = dispatch_result.get("filesWritten", [])
+        _check_built_item(item, item_result, driver, previous_files)
         item_result["repairs"] = item_result.get("repairs", 0) + 1
 
         if state_dir:
@@ -3170,6 +3212,7 @@ def _run_wave_inner(
         return result
 
     result["preflight_ok"] = True
+    bases = {repo: repo_head(repo) for repo in {item["repo"] for item in items}} if git else {}
 
     # ========================================================================
     # PHASE 2: Resolve verification policy ONCE
@@ -3203,6 +3246,12 @@ def _run_wave_inner(
         pre_dispatch_repro_enabled=pre_dispatch_repro_enabled,
         pre_dispatch_repro_timeout=pre_dispatch_repro_timeout,
     )
+    for entry in built_items:
+        _, item, built = entry
+        if built.get("verified"):
+            _check_built_item(item, built, driver)
+            if not built["verified"] and not built.get("claim_skipped"):
+                failed_items.append(entry)
     result["built"] = [item_result for _, _, item_result in built_items]
 
     # ====================================================================
@@ -3252,9 +3301,23 @@ def _run_wave_inner(
     # ========================================================================
     # PHASE 7: Per-repo ship (git operations, if configured)
     # ========================================================================
+    for built in result["built"]:
+        if not built.get("verified") and (built.get("testStdout") or built.get("testStderr")):
+            diagnostic = "\n".join((built.get("testStdout") or "", built.get("testStderr") or ""))
+            built["observedOwners"] = owner_paths(diagnostic, items)
+
     if git is not None:
         if _ship_verified_items_per_repo(git, items, result, driver, claim_ctx):
             return result
+        for shipped in result.get("shipped_repos", []):
+            if shipped.get("committed"):
+                try:
+                    shipped["gitFacts"] = git_facts(shipped["repo"], bases.get(shipped["repo"]), shipped.get("sha"))
+                except (ValueError, OSError, subprocess.SubprocessError):
+                    shipped["gitFacts"] = None
+                shipped["items_count"] = shipped["files_count"]
+                facts = shipped["gitFacts"]
+                shipped["files_count"] = facts["fileCount"] if facts else None
 
     return result
 
@@ -3305,6 +3368,12 @@ def result_to_report(wave_result: Dict[str, Any]) -> Dict[str, Any]:
         "aborted": wave_result.get("aborted", False),
     }
 
+    if built_items and all("shard" in item for item in built_items):
+        for metric in ("passed", "skipped", "failed"):
+            counts = [item["shard"][metric] for item in built_items]
+            report["integration"][metric] = sum(counts) if all(n is not None for n in counts) else None
+    if "shipped_repos" in wave_result:
+        report["shipped_repos"] = wave_result["shipped_repos"]
     return report
 
 

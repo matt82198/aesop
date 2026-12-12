@@ -53,6 +53,7 @@ from agent_driver import (
     ROLE_WORKER,
 )
 from verification_policy import verification_policy
+from wave_checks import run_item_gate
 from model_output_gate import MAX_REGENS, REASON_MALFORMED, gate_worker_output
 
 
@@ -287,17 +288,18 @@ def dispatch_item(
                 "testStderr": "",
             }
 
-        test_result = driver.run_command(test_cmd, cwd=exec_workdir)
+        test_result, facts = run_item_gate(driver, item, exec_workdir)
 
         # Decision: ok=True ONLY if test exit code is 0.
-        ok = test_result.exit_code == 0
+        ok = facts["green"] if facts is not None else test_result.exit_code == 0
 
         return {
             "route": "driver",
             "ok": ok,
             "testExit": test_result.exit_code,
             "filesWritten": list(result.files_written or []),
-            "error": None if ok else f"test failed with exit {test_result.exit_code}",
+            "error": None if ok else (facts["reason"] if facts else f"test failed with exit {test_result.exit_code}"),
+            **({"shard": facts} if facts is not None else {}),
             "workerId": result.worker_id,
             "verified": ok,  # Verified if and only if test passed (exit 0)
             "gateFailures": gate_failures,

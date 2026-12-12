@@ -74,7 +74,7 @@ def _as_text(value):
 
 
 def run_shell_bounded(command, cwd=None, timeout_s=120.0):
-    """Run `command` through the platform shell, hard-bounded by timeout_s.
+    """Run a command string through the platform shell, or an argv list directly.
 
     Returns CommandResult. On timeout: exit 124, partial output preserved,
     stderr carries a "Command timed out" note. On spawn failure: exit 127.
@@ -91,7 +91,7 @@ def run_shell_bounded(command, cwd=None, timeout_s=120.0):
         proc = subprocess.Popen(
             command,
             cwd=cwd,
-            shell=True,
+            shell=isinstance(command, str),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,

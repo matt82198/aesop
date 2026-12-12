@@ -38,6 +38,8 @@ Time estimates: 3–5 min (typo/config), 5–10 min (function/test), 10–15 min
 - Scope: reproduce, change location, test command, commit message template
 - Constraints: never modify CLAUDE.md/STATE.md, must pass pre-commit hook, no external calls
 
+The buildsystem template calls `aesop wave check` for manifest-bound command exits and missing files, shard totals, failure ownership, and Git facts. Unverified counts stay null.
+
 **Preflight guard invariant** (wave-flat-dispatch.template.mjs):
 - No two backlog items may own the same file or directory
 - Each item assigned to exactly one agent
