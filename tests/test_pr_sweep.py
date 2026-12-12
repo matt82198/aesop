@@ -1656,5 +1656,98 @@ class TestNoChecksIsolationAndRepoDedup(PrSweepTestCase):
         })
 
 
+class MultiRepoFakeGh:
+    def __init__(self, repos, *, auth_ok=True):
+        self.repos, self.auth_ok, self.calls = repos, auth_ok, []
+
+    def _repo_from(self, args):
+        if "--repo" in args: return args[args.index("--repo") + 1]
+        if args[:2] == ("repo", "view") and len(args) >= 3 and not str(args[2]).startswith("-"): return args[2]
+        return next(iter(self.repos))
+
+    def __call__(self, *args):
+        self.calls.append(args)
+        if args[:2] == ("auth", "status"): return "" if self.auth_ok else {"error": "not logged in", "rc": 1}
+        repo = self._repo_from(args); cfg = self.repos[repo]
+        if args[:2] in cfg.get("fail_on", {}): return {"error": cfg["fail_on"][args[:2]], "rc": 1}
+        if args[:2] == ("repo", "view"):
+            res = {"nameWithOwner": repo, "defaultBranchRef": {"name": cfg.get("branch", "main")}}
+            if "isArchived" in cfg: res["isArchived"] = cfg["isArchived"]
+            return res
+        if args[:2] == ("pr", "list"): return cfg.get("prs", [])
+        if args[:2] == ("pr", "view"):
+            listed = next((p for p in cfg.get("prs", []) if p["number"] == int(args[2])), {})
+            return {"state": listed.get("state", "OPEN"), "isDraft": listed.get("isDraft", False),
+                    "baseRefName": listed.get("baseRefName", "main"), "headRefOid": listed.get("headRefOid", ""),
+                    "autoMergeRequest": listed.get("autoMergeRequest"), "labels": listed.get("labels", []),
+                    "statusCheckRollup": [{"name": "ci", "conclusion": "SUCCESS"}], "commits": [], "comments": []}
+        if args[:2] == ("pr", "checks"): return cfg.get("checks_by_pr", {}).get(int(args[2]), [])
+        return ""
+
+    def calls_matching(self, *prefix): return [c for c in self.calls if c[:len(prefix)] == prefix]
+
+
+class TestReposManifestMultiRepo(PrSweepTestCase):
+    def _run_manifest(self, fake, manifest_path, verdicts, extra_argv=None):
+        write_ledger(self.ledger_path, verdicts)
+        argv = ["--repos-manifest", str(manifest_path), "--queue-path", str(self.queue_path)] + list(extra_argv or [])
+        out, err = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, {"AESOP_REVIEW_LEDGER": str(self.ledger_path)}), \
+                patch.object(self.module, "gh", fake), redirect_stdout(out), redirect_stderr(err):
+            rc = self.module.main(argv)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_multi_repo_manifest_honors_held_matt_and_excludes_archived_removed(self):
+        manifest = Path(self._tmp.name) / "repos.json"
+        manifest.write_text(json.dumps({"repos": [
+            {"repo": "acme/active-a", "held_matt_prs": [10]}, {"repo": "acme/active-b"},
+            {"repo": "acme/old-arch", "archived": True}, {"repo": "acme/old-rem", "status": "REMOVED"},
+            {"repo": "acme/repo-held", "status": "HELD_MATT"},
+        ]}), encoding="utf-8")
+        pr10 = make_pr(10, auto_merge=True, head="1" * 40, now=self.now)
+        pr11 = make_pr(11, auto_merge=False, head="2" * 40, labels=["held-matt"], now=self.now)
+        pr12 = make_pr(12, auto_merge=False, head="3" * 40, now=self.now)
+        pr20 = make_pr(20, auto_merge=True, merge_state="DIRTY", head="4" * 40, now=self.now)
+        fake = MultiRepoFakeGh({"acme/active-a": {"prs": [pr10, pr11, pr12]}, "acme/active-b": {"prs": [pr20]}})
+        verdicts = [ledger_row(11, "2" * 40, "APPROVED", repo="acme/active-a"),
+                    ledger_row(12, "3" * 40, "APPROVED", repo="acme/active-a"),
+                    ledger_row(20, "4" * 40, "APPROVED", repo="acme/active-b")]
+        rc, out, err = self._run_manifest(fake, manifest, verdicts, extra_argv=["--json"])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual([(c[2], "--auto" in c) for c in fake.calls_matching("pr", "merge")], [("12", True)])
+        self.assertFalse(any(k in str(c) for c in fake.calls for k in ("old-arch", "old-rem", "repo-held")))
+        payload = json.loads(out[out.index("{"):])
+        self.assertEqual(payload["repos_swept"], ["acme/active-a", "acme/active-b"])
+        self.assertEqual({e["repo"] for e in payload["excluded_repos"]}, {"acme/old-arch", "acme/old-rem"})
+        self.assertEqual(payload["held_repos"], ["acme/repo-held"])
+        events = [json.loads(l) for l in self.queue_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+        self.assertEqual([(e["repo"], e["pr"], e["type"]) for e in events], [("acme/active-b", 20, "pr.dirty")])
+
+    def test_repos_manifest_fail_closed_validation_archived_github_and_read_barrier(self):
+        fake_empty = MultiRepoFakeGh({})
+        self.assertEqual(self._run_manifest(fake_empty, Path(self._tmp.name) / "x.json", [], ["--repo", "acme/a"])[0], 2)
+        bad_payloads = [
+            None, "{bad", '{"repos":[],"repos":[]}', '[{"name":"no-owner"}]',
+            json.dumps([{"repo": "acme/a"}, {"repo": "ACME/A"}]), json.dumps([{"repo": "acme/a", "archived": "yes"}]),
+            json.dumps([{"repo": "acme/a", "status": "BOGUS"}]),
+            json.dumps([{"repo": "acme/a", "archived": True, "status": "ACTIVE"}]),
+            json.dumps([{"repo": "acme/a", "held_matt_prs": [True]}]),
+        ]
+        for idx, raw in enumerate(bad_payloads):
+            p = Path(self._tmp.name) / ("m%d.json" % idx)
+            if raw is not None: p.write_text(raw, encoding="utf-8")
+            self.assertEqual(self._run_manifest(fake_empty, p, [])[0], 2, f"case {idx} should fail closed")
+        good = Path(self._tmp.name) / "two.json"
+        good.write_text(json.dumps([{"repo": "acme/a"}, {"repo": "acme/b"}]), encoding="utf-8")
+        pr1, pr2 = make_pr(1, auto_merge=False, head="1" * 40, now=self.now), make_pr(2, auto_merge=False, head="2" * 40, now=self.now)
+        verdicts = [ledger_row(1, "1" * 40, "APPROVED", repo="acme/a"), ledger_row(2, "2" * 40, "APPROVED", repo="acme/b")]
+        fake_arch = MultiRepoFakeGh({"acme/a": {"prs": [pr1]}, "acme/b": {"prs": [pr2], "isArchived": True}})
+        self.assertEqual(self._run_manifest(fake_arch, good, verdicts)[0], 3)
+        self.assertEqual(fake_arch.calls_matching("pr", "merge"), [])
+        fake_502 = MultiRepoFakeGh({"acme/a": {"prs": [pr1]}, "acme/b": {"prs": [pr2], "checks_by_pr": {2: {"error": "HTTP 502: bad gateway", "rc": 1}}}})
+        self.assertEqual(self._run_manifest(fake_502, good, verdicts)[0], 3)
+        self.assertEqual(fake_502.calls_matching("pr", "merge"), [])
+
+
 if __name__ == "__main__":
     unittest.main()
