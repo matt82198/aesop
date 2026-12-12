@@ -227,6 +227,8 @@ SCRUBBED_ENV_VARS = (
     # secret (or key path) would let that code forge an accepted receipt. Only the parent
     # signing call in main() reads these; matrix parts never do.
     "AESOP_RECEIPT_KEY", "AESOP_RECEIPT_HMAC_SECRET",
+    # Harness actor dispatch variables: read by the parent emitter, never test children.
+    "AESOP_RECEIPT_ACTOR", "AESOP_ACTOR_KIND", "AESOP_ACTOR_ID", "AESOP_LANE", "AESOP_DISPATCH_SHA256",
     # ci_shard_runner._arm_isolation_tripwire() returns without running the isolation tripwire when
     # this is set, so an inherited value would run the receipt matrix with the tripwire disabled.
     "AESOP_CI_SHARD_TRIPWIRE_ARMED",
@@ -865,7 +867,7 @@ def matrix_lock(lock_dir, wait_s=None, poll_s=MATRIX_LOCK_POLL_S):
         release_matrix_lock(lock_dir, token)
 
 
-def run_matrix(repo, names, registry=None, jobs=1, wsl_status_fn=None):
+def run_matrix(repo, names, registry=None, jobs=1, wsl_status_fn=None, *, environ=None):
     """Run every runnable part (in parallel up to `jobs`) in a detached throwaway worktree;
     return (parts, skipped). Caller tree is verified untouched via tripwire.
 
@@ -936,7 +938,7 @@ def run_matrix(repo, names, registry=None, jobs=1, wsl_status_fn=None):
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(jobs))) as pool:
             log_dir_sha = state_before["head"] if state_before is not None else None
             futs = {pool.submit(run_part, repo, n, registry[n], _part_cwd(n),
-                                part_log_path(repo, log_dir_sha, n) if log_dir_sha else None): n
+                                part_log_path(repo, log_dir_sha, n) if log_dir_sha else None, environ=environ): n
                     for n in runnable}
             for fut in concurrent.futures.as_completed(futs):
                 part = fut.result()
@@ -1047,13 +1049,51 @@ def non_github_remote(repo):
     return {"skipped": "non-github-remote", "remote": remote}
 
 
-def build_receipt(repo, parts, skipped, slug=None, main_ref=None, profile="scoped"):
+RECEIPT_ACTOR_ENV = "AESOP_RECEIPT_ACTOR"
+ACTOR_KINDS = (
+    "orchestrator", "haiku", "agy-headless", "agy-interactive",
+    "codex-cli", "codex-app", "ci-bot", "autoflush",
+)
+
+
+def _actor_from_env(environ):
+    raw_switch = environ.get(RECEIPT_ACTOR_ENV)
+    if not (isinstance(raw_switch, str) and raw_switch.strip() == "1"):
+        return None
+    raw_kind = environ.get("AESOP_ACTOR_KIND")
+    if not isinstance(raw_kind, str) or not raw_kind.strip():
+        raise ReceiptError(
+            "AESOP_RECEIPT_ACTOR=1 requires AESOP_ACTOR_KIND (expected one of: %s)"
+            % ", ".join(ACTOR_KINDS)
+        )
+    if raw_kind not in ACTOR_KINDS:
+        raise ReceiptError(
+            "AESOP_RECEIPT_ACTOR=1 invalid AESOP_ACTOR_KIND %r (expected one of: %s)"
+            % (raw_kind, ", ".join(ACTOR_KINDS))
+        )
+    raw_id = environ.get("AESOP_ACTOR_ID")
+    if not isinstance(raw_id, str) or not raw_id.strip():
+        raise ReceiptError("AESOP_RECEIPT_ACTOR=1 requires non-empty AESOP_ACTOR_ID")
+    raw_lane = environ.get("AESOP_LANE")
+    lane = raw_lane if isinstance(raw_lane, str) and raw_lane.strip() else None
+    raw_dispatch = environ.get("AESOP_DISPATCH_SHA256")
+    dispatch = raw_dispatch if isinstance(raw_dispatch, str) and raw_dispatch.strip() else None
+    return {"kind": raw_kind, "id": raw_id, "lane": lane, "dispatch_sha256": dispatch}
+
+
+# Note: `actor` NAMES the acting agent from harness dispatch variables; it does not
+# authenticate it, because every local agent kind can still read the same box key (audit F-2).
+def build_receipt(repo, parts, skipped, slug=None, main_ref=None, profile="scoped", environ=None, *, part_environ=None):
+    source_env = os.environ if environ is None else environ
+    if part_environ is None:
+        part_environ = source_env
+    actor = _actor_from_env(source_env)
     repo = Path(repo)
     head = _git(repo, "rev-parse", "HEAD")
     trunk = resolve_trunk(repo, main_ref)
-    return {
+    receipt = {
         "schema": 1,
-        "schema_version": 2,
+        "schema_version": 2 if actor is None else 3,
         "profile": profile,
         "repo": slug or repo_slug(repo) or "unknown",
         "head_sha": head,
@@ -1067,9 +1107,12 @@ def build_receipt(repo, parts, skipped, slug=None, main_ref=None, profile="scope
             "python": platform.python_version(),
             "hostname_hash": hashlib.sha256(socket.gethostname().encode("utf-8")).hexdigest()[:16],
         },
-        "env": {"scrubbed": scrub_child_env(os.environ)[1]},  # names only: what the parts did not see
+        "env": {"scrubbed": scrub_child_env(part_environ)[1]},  # names only: what the parts did not see
         "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
+    if actor is not None:
+        receipt["actor"] = actor
+    return receipt
 
 
 def _shards_ran(parts):
@@ -1248,6 +1291,8 @@ def main(argv=None, registry=None, gh_runner=None, environ=None):
             raise ReceiptError("scheme ed25519 needs --key, $%s, or ~/.aesop/receipt_key.pem" % rc.KEY_ENV)
         if scheme == "hmac-sha256" and not secret:
             raise ReceiptError("scheme hmac-sha256 needs $%s" % rc.HMAC_ENV)
+        # Validate opted-in actor config before running the matrix so an invalid actor fails fast and writes nothing.
+        _actor_from_env(environ)
 
         # Determine profile and matrix to run
         profile = _resolve_profile(environ)
@@ -1295,9 +1340,11 @@ def main(argv=None, registry=None, gh_runner=None, environ=None):
         # One emitter's matrix at a time on this box. Acquired before any part starts, so the wait
         # never counts against a part's PART_TIMEOUT budget; an expired wait raises ReceiptError (exit 2).
         with matrix_lock(default_matrix_lock_dir(environ), wait_s=matrix_lock_wait_seconds(environ)):
-            parts, skipped = run_matrix(repo, names, registry=registry, jobs=args.jobs)
+            part_environ = os.environ.copy()
+            parts, skipped = run_matrix(repo, names, registry=registry, jobs=args.jobs, environ=part_environ)
         skipped = skipped + scope_skips
-        receipt = build_receipt(repo, parts, skipped, slug=args.slug, main_ref=trunk, profile=profile)
+        receipt = build_receipt(repo, parts, skipped, slug=args.slug, main_ref=trunk, profile=profile,
+                                environ=environ, part_environ=part_environ)
         if args.post:
             # Recorded before signing: "not posted, and why" is part of the signed record.
             not_posted = non_github_remote(repo)
