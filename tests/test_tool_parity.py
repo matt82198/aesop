@@ -81,28 +81,42 @@ class TestToolParity(unittest.TestCase):
             rc, out, err = self.cli(directory, "heartbeat.py", "check")
             self.assertEqual((rc, set(out.splitlines()), err), (1, expected, ""))
 
-    def compare_marks(self, args, initial, expected, code):
-        for directory in (FLEET, TOOLS):
-            self.seen.write_bytes(initial)
-            rc, _, err = self.cli(directory, "inbox_drain.py", *args)
-            self.assertEqual((rc, self.seen.read_bytes()), (code, expected), err)
-
     @requires_fleet
     def test_refuse_invalid_mark(self):
-        self.compare_marks(["mark", "2026-02-30"], b"", b"", 1)
+        for directory in (FLEET, TOOLS):
+            with self.subTest(directory=directory):
+                self.seen.write_bytes(b"")
+                rc, _, err = self.cli(directory, "inbox_drain.py", "mark", "2026-02-30")
+                self.assertEqual(rc, 1, err)
+                self.assertIn("mark refused: '2026-02-30' is not an ISO timestamp", err)
+                self.assertEqual(self.seen.read_bytes(), b"")
 
     @requires_fleet
     def test_refuse_invalid_batch_before_writing(self):
         self.inbox.write_text(f"- [{STAMP}] seen\n- [{NEXT}] ok\n- [42] bad\n", encoding="utf-8")
         initial = (STAMP + "\n").encode()
-        self.compare_marks(["mark-all"], initial, initial, 1)
+        for directory in (FLEET, TOOLS):
+            with self.subTest(directory=directory):
+                self.seen.write_bytes(initial)
+                rc, _, err = self.cli(directory, "inbox_drain.py", "mark-all")
+                self.assertEqual(rc, 1, err)
+                self.assertIn("mark-all refused:", err)
+                self.assertIn("'42' is not an ISO timestamp", err)
+                self.assertEqual(self.seen.read_bytes(), initial)
 
     @requires_fleet
     def test_mark_idempotence_and_batch(self):
         self.inbox.write_text(f"- [{STAMP}] seen\n- [{NEXT}] new\n", encoding="utf-8")
         initial = (STAMP + "\n").encode()
-        self.compare_marks(["mark", STAMP], initial, initial, 0)
-        self.compare_marks(["mark-all"], initial, initial + (NEXT + os.linesep).encode(), 0)
+        for directory in (FLEET, TOOLS):
+            with self.subTest(directory=directory):
+                self.seen.write_bytes(initial)
+                rc, _, err = self.cli(directory, "inbox_drain.py", "mark", STAMP)
+                self.assertEqual(rc, 0, err)
+                self.assertEqual(self.seen.read_bytes(), initial)
+                rc, _, err = self.cli(directory, "inbox_drain.py", "mark-all")
+                self.assertEqual(rc, 0, err)
+                self.assertEqual(self.seen.read_bytes(), initial + (NEXT + os.linesep).encode())
 
     @requires_fleet
     def test_unreadable_inbox(self):
