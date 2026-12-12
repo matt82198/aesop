@@ -1599,5 +1599,62 @@ class TestDualReviewLedgerFallback(PrSweepTestCase):
         self.assertIn(str((wt_repo / ".aesop-review" / "ledger.jsonl").name), err)
 
 
+class TestNoChecksIsolationAndRepoDedup(PrSweepTestCase):
+    def test_no_checks_holds_only_affected_pr_retains_conflict_and_keeps_others_moving(self):
+        pr1 = make_pr(1572, auto_merge=True, merge_state="DIRTY", head="1" * 40, now=self.now)
+        pr2 = make_pr(1599, auto_merge=False, merge_state="DIRTY", head="2" * 40, now=self.now)
+        pr3 = make_pr(1605, auto_merge=False, merge_state="CLEAN", head="3" * 40, now=self.now)
+        fake = FakeGh([pr1, pr2, pr3], checks_by_pr={
+            1572: [{"name": "ci", "bucket": "pass"}],
+            1599: {"error": "no checks reported on the 'fix/receipt-actor-identity' branch", "rc": 1},
+            1605: [{"name": "ci", "bucket": "pass"}],
+        })
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = self.run_sweep(fake)
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertIn("HOLD #1599", out.getvalue())
+        self.assertIn("no checks reported", out.getvalue().lower())
+        armed = [c[2] for c in fake.calls_matching("pr", "merge") if "--auto" in c]
+        self.assertEqual(armed, ["1605"])
+        events = [json.loads(l) for l in self.queue_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+        self.assertEqual({(e["pr"], e["type"]) for e in events}, {(1572, "pr.dirty"), (1599, "pr.dirty")})
+
+    def test_no_checks_distinct_from_exempt_systemic_error_aborts_and_recheck_blocks(self):
+        pr_ok = make_pr(10, auto_merge=False, head="a" * 40, now=self.now)
+        fake_ex = FakeGh([pr_ok], fail_on={("pr", "checks"): "no required checks reported on the 'f' branch"})
+        self.assertEqual(self.run_sweep(fake_ex), 0)
+        self.assertEqual(len(fake_ex.calls_matching("pr", "merge")), 1)
+        pr_bad = make_pr(12, auto_merge=False, head="b" * 40, now=self.now)
+        fake_err = FakeGh([pr_ok, pr_bad], checks_by_pr={
+            10: [{"name": "ci", "bucket": "pass"}],
+            12: {"error": "HTTP 502: bad gateway", "rc": 1},
+        })
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(self.run_sweep(fake_err), 3)
+        self.assertEqual(fake_err.calls_matching("pr", "merge"), [])
+        write_ledger(self.ledger_path, [ledger_row(10, "a" * 40, "APPROVED", repo="acme/repo")])
+        fake_nc = FakeGh([pr_ok], checks_by_pr={10: {"error": "no checks reported on the 'f' branch", "rc": 1}})
+        with patch.object(self.module, "gh", fake_nc):
+            ok, _head, reason = self.module.recheck_before_arm(
+                10, "a" * 40, repo="acme/repo", trunk="main", ledger_path=self.ledger_path)
+        self.assertFalse(ok)
+        self.assertIn("no checks", reason.lower())
+
+    def test_signal_dedup_keys_by_repo_pr_head_and_event_type(self):
+        head = "c" * 40
+        red_check = [{"name": "ci", "bucket": "fail", "startedAt": iso(60, self.now)}]
+        for repo in ("acme/repo-a", "acme/repo-b", "ACME/REPO-A"):
+            pr = make_pr(42, auto_merge=True, merge_state="DIRTY", head=head, now=self.now)
+            fake = FakeGh([pr], repo=repo, checks_by_pr={42: red_check})
+            self.assertEqual(self.run_sweep(fake), 0)
+        events = [json.loads(l) for l in self.queue_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+        self.assertEqual(len(events), 4, events)
+        self.assertEqual({(e["repo"].lower(), e["pr"], e["head"], e["type"]) for e in events}, {
+            ("acme/repo-a", 42, head, "pr.dirty"), ("acme/repo-a", 42, head, "pr.red"),
+            ("acme/repo-b", 42, head, "pr.dirty"), ("acme/repo-b", 42, head, "pr.red"),
+        })
+
+
 if __name__ == "__main__":
     unittest.main()
