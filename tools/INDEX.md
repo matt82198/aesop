@@ -193,6 +193,7 @@ listed by adding an `INDEX: <one-liner>` line to its module docstring/header.
 - `transcript_timeline.py` -- Extract Write/Edit/Read timeline from transcripts
 - `verify_activity_filter.py` -- Browser proof (Playwright): Activity-view agent status filter; exit 0=proven/1=failed, --allow-skip only browserless
 - `verify_agent_inspector.py` -- Browser proof (Playwright): Agent Inspector drawer (/api/agent?id=); exit 0=proven/1=failed, --allow-skip only browserless
+- `verify_ci_attestation.py` -- Verify a CI attestation against base-owned policy and local Git objects.
 - `verify_cost_forecast.py` -- Playwright proof for CostForecast: trend chart, metrics panel, ceiling alerts, populated/empty phases (5-day ledger / <2d data)
 - `verify_cost_panel.py` -- Browser proof for the dashboard cost panel (playwright; renders panel and asserts on cost data).
 - `verify_cost_summary_drawer.py` -- Playwright proof for CostSummaryDrawer: toggle, metrics, aria-hidden, populated/empty phases
