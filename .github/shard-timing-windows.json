@@ -94,6 +94,7 @@
   "tests/test_decision_schemas.py": 0.057,
   "tests/test_defect_escape.py": 4.173,
   "tests/test_dep_graph.py": 0.035,
+  "tests/test_dependabot_config.py": 1.0,
   "tests/test_deterministic_harness_doc.py": 0.01,
   "tests/test_dispatch_lint.py": 0.524,
   "tests/test_doc_links.py": 0.008,
