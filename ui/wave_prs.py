@@ -92,6 +92,20 @@ def _run(cmd):
     return proc.returncode == 0, proc.stdout or "", proc.stderr or ""
 
 
+def _is_valid_status_check_rollup(status_check_rollup):
+    """True when statusCheckRollup is a list of check objects with string/null fields."""
+    if not isinstance(status_check_rollup, list):
+        return False
+    for check in status_check_rollup:
+        if not isinstance(check, dict):
+            return False
+        for field in ("state", "status", "conclusion"):
+            val = check.get(field)
+            if val is not None and not isinstance(val, str):
+                return False
+    return True
+
+
 def _rollup_ci(status_check_rollup):
     """Reduce gh's statusCheckRollup list to one state.
 
@@ -196,9 +210,17 @@ def _collect_prs(repo_slug=""):
     except (ValueError, TypeError):
         return False, (f"{repo_slug}: Could not parse gh output." if repo_slug else "Could not parse gh output."), []
 
+    if not isinstance(raw, list):
+        return False, (f"{repo_slug}: Could not parse gh output." if repo_slug else "Could not parse gh output."), []
+
     prs = []
     for item in raw:
-        ci = _rollup_ci(item.get("statusCheckRollup"))
+        if not isinstance(item, dict):
+            return False, (f"{repo_slug}: Could not parse gh output." if repo_slug else "Could not parse gh output."), []
+        rollup = item.get("statusCheckRollup")
+        if rollup is not None and not _is_valid_status_check_rollup(rollup):
+            return False, (f"{repo_slug}: Could not parse gh output." if repo_slug else "Could not parse gh output."), []
+        ci = _rollup_ci(rollup)
         mergeable = item.get("mergeable") or "UNKNOWN"
         raw_ms = item.get("mergeStateStatus")
         merge_state = raw_ms.strip().upper() if isinstance(raw_ms, str) and raw_ms.strip() else "UNKNOWN"
@@ -237,8 +259,11 @@ def _read_pr_board(board_path):
         if state not in _LIFECYCLE_STATES or (head_sha is None and state in _HEAD_BOUND_STATES) or not isinstance(owner, str) or not owner.strip() or not isinstance(action, str) or not action.strip() or (action.strip().lower() == "land" and state != "READY_TO_LAND"):
             return False, f"Invalid lifecycle fields in pr-board.json for {repo}#{pr}", []
         raw_ci = str(row.get("ci") or row.get("ci_state") or "").strip().lower()
-        if row.get("statusCheckRollup") is not None:
-            ci = _rollup_ci(row["statusCheckRollup"])
+        rollup = row.get("statusCheckRollup")
+        if rollup is not None:
+            if not _is_valid_status_check_rollup(rollup):
+                return False, f"Invalid statusCheckRollup in pr-board.json for {repo}#{pr}", []
+            ci = _rollup_ci(rollup)
         elif raw_ci in ("passing", "success", "pass", "green"):
             ci = "passing"
         elif raw_ci in ("failing", "failure", "error", "red"):
@@ -248,9 +273,13 @@ def _read_pr_board(board_path):
         else:
             ci = "none"
         mergeable, is_draft, review = str(row.get("mergeable") or "UNKNOWN"), bool(row.get("is_draft") or row.get("isDraft")), str(row.get("review_decision") or row.get("reviewDecision") or "")
-        blocker = _blocker(ci, mergeable, is_draft, review) or {"READY_TO_LAND": None, "ACR_SEAT": "ACR review in progress", "FIX_R1": "Changes requested (fix r1)", "FIX_R2": "Changes requested (fix r2)", "HELD_MATT": "Held for Matt", "SUPERSEDED_CANDIDATE": "Superseded candidate", "INTAKE": "Awaiting review seat"}.get(state)
+        raw_ms = row.get("merge_state_status")
+        if not (isinstance(raw_ms, str) and raw_ms.strip()):
+            raw_ms = row.get("mergeStateStatus")
+        merge_state = raw_ms.strip().upper() if isinstance(raw_ms, str) and raw_ms.strip() else ""
+        blocker = _blocker(ci, mergeable, is_draft, review, merge_state=merge_state) or {"READY_TO_LAND": None, "ACR_SEAT": "ACR review in progress", "FIX_R1": "Changes requested (fix r1)", "FIX_R2": "Changes requested (fix r2)", "HELD_MATT": "Held for Matt", "SUPERSEDED_CANDIDATE": "Superseded candidate", "INTAKE": "Awaiting review seat"}.get(state)
         verdict = row.get("acr_verdict") or ("APPROVED" if state == "READY_TO_LAND" else "CHANGES_REQUESTED" if state in ("FIX_R1", "FIX_R2") else "PENDING" if state == "ACR_SEAT" else None)
-        prs.append({"repo": repo, "number": pr, "title": str(row.get("title") or f"{repo}#{pr}"), "branch": str(row.get("branch") or row.get("headRefName") or (head_sha[:8] if head_sha else "")), "head_sha": head_sha, "url": str(row.get("url") or f"https://github.com/{repo}/pull/{pr}"), "ci": ci, "mergeable": mergeable, "is_draft": is_draft, "review_decision": review, "created_at": str(row.get("created_at") or row.get("createdAt") or ""), "lifecycle_state": state, "owner": owner.strip(), "next_action": action.strip(), "acr_verdict": verdict, "blocker": blocker, "has_pr": True})
+        prs.append({"repo": repo, "number": pr, "title": str(row.get("title") or f"{repo}#{pr}"), "branch": str(row.get("branch") or row.get("headRefName") or (head_sha[:8] if head_sha else "")), "head_sha": head_sha, "url": str(row.get("url") or f"https://github.com/{repo}/pull/{pr}"), "ci": ci, "mergeable": mergeable, "merge_state_status": merge_state or None, "is_draft": is_draft, "review_decision": review, "created_at": str(row.get("created_at") or row.get("createdAt") or ""), "lifecycle_state": state, "owner": owner.strip(), "next_action": action.strip(), "acr_verdict": verdict, "blocker": blocker, "has_pr": True})
     prs.sort(key=lambda p: (p["repo"].lower(), -(p["number"] or 0)))
     return True, None, prs
 
@@ -371,6 +400,8 @@ def get_wave_prs(force=False, repo=None):
 
     Cached for _CACHE_TTL_SECONDS so rapid polls don't re-run gh. Never raises.
     """
+    if repo is not None and not config.is_valid_repo_slug(repo):
+        return {"available": False, "error": "Invalid repo parameter (expected owner/repo).", "source": "invalid", "repos": [], "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "prs": []}
     # Zero-key demo mode: gh is never invoked; serve the fabricated PR board
     # (now-relative timestamps) so strangers see a populated board. No-op in
     # default mode.
@@ -378,8 +409,6 @@ def get_wave_prs(force=False, repo=None):
     if demo.enabled():
         data = demo.get_demo_wave_prs()
         return {**data, "prs": [p for p in data["prs"] if (p.get("repo") or "").lower() == repo.lower()]} if repo else data
-    if repo is not None and not config.is_valid_repo_slug(repo):
-        return {"available": False, "error": "Invalid repo parameter (expected owner/repo).", "source": "invalid", "repos": [], "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "prs": []}
 
     now, board_path = time.time(), config.resolve_pr_board_file()
     try: st = board_path.stat() if board_path.exists() else None; board_sig = (st.st_mtime_ns, st.st_size) if st else None

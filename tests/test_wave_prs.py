@@ -522,6 +522,96 @@ class TestFleetPrBoardApi(FleetWaveApiCase):
         ):
             self.assertEqual(wave_prs._parse_github_repo_slug(bad), "", bad)
 
+    def _assert_malformed_rollup_unavailable(self, rollup_value):
+        import wave_prs
+        bp = self.fixture_root / "state" / "pr-board.json"
+        row = {
+            "repo": "acme/widgets",
+            "pr": 950,
+            "head_sha": "d" * 40,
+            "lifecycle_state": "READY_TO_LAND",
+            "owner": "orchestrator",
+            "next_action": "land",
+            "statusCheckRollup": rollup_value,
+        }
+        bp.write_text(json.dumps([row]), encoding="utf-8")
+        self.serve.config.reload()
+        direct = wave_prs.get_wave_prs(force=True)
+        self.assertEqual((direct["available"], direct["prs"]), (False, []), repr(rollup_value))
+        self.assertIn("pr-board.json", direct["error"] or "", repr(rollup_value))
+        st, body = self._get_json("/api/wave/prs?force=1")
+        self.assertEqual((st, body["available"], body["prs"]), (200, False, []), repr(rollup_value))
+        self.assertIn("pr-board.json", body["error"] or "", repr(rollup_value))
+
+    def test_malformed_status_check_rollup_null_entry_returns_unavailable(self):
+        self._assert_malformed_rollup_unavailable([None])
+
+    def test_malformed_status_check_rollup_string_entry_returns_unavailable(self):
+        self._assert_malformed_rollup_unavailable(["SUCCESS"])
+
+    def test_malformed_status_check_rollup_non_list_returns_unavailable(self):
+        for bad_rollup in ("passing", 123, {}, {"status": "COMPLETED"}):
+            self._assert_malformed_rollup_unavailable(bad_rollup)
+
+    def test_pr_board_merge_state_blocker_matches_github_collector(self):
+        gh_row = self._collect_single_approved_pr("BLOCKED", number=960)
+        self.assertEqual(gh_row["blocker"], "Blocked by branch protection")
+        bp = self.fixture_root / "state" / "pr-board.json"
+        rows = [
+            {
+                "repo": "acme/widgets",
+                "pr": 960,
+                "head_sha": "a" * 40,
+                "lifecycle_state": "READY_TO_LAND",
+                "owner": "orchestrator",
+                "next_action": "land",
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "BLOCKED",
+                "isDraft": False,
+                "reviewDecision": "APPROVED",
+                "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}],
+            },
+            {
+                "repo": "acme/widgets",
+                "pr": 961,
+                "head_sha": "b" * 40,
+                "lifecycle_state": "READY_TO_LAND",
+                "owner": "orchestrator",
+                "next_action": "land",
+                "mergeable": "MERGEABLE",
+                "merge_state_status": "BLOCKED",
+                "is_draft": False,
+                "review_decision": "APPROVED",
+                "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}],
+            },
+        ]
+        bp.write_text(json.dumps(rows), encoding="utf-8")
+        self.serve.config.reload()
+        st, body = self._get_json("/api/wave/prs?force=1")
+        self.assertEqual((st, body["available"], body.get("source")), (200, True, "pr-board"))
+        by_num = {p["number"]: p for p in body["prs"]}
+        self.assertEqual(by_num[960]["blocker"], gh_row["blocker"])
+        self.assertEqual(by_num[961]["blocker"], gh_row["blocker"])
+
+    def test_demo_mode_invalid_repo_matches_live_mode_error(self):
+        import wave_prs
+        for bad in ("invalid", "", "../evil"):
+            os.environ.pop("AESOP_DEMO", None)
+            live = wave_prs.get_wave_prs(repo=bad)
+            os.environ["AESOP_DEMO"] = "1"
+            demo_resp = wave_prs.get_wave_prs(repo=bad)
+            keys = ("available", "error", "source", "repos", "prs")
+            self.assertEqual(
+                {k: demo_resp.get(k) for k in keys},
+                {k: live.get(k) for k in keys},
+                bad,
+            )
+            self.assertFalse(demo_resp["available"], bad)
+            self.assertEqual(demo_resp["source"], "invalid", bad)
+        demo_all = wave_prs.get_wave_prs()
+        self.assertTrue(demo_all["available"])
+        self.assertTrue(len(demo_all["prs"]) > 0)
+
 
 class TestFleetWaveApiCaseCleanup(unittest.TestCase):
     def test_setup_failure_cleans_up_temp_dir_and_env(self):
