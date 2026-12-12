@@ -1,0 +1,15 @@
+{
+  "task_id": "ht09",
+  "band": "short",
+  "split": "held",
+  "difficulty": "easy",
+  "statement": "A byte-bounded LRU cache stores byte values up to max_bytes total capacity and evicts least-recently-used entries when inserting new data. Updating an existing key with a replacement value of the same or smaller size currently inflates current_bytes and evicts unrelated entries that still fit within max_bytes. Fix ByteLRUCache.put so overwriting an existing key accounts for the replaced entry's bytes before evicting.",
+  "context_files": [
+    "__init__.py",
+    "conftest.py",
+    "byte_lru.py",
+    "test_repro.py"
+  ],
+  "oracle_cmd": "python -m pytest oracle -q",
+  "visible_test_cmd": "python -m pytest test_repro.py -q"
+}

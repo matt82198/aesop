@@ -1,0 +1,15 @@
+{
+  "task_id": "ht07",
+  "band": "short",
+  "split": "held",
+  "difficulty": "easy",
+  "statement": "A record batcher packs strings into newline-delimited batches bounded by both max_items and max_bytes, where each batch's serialized payload ('\\n'.join(batch).encode('utf-8')) must not exceed max_bytes bytes and a single record whose UTF-8 byte length exceeds max_bytes must raise ValueError. Currently, multi-byte UTF-8 records are packed into batches that overflow max_bytes, while single records whose exact byte length equals max_bytes are wrongly rejected as oversized. Fix pack_batches to measure UTF-8 byte length and only count newline separator bytes between items.",
+  "context_files": [
+    "__init__.py",
+    "conftest.py",
+    "batcher.py",
+    "test_repro.py"
+  ],
+  "oracle_cmd": "python -m pytest oracle -q",
+  "visible_test_cmd": "python -m pytest test_repro.py -q"
+}
