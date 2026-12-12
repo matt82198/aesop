@@ -25,11 +25,9 @@
 - Domain docs stay minimal-but-complete; update this file in the same PR as the code it describes.
 
 ## Runtime
-
 Node stdlib only, ESM `.mjs`. No `package.json` inside `chat/`. The TTY decision comes from `stdio/tty.mjs` (`detectMode`, `isTTY`) and is never re-derived here.
 
 ## Contract
-
 **Files**
 - `chat/chrome.mjs` — pure `Claude Code × Antigravity` layout (`renderClaudeAgyFrame`), delegated from `renderFrame` when `state.chrome === 'claude-agy'` (2-row 5-family presence ribbon, `54`-col wide split / compact accordion roster + inspector, Cross-LLM `──►` cards, `Ctrl+O` lossless pointer chips, floating `@`/`/` popup, `❯ ` composer).
 - `chat/render.mjs` — pure. `renderFrame(state, {columns, rows, color, unicode})` returns lines joined by `\n`, memoizing wrapped lines for completed user/assistant/tool/system entries in a `WeakMap` (streaming and feed/peer rows are never cached), walking the transcript newest-first so only the visible window is assembled, and wrapping by grapheme cluster in one linear pass; `resolveColor({env, argv, isTTY})` (NO_COLOR and `--no-color` off, FORCE_COLOR on); `resolveUnicode({env, unicode})` (first of LC_ALL, LC_CTYPE, LANG decides; UTF-8 on).
@@ -38,9 +36,8 @@ Node stdlib only, ESM `.mjs`. No `package.json` inside `chat/`. The TTY decision
 - `chat/cli.mjs` — `runChat({argv, stdin, stdout, stderr, env, source?})` returns an exit code. Input history persists in the JSON-array file named by env `AESOP_CHAT_HISTORY` (loaded on start, appended on submit, capped at 500 lines). The save is atomic: it writes `<file>.<pid>.tmp` beside the target, then renames over it. A failed save never ends the session and never corrupts the existing file; it shows one status line in the chat, `history not saved: <error code>`; unset (or empty) defaults to `~/.aesop/chat-history.json` (os.homedir(); tests redirect HOME/USERPROFILE via tests/helpers/isolated-env.mjs, so the default never touches the real home). `shouldEnterChat({interactive, args, env})` is the bare-invocation seam: true only on a TTY with `--chat-default` or `AESOP_DEFAULT=chat`. `bin/cli.js` dynamic-imports this file for both the `chat` verb and the bare case.
 - `chat/launch_kinds.mjs` — UNWIRED: no caller yet; only `tests/chat-launch-kinds.test.mjs` imports it. Maps each worker kind on the roster to one of four routes (process, visible, codex-app, orchestrator). `launchSpec(kind, opts, env, deps)` validates and returns data only; `launch()` and `launchCodexApp()` run the spec. Nothing in `bin/` or `chat/` calls it.
 - `chat/job_control.mjs` — job registry for TUI-launched workers (`registerPending`, `confirm`, `register`, `statusAll`, `followUp`, `stop`). Identity is decided once at registration; unknown or unconfirmed jobs are never RUNNING and never signalled. UNWIRED: no caller imports it yet (marker `// unwired-ok` in the file); slash commands `/jobs`, `/watch`, `/send`, `/stop` are a later lane after PR 1496. Tests: `tests/chat-job-control.test.mjs`.
->
 - `chat/backends/orchestrator_source.mjs` — F1 orchestrator backend, selected by env `AESOP_CHAT_BACKEND=orchestrator` (`pipe` keeps `pipeSource`; unset is the harness). `orchestratorSource({stateRoot, inboxPath, timeoutMs, env})` returns `(line) => AsyncIterable<string>`. Each turn gets a `turn_id` and appends one escaped line `- [ISO-ts] chat(<turn_id>): <text>` to `<state root>/ui-inbox.md` (state root: `AESOP_STATE_ROOT`, else repo `state/`; inbox override `AESOP_INBOX_PATH`). The reply is tailed from `<state root>/chat/<turn_id>.jsonl` (records `{turn_id, seq, chunk, final}`, written by `tools/chat_bridge.py`); records for another turn are skipped, `final: true` ends the turn. The tail loop is deadline-bounded with backoff (`AESOP_CHAT_TIMEOUT_MS`, default 120000); on timeout it yields exactly `no orchestrator listening`. No model, CLI or API call. Not yet done (F1): R7/R8 event dual-write and drain-once marking.
-**Slash commands**: `/feed on|off|<N>` (see Activity feed), `/help`, `/model <provider>/<model>` (or an alias), `/models`, `/auth`, `/detect`, `/clear`, `/codex`, `/codex-app`, `/agy`, `/use`, `/peers`, `/exit`, `/quit`.
+**Slash commands**: `/feed on|off|<N>` (see Activity feed), `/help`, `/model <provider>/<model>` (or an alias), `/models`, `/auth`, `/detect`, `/clear`, `/codex`, `/codex-app`, `/agy`, `/use`, `/peers`, `/approvals`, `/approve [#|id] [reason]`, `/deny [#|id] [reason]`, `/exit`, `/quit`.
 
 **Registry (harness mode, H-R6 to H-R9)**: `loadRegistry` reads `providers`, `aliases` and `default` from the config. Unknown keys inside a provider entry produce a `NOTICE` naming the key only (never its value); top-level keys outside `providers`/`aliases`/`default` are ignored, since the file is shared with other seats. Alias chains resolve up to 3 hops; cycles and deeper chains are a config `error:` line and the alias is dropped. `resolveSelection` makes `/model` accept only a registered provider and a listed model (or `models: "any"`); anything else leaves the selection unchanged with `unknown provider:` or `unknown model:`. `/models` lists aliases and providers with a status (`refused`, `no key`, `reachable`, `unreachable`); the only request it sends is `GET {base_url}/models`. `validateProviderConfig` is the pure gate checked against `tests/fixtures/provider-config-cases.json`.
 
@@ -66,7 +63,6 @@ Node stdlib only, ESM `.mjs`. No `package.json` inside `chat/`. The TTY decision
 **Wiring in bin/cli.js**: `aesop chat`; bare `aesop` on a TTY enters chat when `--chat-default` or `AESOP_DEFAULT=chat` is set. A bare `aesop` on a non-TTY stays the pipe filter.
 
 ## Invariants
-
 1. Zero dependencies: only `node:` builtins and in-repo relative modules, enforced by `tests/chat-zero-dependency.test.mjs`.
 2. Never import `ui/` (the web dashboard).
 3. `renderFrame` is pure: no I/O and no clock reads. Elapsed time and the spinner tick come from `state.status`.
@@ -78,7 +74,6 @@ Node stdlib only, ESM `.mjs`. No `package.json` inside `chat/`. The TTY decision
 9. The spinner glyph is drawn only on the streaming assistant line. A timer (100 ms, unref'd, cleared when the reply ends) drives `status.spinnerTick` and `status.elapsedMs`, so both move during a backend stall. Each frame repaints in place: the cursor moves up over the lines the previous frame drew, then ESC[J clears to the end of the screen. No ESC[2J or ESC[H is ever written, so scrollback is kept.
 
 ## How to test
-
 ```
 node --test tests/chat-render.test.mjs tests/chat-input.test.mjs tests/chat-chrome.test.mjs tests/chat-input-popup.test.mjs tests/chat-cli-wiring.test.mjs tests/chat-zero-dependency.test.mjs
 node --test tests/chat-visual.test.mjs
@@ -88,7 +83,6 @@ node --test tests/stdio-cli-wiring.test.mjs tests/stdio-pipe.test.mjs tests/stdi
 Anti-vacuity: a test is only accepted when breaking the production code in `chat/` turns it red. The streaming mutant (buffer every chunk before emitting) is the reference check.
 
 ## Default backend (Ollama)
-
 With `AESOP_CHAT_BACKEND` unset and no injected `source`, `aesop chat` uses the harness. If the config (`AESOP_CHAT_CONFIG`, else `./aesop.config.json`) declares no `providers`, a built-in `ollama` provider (`http://127.0.0.1:11434/v1`, models `any`, local, 300 s idle timeout) is added and `ollama/qwen3-coder:30b` is selected. `AESOP_CHAT_BACKEND=pipe` restores the raw pipe backend. Each plain turn sends the prior completed turns (newest 20 messages or 24000 chars, `boundContext`); failed turns are not remembered. An unreachable provider shows `error: <p>: connect: cannot reach <p> at <origin> - is it running?` (also once at startup for the built-in default); non-2xx replies include the provider's own error message. `/models` also lists the ids a provider serves when its `models` is `any`. Tests: `tests/chat-ollama-default.test.mjs`.
 
 **Ollama context window**: Ollama's `/v1` route ignores `num_ctx` and runs at 4096 tokens, silently cutting the start of long input. A provider with id or type `ollama` is therefore sent to the native `POST {base_url minus /v1}/api/chat` (NDJSON, same deltas; the final frame's `prompt_eval_count`/`eval_count` become usage) with `options.num_ctx` = the smallest bucket of [8192, 16384, 32768] (override: `providers.<id>.num_ctx_buckets`; filtered to `num_ctx_max` and `model_max_ctx`, falling back to the cap if none fit) that holds the prompt estimate (chars/3.5) plus a 1024 reply reserve. Fail closed (f-c850a8af): the check uses 2 chars per token; if no bucket holds that estimate plus the reserve, the turn is refused before any request with `error: ollama: window: input ~N tokens ... does not fit the model window M` and exit 4, and no answer is shown.
@@ -96,7 +90,6 @@ With `AESOP_CHAT_BACKEND` unset and no injected `source`, `aesop chat` uses the 
 **Sticky num_ctx**: Ollama reloads the model (13-23 s) whenever `num_ctx` changes, so it is sticky: per process and per (provider, base_url, model) a request never sends a smaller `num_ctx` than the last one (it only grows; `aesop ask` is one-shot, so it gets bucketing only). When a request grows the bucket, `notify` emits `growing model window to N (Ollama reloads the model; this can take ~20 s)`. Concurrent asks of different buckets can still force a reload; keep agent prompts within one bucket or set `num_ctx_buckets` to a single value (e.g. `[16384]`). Over-window input is refused, not sent: no request reaches the server, and the `error: ollama: window:` line goes to `notify` (stderr for `aesop ask`, exit 4). A refused turn remembers no window. Other providers are untouched. Tests: `tests/chat-ollama-context.test.mjs`.
 
 ## `aesop ask` (one-shot, `chat/ask.mjs`)
-
 Use `aesop ask --split-claudemd-line` for a single line already reported in excess of its file allowance. Pipe JSON with a string at `data.line`. The deterministic splitter returns a JSON array of capped parts that rejoin with one space. An unsafe split exits 2. The `--json` envelope names provider `claudemd_split` and has a null model.
 
 `aesop ask [--model <provider>/<model>] [--system <text>] [--from <name>] [--json] [--timeout <s>] "<prompt>"`: `runAsk({argv, stdin, stdout, stderr, env, cwd})` returns the exit code. It reuses the registry code (`loadRegistry`, `applyDefaultProvider`, `assertProviderAllowed`, `resolveSelection`) and the chat config lookup (`AESOP_CHAT_CONFIG`, else `./aesop.config.json`, else the built-in ollama default). No TTY needed; no history file, no conversation state. Plain mode writes only the answer to stdout (a final newline is added if missing); diagnostics go to stderr. `--json` writes one object `{ok, provider, model, text, elapsed_ms, error?}` to stdout (not streamed). `--timeout` is a total wall-clock cap in seconds (default 300).
@@ -124,13 +117,11 @@ Failure classes come from the engine's `error: <provider>: <class>: <reason>` li
 
 Source-backed change summaries and proof receipts use the CLI in [REPORT.md](REPORT.md).
 ## Activity feed (`chat/activity_feed.mjs`)
-
 Every `aesop ask` appends JSONL events to ONE per-user file shared by every checkout: `<HOME || USERPROFILE || homedir()>/.aesop/state/chat/activity.jsonl` (override: `AESOP_ACTIVITY_FEED`; `AESOP_STATE_ROOT` is not consulted). The same rule is `driver/activity_feed.py` `feed_path`; keep the two in step. The Python driver (`run_turn`, `OpenAICompatibleDriver`) writes the same schema, with `from` from `AESOP_FROM`: `start {job, ts, from, model, prompt, prompt_bytes, stdin_preview (first 2 KB), stdin_bytes}`, `chunk {job, seq, text}` (split to <=600 chars per line), `error {job, error}` on failure, `end {job, status: ok|error|timeout|refused, exit, elapsed_ms, error?}`. One `appendFileSync` per line, so concurrent askers never interleave within a line. The file rolls to `activity.1.jsonl` at 5 MB. Write failures never change the ask's stdout or exit code (one stderr warning). Caller label: `--from <name>`, else `AESOP_CALLER`, else parent process name (generic shells and node are skipped), else `agent`.
 
 `aesop chat` tails the feed from its current end (`tailFeed`: `fs.watch` on the directory plus a 1 s unref'd interval; no fd held between polls; stopped in the single terminal restore). Each job is a display-only `role: 'feed'` transcript entry (`applyFeedEvent`, drawn by `render.mjs` `feedLines`): dim header, prompt, stdin preview collapsed to 3 lines, streamed answer, status line. Entries never reach `backend.source`, so they are never model context. Slash: `/feed on`, `/feed off`, `/feed N` (replay the last N jobs). Tests: `tests/chat-activity-feed.test.mjs`.
 
 ## Peer bus (`chat/peer_bus.mjs`, `chat/peer_format.mjs`)
-
 Slash commands send work to peers and show it in the feed. `/codex <task>` writes the task text as a handoff in `codex_handoff_dir` and opens a visible window via `launch_tui.py` (run script, then `launch.sh`, which records codex's exit to `<job>.exit`; END fires from that file via `fs.watch`, with a timeout). `/codex-app <msg>` runs `codex_send.py --thread <codex_app_thread>` (never the newest-thread default; an empty thread refuses). `/agy <msg>` runs `console_send.py send <agy_pid> <file>` and accepts one printable ASCII line only.
 `/peers` (and `aesop peers [--json]`) reads the single-source worker roster (`WORKER_ROSTER_FILE`, default `~/.claude/docs/worker-roster.md`) without copying it, printing each worker kind (`when`, `invoke`, `/use <kind> <task>`), peers config, and last status per peer.
 `/use <kind> <task>` (and `aesop peers use <kind> "<task>"` or `aesop post --to orchestrator [--from <name>] "<text>"`) validates `<kind>` against the roster; an ambiguous kind or prefix is refused with its candidates.
@@ -145,6 +136,9 @@ Config: `AESOP_PEERS`, else `~/.aesop/peers.json`, created with defaults on firs
 
 `@<worker_id> [--wt <dir>] [--files a,b] <body>` mentions parse through `parseTargetMention` and dispatch via `dispatchPoolTarget` to `driver/worker_pool.py` (`windowsHide: true`), recording CAS `input_ptr` and `output_ptr` on `activity.jsonl` peer events and supporting multi-line UTF-8 inbox pointers. `callerLabel` in `chat/activity_feed.mjs` resolves env vars without spawning `tasklist`. Tests: `tests/chat-worker-pool.test.mjs`, `tests/test_worker_pool.py`.
 
-## Spec
+## Agy TUI approvals (`chat/agy_approvals.mjs`, `chat/agy_approval_scope.mjs`, `chat/agy_approval_resolver.mjs`, `chat/agy_approval_hook.mjs`)
+Cross-session approvals use agy's `PreToolUse` hook (`~/.gemini/config/hooks.json` globally or `.agents/hooks.json`): `chat/agy_approval_hook.mjs` passes through `{}` untouched for headless `agy -p` and non-prompting interactive calls, and for interactive prompts (`BypassSandbox` commands not allowlisted or edits outside workspace/trusted roots) writes `pending/<id>.json` under `AESOP_AGY_APPROVAL_DIR` (default `~/.aesop/state/agy-approvals`), waits for `answers/<id>.json`, and exits `0` with `{"decision":"allow"|"deny"}` (default deny on timeout/error via entry-anchored deadline `AESOP_AGY_APPROVAL_TIMEOUT_MS` < hook timeout).
+`aesop chat` watches `pending/` live, renders a pinned list (stable row numbers, session, dir, exact command/tool) in classic and `claude-agy` frames, handles `/approvals`, `/approve [#|id] [reason]`, `/deny [#|id] [reason]` against the displayed snapshot, and appends JSONL audit rows to `AESOP_AGY_APPROVAL_LOG` (`audit.jsonl`). Tests: `tests/chat-agy-approvals.test.mjs`, `tests/chat-agy-approval-hook.test.mjs`, `tests/chat-agy-approval-scope.test.mjs`.
 
+## Spec
 `chat/SPEC.md` is the durable improvement spec (R1..R24). `chat/SPEC.original.md` is its frozen original and never changes. `tests/chat-spec.test.mjs` has one `R<n>:` test per requirement.

@@ -31,6 +31,9 @@ const HELP_LINES = [
   '  /codex-app <msg>       send one message to the Codex app thread from peers config',
   '  /agy <msg>             send one printable ASCII line to the agy CLI pid from peers config',
   '  /peers                 peers config and the last status per peer',
+  '  /approvals             list pending agy approval requests across all sessions',
+  '  /approve [#|id]        approve a pending agy approval request',
+  '  /deny [#|id] [reason]  deny a pending agy approval request',
   '  /model <prov>/<model>  switch provider and model (transcript is kept)',
   '  /models                list configured providers and models',
   '  /auth                  show credential status (no network call)',
@@ -347,6 +350,7 @@ export class Session {
     this.committedCost = undefined;
     this.state = {
       transcript: [],
+      pendingApprovals: [],
       inputBuffer: '',
       cursor: 0,
       mode: 'idle',
@@ -379,6 +383,15 @@ export class Session {
   setInput(input) {
     this.state.inputBuffer = input.inputBuffer;
     this.state.cursor = input.cursor;
+    this.emit();
+  }
+
+  /**
+   * Updates the list of pending agy approval requests and emits a fresh frame.
+   * @param {object[]} list
+   */
+  setPendingApprovals(list) {
+    this.state.pendingApprovals = Array.isArray(list) ? list : [];
     this.emit();
   }
 
