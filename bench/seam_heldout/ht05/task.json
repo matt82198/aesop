@@ -1,0 +1,15 @@
+{
+  "task_id": "ht05",
+  "band": "short",
+  "split": "held",
+  "difficulty": "easy",
+  "statement": "An environment template expander substitutes ${VAR} and ${VAR:-default} placeholders while treating $$ as an escaped literal dollar sign (so $${PORT} should render as literal ${PORT}, and $$${HOST} should render as $ followed by the value of HOST). Currently, escaped placeholders like $${RAW} are still expanded or raise KeyError when RAW is unset. Fix expand_env so escaped dollar signs are preserved without triggering variable substitution.",
+  "context_files": [
+    "__init__.py",
+    "conftest.py",
+    "env_expander.py",
+    "test_repro.py"
+  ],
+  "oracle_cmd": "python -m pytest oracle -q",
+  "visible_test_cmd": "python -m pytest test_repro.py -q"
+}
