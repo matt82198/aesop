@@ -75,7 +75,7 @@ Node stdlib only, ESM `.mjs`. No `package.json` inside `chat/`. The TTY decision
 6. `color: false` emits no `ESC` byte. ANSI escapes are hand-written constants, not a library.
 7. Box-drawing characters appear only when `unicode` is true. ASCII (`+ - |`) is the fallback; `TERM=dumb` and a non-UTF-8 locale (first of LC_ALL, LC_CTYPE, LANG) force it.
 8. Every rendered line fits within `columns` as measured with ANSI stripped. Prefixes are clipped before text is wrapped. A frame never has more than `rows` lines: the oldest transcript lines go first, then the banner, and the input line always stays.
-9. The spinner glyph is drawn only on the streaming assistant line. A timer (100 ms, unref'd, cleared when the reply ends) drives `status.spinnerTick` and `status.elapsedMs`, so both move during a backend stall. Each frame repaints in place: the cursor moves up over the lines the previous frame drew, then ESC[J clears to the end of the screen. No ESC[2J or ESC[H is ever written, so scrollback is kept.
+9. `chat/cas_store.mjs` (`putCas` EXDEV/EPERM fallback) uses shard-local `.tmp` + fsync + `renameSync` before verifying target (`tests/chat-cas-store.test.mjs`). The spinner glyph is drawn only on the streaming assistant line. A timer (100 ms, unref'd, cleared when the reply ends) drives `status.spinnerTick` and `status.elapsedMs`, so both move during a backend stall. Each frame repaints in place: the cursor moves up over the lines the previous frame drew, then ESC[J clears to the end of the screen. No ESC[2J or ESC[H is ever written, so scrollback is kept.
 
 ## How to test
 

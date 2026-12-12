@@ -41,6 +41,7 @@ if str(DRIVER_DIR) not in sys.path:
 
 from turn_backend import EXIT_OK, EXIT_PROVIDER  # noqa: E402
 from turn_context import ContextSizer, js_length  # noqa: E402
+from turn_ptr_loop import build_pointer_messages, get_cas, run_pointer_turn  # noqa: E402
 from turn_stream import EXIT_CANCELLED, CancelToken, exit_code_for, stream_once  # noqa: E402
 
 CONTEXT_MAX_MESSAGES = 20
@@ -68,6 +69,9 @@ class EngineResult:
     cancelled: bool = False
     elapsed_ms: int = 0
     refused: bool = False
+    input_ptr: Optional[str] = None
+    output_ptr: Optional[str] = None
+    dispatches: tuple = ()
 
 
 def bound_context(convo, max_messages=CONTEXT_MAX_MESSAGES, max_chars=CONTEXT_MAX_CHARS) -> list:
@@ -112,6 +116,8 @@ class TurnEngine:
         self.sizer = sizer or ContextSizer()
         self.connect = connect
         self.convo = []
+        self.ptr_ledger = []
+        self.cas = None
         self._breakers = {}
         self._latency = {}
         self._now_override = None
@@ -187,7 +193,8 @@ class TurnEngine:
         }
 
     def run_turn(self, registry, selection, line, *, task="chat", cancel=None, on_delta=None,
-                 notify=None, flash=None, usage=None, now=None, env=None, messages=None) -> EngineResult:
+                 notify=None, flash=None, usage=None, now=None, env=None, messages=None,
+                 pointer_mode=False, on_receipt=None) -> EngineResult:
         """Run one turn through the route plan. Raises EngineError when the turn cannot start.
 
         `messages`, when given, is the whole request (a one-shot turn such as `aesop ask`): it is sent
@@ -201,11 +208,11 @@ class TurnEngine:
         started = time.monotonic()
         self._now_override = now
         try:
-            return self._run(registry, selection, str(line), task, cancel, on_delta, notify, flash, report_usage, env, started, messages)
+            return self._run(registry, selection, str(line), task, cancel, on_delta, notify, flash, report_usage, env, started, messages, pointer_mode, on_receipt)
         finally:
             self._now_override = None
 
-    def _run(self, registry, selection, line, task, cancel, on_delta, notify, flash, report_usage, env, started, preset=None):
+    def _run(self, registry, selection, line, task, cancel, on_delta, notify, flash, report_usage, env, started, preset=None, pointer_mode=False, on_receipt=None):
         providers = registry.get("providers") if isinstance(registry.get("providers"), dict) else {}
         routes = registry.get("routes") if isinstance(registry.get("routes"), dict) else {}
         selection = selection or {}
@@ -224,6 +231,11 @@ class TurnEngine:
             raise EngineError(f"route {task} has no target")
         fallback_on = (route or {}).get("fallbackOn") or "retryable"
         ordered = self._order(providers, candidates, (route or {}).get("strategy"))
+        if pointer_mode and preset is not None and (len(preset) != 1 or preset[0].get("role") != "user"):
+            # Pointer mode pins one user message; a system or multi-message shape would silently lose messages, so refuse it before any receipt.
+            raise EngineError("pointer mode takes exactly one user message; system and multi-message requests need stream mode")
+        in_env = self.cas.put(preset[-1]["content"] if preset else line, role="user") if (pointer_mode and setattr(self, "cas", get_cas(self.cas, env=env)) is None) else None
+        if in_env and on_receipt: on_receipt(in_env["ptr_id"])
 
         def result(ok, exit_code, candidate, text="", error=None, cancelled=False, refused=False):
             return EngineResult(
@@ -251,6 +263,28 @@ class TurnEngine:
                 line_text = f"error: {provider_id}: refused: unknown provider"
                 notify(line_text)
                 return result(False, exit_code_for("refused"), candidate, error=first_error or line_text)
+            if pointer_mode:
+                po = run_pointer_turn({"id": provider_id, "raw": raw}, candidate.get("model"), build_pointer_messages(self.ptr_ledger if (preset is None and task == "chat") else [], in_env, env=env), cas=self.cas, env=env, cancel=cancel, on_delta=on_delta, notify=notify, connect=self.connect)
+                if po.ok:
+                    self._record_success(provider_id); out_env = self.cas.put(po.text, role="assistant")
+                    if preset is None and task == "chat" and po.text != "": self.ptr_ledger.append({"turn": len(self.ptr_ledger), "input_ptr": in_env["ptr_id"], "output_ptr": out_env["ptr_id"], "input_bytes": in_env["byte_len"], "output_bytes": out_env["byte_len"], "user_text": line if in_env["byte_len"] <= 2048 else "", "assistant_text": po.text if out_env["byte_len"] <= 2048 else ""})
+                    if po.usage: report_usage(self.usage_of(providers, provider_id, po.usage))
+                    return EngineResult(True, po.text, provider_id, candidate.get("model"), EXIT_OK, first_error, False, int((time.monotonic() - started) * 1000), False, in_env["ptr_id"], out_env["ptr_id"], po.dispatches)
+                if cancel.cancelled or po.cancelled:
+                    return EngineResult(False, po.text, provider_id, candidate.get("model"), EXIT_CANCELLED, po.error, True, int((time.monotonic() - started) * 1000), False, in_env["ptr_id"], None, po.dispatches)
+                if po.refused:
+                    return EngineResult(False, po.text, provider_id, candidate.get("model"), po.exit_code, po.error, False, int((time.monotonic() - started) * 1000), True, in_env["ptr_id"], None, po.dispatches)
+                retryable = po.failure_cls in RETRYABLE
+                if retryable:
+                    self._record_failure(provider_id)
+                if first_error is None:
+                    first_error = po.error
+                    first_code = po.exit_code
+                following = ordered[index + 1] if index + 1 < len(ordered) else None
+                if not following or not (retryable or fallback_on == "any"):
+                    return EngineResult(False, po.text, provider_id, candidate.get("model"), first_code, first_error, False, int((time.monotonic() - started) * 1000), False, in_env["ptr_id"], None, po.dispatches)
+                notify(f"falling back: {provider_id} -> {following['provider']} ({po.failure_cls or 'error'})")
+                continue
             if preset is not None:
                 messages = list(preset)
             else:

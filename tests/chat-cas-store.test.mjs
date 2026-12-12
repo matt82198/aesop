@@ -1,0 +1,76 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { CasIntegrityError, inspectPtr, pinEnvelope, rawBytes, resolveCasRoot, resolveShortPtr, slicePtr } from '../chat/cas_store.mjs';
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const FIXTURES = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'tests/fixtures/cas-envelope-cases.json'), 'utf8'));
+const withCas = (fn) => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'cas-js-')); try { return fn(path.join(d, 'cas')); } finally { fs.rmSync(d, { recursive: true, force: true }); } };
+
+test('resolveCasRoot, fixture vectors, resolveShortPtr, and Python CLI interop', () => withCas((casRoot) => {
+  assert.throws(() => resolveCasRoot({ AESOP_CAS_ROOT: 'rel/cas' }));
+  assert.equal(resolveCasRoot({ AESOP_CAS_ROOT: casRoot }), casRoot);
+  assert.equal(resolveCasRoot({ HOME: casRoot }), path.join(casRoot, '.aesop', 'state', 'cas'));
+  for (const c of FIXTURES) {
+    const res = pinEnvelope(c.input, { casRoot });
+    assert.deepEqual([res.payload_sha256, res.ptr_id, inspectPtr(c.ptr_id.slice(0, 10), { casRoot }).ptr_id], [c.payload_sha256, c.ptr_id, c.ptr_id]);
+    assert.deepEqual(rawBytes(c.ptr_id, { casRoot }), Buffer.from(c.input.body, 'utf8'));
+  }
+  const ids = FIXTURES.map((c) => c.ptr_id);
+  assert.equal(resolveShortPtr(ids[0].slice(0, 8), ids), ids[0]);
+  for (const bad of [['deadbeef', ids], [ids[0].slice(0, 4), [ids[0], `${ids[0].slice(0, 4)}${'f'.repeat(60)}`]]]) assert.throws(() => resolveShortPtr(...bad));
+  const py = spawnSync('python', ['-m', 'driver.ptr', 'inspect', ids[1].slice(0, 12)], { cwd: REPO_ROOT, env: { ...process.env, AESOP_CAS_ROOT: casRoot }, encoding: 'utf8' });
+  assert.equal(py.status, 0, py.stderr); assert.equal(JSON.parse(py.stdout).ptr_id, ids[1]);
+}));
+
+test('utf8 mid-codepoint base64, >256KB chunk paging, tamper, and symlink refusal', (t) => withCas((casRoot) => {
+  const u = pinEnvelope(FIXTURES[1].input, { casRoot }), mid = slicePtr(u.ptr_id, { offset: 0, limit: 24, casRoot }), clean = slicePtr(u.ptr_id, { offset: 16, limit: 16, casRoot });
+  assert.equal(mid.encoding, 'base64'); assert.deepEqual(Buffer.from(mid.data, 'base64'), Buffer.from(FIXTURES[1].input.body, 'utf8').subarray(0, 24));
+  assert.deepEqual([clean.encoding, clean.data], ['utf-8', 'Alpha 🚀漢字']);
+  for (const bad of [0, 4097]) assert.throws(() => slicePtr(u.ptr_id, { limit: bad, casRoot }));
+  const big = Buffer.alloc(300000, 0x61), pb = pinEnvelope({ body: big, created_utc: '2026-11-30T00:00:00Z' }, { casRoot }), parts = [];
+  assert.equal(pb.fields.body.chunks.length, 5);
+  for (let off = 0; off !== null;) { const p = slicePtr(pb.ptr_id, { offset: off, limit: 4096, casRoot }); parts.push(Buffer.from(p.data, 'utf8')); off = p.next_offset; }
+  assert.deepEqual(Buffer.concat(parts), big);
+  const c2 = pb.fields.body.chunks[2], blk = path.join(casRoot, 'chunks', c2.slice(0, 2), `${c2}.blk`);
+  fs.writeFileSync(blk, Buffer.concat([Buffer.from('Z'), fs.readFileSync(blk).subarray(1)]));
+  assert.throws(() => slicePtr(pb.ptr_id, { offset: 131072, limit: 16, casRoot }), CasIntegrityError);
+  fs.writeFileSync(path.join(casRoot, 'blobs', u.payload_sha256.slice(0, 2), `${u.payload_sha256}.blob`), Buffer.from('bad'));
+  assert.throws(() => slicePtr(u.ptr_id, { offset: 0, limit: 8, casRoot }), CasIntegrityError);
+  const envFile = path.join(casRoot, 'envelopes', u.ptr_id.slice(0, 2), `${u.ptr_id}.json`), realLstat = fs.lstatSync.bind(fs);
+  for (const sym of [casRoot, path.dirname(envFile), envFile]) {
+    const m = t.mock.method(fs, 'lstatSync', (p, ...r) => (path.resolve(String(p)) === path.resolve(sym) ? { ...realLstat(p, ...r), isSymbolicLink: () => true } : realLstat(p, ...r)));
+    assert.throws(() => inspectPtr(u.ptr_id, { casRoot }), CasIntegrityError); m.mock.restore();
+  }
+}));
+
+test('putCas EXDEV fallback writes via shard-local temp + rename instead of direct target copy', (t) => withCas((casRoot) => {
+  const realLink = fs.linkSync.bind(fs);
+  const realCopy = fs.copyFileSync.bind(fs);
+  const realRename = fs.renameSync.bind(fs);
+  const directCopies = [];
+  const tempRenames = [];
+  t.mock.method(fs, 'linkSync', () => {
+    const err = new Error('cross-device link');
+    err.code = 'EXDEV';
+    throw err;
+  });
+  t.mock.method(fs, 'copyFileSync', (src, dst, mode) => {
+    if (!String(dst).endsWith('.tmp')) directCopies.push(String(dst));
+    return realCopy(src, dst, mode);
+  });
+  t.mock.method(fs, 'renameSync', (src, dst) => {
+    if (String(src).endsWith('.tmp') && !String(dst).endsWith('.tmp')) tempRenames.push([String(src), String(dst)]);
+    return realRename(src, dst);
+  });
+  const res = pinEnvelope({ body: 'exdev-atomic-fallback-payload', created_utc: '2026-12-05T00:00:00Z' }, { casRoot });
+  t.mock.restoreAll();
+  assert.deepEqual(directCopies, []);
+  assert.ok(tempRenames.length >= 2);
+  assert.deepEqual(rawBytes(res.ptr_id, { casRoot }), Buffer.from('exdev-atomic-fallback-payload', 'utf8'));
+  void realLink;
+}));
