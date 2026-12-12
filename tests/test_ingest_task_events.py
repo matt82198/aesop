@@ -4,7 +4,7 @@ Hermetic: every test uses a temp state dir and a temp JSONL. No test touches
 ~/.claude/state or the real aesop state DB.
 """
 import json
-
+import os
 import subprocess
 import sys
 import tempfile
@@ -379,6 +379,146 @@ class TaskEventIngestTests(unittest.TestCase):
         self.assertEqual(self._cli("--check").returncode, 0)
         self._write(["broken"])
         self.assertEqual(self._cli().returncode, 3)
+
+
+class TaskEventIngestWatchTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.state = self.root / "state"
+        self.state.mkdir()
+        self.jsonl = self.root / "task-events.jsonl"
+        self.jsonl.write_text("", encoding="utf-8")
+
+    def tearDown(self):
+        lease_fn = getattr(ite, "read_lease", None)
+        term_fn = getattr(ite, "terminate_verified", None)
+        alive_fn = getattr(ite, "process_alive", None)
+        if lease_fn and term_fn and alive_fn:
+            lease = lease_fn(self.state)
+            if lease and lease.get("pid") != os.getpid():
+                term_fn(lease.get("pid"), lease.get("birth"))
+                self._wait_until(lambda: not alive_fn(lease.get("pid"), lease.get("birth")), 5.0)
+        self._tmp.cleanup()
+
+    def _wait_until(self, pred, timeout=5.0):
+        import time
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if pred(): return True
+            time.sleep(0.1)
+        return pred()
+
+    def _run_cli(self, *extra):
+        return subprocess.run(
+            [sys.executable, SCRIPT, "--jsonl", str(self.jsonl), "--state-dir", str(self.state), *extra],
+            capture_output=True, encoding="utf-8", errors="replace", timeout=20,
+        )
+
+    def _task_ids(self):
+        api = StateAPI(resolve_db_path(self.state, "tracker"))
+        try: return [e["payload"]["agent_id"] for e in api.get("task")]
+        finally: api.close()
+
+    def test_watch_wakes_on_disk_append_without_polling(self):
+        import time
+        lease = self.state / "task-events-ingest.lease.json"
+        proc = subprocess.Popen(
+            [sys.executable, SCRIPT, "--jsonl", str(self.jsonl), "--state-dir", str(self.state), "--watch", "--max-events", "1"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace",
+        )
+        try:
+            self.assertTrue(self._wait_until(lease.exists, 5.0))
+            t0 = time.monotonic()
+            with open(self.jsonl, "a", encoding="utf-8", newline="\n") as fh:
+                fh.write(_rec("a-watch", "general-purpose") + "\n"); fh.flush()
+            _out, err = proc.communicate(timeout=5)
+            elapsed = time.monotonic() - t0
+        finally:
+            if proc.poll() is None: proc.kill(); proc.wait(timeout=5)
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertLess(elapsed, 3.0)
+        self.assertEqual(self._task_ids(), ["a-watch"])
+        self.assertEqual(ite.consumer_liveness(self.jsonl, self.state)["lag_bytes"], 0)
+
+    def test_crash_replay_dedupes_and_advances_cursor(self):
+        with open(self.jsonl, "a", encoding="utf-8", newline="\n") as fh:
+            fh.write(_rec("a1", "general-purpose") + "\n")
+        self.assertEqual(ite.ingest(self.jsonl, self.state)["ingested"], 1)
+        (self.state / "task_events.cursor.json").unlink()
+        with open(self.jsonl, "a", encoding="utf-8", newline="\n") as fh:
+            fh.write(_rec("a2", "general-purpose") + "\n" + '{"ts":"partial"')
+        res = ite.ingest(self.jsonl, self.state)
+        self.assertEqual(res["ingested"], 1)
+        self.assertEqual(res["duplicates"], 1)
+        self.assertEqual(self._task_ids(), ["a1", "a2"])
+        self.assertEqual(ite.consumer_liveness(self.jsonl, self.state)["lag_bytes"], 0)
+
+    def test_liveness_without_timer_loop(self):
+        import time
+        with open(self.jsonl, "a", encoding="utf-8", newline="\n") as fh:
+            fh.write(_rec("a1", "general-purpose") + "\n")
+        r_dead = self._run_cli("--liveness")
+        self.assertNotEqual(r_dead.returncode, 0)
+        self.assertEqual(json.loads(r_dead.stdout)["status"], "DEAD")
+        ite.ingest(self.jsonl, self.state)
+        pid = os.getpid()
+        ite.write_lease(self.state, self.jsonl, pid, ite.process_birth(pid), armed_at=time.time() - 120.0)
+        live = ite.consumer_liveness(self.jsonl, self.state, sla_s=30.0)
+        self.assertTrue(live["alive"])
+        self.assertEqual(live["status"], "ALIVE")
+        self.assertEqual(live["lag_bytes"], 0)
+        with open(self.jsonl, "a", encoding="utf-8", newline="\n") as fh:
+            fh.write(_rec("a-lag", "general-purpose") + "\n")
+        cur_p = self.state / "task_events.cursor.json"
+        cur = json.loads(cur_p.read_text(encoding="utf-8"))
+        cur["updated_at"] = time.time() - 120.0
+        cur_p.write_text(json.dumps(cur), encoding="utf-8")
+        stale = ite.consumer_liveness(self.jsonl, self.state, sla_s=30.0)
+        self.assertFalse(stale["alive"])
+        self.assertEqual(stale["status"], "STALE")
+        self.assertGreater(stale["lag_bytes"], 0)
+
+    def test_restarts_after_clear_preserving_cursor(self):
+        with open(self.jsonl, "a", encoding="utf-8", newline="\n") as fh:
+            fh.write(_rec("pre-clear", "general-purpose") + "\n")
+        r1 = self._run_cli("--ensure-running")
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        d1 = json.loads(r1.stdout)
+        self.assertEqual(d1["action"], "started")
+        self.assertTrue(self._wait_until(lambda: ite.consumer_liveness(self.jsonl, self.state)["lag_bytes"] == 0, 5.0))
+        off = json.loads((self.state / "task_events.cursor.json").read_text(encoding="utf-8"))["offset"]
+        r_noop = self._run_cli("--ensure-running")
+        self.assertEqual(r_noop.returncode, 0)
+        self.assertEqual(json.loads(r_noop.stdout)["action"], "noop")
+        lease1 = ite.read_lease(self.state)
+        ite.terminate_verified(lease1["pid"], lease1["birth"])
+        self.assertTrue(self._wait_until(lambda: ite.consumer_liveness(self.jsonl, self.state)["status"] == "DEAD", 5.0))
+        r2 = self._run_cli("--ensure-running")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        d2 = json.loads(r2.stdout)
+        self.assertEqual(d2["action"], "started")
+        self.assertNotEqual(d2["pid"], d1["pid"])
+        self.assertEqual(json.loads((self.state / "task_events.cursor.json").read_text(encoding="utf-8"))["offset"], off)
+
+    def test_restarts_after_kill_and_ingests_missed_events(self):
+        r1 = self._run_cli("--ensure-running")
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        pid1 = json.loads(r1.stdout)["pid"]
+        self.assertTrue(self._wait_until(lambda: ite.consumer_liveness(self.jsonl, self.state)["alive"], 5.0))
+        lease1 = ite.read_lease(self.state)
+        ite.terminate_verified(lease1["pid"], lease1["birth"])
+        self.assertTrue(self._wait_until(lambda: ite.consumer_liveness(self.jsonl, self.state)["status"] == "DEAD", 5.0))
+        with open(self.jsonl, "a", encoding="utf-8", newline="\n") as fh:
+            fh.write(_rec("after-kill", "general-purpose") + "\n"); fh.flush()
+        self.assertGreater(ite.consumer_liveness(self.jsonl, self.state)["lag_bytes"], 0)
+        r2 = self._run_cli("--ensure-running")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        d2 = json.loads(r2.stdout)
+        self.assertEqual(d2["action"], "started")
+        self.assertNotEqual(d2["pid"], pid1)
+        self.assertTrue(self._wait_until(lambda: ite.consumer_liveness(self.jsonl, self.state)["lag_bytes"] == 0, 5.0))
+        self.assertEqual(self._task_ids(), ["after-kill"])
 
 
 if __name__ == "__main__":

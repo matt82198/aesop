@@ -63,13 +63,8 @@ Usage:
 """
 from __future__ import annotations
 
-import argparse
-import hashlib
-import json
-import os
-import re
-import sys
-import time
+import argparse, ctypes, hashlib, json, os, re, select, signal, socket, subprocess, sys, tempfile, time, uuid
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -438,19 +433,207 @@ def _write_heartbeat(state_dir: Path) -> None:
     (state_dir / HEARTBEAT_FILENAME).write_text(str(int(time.time())) + "\n", encoding="utf-8")
 
 
+LEASE_FILENAME = "task-events-ingest.lease.json"
+
+
+def _atomic_json(path: Path, doc: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, sort_keys=True); fh.write("\n"); fh.flush(); os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try: os.unlink(tmp)
+            except OSError: pass
+
+
+def _read_json_dict(path: Path) -> dict:
+    try:
+        d = json.loads(path.read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError): return {}
+
+
+def process_birth(pid: int):
+    if not isinstance(pid, int) or pid <= 0: return None
+    if os.name == "nt":
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        h = k32.OpenProcess(0x1000, False, pid)
+        if not h: return None
+        try:
+            code = wintypes.DWORD()
+            if not k32.GetExitCodeProcess(h, ctypes.byref(code)) or code.value != 259: return None
+            ct, et, kt, ut = (wintypes.FILETIME() for _ in range(4))
+            if not k32.GetProcessTimes(h, ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)): return None
+            return str((ct.dwHighDateTime << 32) | ct.dwLowDateTime)
+        finally: k32.CloseHandle(h)
+    try: return Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()[19]
+    except OSError:
+        try: os.kill(pid, 0); return f"posix:{pid}"
+        except OSError: return None
+
+
+def process_alive(pid, birth) -> bool:
+    cur = process_birth(pid)
+    return cur is not None and str(cur) == str(birth)
+
+
+def terminate_verified(pid, birth) -> bool:
+    if not pid or int(pid) == os.getpid() or not process_alive(pid, birth): return False
+    if os.name == "nt":
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        h = k32.OpenProcess(0x0001, False, int(pid))
+        if not h: return False
+        try: return bool(k32.TerminateProcess(h, 1))
+        finally: k32.CloseHandle(h)
+    try: os.kill(int(pid), signal.SIGKILL); return True
+    except OSError: return False
+
+
+def read_lease(state_dir) -> dict:
+    return _read_json_dict(Path(state_dir) / LEASE_FILENAME)
+
+
+def write_lease(state_dir, jsonl_path, pid: int, birth, armed_at=None, reclaimed_from=None) -> dict:
+    t, sdir = (time.time() if armed_at is None else float(armed_at)), Path(state_dir)
+    prev = read_lease(sdir)
+    gen = int(prev.get("generation", 0) or 0) + (0 if prev.get("pid") == pid and str(prev.get("birth")) == str(birth) else 1)
+    doc = {"holder_id": f"{socket.gethostname()}:{pid}:{birth}:{uuid.uuid4().hex[:8]}", "pid": int(pid), "birth": str(birth),
+           "queue_path": str(Path(jsonl_path)), "acquired_at": t, "armed_at": t, "expires_at": t + 14400.0,
+           "generation": gen, "reclaimed_from": reclaimed_from or prev.get("reclaimed_from")}
+    _atomic_json(sdir / LEASE_FILENAME, doc)
+    return doc
+
+
+def _complete_bytes(jsonl_path: Path) -> int:
+    try: raw = Path(jsonl_path).read_bytes()
+    except OSError: return 0
+    idx = raw.rfind(b"\n")
+    return idx + 1 if idx >= 0 else 0
+
+
+def consumer_liveness(jsonl_path, state_dir, sla_s: float = 30.0) -> dict:
+    sdir, qp = Path(state_dir), Path(jsonl_path)
+    cur_p = sdir / CURSOR_FILENAME
+    cur, lease = _read_json_dict(cur_p), read_lease(sdir)
+    tot, off = _complete_bytes(qp), int(cur.get("offset", 0) or 0)
+    lag = tot if off > tot else max(0, tot - off)
+    if not lease.get("pid") or not lease.get("birth"):
+        return {"alive": False, "status": "DEAD", "pid": None, "lag_bytes": lag, "reason": "no_lease"}
+    if not process_alive(lease["pid"], lease["birth"]):
+        return {"alive": False, "status": "DEAD", "pid": lease["pid"], "lag_bytes": lag, "reason": "process_dead"}
+    if lag == 0:
+        return {"alive": True, "status": "ALIVE", "pid": lease["pid"], "lag_bytes": 0, "reason": "armed_zero_lag"}
+    upd = cur.get("updated_at")
+    if isinstance(upd, (int, float)): cur_ts = float(upd)
+    else:
+        try: cur_ts = cur_p.stat().st_mtime
+        except OSError: cur_ts = 0.0
+    ref = max(cur_ts, float(lease.get("armed_at", 0) or 0))
+    return ({"alive": True, "status": "ALIVE", "pid": lease["pid"], "lag_bytes": lag, "reason": "draining_within_sla"}
+            if time.time() - ref <= sla_s else {"alive": False, "status": "STALE", "pid": lease["pid"], "lag_bytes": lag, "reason": "lag_sla_exceeded"})
+
+
+@contextmanager
+def _file_changes(path: Path):
+    with ExitStack() as stack:
+        if os.name == "nt":
+            import _winapi
+            from ctypes import wintypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            first = k32.FindFirstChangeNotificationW
+            first.argtypes = (wintypes.LPCWSTR, wintypes.BOOL, wintypes.DWORD)
+            first.restype = wintypes.HANDLE
+            h = first(str(path.parent), False, 0x18)
+            if h == wintypes.HANDLE(-1).value: raise ctypes.WinError(ctypes.get_last_error())
+            h = wintypes.HANDLE(h)
+            stack.callback(k32.FindCloseChangeNotification, h)
+            def wait(timeout=None):
+                ms = 0xffffffff if timeout is None else min(0xfffffffe, int(timeout * 1000) + 1)
+                if _winapi.WaitForMultipleObjects([h.value], False, ms) == 0:
+                    if not k32.FindNextChangeNotification(h): raise ctypes.WinError(ctypes.get_last_error())
+                    return True
+                return False
+        elif sys.platform == "darwin":
+            kq = select.kqueue(); stack.callback(kq.close)
+            fd = os.open(path.parent, os.O_RDONLY); stack.callback(os.close, fd)
+            kq.control([select.kevent(fd, filter=select.KQ_FILTER_VNODE, flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR, fflags=select.KQ_NOTE_WRITE)], 0, 0)
+            def wait(timeout=None): return bool(kq.control([], 1, timeout))
+        else:
+            libc = ctypes.CDLL(None, use_errno=True)
+            fd = libc.inotify_init1(os.O_CLOEXEC)
+            if fd < 0: raise OSError(ctypes.get_errno(), "inotify_init1")
+            stack.callback(os.close, fd)
+            if libc.inotify_add_watch(fd, os.fsencode(path.parent), 0x3c6) < 0: raise OSError(ctypes.get_errno(), "inotify_add_watch")
+            def wait(timeout=None):
+                if select.select([fd], [], [], timeout)[0]: os.read(fd, 65536); return True
+                return False
+        yield wait
+
+
+def watch_ingest(jsonl_path, state_dir, max_bytes: int = 0, max_events: int = 0) -> int:
+    qp, sdir, ingested_total = Path(jsonl_path), Path(state_dir), 0
+    qp.parent.mkdir(parents=True, exist_ok=True); qp.touch(exist_ok=True); sdir.mkdir(parents=True, exist_ok=True)
+    with _file_changes(qp) as wait:
+        write_lease(sdir, qp, os.getpid(), process_birth(os.getpid()))
+        while True:
+            cur = _read_json_dict(sdir / CURSOR_FILENAME)
+            if _complete_bytes(qp) > int(cur.get("offset", 0) or 0):
+                res = ingest(qp, sdir, max_bytes)
+                ingested_total += int(res.get("ingested", 0))
+                if max_events > 0 and ingested_total >= max_events:
+                    return res["exit_code"]
+            wait(None)
+
+
+def ensure_running(jsonl_path, state_dir, raw_argv: list[str], sla_s: float = 30.0) -> dict:
+    st = consumer_liveness(jsonl_path, state_dir, sla_s=sla_s)
+    if st["alive"]:
+        return {"action": "noop", "pid": st["pid"], "status": st["status"], "lag_bytes": st["lag_bytes"]}
+    prev = read_lease(state_dir)
+    if st["status"] == "STALE" and prev:
+        terminate_verified(prev.get("pid"), prev.get("birth"))
+    rest = [x for x in raw_argv if x not in ("--ensure-running", "--liveness")]
+    if "--watch" not in rest: rest.append("--watch")
+    kw = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+    if os.name == "nt": kw["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    else: kw["start_new_session"] = True
+    proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), *rest], **kw)
+    birth = process_birth(proc.pid)
+    if birth: write_lease(state_dir, jsonl_path, proc.pid, birth, reclaimed_from=prev.get("holder_id") if prev else None)
+    return {"action": "started", "pid": proc.pid, "status": "ALIVE", "lag_bytes": st["lag_bytes"]}
+
+
 def main(argv=None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(description="Ingest task-events.jsonl into the state store task stream.")
     parser.add_argument("--jsonl", default=DEFAULT_JSONL, help="path to task-events.jsonl")
     parser.add_argument("--state-dir", default=None, help="state directory (default: AESOP_STATE_ROOT or ./state)")
     parser.add_argument("--check", action="store_true", help="assert cursor == EOF; no writes")
     parser.add_argument("--status", action="store_true", help="print the INGEST freshness line; exit 1 when STALE; no writes")
     parser.add_argument("--max-bytes", type=int, default=0, help="bound this run to N bytes of JSONL (0 = unbounded)")
-    args = parser.parse_args(argv)
+    parser.add_argument("--watch", action="store_true", help="zero-polling OS file-change consumer loop")
+    parser.add_argument("--max-events", type=int, default=0, help="stop --watch after N ingested events (0 = unbounded)")
+    parser.add_argument("--liveness", action="store_true", help="print timerless consumer liveness JSON and exit")
+    parser.add_argument("--ensure-running", action="store_true", help="idempotently start event consumer if dead or stale")
+    args = parser.parse_args(raw_argv)
     if args.max_bytes < 0:
         print("task-events ingest: --max-bytes must be >= 0", file=sys.stderr)
         return EXIT_USAGE
 
     state_dir = args.state_dir or os.environ.get("AESOP_STATE_ROOT") or str(REPO_ROOT / "state")
+    if args.liveness:
+        info = consumer_liveness(args.jsonl, state_dir)
+        print(json.dumps(info, sort_keys=True), flush=True)
+        return EXIT_OK if info["alive"] else EXIT_CHECK_PENDING
+    if args.ensure_running:
+        print(json.dumps(ensure_running(args.jsonl, state_dir, raw_argv), sort_keys=True), flush=True)
+        return EXIT_OK
+    if args.watch:
+        return watch_ingest(args.jsonl, state_dir, args.max_bytes, args.max_events)
     if args.check:
         try:
             return check(args.jsonl, state_dir)
