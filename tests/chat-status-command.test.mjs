@@ -88,4 +88,167 @@ test('/help documents the status board command', async () => {
   const session = new Session();
   await session.submit('/help');
   assert.ok(session.state.transcript.some((entry) => entry.text.includes('/status')));
+  assert.ok(session.state.transcript.some((entry) => entry.text.includes('/status') && entry.text.includes('prs')));
+});
+
+const prHeader = '| PR | State | Merge | Auto-merge | ACR | Checks | Head |';
+const prSeparator = '| --- | --- | --- | --- | --- | --- | --- |';
+
+function reviewRow(repo, pr, head, verdict, extra = {}) {
+  return JSON.stringify({
+    kind: 'review_run',
+    payload: { trusted: true, repo_slug: repo, pr_number: pr, head_sha: head, verdict, ...extra },
+  });
+}
+
+function outcomeRow(repo, pr, head, s3Verdict, verdict = 'MERGE-OK') {
+  return JSON.stringify({
+    repo,
+    pr,
+    head,
+    verdict,
+    stage3Run: s3Verdict === null ? {} : { verdict: s3Verdict },
+  });
+}
+
+test('/status prs joins open/draft PRs with ACR verdicts, flags stale heads, and orders ready PRs first', async (t) => {
+  const boardPath = await fixture(t);
+  const dir = dirname(boardPath);
+  const ledgerPath = join(dir, 'ledger.jsonl');
+  const outcomesPath = join(dir, 'outcomes.jsonl');
+
+  const prBoard = [
+    header,
+    separator,
+    '| Worker report | INCOMPLETE | report | 5m | |',
+    '| Task 1 | DONE | report | 1d | |',
+    '| acme/widget#10 Old PR | MERGED, merge CLEAN, auto-merge off, checks: 5 SUCCESS | https://github.com/acme/widget/pull/10 (aaaaaaaa) | 2d | |',
+    '| acme/widget#11 Draft loop | DRAFT, merge BLOCKED, auto-merge off, checks: 2 FAILURE, 8 SUCCESS | https://github.com/acme/widget/pull/11 (11111111) | 2h | |',
+    String.raw`| acme/widget#12 Fix \| parser | OPEN, merge BLOCKED, auto-merge off, checks: 1 FAILURE, 15 SUCCESS | https://github.com/acme/widget/pull/12 (22222222) | 1h | |`,
+    '| acme/widget#13 Stale head | OPEN, merge DIRTY, auto-merge off, checks: none reported | https://github.com/acme/widget/pull/13 (33333333) | 30m | |',
+    '| acme/widget#14 Ready PR | OPEN, merge CLEAN, auto-merge on, checks: 23 SUCCESS | https://github.com/acme/widget/pull/14 (44444444) | 10m | |',
+  ].join('\n') + '\n';
+
+  await writeFile(boardPath, prBoard);
+  await writeFile(ledgerPath, [
+    reviewRow('acme/widget', 11, '1111111100000000000000000000000000000000', 'ESCALATE_HUMAN'),
+    reviewRow('acme/widget', 12, '2222222200000000000000000000000000000000', 'APPROVED'),
+    reviewRow('acme/widget', 12, '2222222200000000000000000000000000000000', 'CHANGES_REQUESTED'),
+    reviewRow('acme/widget', 13, '9988776655443322110099887766554433221100', 'APPROVED'),
+  ].join('\n') + '\n');
+  await writeFile(outcomesPath, [
+    outcomeRow('acme/widget', 14, '44444444abcdef0123456789abcdef0123456789', 'APPROVED'),
+  ].join('\n') + '\n');
+
+  const session = new Session({
+    env: {
+      AESOP_STATUS_FILE: boardPath,
+      AESOP_REVIEW_LEDGER: ledgerPath,
+      AESOP_REVIEW_OUTCOMES_FILE: outcomesPath,
+    },
+    columns: 240,
+    rows: 60,
+  });
+  await session.submit('/status prs');
+
+  const expected = [
+    prHeader,
+    prSeparator,
+    '| acme/widget#14 Ready PR | OPEN | CLEAN | on | APPROVED | 23 SUCCESS | 44444444 |',
+    String.raw`| acme/widget#12 Fix \| parser | OPEN | BLOCKED | off | CHANGES_REQUESTED | 1 FAILURE, 15 SUCCESS | 22222222 |`,
+    '| acme/widget#13 Stale head | OPEN | DIRTY | off | none (stale APPROVED @99887766) | none reported | 33333333 |',
+    '| acme/widget#11 Draft loop | DRAFT | BLOCKED | off | ESCALATE_HUMAN | 2 FAILURE, 8 SUCCESS | 11111111 |',
+    `0 pull requests omitted. ${boardPath}`,
+  ];
+  assert.deepEqual(session.state.transcript, [{ role: 'system', text: expected.join('\n') }]);
+});
+
+test('/status prs fails closed on corrupt, non-object, directory, untrusted, colliding, or conflicting ledgers', async (t) => {
+  const boardPath = await fixture(t);
+  const dir = dirname(boardPath);
+  const onePrBoard = [
+    header,
+    separator,
+    '| acme/widget#21 Target PR | OPEN, merge CLEAN, auto-merge off, checks: 5 SUCCESS | https://github.com/acme/widget/pull/21 (22222222) | 5m | |',
+  ].join('\n');
+  await writeFile(boardPath, onePrBoard);
+
+  for (const kind of ['truncated-json', 'non-object', 'directory']) {
+    const badPath = join(dir, `ledger-${kind}.jsonl`);
+    if (kind === 'truncated-json') {
+      await writeFile(badPath, `${reviewRow('acme/widget', 21, '22222222aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'APPROVED')}\n{"kind": "review_run"`);
+    } else if (kind === 'non-object') {
+      await writeFile(badPath, `${reviewRow('acme/widget', 21, '22222222aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'APPROVED')}\n[]\n`);
+    } else {
+      await mkdir(badPath);
+    }
+    const session = new Session({ env: { AESOP_STATUS_FILE: boardPath, AESOP_REVIEW_LEDGER: badPath } });
+    await session.submit('/status prs');
+    const text = session.state.transcript[0].text;
+    assert.ok(text.includes('| ledger unreadable |'), `${kind}: must fail closed as ledger unreadable: ${text}`);
+    assert.ok(!text.includes('| APPROVED |'), `${kind}: must never show APPROVED when ledger is invalid`);
+    assert.ok(text.endsWith(`(ACR ledger unreadable: ${badPath})`), `${kind}: footer must name unreadable ledger`);
+  }
+
+  const untrustedPath = join(dir, 'ledger-untrusted.jsonl');
+  await writeFile(untrustedPath, `${reviewRow('acme/widget', 21, '22222222aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'APPROVED', { trusted: false })}\n`);
+  const untrustedSession = new Session({ env: { AESOP_STATUS_FILE: boardPath, AESOP_REVIEW_LEDGER: untrustedPath } });
+  await untrustedSession.submit('/status prs');
+  assert.ok(untrustedSession.state.transcript[0].text.includes('| UNTRUSTED |'));
+  assert.ok(!untrustedSession.state.transcript[0].text.includes('| APPROVED |'));
+
+  const collidePath = join(dir, 'ledger-collide.jsonl');
+  await writeFile(collidePath, [
+    reviewRow('acme/widget', 21, '22222222aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'APPROVED'),
+    reviewRow('acme/widget', 21, '22222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'CHANGES_REQUESTED'),
+  ].join('\n'));
+  const collideSession = new Session({ env: { AESOP_STATUS_FILE: boardPath, AESOP_REVIEW_LEDGER: collidePath } });
+  await collideSession.submit('/status prs');
+  assert.ok(collideSession.state.transcript[0].text.includes('| AMBIGUOUS |'));
+  assert.ok(!collideSession.state.transcript[0].text.includes('| APPROVED |'));
+
+  const conflictLedger = join(dir, 'ledger-conflict.jsonl');
+  const conflictOutcomes = join(dir, 'outcomes-conflict.jsonl');
+  await writeFile(conflictLedger, reviewRow('acme/widget', 21, '22222222aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'APPROVED'));
+  await writeFile(conflictOutcomes, outcomeRow('acme/widget', 21, '22222222aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'CHANGES_REQUESTED'));
+  const conflictSession = new Session({
+    env: { AESOP_STATUS_FILE: boardPath, AESOP_REVIEW_LEDGER: conflictLedger, AESOP_REVIEW_OUTCOMES_FILE: conflictOutcomes },
+  });
+  await conflictSession.submit('/status prs');
+  assert.ok(conflictSession.state.transcript[0].text.includes('| CONFLICT |'));
+  assert.ok(!conflictSession.state.transcript[0].text.includes('| APPROVED |'));
+});
+
+test('/status prs handles missing ledger, 40-row cap, /status prs all, /status pr alias, empty PR board, and usage', async (t) => {
+  const boardPath = await fixture(t);
+  const dir = dirname(boardPath);
+  const missingLedger = join(dir, 'absent-ledger.jsonl');
+  const manyPrs = Array.from({ length: 42 }, (_, i) => {
+    const n = i + 1;
+    const sha = String(n).padStart(8, '0');
+    return `| acme/widget#${n} PR ${n} | OPEN, merge CLEAN, auto-merge off, checks: 1 SUCCESS | https://github.com/acme/widget/pull/${n} (${sha}) | 1h | |`;
+  });
+  await writeFile(boardPath, [header, separator, ...manyPrs].join('\n'));
+
+  const env = { AESOP_STATUS_FILE: boardPath, AESOP_REVIEW_LEDGER: missingLedger };
+  const session = new Session({ env });
+  await session.submit('/status pr');
+  const cappedLines = session.state.transcript[0].text.split('\n');
+  assert.equal(cappedLines.filter((l) => l.startsWith('| acme/widget#')).length, 40);
+  assert.ok(cappedLines[2].includes('| none |'));
+  assert.equal(cappedLines.at(-1), `2 pull requests omitted. ${boardPath}`);
+
+  await session.submit('/status prs all');
+  const allLines = session.state.transcript[1].text.split('\n');
+  assert.equal(allLines.filter((l) => l.startsWith('| acme/widget#')).length, 42);
+  assert.equal(allLines.at(-1), `0 pull requests omitted. ${boardPath}`);
+
+  const noPrPath = join(dir, 'no-prs.md');
+  await writeFile(noPrPath, [header, separator, '| Worker report | INCOMPLETE | report | 5m | |'].join('\n'));
+  const emptyPrSession = new Session({ env: { AESOP_STATUS_FILE: noPrPath, AESOP_REVIEW_LEDGER: missingLedger } });
+  await emptyPrSession.submit('/status prs');
+  assert.equal(emptyPrSession.state.transcript[0].text, `No open pull requests on status board. ${noPrPath}`);
+
+  await emptyPrSession.submit('/status bogus');
+  assert.equal(emptyPrSession.state.transcript[1].text, 'usage: /status [all | prs [all]]');
 });
