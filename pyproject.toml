@@ -29,7 +29,7 @@ browser = [
 ]
 # Receipt signing (tools/receipt_common.py); falls back to HMAC-SHA256 when absent.
 receipts = [
-    "cryptography==50.0.2",
+    "cryptography==51.0.1",
 ]
 # Optional telemetry sink (tools/otel_sink.py, import-guarded).
 telemetry = [
