@@ -121,37 +121,78 @@ def _get_branch_for_pr(pr_number: int, repo: Optional[str] = None) -> Optional[s
         return None
 
 
-def _get_latest_run(branch: str, repo: Optional[str] = None) -> Optional[Dict[str, Any]]:
+def _first_err_line(err: str, fallback: str) -> str:
+    lines = [line.strip() for line in (err or "").splitlines() if line.strip()]
+    return lines[0] if lines else fallback
+
+
+def _get_latest_run(branch: str, repo: Optional[str] = None) -> Tuple[bool, Optional[str], Optional[Dict[str, Any]]]:
     """Get the latest workflow run for a branch.
 
-    Shells: gh run list --branch <branch> --limit 1 --json id,name,status,conclusion,url
-    Returns a run object or None if lookup fails.
+    Shells: gh run list --branch <branch> --limit 1 --json databaseId,name,status,conclusion,url
+    Returns (ok, error, run) where run is None when the command succeeded with no runs.
     """
-    ok, out, _err = _run(_gh_cmd("run", "list", "--branch", branch, "--limit", "1", "--json", "id,name,status,conclusion,url") + (["--repo", repo] if repo else []))
-    if not ok or not out.strip():
-        return None
+    ok, out, err = _run(
+        _gh_cmd("run", "list", "--branch", branch, "--limit", "1", "--json", "databaseId,name,status,conclusion,url")
+        + (["--repo", repo] if repo else [])
+    )
+    if not ok:
+        return False, _first_err_line(err, "gh run list failed"), None
+    if not out.strip():
+        return True, None, None
     try:
         data = json.loads(out)
-        return data[0] if data else None
-    except (ValueError, TypeError, IndexError):
-        return None
+    except (ValueError, TypeError):
+        return False, "Could not parse gh run list output.", None
+    if not isinstance(data, list):
+        return False, "Invalid gh run list output.", None
+    if not data:
+        return True, None, None
+    raw_run = data[0]
+    if not isinstance(raw_run, dict):
+        return False, "Invalid gh run list entry.", None
+    run = dict(raw_run)
+    run_id = run.get("databaseId")
+    if run_id is None:
+        run_id = run.get("id")
+    if run_id is None or isinstance(run_id, bool) or not str(run_id).strip():
+        return False, "gh run list returned a run without an identifier.", None
+    run["id"] = str(run_id).strip()
+    return True, None, run
 
 
-def _get_jobs_for_run(run_id: Any, repo: Optional[str] = None) -> List[Dict[str, Any]]:
+def _get_jobs_for_run(run_id: Any, repo: Optional[str] = None) -> Tuple[bool, Optional[str], List[Dict[str, Any]]]:
     """Get all jobs in a run.
 
-    Shells: gh run view <run_id> --json jobs --json id,name,status,conclusion,url
-    Returns a list of job objects, or empty list if lookup fails.
+    Shells: gh run view <run_id> --json jobs
+    Returns (ok, error, jobs) with each job's identifier normalized into `id`.
     """
-    ok, out, _err = _run(_gh_cmd("run", "view", str(run_id), "--json", "jobs") + (["--repo", repo] if repo else []))
-    if not ok or not out.strip():
-        return []
+    ok, out, err = _run(_gh_cmd("run", "view", str(run_id), "--json", "jobs") + (["--repo", repo] if repo else []))
+    if not ok:
+        return False, _first_err_line(err, "gh run view failed"), []
+    if not out.strip():
+        return True, None, []
     try:
         data = json.loads(out)
-        # data should be {"jobs": [{...}, ...]}
-        return data.get("jobs", []) if isinstance(data, dict) else data if isinstance(data, list) else []
     except (ValueError, TypeError):
-        return []
+        return False, "Could not parse gh run view output.", []
+    raw_jobs = data.get("jobs", []) if isinstance(data, dict) else data if isinstance(data, list) else None
+    if not isinstance(raw_jobs, list):
+        return False, "Invalid gh run view jobs payload.", []
+    jobs: List[Dict[str, Any]] = []
+    for raw_job in raw_jobs:
+        if not isinstance(raw_job, dict):
+            continue
+        job = dict(raw_job)
+        job_id = job.get("databaseId")
+        if job_id is None:
+            job_id = job.get("id")
+        if job_id is not None and not isinstance(job_id, bool):
+            if isinstance(job_id, str) and job_id.strip().isdigit():
+                job_id = int(job_id.strip())
+            job["id"] = job_id
+        jobs.append(job)
+    return True, None, jobs
 
 
 def _get_job_log_excerpt(job_id: int, repo_slug: Optional[str] = None) -> Optional[str]:
@@ -201,19 +242,23 @@ def _get_failure_details(pr_number: int, repo: Optional[str] = None) -> Tuple[bo
         return False, f"Could not find branch for PR #{pr_number}", None, []
 
     # Get the latest run for the branch
-    run = _get_latest_run(branch, repo=repo)
+    run_ok, run_err, run = _get_latest_run(branch, repo=repo)
+    if not run_ok:
+        return False, run_err or "gh run list failed", None, []
     if not run:
-        # Could mean: no runs at all, or gh failure
-        # Assume success (no failure data to show) rather than error
         return True, None, None, []
 
     # Get all jobs in the run
-    jobs = _get_jobs_for_run(run["id"], repo=repo)
+    jobs_ok, jobs_err, jobs = _get_jobs_for_run(run["id"], repo=repo)
+    if not jobs_ok:
+        return False, jobs_err or "gh run view failed", None, []
 
     # For each job, fetch log excerpt if it failed
     for job in jobs:
         job_id = job.get("id")
-        if job_id and job.get("conclusion") == "failure":
+        if job_id is None:
+            job_id = job.get("databaseId")
+        if job_id is not None and not isinstance(job_id, bool) and (job.get("conclusion") or "").lower() == "failure":
             excerpt = _get_job_log_excerpt(job_id, repo_slug=repo)
             job["log_excerpt"] = excerpt
         else:

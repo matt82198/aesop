@@ -32,6 +32,7 @@ _GH_FIELDS = (
 _LIFECYCLE_STATES = ("INTAKE", "ACR_SEAT", "FIX_R1", "FIX_R2", "READY_TO_LAND", "HELD_MATT", "SUPERSEDED_CANDIDATE")
 _HEAD_BOUND_STATES = ("ACR_SEAT", "FIX_R1", "FIX_R2", "READY_TO_LAND")
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
+_GITHUB_SLUG_RE = re.compile(r"github\.com[:/]([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)")
 
 _CACHE_TTL_SECONDS = 5.0
 _SUBPROCESS_TIMEOUT_SECONDS = 12
@@ -151,7 +152,7 @@ def _collect_prs(repo_slug=""):
         is_draft = bool(item.get("isDraft"))
         review = item.get("reviewDecision") or ""
         head_sha = (item.get("headRefOid") or "").strip().lower() or None
-        state = "READY_TO_LAND" if (not is_draft and ci == "passing" and mergeable.upper() != "CONFLICTING" and review.upper() == "APPROVED") else ("FIX_R1" if review.upper() == "CHANGES_REQUESTED" else "INTAKE")
+        state = "READY_TO_LAND" if (not is_draft and ci == "passing" and mergeable.upper() == "MERGEABLE" and review.upper() == "APPROVED") else ("FIX_R1" if review.upper() == "CHANGES_REQUESTED" else "INTAKE")
         prs.append({
             "repo": repo_slug, "number": item.get("number"), "title": item.get("title") or "(untitled)",
             "branch": item.get("headRefName") or "", "head_sha": head_sha, "url": item.get("url") or "",
@@ -159,7 +160,7 @@ def _collect_prs(repo_slug=""):
             "created_at": item.get("createdAt") or "", "lifecycle_state": state,
             "owner": "orchestrator" if state in ("READY_TO_LAND", "INTAKE") else "worker",
             "next_action": "land" if state == "READY_TO_LAND" else ("fix r1" if state == "FIX_R1" else "seat"),
-            "acr_verdict": "APPROVED" if state == "READY_TO_LAND" else ("CHANGES_REQUESTED" if state == "FIX_R1" else None),
+            "acr_verdict": None,
             "blocker": _blocker(ci, mergeable, is_draft, review), "has_pr": True,
         })
     return True, None, prs
@@ -190,7 +191,33 @@ def _read_pr_board(board_path):
     return True, None, prs
 
 
-def _collect_branch_only(pr_branches):
+def _parse_github_repo_slug(text):
+    if not isinstance(text, str):
+        return ""
+    match = _GITHUB_SLUG_RE.search(text.strip())
+    if not match:
+        return ""
+    owner, name = match.group(1), match.group(2)
+    if name.endswith(".git"):
+        name = name[:-4]
+    slug = f"{owner}/{name}"
+    return slug if config.is_valid_repo_slug(slug) else ""
+
+
+def _resolve_local_repo_slug(prs=None):
+    ok, out, _err = _run(["git", "remote", "get-url", "origin"])
+    if ok:
+        slug = _parse_github_repo_slug(out)
+        if slug:
+            return slug
+    for pr in prs or ():
+        slug = _parse_github_repo_slug(pr.get("url"))
+        if slug:
+            return slug
+    return ""
+
+
+def _collect_branch_only(pr_branches, repo_slug=""):
     """feat/* branches (local + remote) that have no open PR yet.
 
     Best-effort: a git failure just yields nothing extra (PRs still render).
@@ -213,6 +240,7 @@ def _collect_branch_only(pr_branches):
             continue
         seen.add(branch)
         rows.append({
+            "repo": repo_slug,
             "number": None,
             "title": branch,
             "branch": branch,
@@ -252,7 +280,7 @@ def get_wave_prs(force=False, repo=None):
     if repo is not None and not config.is_valid_repo_slug(repo):
         return {"available": False, "error": "Invalid repo parameter (expected owner/repo).", "source": "invalid", "repos": [], "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "prs": []}
 
-    now, board_path = time.time(), config.PR_BOARD_FILE
+    now, board_path = time.time(), config.resolve_pr_board_file()
     try: st = board_path.stat() if board_path.exists() else None; board_sig = (st.st_mtime_ns, st.st_size) if st else None
     except OSError: board_sig = "err"
     sig = (str(config.AESOP_ROOT), str(board_path), board_sig, tuple(config.FLEET_REPOS), _gh_bin())
@@ -271,8 +299,13 @@ def get_wave_prs(force=False, repo=None):
     else:
         source, (available, error, prs) = "gh-local", _collect_prs("")
         if available:
+            local_slug = _resolve_local_repo_slug(prs)
+            if local_slug:
+                for p in prs:
+                    if not p.get("repo"):
+                        p["repo"] = local_slug
             pr_branches = {p["branch"] for p in prs if p.get("branch")}
-            prs = prs + _collect_branch_only(pr_branches)
+            prs = prs + _collect_branch_only(pr_branches, repo_slug=local_slug)
             # Sort: PRs first (by number desc), then branch-only rows by name.
             prs.sort(key=lambda p: (p["number"] is None, -(p["number"] or 0), p["branch"]))
 

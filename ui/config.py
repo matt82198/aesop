@@ -31,17 +31,37 @@ def _parse_fleet_repos(raw):
     return out
 
 
-def _resolve_pr_board_file(config_data, aesop_root, state_dir):
+def _pr_board_candidates(config_data, aesop_root, state_dir):
     env_val, cfg_val = os.getenv("AESOP_PR_BOARD_FILE"), config_data.get("pr_board_file")
     if env_val and env_val.strip():
-        return Path(env_val.strip()).expanduser()
+        return (Path(env_val.strip()).expanduser(),)
     if isinstance(cfg_val, str) and cfg_val.strip():
         p = Path(cfg_val.strip()).expanduser()
-        return p if p.is_absolute() else (aesop_root / p)
+        return (p if p.is_absolute() else (aesop_root / p),)
     local_board = state_dir / "pr-board.json"
-    if local_board.exists() or os.getenv("AESOP_STATE_ROOT"):
-        return local_board
-    return Path(os.getenv("CLAUDE_CONFIG_DIR") or str(Path.home() / ".claude")).expanduser() / "state" / "pr-board.json"
+    if os.getenv("AESOP_STATE_ROOT"):
+        return (local_board,)
+    claude_board = Path(os.getenv("CLAUDE_CONFIG_DIR") or str(Path.home() / ".claude")).expanduser() / "state" / "pr-board.json"
+    return (local_board,) if local_board == claude_board else (local_board, claude_board)
+
+
+def _pick_pr_board_file(candidates):
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    return candidates[-1]
+
+
+def _resolve_pr_board_file(config_data, aesop_root, state_dir):
+    return _pick_pr_board_file(_pr_board_candidates(config_data, aesop_root, state_dir))
+
+
+def resolve_pr_board_file():
+    """Return active pr-board.json path, re-evaluating default candidates live."""
+    if PR_BOARD_FILE != _PR_BOARD_FILE_DEFAULT:
+        return PR_BOARD_FILE
+    candidates = PR_BOARD_CANDIDATES or (STATE_DIR / "pr-board.json",)
+    return _pick_pr_board_file(candidates)
 
 
 # ==============================================================================
@@ -90,7 +110,7 @@ def reload():
     global WATCHDOG_HEARTBEAT, MONITOR_HEARTBEAT, REPOS_JSON, BACKUP_LOG
     global ALERTS_LOG, INBOX_FILE, AUDIT_BACKLOG_FILE
     global UI_SESSION_TOKEN_FILE, TRACKER_FILE, ORCH_STATUS_FILE
-    global WEB_DIST, LEDGER_FILE, QUEUE_STATE_DIR, PR_BOARD_FILE, FLEET_REPOS
+    global WEB_DIST, LEDGER_FILE, QUEUE_STATE_DIR, PR_BOARD_FILE, PR_BOARD_CANDIDATES, _PR_BOARD_FILE_DEFAULT, FLEET_REPOS
     global COLLECTOR_INTERVAL, SSE_KEEPALIVE_SECONDS, SSE_MAX_CLIENTS, SSE_QUEUE_MAXSIZE, SSE_WRITE_TIMEOUT
     global WATCHDOG_HEARTBEAT_AVAILABILITY, MONITOR_HEARTBEAT_AVAILABILITY
 
@@ -203,7 +223,9 @@ def reload():
     QUEUE_STATE_DIR = Path(
         os.getenv("AESOP_QUEUE_STATE", str(STATE_DIR / "merge-queue"))
     ).expanduser()
-    PR_BOARD_FILE = _resolve_pr_board_file(config_data, AESOP_ROOT, STATE_DIR)
+    PR_BOARD_CANDIDATES = _pr_board_candidates(config_data, AESOP_ROOT, STATE_DIR)
+    _PR_BOARD_FILE_DEFAULT = _pick_pr_board_file(PR_BOARD_CANDIDATES)
+    PR_BOARD_FILE = _PR_BOARD_FILE_DEFAULT
     env_repos = os.getenv("AESOP_FLEET_REPOS")
     FLEET_REPOS = _parse_fleet_repos(env_repos if env_repos is not None else config_data.get("repos", []))
 
@@ -242,6 +264,8 @@ WEB_DIST = AESOP_ROOT / "ui" / "web" / "dist"
 LEDGER_FILE = STATE_DIR / "ledger" / "OUTCOMES-LEDGER.md"
 QUEUE_STATE_DIR = STATE_DIR / "merge-queue"
 PR_BOARD_FILE = STATE_DIR / "pr-board.json"
+PR_BOARD_CANDIDATES = (PR_BOARD_FILE,)
+_PR_BOARD_FILE_DEFAULT = PR_BOARD_FILE
 FLEET_REPOS = []
 COLLECTOR_INTERVAL = 1.0
 SSE_KEEPALIVE_SECONDS = 15

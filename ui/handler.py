@@ -634,7 +634,7 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
         payload when gh is missing or un-authenticated — never a 500 for those.
         """
         try:
-            params = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            params = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query, keep_blank_values=True)
             force, repo = params.get("force", ["0"])[0] == "1", params.get("repo", [None])[0]
             if repo is not None and not config.is_valid_repo_slug(repo):
                 self._send_early_reject(400, {"error": "repo parameter must be owner/repo"}); return
@@ -824,7 +824,7 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
         try:
             # Parse query string for pr parameter
             query = urllib.parse.urlparse(self.path).query
-            params = urllib.parse.parse_qs(query)
+            params = urllib.parse.parse_qs(query, keep_blank_values=True)
             pr_str = params.get('pr', [None])[0]
 
             if not pr_str or not pr_str.isdigit():
