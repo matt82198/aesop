@@ -1,0 +1,15 @@
+{
+  "task_id": "ht07",
+  "band": "short",
+  "split": "held",
+  "difficulty": "easy",
+  "statement": "pack_batches(records, max_items, max_bytes) groups strings into batches of at most max_items records whose serialized payload ('\\n'.join(batch).encode('utf-8')) does not exceed max_bytes, raising ValueError when an individual record cannot fit within max_bytes. Currently, pack_batches(['\\u20ac10', '\\u20ac20'], max_items=10, max_bytes=8) returns [['\\u20ac10', '\\u20ac20']] instead of [['\\u20ac10'], ['\\u20ac20']], pack_batches(['\\u20ac\\u20ac'], max_items=5, max_bytes=5) returns [['\\u20ac\\u20ac']] instead of raising ValueError, and pack_batches(['hello'], max_items=5, max_bytes=5) raises ValueError instead of returning [['hello']]. Fix pack_batches so returned batches stay within max_items and max_bytes, records that fit within max_bytes are accepted, and records exceeding max_bytes raise ValueError.",
+  "context_files": [
+    "__init__.py",
+    "conftest.py",
+    "batcher.py",
+    "test_repro.py"
+  ],
+  "oracle_cmd": "python -m pytest oracle -q",
+  "visible_test_cmd": "python -m pytest test_repro.py -q"
+}
