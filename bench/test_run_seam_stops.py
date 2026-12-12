@@ -7,6 +7,8 @@ and no secret values are printed or searched.
 
 import json
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import List, Optional
 
@@ -100,6 +102,56 @@ def _read_jsonl(path: Path) -> List[dict]:
         for line in path.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
+
+
+def test_attempt_timeout_records_timeout_and_halts(tmp_path, monkeypatch):
+    monkeypatch.setenv(_BENCH_KEY_VAR, "stub")
+    tasks_dir = tmp_path / "tasks"
+    _make_task_dir(tasks_dir, task_id="st_to1")
+    _make_task_dir(tasks_dir, task_id="st_to2")
+
+    gate = threading.Event()
+    calls = {"n": 0}
+
+    def hanging_dispatch(driver, item, workdir=None):
+        calls["n"] += 1
+        gate.wait(1.5)
+        return {
+            "route": "driver",
+            "ok": True,
+            "testExit": 0,
+            "filesWritten": ["calc.py"],
+            "error": None,
+            "testStdout": "1 passed\n",
+            "testStderr": "",
+        }
+
+    monkeypatch.setattr(run_seam_s, "build_driver", lambda cfg: FakeDriver())
+    monkeypatch.setattr(run_seam_s, "dispatch_item", hanging_dispatch)
+
+    attempt_log = tmp_path / "attempts-timeout.jsonl"
+    t0 = time.monotonic()
+    try:
+        with pytest.raises(SystemExit) as exc_info:
+            run_seam_s.main([
+                "--tasks-dir", str(tasks_dir),
+                "--tiers", "claude-haiku-4-5-20251001",
+                "--repeats", "1",
+                "--repair-cap", "2",
+                "--checkpoint", str(tmp_path / "ckpt-timeout.jsonl"),
+                "--attempt-log", str(attempt_log),
+                "--attempt-timeout-s", "0.15",
+            ])
+    finally:
+        gate.set()
+    elapsed = time.monotonic() - t0
+
+    assert exc_info.value.code == 13
+    assert elapsed < 1.2
+    assert calls["n"] == 1
+    rows = _read_jsonl(attempt_log)
+    assert len(rows) == 1
+    assert rows[0]["outcome"] == "timeout"
 
 
 def test_api_key_env_uses_exact_variable_no_fallback_and_refuses_when_unset(

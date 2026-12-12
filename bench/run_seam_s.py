@@ -36,12 +36,14 @@ USAGE
 import argparse
 from datetime import datetime, timezone
 import json
+import math
 import os
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, asdict, field
 from pathlib import Path
@@ -51,6 +53,7 @@ LITERAL_FEEDBACK_MAX_CHARS = 8000
 _DEFAULT_KEY_ENV = "BENCH" + "_" + "API" + "_" + "KEY"
 
 # Distinct nonzero exit codes for runner stops and preflight refusals.
+EXIT_ATTEMPT_TIMEOUT = 13
 EXIT_MISSING_API_KEY = 14
 EXIT_UNKNOWN_TIER = 15
 
@@ -77,6 +80,17 @@ from wave_bridge import build_manifest_item, dispatch_item
 from verification_policy import verification_policy
 
 _DEFAULT_BUILD_DRIVER = build_driver
+
+
+class _RunnerHalt(Exception):
+    """Internal control-flow exception to halt the runner with a distinct exit code."""
+
+    exit_code: int = 1
+
+
+class _AttemptTimeoutHalt(_RunnerHalt):
+    exit_code: int = EXIT_ATTEMPT_TIMEOUT
+
 
 
 @dataclass
@@ -449,6 +463,7 @@ def _run_bounded_repair(
     attempt_log: Optional[Path] = None,
     run_id: str = "",
     defer_winning_log: bool = False,
+    attempt_timeout_s: Optional[float] = None,
 ) -> _RepairOutcome:
     """Run bounded repair loop with optional literal feedback, rule cache, and attempt log."""
     # Get owned files from task context_files.
@@ -647,6 +662,31 @@ def _run_bounded_repair(
             "utc_timestamp": utc_ts,
         }
 
+    def _dispatch_with_optional_timeout(item_dict: dict) -> Tuple[bool, object]:
+        """Run dispatch_item, enforcing attempt_timeout_s via a daemon thread when set.
+
+        Returns (timed_out, result). Re-raises any exception raised by dispatch_item.
+        """
+        if attempt_timeout_s is None:
+            return False, dispatch_item(driver, item_dict, workdir=str(sandbox_dir))
+
+        box: Dict[str, object] = {}
+
+        def _worker() -> None:
+            try:
+                box["result"] = dispatch_item(driver, item_dict, workdir=str(sandbox_dir))
+            except BaseException as exc:  # capture all errors from worker thread
+                box["exc"] = exc
+
+        worker_thread = threading.Thread(target=_worker, daemon=True)
+        worker_thread.start()
+        worker_thread.join(timeout=attempt_timeout_s)
+        if worker_thread.is_alive():
+            return True, None
+        if "exc" in box:
+            raise box["exc"]  # type: ignore[misc]
+        return False, box.get("result")
+
     for attempt in range(total_attempts):
         attempt_start = time.time()
         prompt_text = failed_item.get("prompt") or ""
@@ -657,7 +697,31 @@ def _run_bounded_repair(
 
         try:
             # Dispatch the (possibly repaired) item.
-            result = dispatch_item(driver, failed_item, workdir=str(sandbox_dir))
+            timed_out, result = _dispatch_with_optional_timeout(failed_item)
+        except (TimeoutError, subprocess.TimeoutExpired) as exc:
+            wall_s = time.time() - attempt_start
+            attempt_utc = _utc_now_iso()
+            in_tok, out_tok, tot_delta, stop_reason, ret_model = _compute_attempt_meta(
+                None, prev_rec_len
+            )
+            row = _make_log_row(
+                attempt + 1,
+                prompt_bytes,
+                in_tok,
+                out_tok,
+                tot_delta,
+                None,
+                "timeout",
+                current_rule_ids,
+                wall_s,
+                attempt_utc,
+                stop_reason=stop_reason,
+                returned_model_id=ret_model,
+            )
+            _append_attempt_log(attempt_log, row)
+            raise _AttemptTimeoutHalt(
+                f"attempt {attempt + 1} timed out after {wall_s:.2f}s: {exc}"
+            ) from exc
         except Exception as exc:
             wall_s = time.time() - attempt_start
             attempt_utc = _utc_now_iso()
@@ -689,6 +753,30 @@ def _run_bounded_repair(
 
         wall_s = time.time() - attempt_start
         attempt_utc = _utc_now_iso()
+        if timed_out or (attempt_timeout_s is not None and wall_s > attempt_timeout_s):
+            in_tok, out_tok, tot_delta, stop_reason, ret_model = _compute_attempt_meta(
+                result if isinstance(result, dict) else None,
+                prev_rec_len,
+            )
+            row = _make_log_row(
+                attempt + 1,
+                prompt_bytes,
+                in_tok,
+                out_tok,
+                tot_delta,
+                None,
+                "timeout",
+                current_rule_ids,
+                wall_s,
+                attempt_utc,
+                stop_reason=stop_reason,
+                returned_model_id=ret_model,
+            )
+            _append_attempt_log(attempt_log, row)
+            raise _AttemptTimeoutHalt(
+                f"attempt {attempt + 1} exceeded timeout {attempt_timeout_s}s ({wall_s:.2f}s)"
+            )
+
         in_tok, out_tok, tot_delta, stop_reason, ret_model = _compute_attempt_meta(
             result, prev_rec_len
         )
@@ -737,6 +825,13 @@ def _run_bounded_repair(
                 stop_reason=stop_reason,
                 returned_model_id=ret_model,
             )
+
+            if outcome == "timeout" and attempt_timeout_s is not None:
+                row_written = True
+                _append_attempt_log(attempt_log, row)
+                raise _AttemptTimeoutHalt(
+                    f"attempt {attempt + 1} timed out ({wall_s:.2f}s): {error}"
+                )
 
             if not tamper_reason and (ok or (files_written and not visible_test_ran_and_failed)):
                 pending_rule_store: Optional[Tuple[str, str]] = None
@@ -835,6 +930,8 @@ def _run_bounded_repair(
                 repair_item = dict(manifest_item)
                 repair_item["prompt"] = repair_prompt
                 failed_item = repair_item
+        except _RunnerHalt:
+            raise
         except Exception:
             if not row_written:
                 _append_attempt_log(
@@ -879,6 +976,7 @@ def run_bounded_repair(
     failure_signature_fn=None,
     attempt_log: Optional[Path] = None,
     run_id: str = "",
+    attempt_timeout_s: Optional[float] = None,
 ) -> Tuple[bool, str, int, Optional[int]]:
     """Run bounded repair loop (from wave_loop.py Phase 5 pattern).
 
@@ -898,6 +996,7 @@ def run_bounded_repair(
         attempt_log=attempt_log,
         run_id=run_id,
         defer_winning_log=False,
+        attempt_timeout_s=attempt_timeout_s,
     )
     return (
         outcome.ok,
@@ -969,6 +1068,7 @@ def execute_task_run(
     rule_cache_path: Optional[Path] = None,
     attempt_log: Optional[Path] = None,
     run_id: Optional[str] = None,
+    attempt_timeout_s: Optional[float] = None,
 ) -> Result:
     """Execute one (task, tier, repeat, arm) run with bounded repair.
 
@@ -994,9 +1094,10 @@ def execute_task_run(
                 raise ValueError("rule_cache_path is required when rules=cache")
             rc_inst = rc_mod.RuleCache(rule_cache_path)
 
-        # Create isolated sandbox with proper layout.
-        with tempfile.TemporaryDirectory() as tmpdir:
-            sandbox_dir = Path(tmpdir)
+        # Create isolated sandbox with proper layout (ignore_errors cleanup so an
+        # abandoned timed-out worker thread on Windows cannot raise WinError 32).
+        sandbox_dir = Path(tempfile.mkdtemp())
+        try:
             sandbox_repo_dir = sandbox_dir / "repo"
             sandbox_repo_dir.mkdir()
 
@@ -1023,6 +1124,7 @@ def execute_task_run(
                 attempt_log=attempt_log,
                 run_id=effective_run_id,
                 defer_winning_log=True,
+                attempt_timeout_s=attempt_timeout_s,
             )
 
             worker_ok = repair_out.ok
@@ -1099,7 +1201,11 @@ def execute_task_run(
                 policy_repair_cap=policy_repair_cap,
                 applied_repair_cap=applied_repair_cap,
             )
+        finally:
+            shutil.rmtree(sandbox_dir, ignore_errors=True)
 
+    except _RunnerHalt:
+        raise
     except Exception as exc:
         duration = time.time() - start_time
         # Try to get policy cap even on error.
@@ -1248,6 +1354,12 @@ def main(argv: Optional[List[str]] = None):
         help="Optional JSONL path to append one record per model dispatch",
     )
     parser.add_argument(
+        "--attempt-timeout-s",
+        type=float,
+        default=600.0,
+        help="Per-attempt timeout in seconds; over S seconds records timeout and halts (default: 600)",
+    )
+    parser.add_argument(
         "--api-key-env",
         type=str,
         default=_DEFAULT_KEY_ENV,
@@ -1271,6 +1383,9 @@ def main(argv: Optional[List[str]] = None):
             f"--arm {args.arm} requires --feedback {expected_feedback} --rules {expected_rules} "
             f"(got --feedback {args.feedback} --rules {args.rules})"
         )
+
+    if not math.isfinite(args.attempt_timeout_s) or args.attempt_timeout_s <= 0:
+        parser.error("--attempt-timeout-s must be a finite number > 0")
 
     # Parse and validate tiers before any call or filesystem write.
     tiers = [t.strip() for t in args.tiers.split(",") if t.strip()]
@@ -1364,6 +1479,7 @@ def main(argv: Optional[List[str]] = None):
                     "backend": backend_name,
                     "model": tier,
                     "api_key_env": key_env,
+                    "timeout_s": args.attempt_timeout_s,
                 }
 
                 # Build driver.
@@ -1375,6 +1491,7 @@ def main(argv: Optional[List[str]] = None):
 
                         driver = AnthropicDriver(
                             model_map={ROLE_WORKER: tier},
+                            timeout_s=args.attempt_timeout_s,
                             api_key_env=key_env,
                         )
                     elif backend_name == "codex":
@@ -1384,15 +1501,18 @@ def main(argv: Optional[List[str]] = None):
                             {
                                 "backend": "codex",
                                 "model": tier,
+                                "timeout_s": args.attempt_timeout_s,
                             }
                         )
 
                         def _strict_codex_transport(
                             payload: dict,
                             _env: str = key_env,
+                            _timeout: float = args.attempt_timeout_s,
                         ) -> dict:
                             return default_openai_transport(
                                 payload,
+                                timeout_s=_timeout,
                                 api_key=_require_api_key(_env),
                             )
 
@@ -1412,19 +1532,24 @@ def main(argv: Optional[List[str]] = None):
                     f"RUN {task.task_id} {tier} repeat {repeat} arm={args.arm} "
                     f"(backend={backend_name}, applied_repair_cap={applied_repair_cap})"
                 )
-                result = execute_task_run(
-                    driver,
-                    task,
-                    tier,
-                    repeat,
-                    applied_repair_cap,
-                    arm=args.arm,
-                    feedback=args.feedback,
-                    rules=args.rules,
-                    rule_cache_path=args.rule_cache,
-                    attempt_log=args.attempt_log,
-                    run_id=run_id,
-                )
+                try:
+                    result = execute_task_run(
+                        driver,
+                        task,
+                        tier,
+                        repeat,
+                        applied_repair_cap,
+                        arm=args.arm,
+                        feedback=args.feedback,
+                        rules=args.rules,
+                        rule_cache_path=args.rule_cache,
+                        attempt_log=args.attempt_log,
+                        run_id=run_id,
+                        attempt_timeout_s=args.attempt_timeout_s,
+                    )
+                except _RunnerHalt as halt:
+                    print(f"HALT: {halt}", file=sys.stderr)
+                    sys.exit(halt.exit_code)
 
                 # Save result.
                 save_result(args.checkpoint, result)
