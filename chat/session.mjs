@@ -13,7 +13,7 @@
  * @module chat/session
  */
 
-import { readFile } from 'node:fs/promises';
+import { lstat, readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { Readable, Writable } from 'node:stream';
@@ -26,7 +26,7 @@ import { runPipe } from '../stdio/pipe.mjs';
 const HELP_LINES = [
   'Slash commands:',
   '  /help                  list these commands',
-  '  /status [all]          show the status board (first 40 rows, or all)',
+  '  /status [all|prs]      show the status board, or open PRs with ACR verdict and merge state',
   '  /codex <task>          Codex CLI task in a visible window; start and end shown in the feed',
   '  /codex-app <msg>       send one message to the Codex app thread from peers config',
   '  /agy <msg>             send one printable ASCII line to the agy CLI pid from peers config',
@@ -79,6 +79,172 @@ async function readStatusBoard(env, showAll) {
   const visible = showAll ? ordered : ordered.slice(0, 40);
   const omitted = rows.length - visible.length;
   return [header, separator, ...visible, `${omitted} ${omitted === 1 ? 'row' : 'rows'} omitted. ${file}`].join('\n');
+}
+
+const UNSAFE_CHARS = /[\x00-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u2028\u2029\u202a-\u202e\u2060\u2066-\u2069\ufeff]/g;
+const ITEM_PR_RE = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)(?:\s+(.*))?$/;
+const URL_PR_RE = /https?:\/\/[^/\s]+\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d+)\b/;
+const HEAD_RE = /\(([0-9a-fA-F]{7,40})\)\s*$/;
+const HEX_SHA_RE = /^[0-9a-fA-F]{7,40}$/;
+
+const cleanField = (v) => stripVTControlCharacters(String(v ?? '')).replace(/[\r\n\t]+/g, ' ').replace(UNSAFE_CHARS, '').trim();
+const escapeCell = (v) => cleanField(v).replace(/\\/g, '\\\\').replace(/\|/g, '\\|');
+
+function splitMarkdownRow(line) {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith('|') || trimmed === '|') return null;
+  const cells = [];
+  let cur = '';
+  let closed = false;
+  for (let i = 1; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (ch === '\\' && i + 1 < trimmed.length && (trimmed[i + 1] === '|' || trimmed[i + 1] === '\\')) {
+      cur += trimmed[i + 1];
+      i += 1;
+      closed = false;
+    } else if (ch === '|') {
+      cells.push(cur.trim());
+      cur = '';
+      closed = true;
+    } else {
+      cur += ch;
+      closed = false;
+    }
+  }
+  if (!closed) cells.push(cur.trim());
+  return cells;
+}
+
+function resolveReviewLedgerPaths(env, home) {
+  return [
+    env.AESOP_REVIEW_LEDGER || join(home, '.aesop-review', 'ledger.jsonl'),
+    env.AESOP_REVIEW_OUTCOMES_FILE || join(home, '.claude', 'state', 'review-pipeline-outcomes.jsonl'),
+  ];
+}
+
+async function loadOneReviewFile(path) {
+  let text;
+  try {
+    text = await readFile(path, 'utf8');
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      try { await lstat(path); } catch (e) { if (e?.code === 'ENOENT') return { missing: true, records: [], error: null }; }
+    }
+    return { missing: false, records: [], error: path };
+  }
+  const records = [];
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    let obj;
+    try { obj = JSON.parse(line); } catch { return { missing: false, records: [], error: path }; }
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return { missing: false, records: [], error: path };
+    if (obj.kind === 'review_run' && obj.payload && typeof obj.payload === 'object' && !Array.isArray(obj.payload)) {
+      const p = obj.payload;
+      if (typeof p.repo_slug === 'string' && Number.isInteger(p.pr_number) && typeof p.head_sha === 'string' && HEX_SHA_RE.test(p.head_sha)) {
+        const verdict = p.trusted !== true ? 'UNTRUSTED' : (typeof p.verdict === 'string' && p.verdict.trim() ? cleanField(p.verdict) : 'NO_VERDICT');
+        records.push({ repo: p.repo_slug.toLowerCase(), pr: p.pr_number, head: p.head_sha.toLowerCase(), verdict });
+      }
+    } else if (typeof obj.repo === 'string' && Number.isInteger(obj.pr) && typeof obj.head === 'string' && HEX_SHA_RE.test(obj.head)) {
+      const s3 = obj.stage3Run && typeof obj.stage3Run === 'object' ? obj.stage3Run.verdict : null;
+      const verdict = typeof s3 === 'string' && s3.trim() ? cleanField(s3) : 'NO_VERDICT';
+      records.push({ repo: obj.repo.toLowerCase(), pr: obj.pr, head: obj.head.toLowerCase(), verdict });
+    }
+  }
+  return { missing: false, records, error: null };
+}
+
+async function loadReviewState(env, home) {
+  const files = [];
+  for (const path of resolveReviewLedgerPaths(env, home)) {
+    const res = await loadOneReviewFile(path);
+    if (res.error) return { error: res.error, files: [] };
+    if (!res.missing) files.push(res.records);
+  }
+  return { error: null, files };
+}
+
+function resolvePrAcr(prItem, ledgerState) {
+  if (ledgerState.error) return 'ledger unreadable';
+  if (!prItem.head) return 'unknown-head';
+  const repoKey = prItem.repo.toLowerCase();
+  const knownHeads = new Set();
+  let shortest = prItem.head;
+  let longest = prItem.head;
+  const matchedVerdicts = new Set();
+  let stale = null;
+  for (const records of ledgerState.files) {
+    let latest = null;
+    let matched = null;
+    for (const rec of records) {
+      if (rec.repo !== repoKey || rec.pr !== prItem.pr) continue;
+      knownHeads.add(rec.head);
+      latest = rec;
+      if (rec.head.startsWith(prItem.head) || prItem.head.startsWith(rec.head)) {
+        if (rec.head.length < shortest.length) shortest = rec.head;
+        if (rec.head.length > longest.length) longest = rec.head;
+        matched = rec;
+      }
+    }
+    if (!stale && latest) stale = latest;
+    if (matched) matchedVerdicts.add(matched.verdict);
+  }
+  // Every head sharing the shortest matching prefix must belong to one prefix chain.
+  for (const head of knownHeads) {
+    if (head.startsWith(shortest) && !longest.startsWith(head)) return 'AMBIGUOUS';
+  }
+  if (matchedVerdicts.size > 1) return 'CONFLICT';
+  if (matchedVerdicts.size === 1) return [...matchedVerdicts][0];
+  return stale ? `none (stale ${stale.verdict} @${stale.head.slice(0, 8)})` : 'none';
+}
+
+async function readPrStatusBoard(env, showAll) {
+  const home = env.HOME || env.USERPROFILE || homedir();
+  const file = env.AESOP_STATUS_FILE || join(home, 'conductor3', 'state', 'STATUS.md');
+  let text;
+  try { text = await readFile(file, 'utf8'); } catch (error) { return `Status board ${error.code === 'ENOENT' ? 'missing' : 'unreadable'}. ${file}`; }
+  const lines = stripVTControlCharacters(text).trim().split(/\r?\n/).filter((line) => line.trim());
+  if (lines.length < 3) return `Status board empty. ${file}`;
+  const [headerLine, , ...rows] = lines;
+  const headerCells = splitMarkdownRow(headerLine) ?? [];
+  const colOf = (name, fallback) => { const idx = headerCells.findIndex((c) => c.toLowerCase() === name); return idx >= 0 ? idx : fallback; };
+  const [itemCol, statusCol, sourceCol] = [colOf('item', 0), colOf('status', 1), colOf('source', 2)];
+
+  const prs = [];
+  for (const row of rows) {
+    const cells = splitMarkdownRow(row);
+    if (!cells) continue;
+    const [item, statusText, source] = [cleanField(cells[itemCol]), cleanField(cells[statusCol]), cleanField(cells[sourceCol])];
+    const itemMatch = ITEM_PR_RE.exec(item);
+    const urlMatch = URL_PR_RE.exec(source);
+    if (!itemMatch && !urlMatch) continue;
+    if (itemMatch && urlMatch && (itemMatch[1].toLowerCase() !== urlMatch[1].toLowerCase() || Number(itemMatch[2]) !== Number(urlMatch[2]))) continue;
+    const stateMatch = /^(OPEN|DRAFT)\b/i.exec(statusText);
+    if (!stateMatch) continue;
+    const repo = itemMatch ? itemMatch[1] : urlMatch[1];
+    const pr = Number(itemMatch ? itemMatch[2] : urlMatch[2]);
+    const title = itemMatch ? (itemMatch[3] ?? '').trim() : item;
+    const prState = stateMatch[1].toUpperCase();
+    const mergeState = (/\bmerge\s+([A-Za-z_]+)\b/i.exec(statusText)?.[1] ?? 'UNKNOWN').toUpperCase();
+    const autoMerge = (/\bauto-merge\s+(on|off|armed|disabled)\b/i.exec(statusText)?.[1] ?? '-').toLowerCase();
+    const checks = (/\bchecks:\s*(.+)$/i.exec(statusText)?.[1] ?? '-').trim();
+    const head = HEAD_RE.exec(source)?.[1]?.toLowerCase() ?? null;
+    prs.push({ repo, pr, title, prState, mergeState, autoMerge, checks, head });
+  }
+
+  if (prs.length === 0) return `No open pull requests on status board. ${file}`;
+  const ledgerState = await loadReviewState(env, home);
+  for (const item of prs) item.acr = resolvePrAcr(item, ledgerState);
+  const rank = (item) => (item.prState === 'OPEN' && item.acr === 'APPROVED' && item.mergeState === 'CLEAN' ? 0 : item.prState === 'OPEN' ? 1 : 2);
+  prs.sort((a, b) => rank(a) - rank(b));
+
+  const formatted = prs.map((item) => {
+    const label = item.title ? `${item.repo}#${item.pr} ${item.title}` : `${item.repo}#${item.pr}`;
+    return `| ${escapeCell(label)} | ${item.prState} | ${escapeCell(item.mergeState)} | ${escapeCell(item.autoMerge)} | ${escapeCell(item.acr)} | ${escapeCell(item.checks)} | ${item.head ? escapeCell(item.head) : '-'} |`;
+  });
+  const visible = showAll ? formatted : formatted.slice(0, 40);
+  const omitted = formatted.length - visible.length;
+  const suffix = ledgerState.error ? ` (ACR ledger unreadable: ${ledgerState.error})` : '';
+  return ['| PR | State | Merge | Auto-merge | ACR | Checks | Head |', '| --- | --- | --- | --- | --- | --- | --- |', ...visible, `${omitted} ${omitted === 1 ? 'pull request' : 'pull requests'} omitted. ${file}${suffix}`].join('\n');
 }
 
 /**
@@ -251,7 +417,15 @@ export class Session {
     } else if (cmd.command === 'help') {
       for (const text of HELP_LINES) this.state.transcript.push({ role: 'system', text });
     } else if (cmd.command === 'status') {
-      const text = await readStatusBoard(this.env, cmd.arg === 'all');
+      const arg = (cmd.arg ?? '').trim();
+      let text;
+      if (arg === '' || arg === 'all') {
+        text = await readStatusBoard(this.env, arg === 'all');
+      } else if (/^prs?(?:\s+all)?$/i.test(arg)) {
+        text = await readPrStatusBoard(this.env, /\ball$/i.test(arg));
+      } else {
+        text = 'usage: /status [all | prs [all]]';
+      }
       this.state.transcript.push({ role: 'system', text });
     } else if (cmd.command === 'model') {
       if (this.hooks.setModel) {
