@@ -150,7 +150,7 @@ ACTOR_KINDS = (
 
 
 def _actor_reasons(receipt):
-    if "actor" not in receipt or receipt.get("actor") is None:
+    if "actor" not in receipt:
         return ["actor: missing required field actor"]
     actor = receipt.get("actor")
     if not isinstance(actor, dict):
@@ -235,7 +235,7 @@ def verify(envelope, repo, head, main_ref, max_behind, required, pubkey_path, hm
         schema_version = receipt.get("schema_version")
         if schema_version is not None and (isinstance(schema_version, bool) or schema_version not in (1, 2, 3)):
             reasons.append("schema_version: unsupported version %r (expected 1, 2, 3 or absent)" % (schema_version,))
-        if require_actor or (not isinstance(schema_version, bool) and schema_version == 3):
+        if "actor" in receipt or require_actor or schema_version == 3:
             reasons.extend(_actor_reasons(receipt))
         if scheme not in rc.SCHEMES:
             reasons.append("signature: unknown scheme %r" % (scheme,))
@@ -494,7 +494,7 @@ def main(argv=None, environ=None):
     receipt_obj = envelope.get("receipt", {}) if isinstance(envelope.get("receipt"), dict) else {}
     sv = receipt_obj.get("schema_version")
     legacy_schema = sv is None or (not isinstance(sv, bool) and sv in (1, 2))
-    actor_note = " actor ABSENT (legacy schema)" if (code == 0 and legacy_schema and _actor_reasons(receipt_obj)) else ""
+    actor_note = " actor ABSENT (legacy schema)" if code == 0 and legacy_schema and "actor" not in receipt_obj else ""
     print("receipt %s (head=%s scheme=%s parts=%d)%s" % (
         label, str(receipt_obj.get("head_sha", "?"))[:12],
         envelope.get("sig", {}).get("scheme"), len(receipt_obj.get("parts", []) or []), actor_note))

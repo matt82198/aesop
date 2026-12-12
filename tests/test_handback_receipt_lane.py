@@ -129,10 +129,9 @@ class TestHandbackReceiptLane(unittest.TestCase):
             assert staged == "scrub_probe.txt"
             caller_repo = outer_path / "caller"
             caller_repo.mkdir()
-            subprocess.run(
-                ["git", "init", "-q", str(caller_repo)],
-                capture_output=True, encoding="utf-8", errors="replace", check=True,
-            )
+            with unittest.mock.patch.dict(os.environ, {"GIT_DIR": str(outer_path / "inherited.git")}):
+                _git(caller_repo, "init", "-q")
+            assert (caller_repo / ".git" / "HEAD").is_file()
             overrides = {
                 "GIT_INDEX_FILE": str(outside_index),
                 "GIT_DIR": str(caller_repo / ".git"),

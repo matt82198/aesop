@@ -1079,7 +1079,7 @@ class TestAcceptanceContractAudit(HandbackFixtureBase):
         _git(self.repo, "worktree", "add", "-q", "-b", "feat/other-lane", str(other_wt), "origin/main")
         self.addCleanup(lambda: subprocess.run(["git", "-C", str(self.repo), "worktree", "remove", "--force", str(other_wt)], capture_output=True, encoding="utf-8", errors="replace"))
         _commit_files(other_wt, {"tools/other.py": "X = 2\n"}, "other lane commit")
-        with patch.dict(os.environ, {**HANDBACK_ACTOR_ENV, "AESOP_LANE": "other-lane"}):
+        with patch.dict(os.environ, HANDBACK_ACTOR_ENV):
             other_receipt = emit.build_receipt(
                 other_wt, _good_parts(), skipped=[], slug="owner/repo", main_ref="origin/main", profile="full"
             )

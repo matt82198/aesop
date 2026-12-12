@@ -205,6 +205,35 @@ class TestReceiptActor(unittest.TestCase):
             code, out = self._run_cli(self._sign(r))
             assert code == 1 and "receipt INVALID" in out and field in out
 
+    def test_emitter_records_variables_scrubbed_from_matrix_environment(self):
+        probe = ("import os\n"
+                 "assert 'AESOP_STATE_ROOT' not in os.environ\n"
+                 "print('AESOP_SHARD_COUNT mode=unittest expected=1 ran=1 skipped=0')\n")
+        registry = {"py-shard-0": emit.PartSpec(lambda _: [sys.executable, "-c", probe])}
+        out = self.tmp_path / "receipt.json"
+        config = {emit.MATRIX_LOCK_DIR_ENV: str(self.tmp_path / "matrix.lock"), "AESOP_LANE": "config-only"}
+        with unittest.mock.patch.dict(os.environ, {"AESOP_STATE_ROOT": str(self.tmp_path)}):
+            code = emit.main(
+                ["--repo", str(self.repo), "--matrix", "py-shard-0", "--scheme", "ed25519",
+                 "--key", str(self.priv), "--dry-run", "--out", str(out)], registry=registry, environ=config,
+            )
+        assert code == 0
+        receipt = json.loads(out.read_text(encoding="utf-8"))["receipt"]
+        assert receipt["parts"][0]["exit_code"] == 0
+        assert "AESOP_STATE_ROOT" in receipt["env"]["scrubbed"]
+        assert "AESOP_LANE" not in receipt["env"]["scrubbed"]
+
+    def test_verifier_rejects_present_invalid_v2_actor_by_default(self):
+        base = emit.build_receipt(self.repo, self._parts(), [], slug="o/r", profile="full")
+        for actor, fields in (({"lane": "lane-a"}, ("actor.kind", "actor.id")), (None, ("actor",))):
+            with self.subTest(actor=actor):
+                code, out = self._run_cli(self._sign(dict(base, actor=actor)))
+                self.assertEqual(code, 1, out)
+                self.assertIn("receipt INVALID", out)
+                self.assertNotIn("actor ABSENT", out)
+                for field in fields:
+                    self.assertIn(field, out)
+
     def test_verifier_legacy_schema_prints_actor_absent_and_require_actor_flag_rejects(self):
         base = emit.build_receipt(self.repo, self._parts(), [], slug="o/r", profile="full")
         base.pop("actor", None)
@@ -232,10 +261,9 @@ class TestReceiptActor(unittest.TestCase):
             assert staged == "scrub_probe.txt"
             caller_repo = outer_path / "caller"
             caller_repo.mkdir()
-            subprocess.run(
-                ["git", "init", "-q", str(caller_repo)],
-                capture_output=True, encoding="utf-8", errors="replace", check=True,
-            )
+            with unittest.mock.patch.dict(os.environ, {"GIT_DIR": str(outer_path / "inherited.git")}):
+                _git(caller_repo, "init", "-q")
+            assert (caller_repo / ".git" / "HEAD").is_file()
             overrides = {
                 "GIT_INDEX_FILE": str(outside_index),
                 "GIT_DIR": str(caller_repo / ".git"),

@@ -867,7 +867,7 @@ def matrix_lock(lock_dir, wait_s=None, poll_s=MATRIX_LOCK_POLL_S):
         release_matrix_lock(lock_dir, token)
 
 
-def run_matrix(repo, names, registry=None, jobs=1, wsl_status_fn=None):
+def run_matrix(repo, names, registry=None, jobs=1, wsl_status_fn=None, *, environ=None):
     """Run every runnable part (in parallel up to `jobs`) in a detached throwaway worktree;
     return (parts, skipped). Caller tree is verified untouched via tripwire.
 
@@ -938,7 +938,7 @@ def run_matrix(repo, names, registry=None, jobs=1, wsl_status_fn=None):
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(jobs))) as pool:
             log_dir_sha = state_before["head"] if state_before is not None else None
             futs = {pool.submit(run_part, repo, n, registry[n], _part_cwd(n),
-                                part_log_path(repo, log_dir_sha, n) if log_dir_sha else None): n
+                                part_log_path(repo, log_dir_sha, n) if log_dir_sha else None, environ=environ): n
                     for n in runnable}
             for fut in concurrent.futures.as_completed(futs):
                 part = fut.result()
@@ -1083,8 +1083,10 @@ def _actor_from_env(environ):
 
 # Note: `actor` NAMES the acting agent from harness dispatch variables; it does not
 # authenticate it, because every local agent kind can still read the same box key (audit F-2).
-def build_receipt(repo, parts, skipped, slug=None, main_ref=None, profile="scoped", environ=None):
+def build_receipt(repo, parts, skipped, slug=None, main_ref=None, profile="scoped", environ=None, *, part_environ=None):
     source_env = os.environ if environ is None else environ
+    if part_environ is None:
+        part_environ = source_env
     actor = _actor_from_env(source_env)
     repo = Path(repo)
     head = _git(repo, "rev-parse", "HEAD")
@@ -1105,7 +1107,7 @@ def build_receipt(repo, parts, skipped, slug=None, main_ref=None, profile="scope
             "python": platform.python_version(),
             "hostname_hash": hashlib.sha256(socket.gethostname().encode("utf-8")).hexdigest()[:16],
         },
-        "env": {"scrubbed": scrub_child_env(source_env)[1]},  # names only: what the parts did not see
+        "env": {"scrubbed": scrub_child_env(part_environ)[1]},  # names only: what the parts did not see
         "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
     if actor is not None:
@@ -1338,9 +1340,11 @@ def main(argv=None, registry=None, gh_runner=None, environ=None):
         # One emitter's matrix at a time on this box. Acquired before any part starts, so the wait
         # never counts against a part's PART_TIMEOUT budget; an expired wait raises ReceiptError (exit 2).
         with matrix_lock(default_matrix_lock_dir(environ), wait_s=matrix_lock_wait_seconds(environ)):
-            parts, skipped = run_matrix(repo, names, registry=registry, jobs=args.jobs)
+            part_environ = os.environ.copy()
+            parts, skipped = run_matrix(repo, names, registry=registry, jobs=args.jobs, environ=part_environ)
         skipped = skipped + scope_skips
-        receipt = build_receipt(repo, parts, skipped, slug=args.slug, main_ref=trunk, profile=profile, environ=environ)
+        receipt = build_receipt(repo, parts, skipped, slug=args.slug, main_ref=trunk, profile=profile,
+                                environ=environ, part_environ=part_environ)
         if args.post:
             # Recorded before signing: "not posted, and why" is part of the signed record.
             not_posted = non_github_remote(repo)
