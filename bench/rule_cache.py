@@ -41,14 +41,17 @@ _HEX_ADDR_RE = re.compile(r"\b0x[0-9a-fA-F]{6,}\b")
 
 _PYTEST_USER_TMP_RE = re.compile(r"\bpytest-of-[A-Za-z0-9_-]+\b")
 _PYTEST_NUM_TMP_RE = re.compile(r"\bpytest-\d+\b")
-# Temp names are normalized only when they carry a digit and a random-looking tail,
-# so plain identifiers such as temp_dir, temp_file, tmpfiles and tmpdata stay distinct.
+# Bare temp names are normalized only for the tmp/tmpdir prefixes and only when they carry
+# a digit and a random-looking tail. The temp/tempdir prefixes are not normalized as bare
+# tokens, so digit-bearing identifiers such as temp_file12 and temp12 stay distinct.
+# Real temp paths are still normalized by the path rules above. Known limit: a tmp-prefixed
+# identifier with a digit tail (tmp_file12) collapses like tmp_abc123, which the existing
+# tests pin as one signature.
 _TMP_DELIM_RE = re.compile(
-    r"\b(?:tmp|temp|tmpdir|tempdir)[_-](?=[A-Za-z0-9_-]*[0-9])[A-Za-z0-9_-]{6,}\b",
+    r"\b(?:tmp|tmpdir)[_-](?=[A-Za-z0-9_-]*[0-9])[A-Za-z0-9_-]{6,}\b",
     re.IGNORECASE,
 )
 _TMP_SUFFIX_RE = re.compile(r"\btmp(?=[a-z0-9_]*[0-9])[a-z0-9_]{5,}\b", re.IGNORECASE)
-_TEMP_NUM_RE = re.compile(r"\btemp[0-9][A-Za-z0-9_-]*\b", re.IGNORECASE)
 
 _ISO_TS_RE = re.compile(
     r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b"
@@ -113,7 +116,6 @@ def failure_signature(exit_code: int, output: str) -> str:
     text = _PYTEST_NUM_TMP_RE.sub("<TMP>", text)
     text = _TMP_DELIM_RE.sub("<TMP>", text)
     text = _TMP_SUFFIX_RE.sub("<TMP>", text)
-    text = _TEMP_NUM_RE.sub("<TMP>", text)
 
     text = _ISO_TS_RE.sub("<TIME>", text)
     text = _CLOCK_DUR_RE.sub("<TIME>", text)

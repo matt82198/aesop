@@ -214,6 +214,34 @@ class RuleCacheTests(unittest.TestCase):
             failure_signature(1, "HTTPError: status:404"),
         )
 
+    def test_digit_bearing_temp_identifier_stays_distinct(self):
+        self.assertNotEqual(
+            failure_signature(1, "AssertionError: temp_file12 missing"),
+            failure_signature(1, "AssertionError: temp_file13 missing"),
+        )
+
+    def test_short_digit_tail_identifier_stays_distinct(self):
+        self.assertNotEqual(
+            failure_signature(1, "AssertionError: item1 failed"),
+            failure_signature(1, "AssertionError: item2 failed"),
+        )
+
+    def test_long_digit_tail_identifier_stays_distinct(self):
+        self.assertNotEqual(
+            failure_signature(1, "AssertionError: shard_000123 missing"),
+            failure_signature(1, "AssertionError: shard_000124 missing"),
+        )
+
+    def test_line_numbers_and_addresses_still_share_signature(self):
+        self.assertEqual(
+            failure_signature(1, 'File "pkg/mod.py", line 41, in run'),
+            failure_signature(1, 'File "pkg/mod.py", line 97, in run'),
+        )
+        self.assertEqual(
+            failure_signature(1, "RuntimeError: failed <Obj at 0x7f0011223344>"),
+            failure_signature(1, "RuntimeError: failed <Obj at 0x7f00ffee9921>"),
+        )
+
     def test_rule_text_with_unicode_line_separators_round_trips_as_one_rule(self):
         cache_path = self.tmpdir / "separators.jsonl"
         cache = RuleCache(cache_path)
@@ -227,6 +255,23 @@ class RuleCacheTests(unittest.TestCase):
         self.assertEqual(hits[0]["rule_text"], text)
         stats = RuleCache(cache_path).stats()
         self.assertEqual(stats["rule_count"], 1)
+        self.assertEqual(stats["corrupt_lines"], 0)
+
+    def test_rule_text_with_u2028_and_u2029_separators_round_trips_unchanged(self):
+        cache_path = self.tmpdir / "line_separators.jsonl"
+        cache = RuleCache(cache_path)
+        text_ls = "Check header then body and trailer"
+        text_ps = "Check header then body and trailer"
+
+        id_ls = cache.store("sig-ls", text_ls, "task-ls")
+        id_ps = cache.store("sig-ls", text_ps, "task-ps")
+        self.assertNotEqual(id_ls, id_ps)
+        self.assertEqual(cache.store("sig-ls", text_ls, "task-ls"), id_ls)
+
+        hits = {hit["id"]: hit["rule_text"] for hit in cache.lookup("sig-ls")}
+        self.assertEqual(hits, {id_ls: text_ls, id_ps: text_ps})
+        stats = RuleCache(cache_path).stats()
+        self.assertEqual(stats["rule_count"], 2)
         self.assertEqual(stats["corrupt_lines"], 0)
 
     def test_fresh_cache_returns_nothing_and_creates_file_only_on_first_store(self):
