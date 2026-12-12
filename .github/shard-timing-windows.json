@@ -431,6 +431,7 @@
   "tests/test_wave_telemetry_phase.py": 0.097,
   "tests/test_wave_templates.py": 0.229,
   "tests/test_worker_pool.py": 0.111,
+  "tests/test_worker_pool_leases.py": 0.625,
   "tests/test_worker_seam_breakit.py": 0.031,
   "tests/test_workflow_model_linter.py": 0.872,
   "tests/test_worktree_ownership_guard.py": 10.536,
