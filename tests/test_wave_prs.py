@@ -32,8 +32,13 @@ from pathlib import Path
 a, s = sys.argv[1:], json.loads(Path(os.environ["FAKE_GH_SPEC"]).read_text(encoding="utf-8"))
 r = a[a.index("--repo") + 1] if "--repo" in a else ""
 if a[:2] == ["pr", "list"]:
+    fields = None
+    if "--json" in a:
+        fields = [f.strip() for f in a[a.index("--json") + 1].split(",") if f.strip()]
     e = s.get("pr_list", {}).get(r or "__local__", [])
     if isinstance(e, dict) and e.get("error"): sys.stderr.write(e["error"] + "\\n"); sys.exit(1)
+    if fields is not None and isinstance(e, list):
+        e = [{k: v for k, v in item.items() if k in fields} if isinstance(item, dict) else item for item in e]
     sys.stdout.write(json.dumps(e)); sys.exit(0)
 if a[:2] == ["pr", "view"]:
     d = s.get("pr_view", {}).get(f"{r}#{a[2]}"); sys.exit(1) if not d else (sys.stdout.write(json.dumps(d)), sys.exit(0))
@@ -220,8 +225,8 @@ class TestFleetPrBoardApi(FleetWaveApiCase):
     def test_fallback_pr_mergeable_unknown_not_ready_to_land(self):
         (self.fixture_root / "aesop.config.json").write_text(json.dumps({"repos": ["matt82198/aesop"]}), encoding="utf-8")
         self.fake_gh_spec.write_text(json.dumps({"pr_list": {"matt82198/aesop": [
-            {"number": 101, "title": "unknown mergeability", "headRefName": "feat/u", "headRefOid": "1111111111111111111111111111111111111111", "mergeable": "UNKNOWN", "isDraft": False, "url": "https://github.com/matt82198/aesop/pull/101", "createdAt": "2026-12-12T20:00:00Z", "reviewDecision": "APPROVED", "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}]},
-            {"number": 102, "title": "known mergeable", "headRefName": "feat/m", "headRefOid": "2222222222222222222222222222222222222222", "mergeable": "MERGEABLE", "isDraft": False, "url": "https://github.com/matt82198/aesop/pull/102", "createdAt": "2026-12-12T20:00:00Z", "reviewDecision": "APPROVED", "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}]},
+            {"number": 101, "title": "unknown mergeability", "headRefName": "feat/u", "headRefOid": "1111111111111111111111111111111111111111", "mergeable": "UNKNOWN", "mergeStateStatus": "CLEAN", "isDraft": False, "url": "https://github.com/matt82198/aesop/pull/101", "createdAt": "2026-12-12T20:00:00Z", "reviewDecision": "APPROVED", "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}]},
+            {"number": 102, "title": "known mergeable", "headRefName": "feat/m", "headRefOid": "2222222222222222222222222222222222222222", "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "isDraft": False, "url": "https://github.com/matt82198/aesop/pull/102", "createdAt": "2026-12-12T20:00:00Z", "reviewDecision": "APPROVED", "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}]},
         ]}}), encoding="utf-8")
         os.environ["AESOP_GH_BIN"] = str(self.fake_gh_py); self._reload_server()
         st, body = self._get_json("/api/wave/prs")
@@ -391,6 +396,131 @@ class TestFleetPrBoardApi(FleetWaveApiCase):
             clock[0] += 2.0
             second = wave_prs.get_wave_prs()
         self.assertEqual((first["available"], second["available"], calls[0]), (True, True, 1))
+
+    def _collect_single_approved_pr(self, merge_state_status, *, include_field=True, number=900):
+        (self.fixture_root / "aesop.config.json").write_text(json.dumps({"repos": ["acme/widgets"]}), encoding="utf-8")
+        pr_item = {
+            "number": number,
+            "title": f"pr {number}",
+            "headRefName": f"feat/pr-{number}",
+            "headRefOid": "a" * 40,
+            "mergeable": "MERGEABLE",
+            "isDraft": False,
+            "url": f"https://github.com/acme/widgets/pull/{number}",
+            "createdAt": "2026-12-12T20:00:00Z",
+            "reviewDecision": "APPROVED",
+            "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}],
+        }
+        if include_field:
+            pr_item["mergeStateStatus"] = merge_state_status
+        self.fake_gh_spec.write_text(json.dumps({"pr_list": {"acme/widgets": [pr_item]}}), encoding="utf-8")
+        os.environ["AESOP_GH_BIN"] = str(self.fake_gh_py)
+        self._reload_server()
+        st, body = self._get_json("/api/wave/prs")
+        self.assertEqual((st, body["available"], len(body["prs"])), (200, True, 1))
+        return body["prs"][0]
+
+    def test_merge_state_clean_is_ready_to_land(self):
+        row = self._collect_single_approved_pr("CLEAN", number=901)
+        self.assertEqual(row.get("merge_state_status"), "CLEAN")
+        self.assertEqual((row["lifecycle_state"], row["next_action"], row["blocker"]), ("READY_TO_LAND", "land", None))
+
+    def test_merge_state_has_hooks_is_ready_to_land(self):
+        row = self._collect_single_approved_pr("HAS_HOOKS", number=902)
+        self.assertEqual(row.get("merge_state_status"), "HAS_HOOKS")
+        self.assertEqual((row["lifecycle_state"], row["next_action"], row["blocker"]), ("READY_TO_LAND", "land", None))
+
+    def test_merge_state_behind_not_ready_to_land(self):
+        row = self._collect_single_approved_pr("BEHIND", number=903)
+        self.assertEqual(row["lifecycle_state"], "BEHIND")
+        self.assertNotEqual(row["next_action"], "land")
+        self.assertEqual(row["next_action"], "update branch")
+        self.assertEqual(row["blocker"], "Behind base branch")
+
+    def test_merge_state_blocked_not_ready_to_land(self):
+        row = self._collect_single_approved_pr("BLOCKED", number=904)
+        self.assertEqual(row["lifecycle_state"], "BLOCKED")
+        self.assertNotEqual(row["next_action"], "land")
+        self.assertEqual(row["next_action"], "unblock")
+        self.assertEqual(row["blocker"], "Blocked by branch protection")
+
+    def test_merge_state_dirty_not_ready_to_land(self):
+        row = self._collect_single_approved_pr("DIRTY", number=905)
+        self.assertEqual(row["lifecycle_state"], "DIRTY")
+        self.assertNotEqual(row["next_action"], "land")
+        self.assertEqual(row["next_action"], "resolve conflicts")
+        self.assertEqual(row["blocker"], "Merge conflict")
+
+    def test_merge_state_draft_not_ready_to_land(self):
+        row = self._collect_single_approved_pr("DRAFT", number=906)
+        self.assertEqual(row["lifecycle_state"], "DRAFT")
+        self.assertNotEqual(row["next_action"], "land")
+        self.assertEqual(row["next_action"], "mark ready")
+        self.assertEqual(row["blocker"], "Draft — not ready for review")
+
+    def test_merge_state_unstable_not_ready_to_land(self):
+        row = self._collect_single_approved_pr("UNSTABLE", number=907)
+        self.assertEqual(row["lifecycle_state"], "UNSTABLE")
+        self.assertNotEqual(row["next_action"], "land")
+        self.assertEqual(row["next_action"], "fix checks")
+        self.assertEqual(row["blocker"], "Checks unstable")
+
+    def test_merge_state_unknown_not_ready_to_land(self):
+        row = self._collect_single_approved_pr("UNKNOWN", number=908)
+        self.assertEqual(row["lifecycle_state"], "UNKNOWN")
+        self.assertNotEqual(row["next_action"], "land")
+        self.assertEqual(row["blocker"], "Merge state unknown")
+
+    def test_merge_state_missing_and_unrecognized_not_ready_to_land(self):
+        missing = self._collect_single_approved_pr(None, include_field=False, number=909)
+        self.assertNotEqual(missing["lifecycle_state"], "READY_TO_LAND")
+        self.assertNotEqual(missing["next_action"], "land")
+        self.assertEqual(missing["lifecycle_state"], "UNKNOWN")
+        self.assertEqual(missing["blocker"], "Merge state unknown")
+        future = self._collect_single_approved_pr("FUTURE_STATUS", number=910)
+        self.assertNotEqual(future["lifecycle_state"], "READY_TO_LAND")
+        self.assertNotEqual(future["next_action"], "land")
+        self.assertEqual(future["lifecycle_state"], "UNKNOWN")
+        self.assertEqual(future["blocker"], "Merge state unknown")
+
+    def test_parse_remote_slug_ssh_with_port(self):
+        import wave_prs
+        self.assertEqual(wave_prs._parse_github_repo_slug("ssh://git@github.com:22/acme/widgets.git"), "acme/widgets")
+        self._init_fixture_git_repo("ssh://git@github.com:22/acme/widgets.git", branches=("feat/port-remote",))
+        self.fake_gh_spec.write_text(json.dumps({"pr_list": {"__local__": []}}), encoding="utf-8")
+        os.environ["AESOP_GH_BIN"] = str(self.fake_gh_py)
+        self._reload_server()
+        st, body = self._get_json("/api/wave/prs?repo=acme/widgets")
+        self.assertEqual((st, body["available"], body["repos"]), (200, True, ["acme/widgets"]))
+        self.assertEqual([(p["repo"], p["branch"]) for p in body["prs"]], [("acme/widgets", "feat/port-remote")])
+
+    def test_parse_remote_slug_ssh_without_port(self):
+        import wave_prs
+        self.assertEqual(wave_prs._parse_github_repo_slug("ssh://git@github.com/acme/widgets.git"), "acme/widgets")
+        self.assertEqual(wave_prs._parse_github_repo_slug("ssh://git@github.com/acme/widgets"), "acme/widgets")
+
+    def test_parse_remote_slug_https(self):
+        import wave_prs
+        self.assertEqual(wave_prs._parse_github_repo_slug("https://github.com/acme/widgets.git"), "acme/widgets")
+        self.assertEqual(wave_prs._parse_github_repo_slug("https://github.com/acme/widgets"), "acme/widgets")
+        self.assertEqual(wave_prs._parse_github_repo_slug("https://github.com/acme/widgets/pull/42"), "acme/widgets")
+
+    def test_parse_remote_slug_scp_form(self):
+        import wave_prs
+        self.assertEqual(wave_prs._parse_github_repo_slug("git@github.com:acme/widgets.git"), "acme/widgets")
+        self.assertEqual(wave_prs._parse_github_repo_slug("git@github.com:acme/widgets"), "acme/widgets")
+
+    def test_parse_remote_slug_rejects_non_github_and_malformed(self):
+        import wave_prs
+        for bad in (
+            "https://evil-github.com/acme/widgets.git",
+            "https://github.com.evil.com/acme/widgets.git",
+            "git@evil-github.com:acme/widgets.git",
+            "ssh://git@evil.example/github.com/acme/widgets.git",
+            "ssh://git@github.com:notaport/acme/widgets.git",
+            "https://github.com/onlyowner",
+        ):
+            self.assertEqual(wave_prs._parse_github_repo_slug(bad), "", bad)
 
 
 class TestFleetWaveApiCaseCleanup(unittest.TestCase):

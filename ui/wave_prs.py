@@ -20,19 +20,21 @@ import re
 import subprocess
 import sys
 import time
+from urllib.parse import urlsplit
 
 import config
 
 # gh fields we request. statusCheckRollup carries per-check conclusions; we
 # roll them up into one of passing/failing/pending/none client-agnostic states.
 _GH_FIELDS = (
-    "number,title,headRefName,headRefOid,mergeable,isDraft,url,createdAt,"
+    "number,title,headRefName,headRefOid,mergeable,mergeStateStatus,isDraft,url,createdAt,"
     "reviewDecision,statusCheckRollup"
 )
 _LIFECYCLE_STATES = ("INTAKE", "ACR_SEAT", "FIX_R1", "FIX_R2", "READY_TO_LAND", "HELD_MATT", "SUPERSEDED_CANDIDATE")
 _HEAD_BOUND_STATES = ("ACR_SEAT", "FIX_R1", "FIX_R2", "READY_TO_LAND")
+_READY_MERGE_STATES = frozenset({"CLEAN", "HAS_HOOKS"})
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
-_GITHUB_SLUG_RE = re.compile(r"github\.com[:/]([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)")
+_SCP_GITHUB_RE = re.compile(r"^(?:[A-Za-z0-9._-]+@)?github\.com:/*([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)/?$", re.IGNORECASE)
 _GIT_REPO_ENV_VARS = frozenset({
     "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
     "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
@@ -115,13 +117,14 @@ def _rollup_ci(status_check_rollup):
     return "pending" if saw_pending else "passing"
 
 
-def _blocker(ci, mergeable, is_draft, review_decision):
+def _blocker(ci, mergeable, is_draft, review_decision, merge_state=""):
     """Top single blocker for a PR, or None when it looks ready to merge."""
-    if is_draft:
+    ms = (merge_state or "").strip().upper()
+    if is_draft or ms == "DRAFT":
         return "Draft — not ready for review"
     if ci == "failing":
         return "CI failing"
-    if (mergeable or "").upper() == "CONFLICTING":
+    if (mergeable or "").upper() == "CONFLICTING" or ms == "DIRTY":
         return "Merge conflict"
     if ci == "pending":
         return "CI pending"
@@ -129,7 +132,46 @@ def _blocker(ci, mergeable, is_draft, review_decision):
         return "Changes requested"
     if (review_decision or "").upper() == "REVIEW_REQUIRED":
         return "Review required"
+    if ms == "UNSTABLE":
+        return "Checks unstable"
+    if ms == "BEHIND":
+        return "Behind base branch"
+    if ms == "BLOCKED":
+        return "Blocked by branch protection"
+    if ms and ms not in _READY_MERGE_STATES:
+        return "Merge state unknown"
+    if (mergeable or "").upper() == "UNKNOWN" and ms in _READY_MERGE_STATES:
+        return "Mergeability unknown"
     return None
+
+
+def _classify_gh_pr(ci, mergeable, merge_state, is_draft, review):
+    """Return (lifecycle_state, owner, next_action) truthfully reflecting GitHub PR state."""
+    mergeable_u = (mergeable or "").strip().upper()
+    ms = (merge_state or "").strip().upper() or "UNKNOWN"
+    review_u = (review or "").strip().upper()
+
+    if is_draft or ms == "DRAFT":
+        return "DRAFT", "worker", "mark ready"
+    if mergeable_u == "CONFLICTING" or ms == "DIRTY":
+        return "DIRTY", "worker", "resolve conflicts"
+    if review_u == "CHANGES_REQUESTED":
+        return "FIX_R1", "worker", "fix r1"
+    if ci == "passing" and mergeable_u == "MERGEABLE" and review_u == "APPROVED" and ms in _READY_MERGE_STATES:
+        return "READY_TO_LAND", "orchestrator", "land"
+    if ms == "UNSTABLE" or ci == "failing":
+        return "UNSTABLE", "worker", "fix checks"
+    if ms == "BEHIND":
+        return "BEHIND", "worker", "update branch"
+    if ms == "BLOCKED":
+        if review_u == "REVIEW_REQUIRED":
+            return "INTAKE", "orchestrator", "seat"
+        return "BLOCKED", "orchestrator", "unblock"
+    if ms not in _READY_MERGE_STATES or mergeable_u != "MERGEABLE":
+        if review_u != "APPROVED":
+            return "INTAKE", "orchestrator", "seat"
+        return "UNKNOWN", "orchestrator", "recheck"
+    return "INTAKE", "orchestrator", "seat"
 
 
 def _collect_prs(repo_slug=""):
@@ -158,21 +200,23 @@ def _collect_prs(repo_slug=""):
     for item in raw:
         ci = _rollup_ci(item.get("statusCheckRollup"))
         mergeable = item.get("mergeable") or "UNKNOWN"
+        raw_ms = item.get("mergeStateStatus")
+        merge_state = raw_ms.strip().upper() if isinstance(raw_ms, str) and raw_ms.strip() else "UNKNOWN"
         is_draft = bool(item.get("isDraft"))
         review = item.get("reviewDecision") or ""
         head_sha = (item.get("headRefOid") or "").strip().lower() or None
         pr_url = item.get("url") or ""
         pr_repo = repo_slug or _parse_github_repo_slug(pr_url)
-        state = "READY_TO_LAND" if (not is_draft and ci == "passing" and mergeable.upper() == "MERGEABLE" and review.upper() == "APPROVED") else ("FIX_R1" if review.upper() == "CHANGES_REQUESTED" else "INTAKE")
+        state, owner, next_action = _classify_gh_pr(ci, mergeable, merge_state, is_draft, review)
         prs.append({
             "repo": pr_repo, "number": item.get("number"), "title": item.get("title") or "(untitled)",
             "branch": item.get("headRefName") or "", "head_sha": head_sha, "url": pr_url,
-            "ci": ci, "mergeable": mergeable, "is_draft": is_draft, "review_decision": review,
+            "ci": ci, "mergeable": mergeable, "merge_state_status": merge_state, "is_draft": is_draft, "review_decision": review,
             "created_at": item.get("createdAt") or "", "lifecycle_state": state,
-            "owner": "orchestrator" if state in ("READY_TO_LAND", "INTAKE") else "worker",
-            "next_action": "land" if state == "READY_TO_LAND" else ("fix r1" if state == "FIX_R1" else "seat"),
+            "owner": owner,
+            "next_action": next_action,
             "acr_verdict": None,
-            "blocker": _blocker(ci, mergeable, is_draft, review), "has_pr": True,
+            "blocker": _blocker(ci, mergeable, is_draft, review, merge_state=merge_state), "has_pr": True,
         })
     return True, None, prs
 
@@ -214,12 +258,31 @@ def _read_pr_board(board_path):
 def _parse_github_repo_slug(text):
     if not isinstance(text, str):
         return ""
-    match = _GITHUB_SLUG_RE.search(text.strip())
-    if not match:
+    raw = text.strip()
+    if not raw:
         return ""
-    owner, name = match.group(1), match.group(2)
-    if name.endswith(".git"):
-        name = name[:-4]
+    if "://" in raw:
+        try:
+            parsed = urlsplit(raw)
+            hostname = (parsed.hostname or "").lower()
+            _ = parsed.port
+        except ValueError:
+            return ""
+        if parsed.scheme.lower() not in ("http", "https", "ssh", "git", "git+ssh") or hostname != "github.com":
+            return ""
+        parts = parsed.path.strip("/").split("/")
+        if len(parts) < 2 or (len(parts) > 2 and parts[2] != "pull"):
+            return ""
+        owner, name = parts[0], parts[1]
+        if len(parts) == 2 and name.endswith(".git"):
+            name = name[:-4]
+    else:
+        match = _SCP_GITHUB_RE.match(raw)
+        if not match:
+            return ""
+        owner, name = match.group(1), match.group(2)
+        if name.endswith(".git"):
+            name = name[:-4]
     slug = f"{owner}/{name}"
     return slug if config.is_valid_repo_slug(slug) else ""
 
