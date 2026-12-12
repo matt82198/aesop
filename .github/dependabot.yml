@@ -8,10 +8,10 @@ updates:
     labels:
       - dependencies
     commit-message:
-      prefix: "chore(deps)"
+      prefix: "chore"
       include: scope
     groups:
-      minor-and-patch:
+      npm-root:
         update-types:
           - "minor"
           - "patch"
@@ -24,10 +24,10 @@ updates:
     labels:
       - dependencies
     commit-message:
-      prefix: "chore(deps)"
+      prefix: "chore"
       include: scope
     groups:
-      minor-and-patch:
+      npm-ui-web:
         update-types:
           - "minor"
           - "patch"
@@ -40,10 +40,10 @@ updates:
     labels:
       - dependencies
     commit-message:
-      prefix: "chore(deps)"
+      prefix: "chore"
       include: scope
     groups:
-      minor-and-patch:
+      github-actions:
         update-types:
           - "minor"
           - "patch"
@@ -56,10 +56,10 @@ updates:
     labels:
       - dependencies
     commit-message:
-      prefix: "chore(deps)"
+      prefix: "chore"
       include: scope
     groups:
-      minor-and-patch:
+      pip-root:
         update-types:
           - "minor"
           - "patch"
@@ -72,10 +72,10 @@ updates:
     labels:
       - dependencies
     commit-message:
-      prefix: "chore(deps)"
+      prefix: "chore"
       include: scope
     groups:
-      minor-and-patch:
+      npm-mcp:
         update-types:
           - "minor"
           - "patch"
