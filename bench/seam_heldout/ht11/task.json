@@ -1,0 +1,15 @@
+{
+  "task_id": "ht11",
+  "band": "short",
+  "split": "held",
+  "difficulty": "easy",
+  "statement": "A SemVer 2.0 version comparator parses MAJOR.MINOR.PATCH versions with optional pre-release tags (-alpha.2) and build metadata (+build.1, which must be ignored for precedence). Per SemVer 2.0, a normal release has higher precedence than a pre-release on the same core version (1.2.0 > 1.2.0-rc.1), dot-separated numeric pre-release identifiers are compared numerically (1.2.0-alpha.10 > 1.2.0-alpha.2), numeric identifiers have lower precedence than non-numeric identifiers, and a shorter pre-release prefix has lower precedence than a longer one. Currently, normal releases sort below pre-releases and alpha.10 sorts below alpha.2. Fix compare_semver to follow SemVer 2.0 precedence rules.",
+  "context_files": [
+    "__init__.py",
+    "conftest.py",
+    "semver.py",
+    "test_repro.py"
+  ],
+  "oracle_cmd": "python -m pytest oracle -q",
+  "visible_test_cmd": "python -m pytest test_repro.py -q"
+}
