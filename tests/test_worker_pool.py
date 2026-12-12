@@ -74,3 +74,66 @@ class TestWorkerPool(unittest.TestCase):
             res = HeadlessCliDriver("codex-exec", output_dir=str(self.root / "outdir")).dispatch_worker(WorkerRequest(prompt="go", owned_files=(), workdir=str(self.wt)), persist_output_path=str(persisted))
         self.assertTrue(res.ok and persisted.read_text(encoding="utf-8") == "persisted-text")
         if os.name == "nt": self.assertEqual(seen_kw.get("creationflags"), subprocess.CREATE_NO_WINDOW)
+
+    def test_crash_only_locked_append_slot_lease_reclaim_and_inflight_artifact(self):
+        import queue, threading
+        clean_env = {**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")}, **self.env}
+        # 1. SIGKILL while holding _locked_append OS lock must not brick subsequent appends.
+        inbox = self.root / "cond-state" / "state" / "ui-inbox.md"
+        repo_root = Path(__file__).resolve().parent.parent
+        holder_code = (
+            "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from driver import worker_pool as wp\n"
+            "with wp._os_file_lock(Path(sys.argv[2])):\n"
+            "    print('READY', flush=True); sys.stdin.read()\n"
+        )
+        proc = subprocess.Popen([sys.executable, "-c", holder_code, str(repo_root), str(inbox)],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                encoding="utf-8", errors="replace", env=clean_env)
+        q: queue.Queue[str] = queue.Queue(maxsize=1)
+        threading.Thread(target=lambda: q.put(proc.stdout.readline()), daemon=True).start()
+        try:
+            self.assertEqual(q.get(timeout=10.0).strip(), "READY")
+        finally:
+            proc.kill(); proc.wait(timeout=10)
+            for s in (proc.stdin, proc.stdout, proc.stderr):
+                if s:
+                    try: s.close()
+                    except OSError: pass
+        worker_pool._locked_append(inbox, b"- post-kill row\n")
+        self.assertIn("post-kill row", inbox.read_text(encoding="utf-8"))
+
+        # 2. SIGKILL on dead slot holder + expired TTL must reclaim AgyPoolGovernor slots immediately.
+        victim = subprocess.Popen([sys.executable, "-c", "import sys; print('READY', flush=True); sys.stdin.read()"],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  encoding="utf-8", errors="replace", env=clean_env)
+        vq: queue.Queue[str] = queue.Queue(maxsize=1)
+        threading.Thread(target=lambda: vq.put(victim.stdout.readline()), daemon=True).start()
+        try:
+            self.assertEqual(vq.get(timeout=10.0).strip(), "READY")
+            gov = worker_pool.AgyPoolGovernor(self.root / "crash-pool.json", max_slots=1, stagger_ms=0, slot_ttl_ms=660_000)
+            self.assertTrue(gov.acquire("dead-job", 1000, pid=victim.pid)["ready"])
+            self.assertEqual(gov.acquire("rival", 2000)["status"], "staggered")
+        finally:
+            victim.kill(); victim.wait(timeout=10)
+            for s in (victim.stdin, victim.stdout, victim.stderr):
+                if s:
+                    try: s.close()
+                    except OSError: pass
+        reclaimed = gov.acquire("successor", 3000)
+        self.assertTrue(reclaimed["ready"])
+        st = json.loads((self.root / "crash-pool.json").read_text(encoding="utf-8"))
+        self.assertIn("dead-job", st.get("reclaimed_slots", []))
+        self.assertEqual(st["active_slots"], ["successor"])
+
+        # 3. Pre-flight in_flight run artifact is written before _run_hidden and updated to ok in finally.
+        seen_pre = []
+        def fake_agy(argv, **kw):
+            runs = list((self.root / ".aesop/state/agy-lanes/runs").glob("*.json"))
+            seen_pre.extend(json.loads(p.read_text(encoding="utf-8"))["status"] for p in runs)
+            return subprocess.CompletedProcess(argv, 0, stdout='{"result":"ok"}', stderr="")
+        with mock.patch("driver.worker_pool.subprocess.run", side_effect=fake_agy):
+            res = worker_pool.dispatch("agy-cli", "brief", worktree=str(self.wt), env=self.env, now_ms=500_000)
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(seen_pre, ["in_flight"])
+        run_art = self.root / f".aesop/state/agy-lanes/runs/{res['job_id']}.json"
+        self.assertEqual(json.loads(run_art.read_text(encoding="utf-8"))["status"], "ok")

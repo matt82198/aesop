@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Uniform 4-stage CAS pointer worker pool router and AgyPoolGovernor (P5)."""
 
-import argparse, hashlib, io, json, os, subprocess, sys, tempfile, time, uuid
+import argparse, ctypes, hashlib, io, json, math, os, socket, subprocess, sys, tempfile, time, uuid
 from collections import namedtuple
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Mapping, Optional
@@ -18,36 +19,88 @@ MemPointer.to_dict = lambda self: dict(self._asdict())  # type: ignore[attr-defi
 def _home(env: Mapping[str, str]) -> Path:
     return Path(env.get("HOME") or env.get("USERPROFILE") or os.path.expanduser("~"))
 
+def _is_valid_pid(v) -> bool: return isinstance(v, int) and not isinstance(v, bool) and 0 < v < 2**31
+def _valid_birth(b) -> bool: return b is None or (isinstance(b, str) and b.isascii() and b.isdigit())
+def _pid_state(pid: int) -> tuple:
+    if not _is_valid_pid(pid): return False, None
+    if sys.platform == "win32":
+        from ctypes import wintypes as w
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.OpenProcess.argtypes, k.OpenProcess.restype = [w.DWORD, w.BOOL, w.DWORD], w.HANDLE
+        k.CloseHandle.argtypes, k.CloseHandle.restype = [w.HANDLE], w.BOOL
+        k.GetExitCodeProcess.argtypes, k.GetExitCodeProcess.restype = [w.HANDLE, ctypes.POINTER(w.DWORD)], w.BOOL
+        k.GetProcessTimes.argtypes, k.GetProcessTimes.restype = [w.HANDLE] + [ctypes.POINTER(w.FILETIME)] * 4, w.BOOL
+        h = k.OpenProcess(0x1000, False, pid)
+        if not h: return (False, None) if ctypes.get_last_error() == 87 else (True, None)
+        try:
+            code = w.DWORD()
+            if not k.GetExitCodeProcess(h, ctypes.byref(code)): return True, None
+            if code.value != 259: return False, None
+            ts = [w.FILETIME() for _ in range(4)]
+            if not k.GetProcessTimes(h, *(ctypes.byref(t) for t in ts)): return True, None
+            return True, str((ts[0].dwHighDateTime << 32) | ts[0].dwLowDateTime)
+        finally: k.CloseHandle(h)
+    try: os.kill(pid, 0)
+    except ProcessLookupError: return False, None
+    except OSError: return True, None
+    try:
+        txt = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        rp = txt.rfind(")"); fields = txt[rp + 2:].split() if rp != -1 else []
+        return (False, None) if (fields and fields[0] == "Z") else (True, (fields[19] if len(fields) > 19 else None))
+    except OSError: return True, None
+
+@contextmanager
+def _os_file_lock(target: Path, *, timeout_s: float = 5.0):
+    lock_file = target.with_name(target.name + ".lock"); lock_file.parent.mkdir(parents=True, exist_ok=True)
+    fd, locked = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600), False
+    try:
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        for attempt in range(250):
+            try:
+                if os.name == "nt": import msvcrt; os.lseek(fd, 0, os.SEEK_SET); msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else: import fcntl; fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True; break
+            except OSError:
+                if attempt + 1 >= 250 or time.monotonic() >= deadline: raise TimeoutError(f"timed out waiting for {lock_file}") from None
+                time.sleep(0.02)
+        yield
+    finally:
+        try:
+            if locked:
+                if os.name == "nt": import msvcrt; os.lseek(fd, 0, os.SEEK_SET); msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else: import fcntl; fcntl.flock(fd, fcntl.LOCK_UN)
+        finally: os.close(fd)
+
 def _atomic_write(dest: Path, raw: bytes, link_only: bool = False) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=str(dest.parent), suffix=".tmp")
+    fd, tmp = tempfile.mkstemp(dir=str(dest.parent), prefix=f".{dest.name}._wptmp_.", suffix=".tmp")
     try:
-        with os.fdopen(fd, "wb") as fh: fh.write(raw)
+        with os.fdopen(fd, "wb") as fh: fh.write(raw); fh.flush(); os.fsync(fh.fileno())
         if link_only:
             try: os.link(tmp, dest); return
             except FileExistsError: return
             except OSError: pass
-        os.replace(tmp, dest)
+        for attempt in range(5):
+            try: os.replace(tmp, dest); break
+            except PermissionError:
+                if attempt == 4: raise
+                time.sleep(0.02 * (attempt + 1))
+        if os.name != "nt":
+            dfd = os.open(dest.parent, os.O_RDONLY)
+            try: os.fsync(dfd)
+            finally: os.close(dfd)
     finally:
         if os.path.exists(tmp): os.unlink(tmp)
 
 def _locked_append(dest: Path, raw: bytes) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    lock, deadline = dest.with_name(dest.name + ".lock"), time.monotonic() + 5.0
-    while True:
-        try: lock.touch(exist_ok=False); break
-        except (FileExistsError, PermissionError):
-            if time.monotonic() >= deadline: raise TimeoutError(f"timed out waiting for {lock}") from None
-            time.sleep(0.02)
-    try:
+    with _os_file_lock(dest, timeout_s=5.0):
         with dest.open("a+b", buffering=0) as fh:
             end = fh.seek(0, 2)
             if end:
                 fh.seek(-1, 2)
                 if fh.read(1) != b"\n": raw = b"\n" + raw
-            fh.write(raw)
-    finally:
-        lock.unlink(missing_ok=True)
+            fh.write(raw); os.fsync(fh.fileno())
 
 def _seal_blob(raw: bytes, env: Mapping[str, str]) -> MemPointer:
     try:
@@ -104,23 +157,71 @@ def format_return_card(status: str, summary: str, ptr: MemPointer) -> str:
     return f"{status.upper()}\n{clean}\n{ptr.path} ({ptr.bytes} B, {ptr.lines} lines, {ptr.sha256})"
 
 class AgyPoolGovernor:
-    def __init__(self, state_path: Path, *, max_slots: int = 3, stagger_ms: int = 60_000, clock_ms=None):
-        self.state_path, self.max_slots, self.stagger_ms, self._clock = Path(state_path), max_slots, stagger_ms, (clock_ms or (lambda: int(time.time() * 1000)))
+    def __init__(self, state_path: Path, *, max_slots: int = 3, stagger_ms: int = 60_000, slot_ttl_ms: int = 660_000, clock_ms=None):
+        if isinstance(slot_ttl_ms, bool) or not isinstance(slot_ttl_ms, (int, float)) or not math.isfinite(slot_ttl_ms) or slot_ttl_ms <= 0:
+            raise ValueError("slot_ttl_ms must be finite and positive")
+        self.state_path, self.max_slots, self.stagger_ms, self.slot_ttl_ms = Path(state_path), max_slots, stagger_ms, int(slot_ttl_ms)
+        self._clock = clock_ms or (lambda: int(time.time() * 1000))
     def _load(self) -> dict:
-        return json.loads(self.state_path.read_text(encoding="utf-8")) if self.state_path.is_file() else {"active_slots": [], "last_launch_ms": None, "queued": []}
+        if not self.state_path.exists() and not self.state_path.is_symlink():
+            return {"active_slots": [], "slot_leases": {}, "reclaimed_slots": [], "last_launch_ms": None, "queued": []}
+        if self.state_path.is_symlink() or not self.state_path.is_file():
+            raise PoolRefused(f"refused: non-regular pool state {self.state_path}")
+        try: doc = json.loads(self.state_path.read_bytes().decode("utf-8-sig"))
+        except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+            raise PoolRefused(f"refused: corrupt pool state {self.state_path}: {exc}") from exc
+        if not isinstance(doc, dict) or not isinstance(doc.get("active_slots", []), list):
+            raise PoolRefused(f"refused: invalid pool state schema in {self.state_path}")
+        doc.setdefault("slot_leases", {}); doc.setdefault("reclaimed_slots", []); doc.setdefault("queued", [])
+        return doc
     def _save(self, st: dict) -> None:
-        _atomic_write(self.state_path, (json.dumps(st) + "\n").encode("utf-8"))
-    def acquire(self, job_id: str, now_ms: Optional[int] = None) -> dict:
-        now, st = (self._clock() if now_ms is None else int(now_ms)), self._load()
-        slots, last = list(st.get("active_slots") or []), st.get("last_launch_ms")
-        if len(slots) >= self.max_slots or (last is not None and now - int(last) < self.stagger_ms):
-            launch_at = (int(last) if last is not None else now) + self.stagger_ms
-            st.setdefault("queued", []).append({"job_id": job_id, "launch_at_ms": launch_at}); self._save(st)
-            return {"ready": False, "status": "staggered", "launch_at_ms": launch_at, "cooldown_ms": max(0, launch_at - now)}
-        st["active_slots"], st["last_launch_ms"] = slots + [job_id], now; self._save(st)
-        return {"ready": True, "status": "ok", "launch_at_ms": now, "cooldown_ms": 0}
+        _atomic_write(self.state_path, (json.dumps(st, sort_keys=True, allow_nan=False) + "\n").encode("utf-8"))
+    def _reap_dead_or_expired(self, st: dict, now: int, local_host: str) -> None:
+        leases = st.get("slot_leases") if isinstance(st.get("slot_leases"), dict) else {}
+        kept, reclaimed = [], list(st.get("reclaimed_slots") or [])
+        for jid in list(st.get("active_slots") or []):
+            meta = leases.get(jid)
+            if not isinstance(meta, dict):
+                kept.append(jid); continue
+            exp, acq = meta.get("expires_ms"), meta.get("acquired_ms")
+            pid, birth, host = meta.get("pid"), meta.get("birth"), meta.get("host")
+            valid_meta = (isinstance(exp, (int, float)) and not isinstance(exp, bool) and math.isfinite(exp)
+                          and isinstance(acq, (int, float)) and not isinstance(acq, bool) and math.isfinite(acq) and exp > acq
+                          and _is_valid_pid(pid) and "birth" in meta and _valid_birth(birth) and isinstance(host, str) and host.strip())
+            if not valid_meta:
+                raise PoolRefused(f"refused: corrupt slot lease for {jid}")
+            if now >= int(exp):
+                reclaimed.append(jid); leases.pop(jid, None); continue
+            if host == local_host:
+                alive, cur_birth = _pid_state(pid)
+                if not alive or (birth is not None and cur_birth is not None and cur_birth != birth):
+                    reclaimed.append(jid); leases.pop(jid, None); continue
+            kept.append(jid)
+        st["active_slots"], st["slot_leases"], st["reclaimed_slots"] = kept, leases, reclaimed[-32:]
+    def acquire(self, job_id: str, now_ms: Optional[int] = None, *, pid: Optional[int] = None) -> dict:
+        holder_pid = os.getpid() if pid is None else pid
+        if not _is_valid_pid(holder_pid): raise ValueError("pid must be a valid positive integer")
+        host = socket.gethostname()
+        with _os_file_lock(self.state_path, timeout_s=5.0):
+            now, st = (self._clock() if now_ms is None else int(now_ms)), self._load()
+            self._reap_dead_or_expired(st, now, host)
+            slots, last = list(st["active_slots"]), st.get("last_launch_ms")
+            if len(slots) >= self.max_slots or (last is not None and now - int(last) < self.stagger_ms):
+                launch_at = (int(last) if last is not None else now) + self.stagger_ms
+                st.setdefault("queued", []).append({"job_id": job_id, "launch_at_ms": launch_at}); self._save(st)
+                return {"ready": False, "status": "staggered", "launch_at_ms": launch_at, "cooldown_ms": max(0, launch_at - now)}
+            _, birth = _pid_state(holder_pid)
+            st["slot_leases"][job_id] = {"holder_id": f"agy-slot:{host}:{holder_pid}:{birth or 'nobirth'}:{uuid.uuid4().hex[:8]}",
+                                         "host": host, "pid": holder_pid, "birth": birth,
+                                         "acquired_ms": now, "expires_ms": now + self.slot_ttl_ms}
+            st["active_slots"], st["last_launch_ms"] = slots + [job_id], now; self._save(st)
+            return {"ready": True, "status": "ok", "launch_at_ms": now, "cooldown_ms": 0}
     def release(self, job_id: str) -> None:
-        st = self._load(); st["active_slots"] = [s for s in (st.get("active_slots") or []) if s != job_id]; self._save(st)
+        with _os_file_lock(self.state_path, timeout_s=5.0):
+            st = self._load()
+            st["active_slots"] = [s for s in (st.get("active_slots") or []) if s != job_id]
+            if isinstance(st.get("slot_leases"), dict): st["slot_leases"].pop(job_id, None)
+            self._save(st)
 
 def _run_hidden(argv: list, *, env: Mapping[str, str], cwd: Optional[str] = None, stdin_text: Optional[str] = None):
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
@@ -162,10 +263,17 @@ def dispatch(target: str, body: str, *, worktree: Optional[str] = None, branch: 
         slot = gov.acquire(job_id, now)
         if not slot["ready"]: status, cooldown_ms, launch_at_ms, out_text = "staggered", slot["cooldown_ms"], slot["launch_at_ms"], json.dumps(slot)
         else:
+            run_art = _home(env) / f".aesop/state/agy-lanes/runs/{job_id}.json"
+            base_art = {"job_id": job_id, "target": target, "worktree": str(wt), "input_sha256": in_ptr.sha256, "pid": os.getpid()}
+            _atomic_write(run_art, (json.dumps({**base_art, "status": "in_flight", "started_ms": now}, sort_keys=True, allow_nan=False) + "\n").encode("utf-8"))
+            status = "failed"
             try:
                 proc = _run_hidden([env.get("AESOP_AGY_BIN", AGY_STREAM_ARGV[0]), *AGY_STREAM_ARGV[1:]], env=env, cwd=str(wt), stdin_text=body)
                 status, out_text = ("ok" if proc.returncode == 0 else "failed"), (proc.stdout or proc.stderr)
-            finally: gov.release(job_id)
+            finally:
+                try: _atomic_write(run_art, (json.dumps({**base_art, "status": status, "finished_ms": int(time.time() * 1000)}, sort_keys=True, allow_nan=False) + "\n").encode("utf-8"))
+                except OSError: pass
+                gov.release(job_id)
     else:
         cond = Path(env.get("CONDUCTOR_ROOT") or env.get("AESOP_CONDUCTOR_HOME") or (_home(env) / "conductor3")) / "state"  # default sibling root
         ip_script = _home(env) / "scripts/inbox_post.py"
