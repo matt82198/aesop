@@ -3,7 +3,7 @@
   "band": "short",
   "split": "held",
   "difficulty": "easy",
-  "statement": "A byte-bounded LRU cache stores byte values up to max_bytes total capacity and evicts least-recently-used entries when inserting new data. Updating an existing key with a replacement value of the same or smaller size currently inflates current_bytes and evicts unrelated entries that still fit within max_bytes. Fix ByteLRUCache.put so overwriting an existing key accounts for the replaced entry's bytes before evicting.",
+  "statement": "ByteLRUCache(max_bytes) stores byte values by key up to max_bytes total capacity and evicts least-recently-used entries when needed. Currently, calling put on an existing key evicts entries that still fit and leaves current_bytes out of sync with the stored values: on ByteLRUCache(max_bytes=10), calling put('a', b'12345'), put('b', b'67890'), and then put('b', b'vwxyz') evicts 'a' (get('a') returns None instead of b'12345'); calling put('a', b'123'), put('b', b'456'), put('c', b'789'), and then put('c', b'1234567') evicts both 'a' and 'b' instead of evicting only 'a' and keeping 'b'; and overwriting a key when free capacity remains leaves current_bytes higher than the total stored bytes (for example, put('a', b'12345') followed by put('a', b'xy') leaves current_bytes at 7 instead of 2). Fix ByteLRUCache.put so updating an existing key retains all entries that fit within max_bytes, evicts only the least-recently-used entries needed to stay within max_bytes, and reports the exact stored total in current_bytes.",
   "context_files": [
     "__init__.py",
     "conftest.py",

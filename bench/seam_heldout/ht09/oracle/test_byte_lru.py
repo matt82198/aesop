@@ -26,8 +26,6 @@ class TestByteLRUCacheOracle:
         cache.put("a", b"123")
         cache.put("b", b"456")
         cache.put("c", b"789")
-        # Updating "c" to 7 bytes frees 3 -> needs 4 more -> evicts "a" (3) and "b" (3)?
-        # Wait: 3 + 3 + 3 = 9; freeing "c" leaves 6; 6 + 7 = 13 > 10 -> evict "a" (3) -> 3 + 7 = 10.
         cache.put("c", b"1234567")
         assert cache.get("a") is None
         assert cache.get("b") == b"456"
