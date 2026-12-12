@@ -1,4 +1,5 @@
 """Verify a detached v1 actor proof over exact persisted bytes.
+INDEX: Classify a persisted record as verified, unsigned or invalid against a detached actor proof.
 
 The proof is a JSON object with version (integer 1), public_key (the dispatch
 key), grant_signature and record_signature. Binary fields use padded base64.

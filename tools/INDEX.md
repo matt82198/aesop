@@ -5,6 +5,7 @@ One-line purpose per tool, collected from each tool's `INDEX:` docstring line.
 Regenerate with `python tools/gen_tool_index.py --regenerate`; a new tool is
 listed by adding an `INDEX: <one-liner>` line to its module docstring/header.
 
+- `actor_proof.py` -- Classify a persisted record as verified, unsigned or invalid against a detached actor proof.
 - `agent-forensics.sh` -- Incident forensics; behavior reconstruction (read-only git plumbing)
 - `agent_prompt_hygiene.py` -- Gate detecting forbidden patterns in agent/dispatch prompts
 - `alert_bridge.py` -- Slack/Discord webhook bridge for SECURITY-ALERTS
