@@ -2,6 +2,7 @@
   "tests/test_accuracy_harness.py": 5.041,
   "tests/test_actions_template.py": 0.093,
   "tests/test_activity_feed.py": 1.972,
+  "tests/test_actor_proof.py": 0.009,
   "tests/test_adjudication_gate.py": 0.048,
   "tests/test_adversarial_review_phase.py": 0.478,
   "tests/test_agent_detail_roundtrip.py": 0.013,
