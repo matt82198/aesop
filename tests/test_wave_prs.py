@@ -1,10 +1,32 @@
 """Fleet PR board & multi-repo wave failure API tests (Top 10 Item 2 Slice 1)."""
-import http.client, importlib.util, json, os, shutil, subprocess, sys, tempfile, threading, unittest
+import http.client, importlib.util, json, os, shutil, stat, subprocess, sys, tempfile, threading, unittest
 from pathlib import Path
+from unittest import mock
 
 UI_PATH = Path(__file__).resolve().parent.parent / "ui"
 SERVE_PATH = UI_PATH / "serve.py"
 ENV_KEYS = ("AESOP_ROOT", "AESOP_STATE_ROOT", "AESOP_TRANSCRIPTS_ROOT", "AESOP_PR_BOARD_FILE", "AESOP_FLEET_REPOS", "AESOP_GH_BIN", "AESOP_UI_COLLECT_INTERVAL", "AESOP_DEMO", "CLAUDE_CONFIG_DIR", "PORT")
+GIT_REPO_ENV_VARS = frozenset({
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_PREFIX", "GIT_SUPER_PREFIX", "GIT_NAMESPACE",
+})
+
+
+def _handle_remove_readonly(func, path, _exc):
+    os.chmod(path, stat.S_IRWXU)
+    func(path)
+
+
+def _rmtree_strict(path):
+    if not Path(path).exists():
+        return
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_handle_remove_readonly)
+    else:
+        shutil.rmtree(path, onerror=_handle_remove_readonly)
+
+
 FAKE_GH = """import json, os, sys
 from pathlib import Path
 a, s = sys.argv[1:], json.loads(Path(os.environ["FAKE_GH_SPEC"]).read_text(encoding="utf-8"))
@@ -16,6 +38,7 @@ if a[:2] == ["pr", "list"]:
 if a[:2] == ["pr", "view"]:
     d = s.get("pr_view", {}).get(f"{r}#{a[2]}"); sys.exit(1) if not d else (sys.stdout.write(json.dumps(d)), sys.exit(0))
 if a[:2] == ["run", "list"]:
+    fields = None
     if "--json" in a:
         fields = [f.strip() for f in a[a.index("--json") + 1].split(",") if f.strip()]
         valid = {"databaseId", "name", "status", "conclusion", "url", "headBranch", "headSha", "event", "displayTitle"}
@@ -23,6 +46,8 @@ if a[:2] == ["run", "list"]:
         if bad: sys.stderr.write(f'Unknown JSON field: "{bad[0]}"\\n'); sys.exit(1)
     e = s.get("run_list", {}).get(f"{r}:{a[a.index('--branch') + 1]}", [])
     if isinstance(e, dict) and e.get("error"): sys.stderr.write(e["error"] + "\\n"); sys.exit(1)
+    if fields is not None and isinstance(e, list):
+        e = [{k: v for k, v in item.items() if k in fields} if isinstance(item, dict) else item for item in e]
     sys.stdout.write(json.dumps(e)); sys.exit(0)
 if a[:2] == ["run", "view"]:
     e = s.get("run_view", {}).get(f"{r}:{a[2]}", {"jobs": []})
@@ -36,12 +61,21 @@ sys.exit(1)"""
 class FleetWaveApiCase(unittest.TestCase):
     def setUp(self):
         self.fixture_root = Path(tempfile.mkdtemp(prefix="aesop-fleet-pr-api-"))
-        self.addCleanup(shutil.rmtree, self.fixture_root, True)
+        self.addCleanup(_rmtree_strict, self.fixture_root)
         for sub in ("state", "transcripts"): (self.fixture_root / sub).mkdir(parents=True)
         saved_env = {k: os.environ.get(k) for k in (*ENV_KEYS, "FAKE_GH_SPEC")}
         def _restore_env():
             for k, v in saved_env.items():
                 os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+            cfg = sys.modules.get("config")
+            if cfg is not None and hasattr(cfg, "reload"):
+                cfg.reload()
+            wp = sys.modules.get("wave_prs")
+            if wp is not None and hasattr(wp, "_cache"):
+                wp._cache.update({"expires": 0.0, "payload": None})
+            wf = sys.modules.get("wave_failure")
+            if wf is not None and hasattr(wf, "_cache"):
+                wf._cache.clear()
         self.addCleanup(_restore_env)
         for k in ("AESOP_PR_BOARD_FILE", "AESOP_FLEET_REPOS", "AESOP_DEMO"): os.environ.pop(k, None)
         os.environ.update({"AESOP_ROOT": str(self.fixture_root), "AESOP_STATE_ROOT": str(self.fixture_root / "state"), "AESOP_TRANSCRIPTS_ROOT": str(self.fixture_root / "transcripts"), "AESOP_UI_COLLECT_INTERVAL": "0.5", "AESOP_GH_BIN": "/nonexistent/gh"})
@@ -71,6 +105,23 @@ class FleetWaveApiCase(unittest.TestCase):
                 httpd.shutdown(); httpd.server_close(); thread.join(timeout=3)
         self._stop_active_server = _stop_server
         self.addCleanup(_stop_server)
+
+    def _fixture_git_env(self):
+        env = {k: v for k, v in os.environ.items() if k not in GIT_REPO_ENV_VARS}
+        env.update({"GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.com", "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.com"})
+        return env
+
+    def _init_fixture_git_repo(self, origin_url, branches=()):
+        git_env = self._fixture_git_env()
+        cmds = [
+            ["git", "init", "-b", "main"],
+            ["git", "remote", "add", "origin", origin_url],
+            ["git", "commit", "--allow-empty", "-m", "init"],
+            *([["git", "branch", b] for b in branches]),
+        ]
+        for args in cmds:
+            proc = subprocess.run(args, cwd=str(self.fixture_root), env=git_env, capture_output=True, encoding="utf-8", errors="replace", timeout=15)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def _get_json(self, path):
         last = None
@@ -218,15 +269,7 @@ class TestFleetPrBoardApi(FleetWaveApiCase):
         self.assertEqual(self._get_json("/api/wave/failure?pr=42&repo=")[0], 400)
 
     def test_local_fallback_attaches_repo_slug_to_prs_and_branches_before_filtering(self):
-        git_env = {**os.environ, "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.com", "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.com"}
-        for args in (
-            ["git", "init", "-b", "main"],
-            ["git", "remote", "add", "origin", "https://github.com/matt82198/local-demo.git"],
-            ["git", "commit", "--allow-empty", "-m", "init"],
-            ["git", "branch", "feat/unopened"],
-        ):
-            proc = subprocess.run(args, cwd=str(self.fixture_root), env=git_env, capture_output=True, encoding="utf-8", errors="replace", timeout=15)
-            self.assertEqual(proc.returncode, 0, proc.stderr)
+        self._init_fixture_git_repo("https://github.com/matt82198/local-demo.git", branches=("feat/unopened",))
         self.fake_gh_spec.write_text(json.dumps({"pr_list": {"__local__": [
             {"number": 501, "title": "local pr", "headRefName": "feat/opened", "headRefOid": "5010501050105010501050105010501050105010", "mergeable": "MERGEABLE", "isDraft": False, "url": "https://github.com/matt82198/local-demo/pull/501", "createdAt": "2026-12-12T20:00:00Z", "reviewDecision": "", "statusCheckRollup": []},
         ]}}), encoding="utf-8")
@@ -238,6 +281,116 @@ class TestFleetPrBoardApi(FleetWaveApiCase):
         self.assertEqual((st_f, {(p.get("repo"), p["branch"]) for p in filt["prs"]}), (200, {("matt82198/local-demo", "feat/opened"), ("matt82198/local-demo", "feat/unopened")}))
         st_o, other = self._get_json("/api/wave/prs?repo=matt82198/other-repo")
         self.assertEqual((st_o, other["prs"], other["repos"]), (200, [], ["matt82198/local-demo"]))
+
+    def test_fixture_git_commands_ignore_caller_git_env(self):
+        canary_dir = Path(tempfile.mkdtemp(prefix="aesop-canary-git-"))
+        self.addCleanup(_rmtree_strict, canary_dir)
+        clean_env = {k: v for k, v in os.environ.items() if k not in GIT_REPO_ENV_VARS}
+        clean_env.update({"GIT_AUTHOR_NAME": "Canary", "GIT_AUTHOR_EMAIL": "canary@example.com", "GIT_COMMITTER_NAME": "Canary", "GIT_COMMITTER_EMAIL": "canary@example.com"})
+        for args in (["git", "init", "-b", "main"], ["git", "commit", "--allow-empty", "-m", "canary"]):
+            proc = subprocess.run(args, cwd=str(canary_dir), env=clean_env, capture_output=True, encoding="utf-8", errors="replace", timeout=15)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+        poison_keys = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")
+        saved_git = {k: os.environ.get(k) for k in poison_keys}
+        def _restore_git():
+            for k, v in saved_git.items():
+                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        self.addCleanup(_restore_git)
+        os.environ["GIT_DIR"] = str(canary_dir / ".git")
+        os.environ["GIT_WORK_TREE"] = str(canary_dir)
+        os.environ["GIT_INDEX_FILE"] = str(canary_dir / ".git" / "index")
+        self._init_fixture_git_repo("https://github.com/matt82198/local-demo.git", branches=("feat/unopened",))
+        self.assertTrue((self.fixture_root / ".git").is_dir(), "fixture git init was redirected by caller GIT_DIR")
+        canary_remote = subprocess.run(["git", "remote"], cwd=str(canary_dir), env=clean_env, capture_output=True, encoding="utf-8", errors="replace", timeout=15)
+        self.assertEqual(canary_remote.stdout.strip(), "", "caller canary repo was mutated by fixture git remote add")
+        canary_branch = subprocess.run(["git", "branch", "--list", "feat/unopened"], cwd=str(canary_dir), env=clean_env, capture_output=True, encoding="utf-8", errors="replace", timeout=15)
+        self.assertEqual(canary_branch.stdout.strip(), "", "caller canary repo was mutated by fixture git branch")
+
+    def test_ready_to_land_preserves_none_and_unknown_ci_without_rollup(self):
+        bp = self.fixture_root / "state" / "pr-board.json"
+        rows = [
+            {"repo": "matt82198/aesop", "pr": 601, "head_sha": "6010601060106010601060106010601060106010", "lifecycle_state": "READY_TO_LAND", "owner": "orchestrator", "next_action": "land", "ci": "none"},
+            {"repo": "matt82198/aesop", "pr": 602, "head_sha": "6020602060206020602060206020602060206020", "lifecycle_state": "READY_TO_LAND", "owner": "orchestrator", "next_action": "land", "ci": "unknown"},
+            {"repo": "matt82198/aesop", "pr": 603, "head_sha": "6030603060306030603060306030603060306030", "lifecycle_state": "READY_TO_LAND", "owner": "orchestrator", "next_action": "land"},
+            {"repo": "matt82198/aesop", "pr": 604, "head_sha": "6040604060406040604060406040604060406040", "lifecycle_state": "READY_TO_LAND", "owner": "orchestrator", "next_action": "land", "ci": "passing"},
+            {"repo": "matt82198/aesop", "pr": 605, "head_sha": "6050605060506050605060506050605060506050", "lifecycle_state": "READY_TO_LAND", "owner": "orchestrator", "next_action": "land", "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}]},
+        ]
+        bp.write_text(json.dumps(rows), encoding="utf-8"); self.serve.config.reload()
+        st, body = self._get_json("/api/wave/prs?force=1")
+        self.assertEqual((st, body["available"]), (200, True))
+        by_num = {p["number"]: p for p in body["prs"]}
+        self.assertEqual(by_num[601]["ci"], "none")
+        self.assertEqual(by_num[602]["ci"], "none")
+        self.assertEqual(by_num[603]["ci"], "none")
+        self.assertEqual(by_num[604]["ci"], "passing")
+        self.assertEqual(by_num[605]["ci"], "passing")
+
+    def test_local_fallback_fork_origin_uses_pr_url_slug_and_origin_for_branches(self):
+        self._init_fixture_git_repo("https://github.com/forkuser/aesop.git", branches=("feat/local-only",))
+        self.fake_gh_spec.write_text(json.dumps({"pr_list": {"__local__": [
+            {"number": 701, "title": "upstream pr", "headRefName": "feat/upstream-pr", "headRefOid": "7010701070107010701070107010701070107010", "mergeable": "MERGEABLE", "isDraft": False, "url": "https://github.com/upstreamorg/aesop/pull/701", "createdAt": "2026-12-12T20:00:00Z", "reviewDecision": "APPROVED", "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}]},
+        ]}}), encoding="utf-8")
+        os.environ["AESOP_GH_BIN"] = str(self.fake_gh_py); self._reload_server()
+        st, body = self._get_json("/api/wave/prs")
+        self.assertEqual((st, body["available"], body["source"], body["repos"]), (200, True, "gh-local", ["forkuser/aesop", "upstreamorg/aesop"]))
+        self.assertEqual({(p.get("repo"), p["branch"], p["has_pr"]) for p in body["prs"]}, {("upstreamorg/aesop", "feat/upstream-pr", True), ("forkuser/aesop", "feat/local-only", False)})
+        st_up, up = self._get_json("/api/wave/prs?repo=upstreamorg/aesop")
+        self.assertEqual((st_up, [(p["repo"], p["number"]) for p in up["prs"]]), (200, [("upstreamorg/aesop", 701)]))
+        st_fk, fk = self._get_json("/api/wave/prs?repo=forkuser/aesop")
+        self.assertEqual((st_fk, [(p["repo"], p["branch"], p["has_pr"]) for p in fk["prs"]]), (200, [("forkuser/aesop", "feat/local-only", False)]))
+
+    def test_fake_gh_run_list_projects_requested_json_fields(self):
+        self.fake_gh_spec.write_text(json.dumps({
+            "run_list": {"matt82198/aesop:feat/proj": [{"databaseId": 9901, "name": "CI", "status": "completed", "conclusion": "failure", "url": "https://github.com/matt82198/aesop/actions/runs/9901"}]},
+        }), encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, str(self.fake_gh_py), "run", "list", "--branch", "feat/proj", "--limit", "1", "--json", "name,status", "--repo", "matt82198/aesop"],
+            cwd=str(self.fixture_root), capture_output=True, encoding="utf-8", errors="replace", timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        rows = json.loads(proc.stdout)
+        self.assertEqual(rows, [{"name": "CI", "status": "completed"}])
+
+    def test_repo_filtered_request_keeps_healthy_repo_rows_when_other_repo_fails(self):
+        (self.fixture_root / "aesop.config.json").write_text(json.dumps({"repos": ["matt82198/aesop", "matt82198/claude-scripts"]}), encoding="utf-8")
+        self.fake_gh_spec.write_text(json.dumps({"pr_list": {
+            "matt82198/aesop": [{"number": 1609, "title": "fix sweep", "headRefName": "fix/sweep", "headRefOid": "5f4374b51504af3829399e6814b3a07d5be19719", "mergeable": "MERGEABLE", "isDraft": False, "url": "https://github.com/matt82198/aesop/pull/1609", "createdAt": "2026-12-12T20:00:00Z", "reviewDecision": "APPROVED", "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}]}],
+            "matt82198/claude-scripts": {"error": "HTTP 502"},
+        }}), encoding="utf-8")
+        os.environ["AESOP_GH_BIN"] = str(self.fake_gh_py); self._reload_server()
+        st_ok, body_ok = self._get_json("/api/wave/prs?repo=matt82198/aesop")
+        self.assertEqual((st_ok, body_ok["available"], body_ok["error"], [p["number"] for p in body_ok["prs"]]), (200, True, None, [1609]))
+        st_bad, body_bad = self._get_json("/api/wave/prs?repo=matt82198/claude-scripts")
+        self.assertEqual((st_bad, body_bad["available"], body_bad["prs"]), (200, False, []))
+        self.assertIn("HTTP 502", body_bad["error"] or "")
+        st_all, body_all = self._get_json("/api/wave/prs")
+        self.assertEqual((st_all, body_all["available"], body_all["prs"]), (200, False, []))
+        self.assertIn("matt82198/claude-scripts", body_all["error"] or "")
+        self.fake_gh_spec.write_text(json.dumps({"pr_list": {
+            "matt82198/aesop": {"error": "HTTP 503"},
+            "matt82198/claude-scripts": [{"number": 591, "title": "board", "headRefName": "feat/board", "headRefOid": "de7026bae1e08fd3097ba7fef9e36090434fd501", "mergeable": "MERGEABLE", "isDraft": False, "url": "https://github.com/matt82198/claude-scripts/pull/591", "createdAt": "2026-12-12T19:00:00Z", "reviewDecision": "APPROVED", "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}]}],
+        }}), encoding="utf-8")
+        st_second, body_second = self._get_json("/api/wave/prs?repo=matt82198/claude-scripts&force=1")
+        self.assertEqual((st_second, body_second["available"], body_second["error"], [p["number"] for p in body_second["prs"]]), (200, True, None, [591]))
+
+    def test_cache_ttl_starts_after_collection_finishes(self):
+        (self.fixture_root / "aesop.config.json").write_text(json.dumps({"repos": ["matt82198/aesop"]}), encoding="utf-8")
+        self.serve.config.reload()
+        import wave_prs
+        wave_prs._cache.update({"expires": 0.0, "payload": None})
+        clock = [1000.0]
+        calls = [0]
+        def _fake_time():
+            return clock[0]
+        def _slow_collect(slug=""):
+            calls[0] += 1
+            clock[0] += 7.0
+            return True, None, [{"repo": slug, "number": 801, "title": "slow", "branch": "feat/slow", "head_sha": "8" * 40, "url": "https://github.com/matt82198/aesop/pull/801", "ci": "passing", "mergeable": "MERGEABLE", "is_draft": False, "review_decision": "APPROVED", "created_at": "", "lifecycle_state": "READY_TO_LAND", "owner": "orchestrator", "next_action": "land", "acr_verdict": None, "blocker": None, "has_pr": True}]
+        with mock.patch.object(wave_prs.time, "time", side_effect=_fake_time), mock.patch.object(wave_prs, "_collect_prs", side_effect=_slow_collect):
+            first = wave_prs.get_wave_prs(force=True)
+            clock[0] += 2.0
+            second = wave_prs.get_wave_prs()
+        self.assertEqual((first["available"], second["available"], calls[0]), (True, True, 1))
 
 
 class TestFleetWaveApiCaseCleanup(unittest.TestCase):
@@ -259,7 +412,7 @@ class TestFleetWaveApiCaseCleanup(unittest.TestCase):
         after_root = os.environ.get("AESOP_ROOT")
         after_spec = os.environ.get("FAKE_GH_SPEC")
         if leaked_root and leaked_root.exists():
-            self.addCleanup(shutil.rmtree, leaked_root, True)
+            self.addCleanup(_rmtree_strict, leaked_root)
         if before_root is None:
             self.addCleanup(os.environ.pop, "AESOP_ROOT", None)
         else:
@@ -274,6 +427,43 @@ class TestFleetWaveApiCaseCleanup(unittest.TestCase):
         self.assertFalse(leaked_root.exists(), "fixture_root leaked after setUp failure")
         self.assertEqual(after_root, before_root, "AESOP_ROOT leaked after setUp failure")
         self.assertEqual(after_spec, before_spec, "FAKE_GH_SPEC leaked after setUp failure")
+
+    def test_cleanup_removes_readonly_files_without_suppressing_errors(self):
+        class _ReadOnlyCase(FleetWaveApiCase):
+            def runTest(self):
+                obj = self.fixture_root / ".git" / "objects" / "ro_obj"
+                obj.parent.mkdir(parents=True, exist_ok=True)
+                obj.write_bytes(b"packed-object")
+                os.chmod(obj, stat.S_IREAD)
+
+        case = _ReadOnlyCase()
+        result = unittest.TestResult()
+        case.run(result)
+        leaked_root = getattr(case, "fixture_root", None)
+        if leaked_root and leaked_root.exists():
+            self.addCleanup(_rmtree_strict, leaked_root)
+        self.assertEqual((result.errors, result.failures), ([], []))
+        self.assertIsNotNone(leaked_root)
+        self.assertFalse(leaked_root.exists(), "fixture_root with read-only file was left behind after cleanup")
+
+    def test_cleanup_restores_shared_config_computed_paths(self):
+        if str(UI_PATH) not in sys.path:
+            sys.path.insert(0, str(UI_PATH))
+        import config
+        config.reload()
+        before = (config.AESOP_ROOT, config.STATE_DIR, config.PR_BOARD_FILE)
+
+        class _NoopCase(FleetWaveApiCase):
+            def runTest(self):
+                pass
+
+        case = _NoopCase()
+        result = unittest.TestResult()
+        case.run(result)
+        after = (config.AESOP_ROOT, config.STATE_DIR, config.PR_BOARD_FILE)
+        config.reload()
+        self.assertEqual((result.errors, result.failures), ([], []))
+        self.assertEqual(after, before, "shared config computed paths retained deleted fixture paths after cleanup")
 
 
 if __name__ == "__main__":

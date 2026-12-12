@@ -62,6 +62,11 @@ import config
 _CACHE_TTL_SECONDS = 5.0
 _SUBPROCESS_TIMEOUT_SECONDS = 12
 _LOG_EXCERPT_LINES = 100
+_GIT_REPO_ENV_VARS = frozenset({
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_PREFIX", "GIT_SUPER_PREFIX", "GIT_NAMESPACE",
+})
 
 # Module-level cache: {(root, repo, pr_number, gh): (expires_at_epoch, payload_dict)}
 _cache: Dict[Any, Tuple[float, Dict[str, Any]]] = {}
@@ -88,9 +93,13 @@ def _run(cmd: List[str]) -> Tuple[bool, str, str]:
     decoded utf-8 with errors='replace' so undecodable bytes never raise.
     """
     try:
+        env = None
+        if cmd and os.path.basename(str(cmd[0])).lower() in ("git", "git.exe"):
+            env = {k: v for k, v in os.environ.items() if k not in _GIT_REPO_ENV_VARS}
         proc = subprocess.run(
             cmd,
             cwd=str(config.AESOP_ROOT),
+            env=env,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -322,5 +331,5 @@ def get_wave_failure(pr_number: int, force: bool = False, repo: Optional[str] = 
             "jobs": [],
         }
 
-    _cache[cache_key] = (now + _CACHE_TTL_SECONDS, payload)
+    _cache[cache_key] = (time.time() + _CACHE_TTL_SECONDS, payload)
     return payload

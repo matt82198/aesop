@@ -33,6 +33,11 @@ _LIFECYCLE_STATES = ("INTAKE", "ACR_SEAT", "FIX_R1", "FIX_R2", "READY_TO_LAND", 
 _HEAD_BOUND_STATES = ("ACR_SEAT", "FIX_R1", "FIX_R2", "READY_TO_LAND")
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 _GITHUB_SLUG_RE = re.compile(r"github\.com[:/]([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)")
+_GIT_REPO_ENV_VARS = frozenset({
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_PREFIX", "GIT_SUPER_PREFIX", "GIT_NAMESPACE",
+})
 
 _CACHE_TTL_SECONDS = 5.0
 _SUBPROCESS_TIMEOUT_SECONDS = 12
@@ -63,9 +68,13 @@ def _run(cmd):
     decoded utf-8 with errors='replace' so undecodable bytes never raise.
     """
     try:
+        env = None
+        if cmd and os.path.basename(str(cmd[0])).lower() in ("git", "git.exe"):
+            env = {k: v for k, v in os.environ.items() if k not in _GIT_REPO_ENV_VARS}
         proc = subprocess.run(
             cmd,
             cwd=str(config.AESOP_ROOT),
+            env=env,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -152,10 +161,12 @@ def _collect_prs(repo_slug=""):
         is_draft = bool(item.get("isDraft"))
         review = item.get("reviewDecision") or ""
         head_sha = (item.get("headRefOid") or "").strip().lower() or None
+        pr_url = item.get("url") or ""
+        pr_repo = repo_slug or _parse_github_repo_slug(pr_url)
         state = "READY_TO_LAND" if (not is_draft and ci == "passing" and mergeable.upper() == "MERGEABLE" and review.upper() == "APPROVED") else ("FIX_R1" if review.upper() == "CHANGES_REQUESTED" else "INTAKE")
         prs.append({
-            "repo": repo_slug, "number": item.get("number"), "title": item.get("title") or "(untitled)",
-            "branch": item.get("headRefName") or "", "head_sha": head_sha, "url": item.get("url") or "",
+            "repo": pr_repo, "number": item.get("number"), "title": item.get("title") or "(untitled)",
+            "branch": item.get("headRefName") or "", "head_sha": head_sha, "url": pr_url,
             "ci": ci, "mergeable": mergeable, "is_draft": is_draft, "review_decision": review,
             "created_at": item.get("createdAt") or "", "lifecycle_state": state,
             "owner": "orchestrator" if state in ("READY_TO_LAND", "INTAKE") else "worker",
@@ -182,7 +193,16 @@ def _read_pr_board(board_path):
         if state not in _LIFECYCLE_STATES or (head_sha is None and state in _HEAD_BOUND_STATES) or not isinstance(owner, str) or not owner.strip() or not isinstance(action, str) or not action.strip() or (action.strip().lower() == "land" and state != "READY_TO_LAND"):
             return False, f"Invalid lifecycle fields in pr-board.json for {repo}#{pr}", []
         raw_ci = str(row.get("ci") or row.get("ci_state") or "").strip().lower()
-        ci = _rollup_ci(row["statusCheckRollup"]) if row.get("statusCheckRollup") is not None else ("passing" if raw_ci in ("passing", "success", "pass", "green") else "failing" if raw_ci in ("failing", "failure", "error", "red") else "pending" if raw_ci in ("pending", "queued", "in_progress", "waiting") else ("passing" if state == "READY_TO_LAND" else "none"))
+        if row.get("statusCheckRollup") is not None:
+            ci = _rollup_ci(row["statusCheckRollup"])
+        elif raw_ci in ("passing", "success", "pass", "green"):
+            ci = "passing"
+        elif raw_ci in ("failing", "failure", "error", "red"):
+            ci = "failing"
+        elif raw_ci in ("pending", "queued", "in_progress", "waiting"):
+            ci = "pending"
+        else:
+            ci = "none"
         mergeable, is_draft, review = str(row.get("mergeable") or "UNKNOWN"), bool(row.get("is_draft") or row.get("isDraft")), str(row.get("review_decision") or row.get("reviewDecision") or "")
         blocker = _blocker(ci, mergeable, is_draft, review) or {"READY_TO_LAND": None, "ACR_SEAT": "ACR review in progress", "FIX_R1": "Changes requested (fix r1)", "FIX_R2": "Changes requested (fix r2)", "HELD_MATT": "Held for Matt", "SUPERSEDED_CANDIDATE": "Superseded candidate", "INTAKE": "Awaiting review seat"}.get(state)
         verdict = row.get("acr_verdict") or ("APPROVED" if state == "READY_TO_LAND" else "CHANGES_REQUESTED" if state in ("FIX_R1", "FIX_R2") else "PENDING" if state == "ACR_SEAT" else None)
@@ -204,17 +224,35 @@ def _parse_github_repo_slug(text):
     return slug if config.is_valid_repo_slug(slug) else ""
 
 
-def _resolve_local_repo_slug(prs=None):
-    ok, out, _err = _run(["git", "remote", "get-url", "origin"])
-    if ok:
-        slug = _parse_github_repo_slug(out)
-        if slug:
-            return slug
-    for pr in prs or ():
-        slug = _parse_github_repo_slug(pr.get("url"))
-        if slug:
-            return slug
+def _resolve_local_repo_slug():
+    for cmd in (["git", "remote", "get-url", "origin"], ["git", "config", "--get", "remote.origin.url"]):
+        ok, out, _err = _run(cmd)
+        if ok:
+            slug = _parse_github_repo_slug(out)
+            if slug:
+                return slug
     return ""
+
+
+def _project_wave_prs(snapshot, repo):
+    source = snapshot["source"]
+    all_prs = snapshot["prs"]
+    repo_errors = snapshot.get("repo_errors") or {}
+    all_repos = snapshot["repos"]
+    generated_at = snapshot["generated_at"]
+    if repo:
+        repo_key = repo.lower()
+        if source == "gh-repos":
+            repo_err = repo_errors.get(repo_key)
+            if repo_err:
+                return {"available": False, "error": repo_err, "source": source, "repos": all_repos, "generated_at": generated_at, "prs": []}
+            return {"available": True, "error": None, "source": source, "repos": all_repos, "generated_at": generated_at, "prs": [p for p in all_prs if (p.get("repo") or "").lower() == repo_key]}
+        if not snapshot["available"]:
+            return {"available": False, "error": snapshot["error"], "source": source, "repos": all_repos, "generated_at": generated_at, "prs": []}
+        return {"available": True, "error": None, "source": source, "repos": all_repos, "generated_at": generated_at, "prs": [p for p in all_prs if (p.get("repo") or "").lower() == repo_key]}
+    if not snapshot["available"]:
+        return {"available": False, "error": snapshot["error"], "source": source, "repos": [], "generated_at": generated_at, "prs": []}
+    return {"available": True, "error": None, "source": source, "repos": all_repos, "generated_at": generated_at, "prs": all_prs}
 
 
 def _collect_branch_only(pr_branches, repo_slug=""):
@@ -285,30 +323,40 @@ def get_wave_prs(force=False, repo=None):
     except OSError: board_sig = "err"
     sig = (str(config.AESOP_ROOT), str(board_path), board_sig, tuple(config.FLEET_REPOS), _gh_bin())
     if not force and _cache["payload"] is not None and _cache.get("sig") == sig and now < _cache["expires"]:
-        c = _cache["payload"]; return {**c, "prs": [p for p in c["prs"] if (p.get("repo") or "").lower() == repo.lower()]} if repo else c
+        return _project_wave_prs(_cache["payload"], repo)
 
+    repo_errors = {}
     if board_path.exists():
         source, (available, error, prs) = "pr-board", _read_pr_board(board_path)
     elif config.FLEET_REPOS:
-        source, available, error, prs = "gh-repos", True, None, []
+        source, prs = "gh-repos", []
         for slug in config.FLEET_REPOS:
             ok, err_msg, repo_prs = _collect_prs(slug)
-            if not ok: available, error, prs = False, err_msg, []; break
-            prs.extend(repo_prs)
-        if available: prs.sort(key=lambda p: (p["repo"].lower(), -(p["number"] or 0)))
+            if ok:
+                prs.extend(repo_prs)
+            else:
+                repo_errors[slug.lower()] = err_msg or f"{slug}: gh pr list failed"
+        prs.sort(key=lambda p: (p["repo"].lower(), -(p["number"] or 0)))
+        available = not repo_errors
+        error = "; ".join(repo_errors.values()) if repo_errors else None
     else:
         source, (available, error, prs) = "gh-local", _collect_prs("")
         if available:
-            local_slug = _resolve_local_repo_slug(prs)
-            if local_slug:
-                for p in prs:
-                    if not p.get("repo"):
-                        p["repo"] = local_slug
+            origin_slug = _resolve_local_repo_slug()
             pr_branches = {p["branch"] for p in prs if p.get("branch")}
-            prs = prs + _collect_branch_only(pr_branches, repo_slug=local_slug)
+            prs = prs + _collect_branch_only(pr_branches, repo_slug=origin_slug)
             # Sort: PRs first (by number desc), then branch-only rows by name.
             prs.sort(key=lambda p: (p["number"] is None, -(p["number"] or 0), p["branch"]))
 
-    payload = {"available": available, "error": error, "source": source, "repos": sorted({p["repo"] for p in prs if p.get("repo")}, key=str.lower), "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)), "prs": prs}
-    _cache.update({"payload": payload, "sig": sig, "expires": now + _CACHE_TTL_SECONDS})
-    return {**payload, "prs": [p for p in prs if (p.get("repo") or "").lower() == repo.lower()]} if repo else payload
+    finished_at = time.time()
+    snapshot = {
+        "available": available,
+        "error": error,
+        "source": source,
+        "repos": sorted({p["repo"] for p in prs if p.get("repo")}, key=str.lower),
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(finished_at)),
+        "prs": prs,
+        "repo_errors": repo_errors,
+    }
+    _cache.update({"payload": snapshot, "sig": sig, "expires": finished_at + _CACHE_TTL_SECONDS})
+    return _project_wave_prs(snapshot, repo)
