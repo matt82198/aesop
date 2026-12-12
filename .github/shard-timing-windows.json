@@ -342,6 +342,7 @@
   "tests/test_tests_claudemd_drift.py": 1.467,
   "tests/test_tmp_git_teardown.py": 4.99,
   "tests/test_todo_tracker.py": 0.052,
+  "tests/test_tool_parity.py": 3.410,
   "tests/test_toolchain_hb_root.py": 0.022,
   "tests/test_toolchain_health.py": 0.079,
   "tests/test_tooling_panel.py": 0.201,
