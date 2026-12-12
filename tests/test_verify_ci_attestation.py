@@ -1,6 +1,7 @@
 """Offline CLI contract for the base-owned CI attestation verifier."""
 import base64
 import contextlib
+import errno
 import hashlib
 import io
 import json
@@ -61,7 +62,7 @@ class VerifyAttestationTests(unittest.TestCase):
                        "dsseEnvelope": envelope, "verificationMaterial": {}}
         self.bundle.write_text(json.dumps(self.issued), encoding="utf-8")
 
-    def invoke(self, *, head=None, base=None, ok=False, subject=None, reason=None):
+    def invoke(self, *, head=None, base=None):
         head, base = head or self.head, base or self.base
         args = ["--bundle", str(self.bundle), "--trusted-root", str(self.root),
                 "--repo", str(self.repo), "--head-sha", head, "--base", base, "--json"]
@@ -88,70 +89,99 @@ class VerifyAttestationTests(unittest.TestCase):
 
         with patch.object(subprocess, "run", run), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = self.cli.main(args)
-        self.assertEqual(code, 0 if ok else 1)
         report = json.loads(out.getvalue())
         self.assertEqual(set(report), {"head_sha", "base", "subject_match", "shard_exits", "overall"})
         self.assertEqual((report["head_sha"], report["base"]), (head, base))
-        self.assertIs(report["overall"], ok)
-        if subject is not None:
-            self.assertIs(report["subject_match"], subject)
-        if ok:
-            self.assertEqual(report["shard_exits"], EXITS)
-        else:
+        self.assertIs(report["overall"], code == 0)
+        if code:
             self.assertEqual(len(err.getvalue().strip().splitlines()), 1)
-            if reason:
-                self.assertIn(reason, err.getvalue())
-        return report
+        return code, report, err.getvalue().strip()
 
     def test_break_and_restore_base_signer_pin(self):
         wrong = dict(self.policy, signer_ref="refs/heads/other")
-        self.invoke(base=self.policy_commit(wrong), reason="signature")
-        self.invoke(ok=True, subject=True)
+        code, _, error = self.invoke(base=self.policy_commit(wrong))
+        self.assertEqual(code, 1)
+        self.assertEqual(error, "bundle signature or protected signer verification failed")
+        code, report, error = self.invoke()
+        self.assertEqual(code, 0, error)
+        self.assertIs(report["subject_match"], True)
+        self.assertEqual(report["shard_exits"], EXITS)
 
     def test_different_commit_same_tree(self):
-        self.invoke(head=self.base, subject=False)
+        code, report, error = self.invoke(head=self.base)
+        self.assertEqual(code, 1)
+        self.assertEqual(error, "subject differs from the requested Git head and tree")
+        self.assertIs(report["subject_match"], False)
 
     def test_changed_tree_in_valid_statement(self):
         self.issue(build_statement(REPO, self.head, "1" * 40, enumerate([0] * 4)))
-        self.invoke(subject=False)
+        code, report, error = self.invoke()
+        self.assertEqual(code, 1)
+        self.assertEqual(error, "subject differs from the requested Git head and tree")
+        self.assertIs(report["subject_match"], False)
 
     def test_policy_schema(self):
         for policy in (dict(self.policy, unexpected=True),
                        {k: v for k, v in self.policy.items() if k != "repository"}):
             with self.subTest(policy=policy):
-                self.invoke(base=self.policy_commit(policy), reason="policy")
+                code, _, error = self.invoke(base=self.policy_commit(policy))
+                self.assertEqual(code, 1)
+                self.assertEqual(error, "invalid base CI receipt policy")
 
     def test_nonzero_shard(self):
         self.issue(build_statement(REPO, self.head, self.tree, enumerate([0, 0, 9, 0])))
-        report = self.invoke(subject=True, reason="shard")
+        code, report, error = self.invoke()
+        self.assertEqual(code, 1)
+        self.assertEqual(error, "one or more shard exits are nonzero")
+        self.assertIs(report["subject_match"], True)
         self.assertEqual(report["shard_exits"]["py-shard-2"], 9)
 
     def test_missing_and_noninteger_shard(self):
         exits = self.statement["predicate"]["shard_exits"]
-        for invalid in ({}, dict(EXITS, **{"py-shard-2": False})):
-            exits.clear()
-            exits.update(invalid)
-            self.issue(self.statement)
-            self.invoke()
+        cases = (({}, "expected four named shard exits"),
+                 (dict(EXITS, **{"py-shard-2": False}), "py-shard-2 exit code must be an integer"))
+        for invalid, reason in cases:
+            with self.subTest(exits=invalid):
+                exits.clear()
+                exits.update(invalid)
+                self.issue(self.statement)
+                code, _, error = self.invoke()
+                self.assertEqual(code, 1)
+                self.assertEqual(error, reason)
 
     def test_wrong_repository_or_predicate_type(self):
         for field in ("repository", "predicate_type"):
             with self.subTest(field=field):
-                self.invoke(base=self.policy_commit(dict(self.policy, **{field: "other/value"})))
+                policy = dict(self.policy, **{field: "other/value"})
+                code, _, error = self.invoke(base=self.policy_commit(policy))
+                self.assertEqual(code, 1)
+                self.assertEqual(error, "repository or predicate type differs from base policy")
 
     def test_tampered_signature(self):
         bundle = json.loads(self.bundle.read_bytes())
         bundle["dsseEnvelope"]["signatures"][0]["sig"] = "AAAA"
         self.bundle.write_text(json.dumps(bundle), encoding="utf-8")
-        self.invoke(reason="signature")
+        code, _, error = self.invoke()
+        self.assertEqual(code, 1)
+        self.assertEqual(error, "bundle signature or protected signer verification failed")
 
     def test_missing_bundle_or_unsigned_statement(self):
         self.bundle.unlink()
-        self.invoke()
+        code, _, error = self.invoke()
+        self.assertEqual(code, 1)
+        self.assertIn(f"[Errno {errno.ENOENT}]", error)
+        self.assertIn(repr(str(self.bundle)), error)
         self.bundle.write_bytes(serialize_statement(self.statement))
-        self.invoke()
+        code, _, error = self.invoke()
+        self.assertEqual(code, 1)
+        self.assertEqual(error, "expected a Sigstore DSSE bundle")
 
     def test_full_commit_ids_required(self):
-        self.invoke(head=self.head[:10])
-        self.invoke(base=self.tree)
-        self.invoke(head="f" * 40)
+        cases = (({"head": self.head[:10]}, "head must be a full local commit ID"),
+                 ({"base": self.tree}, "cannot read requested object from local Git repository"),
+                 ({"head": "f" * 40}, "cannot read requested object from local Git repository"))
+        for args, reason in cases:
+            with self.subTest(args=args):
+                code, _, error = self.invoke(**args)
+                self.assertEqual(code, 1)
+                self.assertEqual(error, reason)
