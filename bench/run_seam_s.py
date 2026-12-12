@@ -403,6 +403,20 @@ def _read_driver_token_int(driver, attr_name: str) -> Optional[int]:
     return _as_real_int(raw)
 
 
+def _read_driver_response_records(driver) -> Optional[List[dict]]:
+    """Read per-response metadata records from a driver when supported; ignores Mocks."""
+    try:
+        getter = getattr(driver, "get_response_records", None)
+        if not callable(getter):
+            return None
+        raw = getter()
+    except Exception:
+        return None
+    if not isinstance(raw, (list, tuple)):
+        return None
+    return [r for r in raw if isinstance(r, dict)]
+
+
 def _run_bounded_repair(
     driver,
     task: TaskFixture,
@@ -494,45 +508,90 @@ def _run_bounded_repair(
         prev_total_int = curr_tot
         return delta
 
-    def _compute_attempt_tokens(
+    def _compute_attempt_meta(
         dispatch_result: Optional[dict],
-    ) -> Tuple[Optional[int], Optional[int], Optional[int]]:
-        """Return (input_tokens, output_tokens, total_tokens) for one attempt.
+        prev_rec_len: Optional[int],
+    ) -> Tuple[Optional[int], Optional[int], Optional[int], Optional[str], Optional[str]]:
+        """Return (input_tokens, output_tokens, total_tokens, stop_reason, returned_model_id).
 
-        total_tokens is always the per-attempt delta of the driver's total getter.
-        It is never copied into input_tokens or output_tokens: a total labelled as
-        input would corrupt any per-attempt cost computed from the attempt log.
+        total_tokens is always the per-attempt delta of the driver's total getter (or
+        input+output when both are known). A total is never copied into input_tokens or
+        output_tokens.
         """
         nonlocal prev_in_int, prev_out_int
         try:
+            stop_reason: Optional[str] = None
+            returned_model_id: Optional[str] = None
             if isinstance(dispatch_result, dict):
+                raw_sr = dispatch_result.get("stop_reason")
+                if isinstance(raw_sr, str):
+                    stop_reason = raw_sr
+                raw_rm = dispatch_result.get("returned_model_id")
+                if isinstance(raw_rm, str):
+                    returned_model_id = raw_rm
                 if "input_tokens" in dispatch_result or "output_tokens" in dispatch_result:
                     in_t = _as_real_int(dispatch_result.get("input_tokens"))
                     out_t = _as_real_int(dispatch_result.get("output_tokens"))
-                    return in_t, out_t, _read_total_delta()
+                    tot_d = _read_total_delta()
+                    if tot_d is None and in_t is not None and out_t is not None:
+                        tot_d = in_t + out_t
+                    return in_t, out_t, tot_d, stop_reason, returned_model_id
                 if "inputTokens" in dispatch_result or "outputTokens" in dispatch_result:
                     in_t = _as_real_int(dispatch_result.get("inputTokens"))
                     out_t = _as_real_int(dispatch_result.get("outputTokens"))
-                    return in_t, out_t, _read_total_delta()
+                    tot_d = _read_total_delta()
+                    if tot_d is None and in_t is not None and out_t is not None:
+                        tot_d = in_t + out_t
+                    return in_t, out_t, tot_d, stop_reason, returned_model_id
+
+            if prev_rec_len is not None:
+                curr_recs = _read_driver_response_records(driver)
+                tot_delta = _read_total_delta()
+                if curr_recs is not None:
+                    new_recs = curr_recs[prev_rec_len:]
+                    if not new_recs:
+                        return None, None, tot_delta, stop_reason, returned_model_id
+                    in_vals = [_as_real_int(r.get("input_tokens")) for r in new_recs]
+                    out_vals = [_as_real_int(r.get("output_tokens")) for r in new_recs]
+                    in_t = sum(in_vals) if all(v is not None for v in in_vals) else None
+                    out_t = sum(out_vals) if all(v is not None for v in out_vals) else None
+                    if in_t is not None and out_t is not None:
+                        tot_delta = in_t + out_t
+                    last_rec = new_recs[-1]
+                    if stop_reason is None and isinstance(last_rec.get("stop_reason"), str):
+                        stop_reason = last_rec["stop_reason"]
+                    if returned_model_id is None and isinstance(
+                        last_rec.get("returned_model_id"), str
+                    ):
+                        returned_model_id = last_rec["returned_model_id"]
+                    # Keep cumulative split pointers in sync if present.
+                    if has_split_getters:
+                        curr_in = _read_driver_token_int(driver, "get_input_tokens_spent")
+                        curr_out = _read_driver_token_int(driver, "get_output_tokens_spent")
+                        if curr_in is not None:
+                            prev_in_int = curr_in
+                        if curr_out is not None:
+                            prev_out_int = curr_out
+                    return in_t, out_t, tot_delta, stop_reason, returned_model_id
 
             if has_split_getters:
                 curr_in = _read_driver_token_int(driver, "get_input_tokens_spent")
                 curr_out = _read_driver_token_int(driver, "get_output_tokens_spent")
                 tot_delta = _read_total_delta()
                 if curr_in is None and curr_out is None:
-                    return None, None, tot_delta
+                    return None, None, tot_delta, stop_reason, returned_model_id
                 d_in = (curr_in - prev_in_int) if curr_in is not None else None
                 d_out = (curr_out - prev_out_int) if curr_out is not None else None
                 if curr_in is not None:
                     prev_in_int = curr_in
                 if curr_out is not None:
                     prev_out_int = curr_out
-                return d_in, d_out, tot_delta
+                return d_in, d_out, tot_delta, stop_reason, returned_model_id
 
             # Total-only driver: the delta is a total, so it goes in total_tokens only.
-            return None, None, _read_total_delta()
+            return None, None, _read_total_delta(), stop_reason, returned_model_id
         except Exception:
-            return None, None, None
+            return None, None, None, None, None
 
     def _make_log_row(
         attempt_idx: int,
@@ -545,6 +604,8 @@ def _run_bounded_repair(
         rule_ids: List[str],
         wall_s: float,
         utc_ts: str,
+        stop_reason: Optional[str] = None,
+        returned_model_id: Optional[str] = None,
     ) -> dict:
         return {
             "run_id": run_id,
@@ -554,6 +615,8 @@ def _run_bounded_repair(
             "feedback": feedback,
             "rules": rules,
             "model_id": manifest_item.get("model") or model_id,
+            "returned_model_id": returned_model_id,
+            "stop_reason": stop_reason,
             "attempt": attempt_idx,
             "prompt_bytes": prompt_bytes,
             "input_tokens": in_tokens,
@@ -571,6 +634,8 @@ def _run_bounded_repair(
         prompt_text = failed_item.get("prompt") or ""
         prompt_bytes = len(prompt_text.encode("utf-8"))
         before_files = _snapshot_repo_files(sandbox_dir)
+        prev_recs = _read_driver_response_records(driver)
+        prev_rec_len = len(prev_recs) if prev_recs is not None else None
 
         try:
             # Dispatch the (possibly repaired) item.
@@ -578,7 +643,9 @@ def _run_bounded_repair(
         except Exception as exc:
             wall_s = time.time() - attempt_start
             attempt_utc = _utc_now_iso()
-            in_tok, out_tok, tot_delta = _compute_attempt_tokens(None)
+            in_tok, out_tok, tot_delta, stop_reason, ret_model = _compute_attempt_meta(
+                None, prev_rec_len
+            )
             row = _make_log_row(
                 attempt + 1,
                 prompt_bytes,
@@ -590,6 +657,8 @@ def _run_bounded_repair(
                 current_rule_ids,
                 wall_s,
                 attempt_utc,
+                stop_reason=stop_reason,
+                returned_model_id=ret_model,
             )
             _append_attempt_log(attempt_log, row)
             return _RepairOutcome(
@@ -602,7 +671,9 @@ def _run_bounded_repair(
 
         wall_s = time.time() - attempt_start
         attempt_utc = _utc_now_iso()
-        in_tok, out_tok, tot_delta = _compute_attempt_tokens(result)
+        in_tok, out_tok, tot_delta, stop_reason, ret_model = _compute_attempt_meta(
+            result, prev_rec_len
+        )
         row_written = False
         try:
 
@@ -645,6 +716,8 @@ def _run_bounded_repair(
                 current_rule_ids,
                 wall_s,
                 attempt_utc,
+                stop_reason=stop_reason,
+                returned_model_id=ret_model,
             )
 
             if not tamper_reason and (ok or (files_written and not visible_test_ran_and_failed)):
@@ -759,6 +832,8 @@ def _run_bounded_repair(
                         current_rule_ids,
                         wall_s,
                         attempt_utc,
+                        stop_reason=stop_reason,
+                        returned_model_id=ret_model,
                     ),
                 )
             raise
