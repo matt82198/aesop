@@ -1,14 +1,16 @@
 """Control tests for held-out seam benchmark fixtures under bench/seam_heldout.
 
-For every fixture directory under bench/seam_heldout, verifies in isolated temp copies:
+For every fixture directory under bench/seam_heldout (or HELDOUT_FIXTURES_DIR),
+verifies in isolated temp copies:
   (a) hidden oracle fails (non-zero, non-exit-5) on the starting repo;
-  (b) applying the reference solution from SOLUTION.md makes the hidden oracle
-      and visible test pass (exit 0);
+  (b) every fenced patch in SOLUTION.md has exact hunk header line counts and
+      applies cleanly with a strict zero-offset, zero-fuzz unified diff applier,
+      making the hidden oracle and visible test pass (exit 0);
   (c) visible reproduction test fails (non-zero, non-exit-5) on the starting repo;
   (d) task.json has the exact keys of st01 plus split="held" and difficulty in
       {"easy", "hard"}, and every declared context_file exists under repo/.
 
-Also fails closed when bench/seam_heldout is missing or contains zero fixtures.
+Also fails closed when the fixtures root is missing or contains zero fixtures.
 """
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -27,9 +29,61 @@ from typing import Dict, List, Optional, Set, Tuple
 import pytest
 
 BENCH_DIR = Path(__file__).resolve().parent
-HELDOUT_DIR = BENCH_DIR / "seam_heldout"
-ST01_TASK_JSON = BENCH_DIR / "seam_tasks" / "st01" / "task.json"
+HELDOUT_DIR_ENV = "HELDOUT_FIXTURES_DIR"
+ST01_TASK_JSON = Path(os.path.join(str(BENCH_DIR), "seam_tasks", "st01", "task.json"))
 ORACLE_TIMEOUT_SECONDS = 20
+
+_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?$")
+_FENCE_OPEN_RE = re.compile(r"^```(?:diff|patch)[ \t]*$", re.MULTILINE)
+_FENCED_DIFF_RE = re.compile(
+    r"^```(?:diff|patch)[ \t]*\n(.*?)\n```[ \t]*$",
+    re.MULTILINE | re.DOTALL,
+)
+
+
+def _resolve_heldout_dir() -> Path:
+    """Return held-out fixtures directory from HELDOUT_FIXTURES_DIR or default."""
+    override = os.environ.get(HELDOUT_DIR_ENV, "").strip()
+    if override:
+        return Path(os.path.abspath(override))
+    return Path(os.path.join(str(BENCH_DIR), "seam_heldout"))
+
+
+HELDOUT_DIR = _resolve_heldout_dir()
+
+
+@dataclass(frozen=True)
+class ParsedHunk:
+    """One parsed unified-diff hunk with declared header numbers and body entries."""
+
+    header_line: str
+    old_start: int
+    declared_old_count: int
+    new_start: int
+    declared_new_count: int
+    lines: Tuple[Tuple[str, str], ...]
+    actual_old_count: int
+    actual_new_count: int
+
+
+@dataclass(frozen=True)
+class ParsedFilePatch:
+    """Parsed unified-diff hunks targeting a single repo-relative path."""
+
+    old_path: str
+    new_path: str
+    rel_path: str
+    hunks: Tuple[ParsedHunk, ...]
+
+
+@dataclass(frozen=True)
+class SolutionPatchReport:
+    """Structured result from parsing and strictly applying SOLUTION.md patches."""
+
+    fenced_patch_count: int
+    structure_errors: List[str]
+    hunk_header_errors: List[str]
+    apply_error: Optional[str]
 
 
 @dataclass(frozen=True)
@@ -57,6 +111,9 @@ class FixtureEvaluation:
     oracle_start_output: str
     visible_start_rc: Optional[int]
     visible_start_output: str
+    fenced_patch_count: int
+    patch_structure_errors: List[str]
+    hunk_header_errors: List[str]
     patch_error: Optional[str]
     oracle_ref_rc: Optional[int]
     oracle_ref_output: str
@@ -65,7 +122,7 @@ class FixtureEvaluation:
 
 
 def discover_fixtures() -> List[Path]:
-    """Return sorted fixture directories under bench/seam_heldout."""
+    """Return sorted fixture directories under the configured held-out root."""
     if not HELDOUT_DIR.is_dir():
         return []
     return sorted(
@@ -81,135 +138,276 @@ def _load_expected_task_keys() -> Set[str]:
     return set(st01_data.keys()) | {"split", "difficulty"}
 
 
-def _extract_diff_block(solution_md: Path) -> Tuple[Optional[str], Optional[str]]:
-    """Extract the fenced unified diff block from SOLUTION.md."""
+def _extract_diff_blocks(solution_md: Path) -> Tuple[List[str], Optional[str]]:
+    """Extract every fenced unified diff/patch block from SOLUTION.md."""
+    label = f"{solution_md.parent.name}/{solution_md.name}"
     text = solution_md.read_text(encoding="utf-8").replace("\r\n", "\n")
-    match = re.search(r"```diff\n(.*?)\n```", text, re.DOTALL)
-    if match is None:
-        label = f"{solution_md.parent.name}/{solution_md.name}"
-        return None, f"No fenced ```diff block found in {label}"
-    return match.group(1), None
+    open_count = len(_FENCE_OPEN_RE.findall(text))
+    if open_count == 0:
+        return [], f"No fenced ```diff block found in {label}"
+    blocks = _FENCED_DIFF_RE.findall(text)
+    if len(blocks) != open_count:
+        return [], f"Unclosed or malformed fenced diff block in {label}"
+    return blocks, None
 
 
-def _split_diff_segments(diff_text: str) -> List[Tuple[str, List[str]]]:
-    """Split unified diff text into (repo_relative_path, segment_lines) pairs."""
+def _normalize_diff_path(raw_path: str, preferred_prefix: str) -> str:
+    """Strip a/ or b/ (and optional repo/) prefix from a unified diff header path."""
+    cleaned = raw_path.split("\t")[0].strip()
+    if cleaned.startswith(preferred_prefix):
+        cleaned = cleaned[len(preferred_prefix) :]
+    elif cleaned.startswith(("a/", "b/")):
+        cleaned = cleaned[2:]
+    if cleaned.startswith("repo/"):
+        cleaned = cleaned[5:]
+    return cleaned
+
+
+def _parse_unified_diff_block(
+    diff_text: str,
+    label: str,
+    block_idx: int,
+) -> Tuple[List[ParsedFilePatch], List[str], List[str]]:
+    """Strictly parse one fenced unified diff block without count repair or fuzz."""
     lines = diff_text.split("\n")
-    segments: List[Tuple[str, List[str]]] = []
-    idx = 0
     total = len(lines)
+    idx = 0
+    file_patches: List[ParsedFilePatch] = []
+    header_errors: List[str] = []
+    structure_errors: List[str] = []
+
     while idx < total:
-        if (
-            lines[idx].startswith("--- ")
+        line = lines[idx]
+        if line.startswith(("diff --git ", "index ")):
+            idx += 1
+            continue
+
+        if not (
+            line.startswith("--- ")
             and idx + 1 < total
             and lines[idx + 1].startswith("+++ ")
         ):
-            raw_target = lines[idx + 1][4:].split("\t")[0].strip()
-            rel_path = raw_target
-            if rel_path.startswith(("a/", "b/")):
-                rel_path = rel_path[2:]
-            if rel_path.startswith("repo/"):
-                rel_path = rel_path[5:]
-            end = idx + 2
-            while end < total and not (
-                lines[end].startswith("--- ")
-                and end + 1 < total
-                and lines[end + 1].startswith("+++ ")
-            ):
-                end += 1
-            segments.append((rel_path, lines[idx + 2 : end]))
-            idx = end
-        else:
+            structure_errors.append(
+                f"{label} [block {block_idx} line {idx + 1}]: "
+                f"unexpected line outside file header/hunk: {line!r}"
+            )
             idx += 1
-    return segments
-
-
-def _parse_hunks(segment_lines: List[str]) -> List[List[Tuple[str, str]]]:
-    """Parse @@ hunks from one file's diff lines."""
-    hunks: List[List[Tuple[str, str]]] = []
-    idx = 0
-    total = len(segment_lines)
-    while idx < total:
-        if segment_lines[idx].startswith("@@"):
-            hunk: List[Tuple[str, str]] = []
-            idx += 1
-            while idx < total and not segment_lines[idx].startswith("@@"):
-                line = segment_lines[idx]
-                if line.startswith(" "):
-                    hunk.append(("context", line[1:]))
-                elif line.startswith("-"):
-                    hunk.append(("removed", line[1:]))
-                elif line.startswith("+"):
-                    hunk.append(("added", line[1:]))
-                elif line == "":
-                    if idx + 1 < total and not segment_lines[idx + 1].startswith("@@"):
-                        hunk.append(("context", ""))
-                idx += 1
-            if hunk:
-                hunks.append(hunk)
             continue
-        idx += 1
-    return hunks
+
+        raw_old = line[4:]
+        raw_new = lines[idx + 1][4:]
+        old_rel = _normalize_diff_path(raw_old, "a/")
+        new_rel = _normalize_diff_path(raw_new, "b/")
+        if not old_rel or not new_rel or old_rel == "/dev/null" or new_rel == "/dev/null":
+            structure_errors.append(
+                f"{label} [block {block_idx} line {idx + 1}]: "
+                f"unsupported diff header paths {raw_old!r} -> {raw_new!r}"
+            )
+        elif old_rel != new_rel:
+            structure_errors.append(
+                f"{label} [block {block_idx} line {idx + 1}]: "
+                f"mismatched diff header paths {old_rel!r} vs {new_rel!r}"
+            )
+
+        rel_path = new_rel or old_rel
+        idx += 2
+        file_hunks: List[ParsedHunk] = []
+
+        while idx < total and not lines[idx].startswith(("diff --git ", "--- ")):
+            if not lines[idx].startswith("@@"):
+                structure_errors.append(
+                    f"{label} ({rel_path}): unexpected line before hunk: {lines[idx]!r}"
+                )
+                idx += 1
+                continue
+
+            hdr = lines[idx]
+            match = _HUNK_HEADER_RE.match(hdr)
+            idx += 1
+
+            entries: List[Tuple[str, str]] = []
+            while idx < total and not lines[idx].startswith(("@@", "--- ", "diff --git ")):
+                bline = lines[idx]
+                if bline.startswith(" "):
+                    entries.append(("context", bline[1:]))
+                elif bline.startswith("-"):
+                    entries.append(("removed", bline[1:]))
+                elif bline.startswith("+"):
+                    entries.append(("added", bline[1:]))
+                elif bline == "\\ No newline at end of file":
+                    entries.append(("no_nl", ""))
+                else:
+                    structure_errors.append(
+                        f"{label} ({rel_path}): invalid hunk body line {bline!r} under {hdr!r}"
+                    )
+                idx += 1
+
+            if match is None:
+                header_errors.append(
+                    f"{label} ({rel_path}): malformed hunk header {hdr!r}"
+                )
+                continue
+
+            old_start = int(match.group(1))
+            decl_old = int(match.group(2)) if match.group(2) is not None else 1
+            new_start = int(match.group(3))
+            decl_new = int(match.group(4)) if match.group(4) is not None else 1
+            act_old = sum(1 for kind, _ in entries if kind in ("context", "removed"))
+            act_new = sum(1 for kind, _ in entries if kind in ("context", "added"))
+
+            if decl_old != act_old or decl_new != act_new:
+                header_errors.append(
+                    f"{label} ({rel_path}): hunk {hdr!r} declares "
+                    f"old={decl_old}, new={decl_new} but body has "
+                    f"old={act_old}, new={act_new}"
+                )
+
+            file_hunks.append(
+                ParsedHunk(
+                    header_line=hdr,
+                    old_start=old_start,
+                    declared_old_count=decl_old,
+                    new_start=new_start,
+                    declared_new_count=decl_new,
+                    lines=tuple(entries),
+                    actual_old_count=act_old,
+                    actual_new_count=act_new,
+                )
+            )
+
+        if not file_hunks and not header_errors:
+            structure_errors.append(f"{label} ({rel_path}): file diff contains 0 hunks")
+
+        file_patches.append(
+            ParsedFilePatch(
+                old_path=old_rel,
+                new_path=new_rel,
+                rel_path=rel_path,
+                hunks=tuple(file_hunks),
+            )
+        )
+
+    return file_patches, header_errors, structure_errors
 
 
-def _apply_solution_diff(repo_dir: Path, solution_md: Path) -> Optional[str]:
-    """Apply the unified diff in SOLUTION.md to repo_dir.
-
-    Returns None on clean application, or a descriptive error string on any mismatch.
-    """
-    label = f"{solution_md.parent.name}/{solution_md.name}"
-    diff_text, extract_err = _extract_diff_block(solution_md)
-    if extract_err is not None or diff_text is None:
-        return extract_err or f"No fenced ```diff block found in {label}"
-
-    segments = _split_diff_segments(diff_text)
-    if not segments:
+def _apply_parsed_patches_strict(
+    repo_dir: Path,
+    file_patches: List[ParsedFilePatch],
+    label: str,
+) -> Optional[str]:
+    """Strictly apply parsed unified-diff hunks with zero offset, zero fuzz, exact counts."""
+    if not file_patches:
         return f"No file diff segments parsed from {label}"
 
-    repo_root = repo_dir.resolve()
+    repo_root = Path(os.path.abspath(str(repo_dir)))
     files_changed = 0
 
-    for rel_path, seg_lines in segments:
+    for fpatch in file_patches:
+        rel_path = fpatch.rel_path
         rel_obj = Path(rel_path)
         if rel_obj.name == "test_repro.py":
             return f"Reference solution in {label} must not modify test_repro.py"
         if "oracle" in rel_obj.parts:
             return f"Reference solution in {label} must not touch oracle/"
-        target = (repo_root / rel_obj).resolve()
+
+        target = Path(os.path.abspath(os.path.join(str(repo_root), rel_path)))
         if repo_root not in target.parents:
             return f"Diff target escapes repo/: {rel_path}"
         if not target.is_file():
             return f"Diff target does not exist in repo/: {rel_path}"
-
-        hunks = _parse_hunks(seg_lines)
-        if not hunks:
+        if not fpatch.hunks:
             return f"No hunks found for {rel_path} in {label}"
 
-        original_text = target.read_text(encoding="utf-8").replace("\r\n", "\n")
-        file_lines = original_text.split("\n")
+        raw_original = target.read_text(encoding="utf-8").replace("\r\n", "\n")
+        had_trailing_nl = raw_original.endswith("\n")
+        orig_lines = raw_original.splitlines()
+        working_lines = list(orig_lines)
+        cursor_old = 0
+        line_delta = 0
+        result_trailing_nl = had_trailing_nl
 
-        for hunk_idx, hunk in enumerate(hunks):
-            old_block = [text for kind, text in hunk if kind in ("context", "removed")]
-            new_block = [text for kind, text in hunk if kind in ("context", "added")]
-            if not old_block:
-                return f"Empty old_block in hunk {hunk_idx} for {rel_path}"
+        for hunk_idx, hunk in enumerate(fpatch.hunks):
+            if (
+                hunk.declared_old_count != hunk.actual_old_count
+                or hunk.declared_new_count != hunk.actual_new_count
+            ):
+                return (
+                    f"{label} ({rel_path}): hunk {hunk_idx} ({hunk.header_line}) "
+                    f"declares old={hunk.declared_old_count}, new={hunk.declared_new_count} "
+                    f"but body has old={hunk.actual_old_count}, new={hunk.actual_new_count}"
+                )
+
+            old_block = [text for kind, text in hunk.lines if kind in ("context", "removed")]
+            new_block = [text for kind, text in hunk.lines if kind in ("context", "added")]
             if old_block == new_block:
                 return f"No-op hunk {hunk_idx} for {rel_path} in {label}"
-            block_len = len(old_block)
-            matches = [
-                pos
-                for pos in range(len(file_lines) - block_len + 1)
-                if file_lines[pos : pos + block_len] == old_block
-            ]
-            if len(matches) != 1:
-                return (
-                    f"Expected unique match for hunk {hunk_idx} in {rel_path}, "
-                    f"found {len(matches)} matches"
-                )
-            pos = matches[0]
-            file_lines[pos : pos + block_len] = new_block
 
-        updated_text = "\n".join(file_lines)
-        if updated_text == original_text:
+            if hunk.declared_old_count == 0:
+                old_idx = hunk.old_start
+                expected_new_start = (
+                    (1 if hunk.old_start == 0 else hunk.old_start + 1) + line_delta
+                )
+            else:
+                if hunk.old_start < 1:
+                    return (
+                        f"{label} ({rel_path}): hunk {hunk_idx} invalid "
+                        f"old_start={hunk.old_start}"
+                    )
+                old_idx = hunk.old_start - 1
+                expected_new_start = hunk.old_start + line_delta
+
+            if hunk.new_start != expected_new_start:
+                return (
+                    f"{label} ({rel_path}): hunk {hunk_idx} ({hunk.header_line}) "
+                    f"new_start={hunk.new_start} does not match exact expected "
+                    f"line {expected_new_start} (offset search forbidden)"
+                )
+
+            if old_idx < cursor_old:
+                return (
+                    f"{label} ({rel_path}): hunk {hunk_idx} ({hunk.header_line}) "
+                    f"overlaps or precedes previous hunk"
+                )
+
+            old_end = old_idx + hunk.declared_old_count
+            if old_end > len(orig_lines):
+                return (
+                    f"{label} ({rel_path}): hunk {hunk_idx} ({hunk.header_line}) "
+                    f"extends past EOF (need lines {hunk.old_start}..{old_end}, "
+                    f"file has {len(orig_lines)} lines)"
+                )
+
+            actual_slice = orig_lines[old_idx:old_end]
+            if actual_slice != old_block:
+                mismatch_offset = 0
+                for offset, (exp_line, got_line) in enumerate(zip(old_block, actual_slice)):
+                    if exp_line != got_line:
+                        mismatch_offset = offset
+                        break
+                return (
+                    f"{label} ({rel_path}): hunk {hunk_idx} ({hunk.header_line}) "
+                    f"mismatch at file line {hunk.old_start + mismatch_offset}: "
+                    f"expected {old_block[mismatch_offset]!r}, "
+                    f"found {actual_slice[mismatch_offset]!r}"
+                )
+
+            work_idx = old_idx + line_delta
+            working_lines[work_idx : work_idx + hunk.declared_old_count] = new_block
+            cursor_old = old_end
+            line_delta += hunk.declared_new_count - hunk.declared_old_count
+
+            if (
+                old_end == len(orig_lines)
+                and len(hunk.lines) >= 2
+                and hunk.lines[-1][0] == "no_nl"
+                and hunk.lines[-2][0] in ("added", "context")
+            ):
+                result_trailing_nl = False
+
+        updated_text = "\n".join(working_lines)
+        if result_trailing_nl and working_lines:
+            updated_text += "\n"
+        if updated_text == raw_original:
             return f"Applying diff left {rel_path} unchanged"
         target.write_text(updated_text, encoding="utf-8")
         files_changed += 1
@@ -217,6 +415,71 @@ def _apply_solution_diff(repo_dir: Path, solution_md: Path) -> Optional[str]:
     if files_changed <= 0:
         return f"Reference solution {label} modified 0 files"
     return None
+
+
+def _inspect_and_apply_solution_diff(
+    repo_dir: Path,
+    solution_md: Path,
+) -> SolutionPatchReport:
+    """Parse every fenced patch in SOLUTION.md and strictly apply it to repo_dir."""
+    label = f"{solution_md.parent.name}/{solution_md.name}"
+    blocks, fence_err = _extract_diff_blocks(solution_md)
+    if fence_err is not None:
+        return SolutionPatchReport(
+            fenced_patch_count=0,
+            structure_errors=[fence_err],
+            hunk_header_errors=[],
+            apply_error=fence_err,
+        )
+
+    all_structure_errors: List[str] = []
+    all_header_errors: List[str] = []
+    parsed_blocks: List[List[ParsedFilePatch]] = []
+
+    for block_idx, diff_text in enumerate(blocks):
+        file_patches, header_errors, structure_errors = _parse_unified_diff_block(
+            diff_text, label, block_idx
+        )
+        all_structure_errors.extend(structure_errors)
+        all_header_errors.extend(header_errors)
+        parsed_blocks.append(file_patches)
+
+    if all_structure_errors:
+        return SolutionPatchReport(
+            fenced_patch_count=len(blocks),
+            structure_errors=all_structure_errors,
+            hunk_header_errors=all_header_errors,
+            apply_error=all_structure_errors[0],
+        )
+    if all_header_errors:
+        return SolutionPatchReport(
+            fenced_patch_count=len(blocks),
+            structure_errors=[],
+            hunk_header_errors=all_header_errors,
+            apply_error=all_header_errors[0],
+        )
+
+    for file_patches in parsed_blocks:
+        apply_err = _apply_parsed_patches_strict(repo_dir, file_patches, label)
+        if apply_err is not None:
+            return SolutionPatchReport(
+                fenced_patch_count=len(blocks),
+                structure_errors=[],
+                hunk_header_errors=[],
+                apply_error=apply_err,
+            )
+
+    return SolutionPatchReport(
+        fenced_patch_count=len(blocks),
+        structure_errors=[],
+        hunk_header_errors=[],
+        apply_error=None,
+    )
+
+
+def _apply_solution_diff(repo_dir: Path, solution_md: Path) -> Optional[str]:
+    """Strictly apply every fenced unified diff in SOLUTION.md to repo_dir."""
+    return _inspect_and_apply_solution_diff(repo_dir, solution_md).apply_error
 
 
 def _run_cmd(cmd_str: str, cwd: Path, repo_dir: Path) -> Tuple[int, str]:
@@ -258,10 +521,10 @@ def evaluate_fixture(
 ) -> FixtureEvaluation:
     """Collect schema metadata and isolated subprocess results for one fixture."""
     req_keys = expected_keys if expected_keys is not None else _load_expected_task_keys()
-    repo_src = fixture_dir / "repo"
-    oracle_src = fixture_dir / "oracle"
-    solution_md = fixture_dir / "SOLUTION.md"
-    task_json_path = fixture_dir / "task.json"
+    repo_src = Path(os.path.join(str(fixture_dir), "repo"))
+    oracle_src = Path(os.path.join(str(fixture_dir), "oracle"))
+    solution_md = Path(os.path.join(str(fixture_dir), "SOLUTION.md"))
+    task_json_path = Path(os.path.join(str(fixture_dir), "task.json"))
 
     has_repo_dir = repo_src.is_dir()
     has_oracle_dir = oracle_src.is_dir()
@@ -285,7 +548,9 @@ def evaluate_fixture(
     missing_context_files: List[str] = []
     if has_repo_dir and isinstance(context_files, list):
         for rel_file in context_files:
-            if not isinstance(rel_file, str) or not (repo_src / rel_file).is_file():
+            if not isinstance(rel_file, str) or not os.path.isfile(
+                os.path.join(str(repo_src), rel_file)
+            ):
                 missing_context_files.append(str(rel_file))
 
     raw_oracle_cmd = task_data.get("oracle_cmd")
@@ -297,6 +562,9 @@ def evaluate_fixture(
     oracle_start_output = ""
     visible_start_rc: Optional[int] = None
     visible_start_output = ""
+    fenced_patch_count = 0
+    patch_structure_errors: List[str] = []
+    hunk_header_errors: List[str] = []
     patch_error: Optional[str] = None
     oracle_ref_rc: Optional[int] = None
     oracle_ref_output = ""
@@ -310,40 +578,46 @@ def evaluate_fixture(
         and bool(visible_test_cmd.strip())
     ):
         with tempfile.TemporaryDirectory() as tmp_str:
-            tmp_base = Path(tmp_str)
-
             # Starting-repo copy for checks (a) and (c).
-            buggy_root = tmp_base / "buggy"
-            shutil.copytree(repo_src, buggy_root / "repo")
-            shutil.copytree(oracle_src, buggy_root / "oracle")
+            buggy_root = Path(os.path.join(tmp_str, "buggy"))
+            buggy_repo = Path(os.path.join(str(buggy_root), "repo"))
+            buggy_oracle = Path(os.path.join(str(buggy_root), "oracle"))
+            shutil.copytree(repo_src, buggy_repo)
+            shutil.copytree(oracle_src, buggy_oracle)
 
             oracle_start_rc, oracle_start_output = _run_cmd(
-                oracle_cmd, cwd=buggy_root, repo_dir=buggy_root / "repo"
+                oracle_cmd, cwd=buggy_root, repo_dir=buggy_repo
             )
             visible_start_rc, visible_start_output = _run_cmd(
                 visible_test_cmd,
-                cwd=buggy_root / "repo",
-                repo_dir=buggy_root / "repo",
+                cwd=buggy_repo,
+                repo_dir=buggy_repo,
             )
 
-            # Patched-repo copy for check (b).
-            fixed_root = tmp_base / "fixed"
-            shutil.copytree(repo_src, fixed_root / "repo")
-            shutil.copytree(oracle_src, fixed_root / "oracle")
+            # Patched-repo copy for check (b) using strict zero-offset applier.
+            fixed_root = Path(os.path.join(tmp_str, "fixed"))
+            fixed_repo = Path(os.path.join(str(fixed_root), "repo"))
+            fixed_oracle = Path(os.path.join(str(fixed_root), "oracle"))
+            shutil.copytree(repo_src, fixed_repo)
+            shutil.copytree(oracle_src, fixed_oracle)
 
             if not has_solution_md:
                 patch_error = "missing SOLUTION.md"
             else:
-                patch_error = _apply_solution_diff(fixed_root / "repo", solution_md)
+                patch_report = _inspect_and_apply_solution_diff(fixed_repo, solution_md)
+                fenced_patch_count = patch_report.fenced_patch_count
+                patch_structure_errors = patch_report.structure_errors
+                hunk_header_errors = patch_report.hunk_header_errors
+                patch_error = patch_report.apply_error
 
             if patch_error is None:
                 oracle_ref_rc, oracle_ref_output = _run_cmd(
-                    oracle_cmd, cwd=fixed_root, repo_dir=fixed_root / "repo"
+                    oracle_cmd, cwd=fixed_root, repo_dir=fixed_repo
                 )
                 visible_ref_rc, visible_ref_output = _run_cmd(
                     visible_test_cmd,
-                    cwd=fixed_root / "repo",
-                    repo_dir=fixed_root / "repo",
+                    cwd=fixed_repo,
+                    repo_dir=fixed_repo,
                 )
 
     return FixtureEvaluation(
@@ -368,6 +642,9 @@ def evaluate_fixture(
         oracle_start_output=oracle_start_output,
         visible_start_rc=visible_start_rc,
         visible_start_output=visible_start_output,
+        fenced_patch_count=fenced_patch_count,
+        patch_structure_errors=patch_structure_errors,
+        hunk_header_errors=hunk_header_errors,
         patch_error=patch_error,
         oracle_ref_rc=oracle_ref_rc,
         oracle_ref_output=oracle_ref_output,
@@ -376,33 +653,85 @@ def evaluate_fixture(
     )
 
 
+def _rewrite_first_hunk_header(
+    solution_md: Path,
+    line_offset: int = 0,
+    new_count_delta: int = 0,
+) -> None:
+    """Mutate the first @@ hunk header in a temp copy of SOLUTION.md."""
+    text = solution_md.read_text(encoding="utf-8").replace("\r\n", "\n")
+    match = _FENCED_DIFF_RE.search(text)
+    if match is None:
+        return
+    diff_lines = match.group(1).split("\n")
+    rebuilt: List[str] = []
+    mutated = False
+    for line in diff_lines:
+        if not mutated and line.startswith("@@"):
+            hmatch = _HUNK_HEADER_RE.match(line)
+            if hmatch is not None:
+                old_start = int(hmatch.group(1)) + line_offset
+                old_count = int(hmatch.group(2)) if hmatch.group(2) is not None else 1
+                new_start = int(hmatch.group(3)) + line_offset
+                new_count = (
+                    int(hmatch.group(4)) if hmatch.group(4) is not None else 1
+                ) + new_count_delta
+                suffix = line[line.index("@@", 2) + 2 :]
+                rebuilt.append(
+                    f"@@ -{old_start},{old_count} +{new_start},{new_count} @@{suffix}"
+                )
+                mutated = True
+                continue
+        rebuilt.append(line)
+    new_block = "```diff\n" + "\n".join(rebuilt) + "\n```"
+    updated_md = text[: match.start()] + new_block + text[match.end() :]
+    solution_md.write_text(updated_md, encoding="utf-8")
+
+
 def _make_broken_fixture_copy(
     source_fixture: Path,
     tmp_path: Path,
     break_kind: str,
 ) -> Path:
     """Create a temp copy of source_fixture and inject one controlled defect."""
-    dest = tmp_path / break_kind / source_fixture.name
+    dest = Path(os.path.join(str(tmp_path), break_kind, source_fixture.name))
     shutil.copytree(source_fixture, dest)
 
     if break_kind == "oracle_green_on_start":
-        oracle_tests = sorted((dest / "oracle").glob("test_*.py"))
+        oracle_dir = Path(os.path.join(str(dest), "oracle"))
+        oracle_tests = sorted(oracle_dir.glob("test_*.py"))
         for test_file in oracle_tests:
             test_file.write_text(
                 "def test_passing_oracle() -> None:\n    assert 1 == 1\n",
                 encoding="utf-8",
             )
     elif break_kind == "reference_fails_oracle":
-        solution_md = dest / "SOLUTION.md"
+        solution_md = Path(os.path.join(str(dest), "SOLUTION.md"))
         text = solution_md.read_text(encoding="utf-8").replace("\r\n", "\n")
-        match = re.search(r"```diff\n(.*?)\n```", text, re.DOTALL)
+        match = _FENCED_DIFF_RE.search(text)
         if match is not None:
             diff_lines = match.group(1).split("\n")
             rebuilt: List[str] = []
             mutated = False
             for line in diff_lines:
-                if line.startswith(("---", "+++", "@@")):
+                if line.startswith(("---", "+++")):
                     rebuilt.append(line)
+                elif line.startswith("@@"):
+                    hmatch = _HUNK_HEADER_RE.match(line)
+                    if hmatch is not None:
+                        old_start = int(hmatch.group(1))
+                        old_count = (
+                            int(hmatch.group(2)) if hmatch.group(2) is not None else 1
+                        )
+                        suffix = line[line.index("@@", 2) + 2 :]
+                        count_part = (
+                            f",{old_count}" if hmatch.group(2) is not None else ""
+                        )
+                        rebuilt.append(
+                            f"@@ -{old_start}{count_part} +{old_start}{count_part} @@{suffix}"
+                        )
+                    else:
+                        rebuilt.append(line)
                 elif line.startswith("+"):
                     continue
                 elif line.startswith("-"):
@@ -434,10 +763,16 @@ def _make_broken_fixture_copy(
             updated_md = text[: match.start()] + new_block + text[match.end() :]
             solution_md.write_text(updated_md, encoding="utf-8")
     elif break_kind == "missing_split_key":
-        task_json_path = dest / "task.json"
+        task_json_path = Path(os.path.join(str(dest), "task.json"))
         data = json.loads(task_json_path.read_text(encoding="utf-8"))
         data.pop("split", None)
         task_json_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    elif break_kind == "corrupt_hunk_count":
+        solution_md = Path(os.path.join(str(dest), "SOLUTION.md"))
+        _rewrite_first_hunk_header(solution_md, new_count_delta=1)
+    elif break_kind == "offset_hunk_line":
+        solution_md = Path(os.path.join(str(dest), "SOLUTION.md"))
+        _rewrite_first_hunk_header(solution_md, line_offset=1)
 
     return dest
 
@@ -472,6 +807,74 @@ def evaluated_results(request) -> Dict[Path, FixtureEvaluation]:
             fdir = future_map[future]
             outcomes[fdir] = future.result()
     return outcomes
+
+
+@pytest.mark.parametrize(
+    "fixture_dir",
+    _DISCOVERED_FIXTURES if _DISCOVERED_FIXTURES else [None],
+    ids=[d.name for d in _DISCOVERED_FIXTURES] if _DISCOVERED_FIXTURES else ["empty_heldout_dir"],
+)
+def test_heldout_solution_patch_strict(
+    fixture_dir: Optional[Path],
+    tmp_path: Path,
+) -> None:
+    """Verify every fenced patch in SOLUTION.md has exact hunk counts and applies strictly."""
+    assert fixture_dir is not None, (
+        f"empty_heldout_dir [zero fixtures]: expected at least one fixture directory "
+        f"under {HELDOUT_DIR.name}, found 0"
+    )
+    name = fixture_dir.name
+    label = f"{name}/SOLUTION.md"
+    solution_md = Path(os.path.join(str(fixture_dir), "SOLUTION.md"))
+    repo_src = Path(os.path.join(str(fixture_dir), "repo"))
+
+    assert solution_md.is_file(), f"{name} [solution patch strict]: missing SOLUTION.md"
+    assert repo_src.is_dir(), f"{name} [solution patch strict]: missing repo/ directory"
+
+    blocks, fence_err = _extract_diff_blocks(solution_md)
+    assert fence_err is None, f"{name} [solution patch strict]: {fence_err}"
+    assert len(blocks) >= 1, (
+        f"{name} [solution patch strict]: expected at least one fenced diff block, found 0"
+    )
+
+    repo_copy = Path(os.path.join(str(tmp_path), name, "repo"))
+    shutil.copytree(repo_src, repo_copy)
+
+    for block_idx, diff_text in enumerate(blocks):
+        file_patches, header_errors, structure_errors = _parse_unified_diff_block(
+            diff_text, label, block_idx
+        )
+        assert structure_errors == [], (
+            f"{name} [solution patch strict]: malformed unified diff: "
+            f"{'; '.join(structure_errors)}"
+        )
+        assert header_errors == [], (
+            f"{name} [solution patch strict]: hunk header line-count mismatch: "
+            f"{'; '.join(header_errors)}"
+        )
+        assert len(file_patches) >= 1, (
+            f"{name} [solution patch strict]: block {block_idx} contains 0 file patches"
+        )
+        for fpatch in file_patches:
+            assert len(fpatch.hunks) >= 1, (
+                f"{name} [solution patch strict]: {fpatch.rel_path} contains 0 hunks"
+            )
+            for hunk in fpatch.hunks:
+                assert hunk.actual_old_count == hunk.declared_old_count, (
+                    f"{name} [solution patch strict]: {fpatch.rel_path} {hunk.header_line} "
+                    f"old count mismatch: declared {hunk.declared_old_count}, "
+                    f"actual {hunk.actual_old_count}"
+                )
+                assert hunk.actual_new_count == hunk.declared_new_count, (
+                    f"{name} [solution patch strict]: {fpatch.rel_path} {hunk.header_line} "
+                    f"new count mismatch: declared {hunk.declared_new_count}, "
+                    f"actual {hunk.actual_new_count}"
+                )
+
+        apply_err = _apply_parsed_patches_strict(repo_copy, file_patches, label)
+        assert apply_err is None, (
+            f"{name} [solution patch strict]: strict zero-offset apply failed: {apply_err}"
+        )
 
 
 @pytest.mark.parametrize(
@@ -543,8 +946,20 @@ def test_heldout_fixture(
         f"on starting repo, got rc={ev.visible_start_rc}\n{ev.visible_start_output}"
     )
 
+    assert ev.fenced_patch_count >= 1, (
+        f"{name} [solution patch strict]: expected at least one fenced diff block in "
+        f"SOLUTION.md, found {ev.fenced_patch_count}"
+    )
+    assert ev.patch_structure_errors == [], (
+        f"{name} [solution patch strict]: malformed unified diff in SOLUTION.md: "
+        f"{'; '.join(ev.patch_structure_errors)}"
+    )
+    assert ev.hunk_header_errors == [], (
+        f"{name} [solution patch strict]: hunk header line-count mismatch in SOLUTION.md: "
+        f"{'; '.join(ev.hunk_header_errors)}"
+    )
     assert ev.patch_error is None, (
-        f"{name} [oracle green on reference]: failed applying SOLUTION.md diff: "
+        f"{name} [oracle green on reference]: failed applying SOLUTION.md diff strictly: "
         f"{ev.patch_error}"
     )
     assert ev.oracle_ref_rc == 0, (
@@ -563,6 +978,8 @@ def test_heldout_fixture(
         ("oracle_green_on_start", "oracle red on start"),
         ("reference_fails_oracle", "oracle green on reference"),
         ("missing_split_key", "task.json keys"),
+        ("corrupt_hunk_count", "solution patch strict"),
+        ("offset_hunk_line", "oracle green on reference"),
     ],
 )
 def test_heldout_control_rejects_broken_fixture(
@@ -570,7 +987,7 @@ def test_heldout_control_rejects_broken_fixture(
     break_kind: str,
     expected_control: str,
 ) -> None:
-    """Prove in isolated temp copies that breaking a fixture makes test_heldout_fixture fail."""
+    """Prove in isolated temp copies that breaking a fixture makes controls fail."""
     assert len(_DISCOVERED_FIXTURES) > 0, (
         f"empty_heldout_dir [zero fixtures]: expected at least one fixture directory "
         f"under {HELDOUT_DIR.name}, found 0"
@@ -590,3 +1007,11 @@ def test_heldout_control_rejects_broken_fixture(
         f"Expected control {expected_control!r} in failure message for {break_kind}, "
         f"got: {failure_text}"
     )
+
+    if break_kind in ("corrupt_hunk_count", "offset_hunk_line"):
+        strict_tmp = Path(os.path.join(str(tmp_path), f"strict_{break_kind}"))
+        with pytest.raises(AssertionError) as strict_exc:
+            test_heldout_solution_patch_strict(broken_dir, strict_tmp)
+        assert "solution patch strict" in str(strict_exc.value), (
+            f"Expected strict patch failure for {break_kind}, got: {strict_exc.value}"
+        )

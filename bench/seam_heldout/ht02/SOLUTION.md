@@ -39,7 +39,7 @@ Multi-module arithmetic precision and state conservation bug across `money.py`, 
      return net_cents, fee_cents
 --- a/ledger.py
 +++ b/ledger.py
-@@ -66,12 +66,12 @@ class Ledger:
+@@ -69,11 +69,11 @@ class Ledger:
              raise ValueError(f"transaction already reversed: {tx_id}")
  
          net_cents = int(tx["net_cents"])

@@ -11,7 +11,7 @@ Multi-module indexing/querying asymmetry (`index.py` dropping stopwords before r
 ```diff
 --- a/postings.py
 +++ b/postings.py
-@@ -16,6 +16,17 @@ class PostingsTable:
+@@ -17,6 +17,17 @@ class PostingsTable:
          """Return a mapping of doc_id -> sorted token positions for term."""
          return self._table.get(term, {})
  
@@ -31,7 +31,7 @@ Multi-module indexing/querying asymmetry (`index.py` dropping stopwords before r
          return len(self._table)
 --- a/index.py
 +++ b/index.py
-@@ -14,15 +14,18 @@ class SearchIndex:
+@@ -14,16 +14,19 @@ class SearchIndex:
  
      def add_document(self, doc_id: str, text: str) -> None:
          """Index or replace text under doc_id."""

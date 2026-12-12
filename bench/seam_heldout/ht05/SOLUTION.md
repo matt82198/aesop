@@ -9,7 +9,7 @@ Match `$$` and `${...}` in a single left-to-right `re.sub` pass so escaped dolla
 ```diff
 --- a/env_expander.py
 +++ b/env_expander.py
-@@ -5,15 +5,15 @@ from typing import Mapping, Match
+@@ -5,15 +5,16 @@ from typing import Mapping, Match
  
  def expand_env(template: str, env: Mapping[str, str]) -> str:
      """Expand ${VAR} and ${VAR:-default} placeholders while honoring $$ as literal $."""
