@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Uniform 4-stage CAS pointer worker pool router and AgyPoolGovernor (P5)."""
 
-import argparse, hashlib, io, json, os, subprocess, sys, tempfile, time, uuid
+import argparse, ctypes, hashlib, io, json, os, subprocess, sys, tempfile, threading, time, uuid
 from collections import namedtuple
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Mapping, Optional
 
 AGY_STREAM_ARGV = ("agy", "--print", "--input-format", "text", "--output-format", "stream-json")
+_DEFAULT_SLOT_TTL_MS, _DEFAULT_LOCK_TTL_MS, _LOCK_TIMEOUT_S = 1_800_000, 30_000, 5.0
+_PROCESS_START_FALLBACK, _PATH_LOCKS_GUARD, _PATH_LOCKS, _WIN_K32 = uuid.uuid4().hex[:16], threading.Lock(), {}, None
 
 class PoolRefused(ValueError):
     """Fail-closed preflight refusal before any worker process launches."""
@@ -22,7 +25,8 @@ def _atomic_write(dest: Path, raw: bytes, link_only: bool = False) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(dest.parent), suffix=".tmp")
     try:
-        with os.fdopen(fd, "wb") as fh: fh.write(raw)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw); fh.flush(); os.fsync(fh.fileno())
         if link_only:
             try: os.link(tmp, dest); return
             except FileExistsError: return
@@ -31,23 +35,164 @@ def _atomic_write(dest: Path, raw: bytes, link_only: bool = False) -> None:
     finally:
         if os.path.exists(tmp): os.unlink(tmp)
 
-def _locked_append(dest: Path, raw: bytes) -> None:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    lock, deadline = dest.with_name(dest.name + ".lock"), time.monotonic() + 5.0
-    while True:
-        try: lock.touch(exist_ok=False); break
-        except (FileExistsError, PermissionError):
-            if time.monotonic() >= deadline: raise TimeoutError(f"timed out waiting for {lock}") from None
-            time.sleep(0.02)
+def _is_valid_int(v) -> bool: return isinstance(v, int) and not isinstance(v, bool)
+def _is_valid_num(v) -> bool: return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+def _win_kernel32():
+    global _WIN_K32
+    if _WIN_K32 is None:
+        from ctypes import wintypes as wt
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        for name, args, res in (("OpenProcess", [wt.DWORD, wt.BOOL, wt.DWORD], wt.HANDLE), ("WaitForSingleObject", [wt.HANDLE, wt.DWORD], wt.DWORD), ("GetExitCodeProcess", [wt.HANDLE, ctypes.POINTER(wt.DWORD)], wt.BOOL), ("GetProcessTimes", [wt.HANDLE] + [ctypes.POINTER(wt.FILETIME)] * 4, wt.BOOL), ("CloseHandle", [wt.HANDLE], wt.BOOL)):
+            fn = getattr(k32, name); fn.argtypes, fn.restype = args, res
+        _WIN_K32 = k32
+    return _WIN_K32
+
+def _probe_process(pid: int) -> tuple:
+    if not _is_valid_int(pid) or pid <= 0: return ("unknown", None)
+    if os.name == "nt":
+        from ctypes import wintypes as wt
+        k32, has_sync = _win_kernel32(), True
+        h = k32.OpenProcess(0x00101000, False, pid)
+        if not h:
+            err = ctypes.get_last_error()
+            if err == 87: return ("dead", None)
+            if err != 5: return ("unknown", None)
+            has_sync, h = False, k32.OpenProcess(0x1000, False, pid)
+            if not h: return ("dead", None) if ctypes.get_last_error() == 87 else ("unknown", None)
+        try:
+            if has_sync and k32.WaitForSingleObject(h, 0) == 0: return ("dead", None)
+            code = wt.DWORD(0)
+            if k32.GetExitCodeProcess(h, ctypes.byref(code)) and code.value != 259: return ("dead", None)
+            ct, et, kt, ut = wt.FILETIME(), wt.FILETIME(), wt.FILETIME(), wt.FILETIME()
+            if k32.GetProcessTimes(h, ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)):
+                ft = (ct.dwHighDateTime << 32) | ct.dwLowDateTime
+                if ft > 0: return ("alive", f"win:{ft}")
+            return ("unknown", None)
+        finally: k32.CloseHandle(h)
+    if sys.platform.startswith("linux"):
+        try: raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        except (FileNotFoundError, ProcessLookupError): return ("dead", None)
+        except OSError: return ("unknown", None)
+        idx = raw.rfind(")"); fields = raw[idx + 2:].split() if idx >= 0 else []
+        if len(fields) <= 19: return ("unknown", None)
+        return ("dead", None) if fields[0] in ("Z", "X") else ("alive", f"linux:{fields[19]}")
+    try: os.kill(pid, 0)
+    except ProcessLookupError: return ("dead", None)
+    except OSError: return ("unknown", None)
+    try: res = subprocess.run(["ps", "-p", str(pid), "-o", "stat=,lstart="], capture_output=True, encoding="utf-8", errors="replace", timeout=5, check=False, env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LC_ALL": "C", "TZ": "UTC"})
+    except (OSError, subprocess.SubprocessError): return ("unknown", None)
+    out = (res.stdout or "").strip()
+    if not out:
+        try: os.kill(pid, 0)
+        except ProcessLookupError: return ("dead", None)
+        except OSError: pass
+        return ("unknown", None)
+    parts = out.split(None, 1)
+    if parts[0].startswith("Z"): return ("dead", None)
+    return ("unknown", None) if len(parts) < 2 else ("alive", "posix:" + hashlib.sha256(parts[1].strip().encode("utf-8")).hexdigest()[:16])
+
+def _self_birth_token(probe=_probe_process) -> str:
+    try: state, tok = probe(os.getpid())
+    except Exception: state, tok = "unknown", None
+    return tok if (state == "alive" and isinstance(tok, str) and tok) else f"self:{os.getpid()}:{_PROCESS_START_FALLBACK}"
+
+def _make_lease(holder_key: str, holder_val: str, *, now_ms: int, ttl_ms: int, pid: Optional[int] = None, birth_token: Optional[str] = None, probe=_probe_process) -> dict:
+    now_i, ttl_i = int(now_ms), int(ttl_ms)
+    return {holder_key: holder_val, "pid": os.getpid() if pid is None else int(pid), "birth_token": _self_birth_token(probe) if birth_token is None else str(birth_token), "acquired_at_ms": now_i, "ttl_ms": ttl_i, "expires_at_ms": now_i + ttl_i}
+
+def _lease_is_held(rec, *, now_ms: int, probe=_probe_process) -> bool:
+    if not isinstance(rec, dict): return True
+    pid, birth = rec.get("pid"), rec.get("birth_token")
+    if not _is_valid_int(pid) or pid <= 0 or not isinstance(birth, str) or not birth.strip(): return True
+    if _is_valid_num(rec.get("expires_at_ms")): exp = rec["expires_at_ms"]
+    elif _is_valid_num(rec.get("acquired_at_ms")) and _is_valid_num(rec.get("ttl_ms")) and rec["ttl_ms"] > 0: exp = rec["acquired_at_ms"] + rec["ttl_ms"]
+    else: return True
+    if now_ms >= exp: return False
+    try: state, cur_birth = probe(pid)
+    except Exception: return True
+    if state == "dead": return False
+    return (cur_birth == birth) if (state == "alive" and isinstance(cur_birth, str) and cur_birth) else True
+
+def _read_lease_file(path: Path) -> tuple:
+    try: raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError: return ("missing", None)
+    except OSError: return ("unreadable", None)
+    if not raw.strip(): return ("unreadable", None)
+    try: doc = json.loads(raw)
+    except ValueError: return ("unreadable", None)
+    return ("ok", doc) if isinstance(doc, dict) else ("unreadable", None)
+
+def _link_lease_file(lock_path: Path, payload: bytes) -> bool:
+    fd, tmp = tempfile.mkstemp(dir=str(lock_path.parent), prefix=f".{lock_path.name}.", suffix=".tmp")
     try:
+        with os.fdopen(fd, "wb") as fh: fh.write(payload); fh.flush(); os.fsync(fh.fileno())
+        try: os.link(tmp, lock_path); return True
+        except FileExistsError: return False
+        except OSError:
+            try: lfd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except (FileExistsError, PermissionError): return False
+            with os.fdopen(lfd, "wb") as lfh: lfh.write(payload); lfh.flush(); os.fsync(lfh.fileno())
+            return True
+    finally:
+        if os.path.exists(tmp): os.unlink(tmp)
+
+def _release_owned_lease_file(path: Path, holder_id: str) -> None:
+    status, cur = _read_lease_file(path)
+    if status == "ok" and cur.get("holder_id") == holder_id:
+        try: path.unlink(missing_ok=True)
+        except OSError: pass
+
+def _try_reap_stale_lock(lock_path: Path, stale_id: Optional[str], *, now_ms: int, holder_id: str, payload: bytes, probe) -> bool:
+    reap_gate = lock_path.with_name(lock_path.name + ".reap")
+    if not _link_lease_file(reap_gate, payload):
+        rstatus, rdoc = _read_lease_file(reap_gate)
+        if rstatus == "ok" and not _lease_is_held(rdoc, now_ms=now_ms, probe=probe):
+            try: reap_gate.unlink(missing_ok=True)
+            except OSError: pass
+        return False
+    try:
+        status, cur = _read_lease_file(lock_path)
+        if status == "missing": return _link_lease_file(lock_path, payload)
+        if status == "ok" and not _lease_is_held(cur, now_ms=now_ms, probe=probe) and (stale_id is None or cur.get("holder_id") == stale_id):
+            try: lock_path.unlink(missing_ok=True)
+            except OSError: return False
+            return _link_lease_file(lock_path, payload)
+        return False
+    finally: _release_owned_lease_file(reap_gate, holder_id)
+
+@contextmanager
+def _file_lease(lock_path: Path, *, timeout_s: float = _LOCK_TIMEOUT_S, ttl_ms: int = _DEFAULT_LOCK_TTL_MS, clock_ms=None, probe=_probe_process):
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with _PATH_LOCKS_GUARD: tlock = _PATH_LOCKS.setdefault(str(lock_path.resolve()).lower(), threading.Lock())
+    clk, holder_id, acquired = (clock_ms or (lambda: int(time.time() * 1000))), uuid.uuid4().hex, False
+    if not tlock.acquire(timeout=max(0.0, float(timeout_s))): raise TimeoutError(f"timed out waiting for {lock_path}")
+    try:
+        deadline = time.monotonic() + float(timeout_s)
+        while True:
+            now = int(clk())
+            payload = (json.dumps(_make_lease("holder_id", holder_id, now_ms=now, ttl_ms=ttl_ms, probe=probe)) + "\n").encode("utf-8")
+            if _link_lease_file(lock_path, payload): acquired = True; break
+            status, existing = _read_lease_file(lock_path)
+            if status == "ok" and not _lease_is_held(existing, now_ms=now, probe=probe):
+                if _try_reap_stale_lock(lock_path, existing.get("holder_id"), now_ms=now, holder_id=holder_id, payload=payload, probe=probe): acquired = True; break
+            if time.monotonic() >= deadline: raise TimeoutError(f"timed out waiting for {lock_path}") from None
+            if status != "missing": time.sleep(0.02)
+        yield
+    finally:
+        if acquired: _release_owned_lease_file(lock_path, holder_id)
+        tlock.release()
+
+def _locked_append(dest: Path, raw: bytes, *, timeout_s: float = _LOCK_TIMEOUT_S, ttl_ms: int = _DEFAULT_LOCK_TTL_MS, clock_ms=None, probe=_probe_process) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    lock = dest.with_name(dest.name + ".lock")
+    with _file_lease(lock, timeout_s=timeout_s, ttl_ms=ttl_ms, clock_ms=clock_ms, probe=probe):
         with dest.open("a+b", buffering=0) as fh:
             end = fh.seek(0, 2)
             if end:
                 fh.seek(-1, 2)
                 if fh.read(1) != b"\n": raw = b"\n" + raw
             fh.write(raw)
-    finally:
-        lock.unlink(missing_ok=True)
 
 def _seal_blob(raw: bytes, env: Mapping[str, str]) -> MemPointer:
     try:
@@ -104,23 +249,62 @@ def format_return_card(status: str, summary: str, ptr: MemPointer) -> str:
     return f"{status.upper()}\n{clean}\n{ptr.path} ({ptr.bytes} B, {ptr.lines} lines, {ptr.sha256})"
 
 class AgyPoolGovernor:
-    def __init__(self, state_path: Path, *, max_slots: int = 3, stagger_ms: int = 60_000, clock_ms=None):
-        self.state_path, self.max_slots, self.stagger_ms, self._clock = Path(state_path), max_slots, stagger_ms, (clock_ms or (lambda: int(time.time() * 1000)))
-    def _load(self) -> dict:
-        return json.loads(self.state_path.read_text(encoding="utf-8")) if self.state_path.is_file() else {"active_slots": [], "last_launch_ms": None, "queued": []}
+    def __init__(self, state_path: Path, *, max_slots: int = 3, stagger_ms: int = 60_000, ttl_ms: int = _DEFAULT_SLOT_TTL_MS, clock_ms=None, pid_probe=None, lock_timeout_s: float = _LOCK_TIMEOUT_S, lock_ttl_ms: int = _DEFAULT_LOCK_TTL_MS):
+        if max_slots < 1 or ttl_ms <= 0: raise ValueError("max_slots must be >= 1 and ttl_ms > 0")
+        self.state_path = Path(state_path)
+        self.lock_path = self.state_path.with_name(self.state_path.name + ".lock")
+        self.max_slots, self.stagger_ms, self.ttl_ms = int(max_slots), int(stagger_ms), int(ttl_ms)
+        self._clock, self._probe = (clock_ms or (lambda: int(time.time() * 1000))), (pid_probe or _probe_process)
+        self._lock_timeout_s, self._lock_ttl_ms = float(lock_timeout_s), int(lock_ttl_ms)
+    def _load(self) -> Optional[dict]:
+        if not self.state_path.exists(): return {"active_slots": [], "last_launch_ms": None, "queued": []}
+        try:
+            raw = self.state_path.read_text(encoding="utf-8")
+            st = json.loads(raw) if raw.strip() else None
+        except (OSError, ValueError): return None
+        if not isinstance(st, dict): return None
+        slots, queued, last = st.get("active_slots", []), st.get("queued", []), st.get("last_launch_ms")
+        if not isinstance(slots, list) or not isinstance(queued, list) or (last is not None and not _is_valid_num(last)): return None
+        return {"active_slots": list(slots), "last_launch_ms": last, "queued": list(queued)}
     def _save(self, st: dict) -> None:
         _atomic_write(self.state_path, (json.dumps(st) + "\n").encode("utf-8"))
-    def acquire(self, job_id: str, now_ms: Optional[int] = None) -> dict:
-        now, st = (self._clock() if now_ms is None else int(now_ms)), self._load()
-        slots, last = list(st.get("active_slots") or []), st.get("last_launch_ms")
-        if len(slots) >= self.max_slots or (last is not None and now - int(last) < self.stagger_ms):
-            launch_at = (int(last) if last is not None else now) + self.stagger_ms
-            st.setdefault("queued", []).append({"job_id": job_id, "launch_at_ms": launch_at}); self._save(st)
-            return {"ready": False, "status": "staggered", "launch_at_ms": launch_at, "cooldown_ms": max(0, launch_at - now)}
-        st["active_slots"], st["last_launch_ms"] = slots + [job_id], now; self._save(st)
-        return {"ready": True, "status": "ok", "launch_at_ms": now, "cooldown_ms": 0}
+    @staticmethod
+    def _upsert_queued(queued: list, job_id: str, launch_at: int) -> list:
+        out, seen = [], False
+        for entry in queued:
+            if isinstance(entry, dict) and entry.get("job_id") == job_id:
+                if not seen: out.append({"job_id": job_id, "launch_at_ms": launch_at}); seen = True
+                continue
+            out.append(entry)
+        if not seen: out.append({"job_id": job_id, "launch_at_ms": launch_at})
+        return out
+    def acquire(self, job_id: str, now_ms: Optional[int] = None, *, pid: Optional[int] = None, birth_token: Optional[str] = None, ttl_ms: Optional[int] = None) -> dict:
+        now, lease_ttl = (self._clock() if now_ms is None else int(now_ms)), (self.ttl_ms if ttl_ms is None else int(ttl_ms))
+        if lease_ttl <= 0: raise ValueError("ttl_ms must be > 0")
+        try:
+            with _file_lease(self.lock_path, timeout_s=self._lock_timeout_s, ttl_ms=self._lock_ttl_ms, clock_ms=self._clock, probe=self._probe):
+                st = self._load()
+                if st is None: return {"ready": False, "status": "held", "launch_at_ms": now + self.stagger_ms, "cooldown_ms": self.stagger_ms, "reason": "unreadable_lease_state"}
+                slots, last = [s for s in st["active_slots"] if _lease_is_held(s, now_ms=now, probe=self._probe)], st.get("last_launch_ms")
+                if len(slots) >= self.max_slots or (last is not None and now - int(last) < self.stagger_ms):
+                    launch_at = (int(last) if last is not None else now) + self.stagger_ms
+                    st["active_slots"], st["queued"] = slots, self._upsert_queued(st["queued"], job_id, launch_at); self._save(st)
+                    return {"ready": False, "status": "staggered", "launch_at_ms": launch_at, "cooldown_ms": max(0, launch_at - now)}
+                lease = _make_lease("job_id", job_id, now_ms=now, ttl_ms=lease_ttl, pid=pid, birth_token=birth_token, probe=self._probe)
+                st["active_slots"], st["last_launch_ms"] = slots + [lease], now
+                st["queued"] = [q for q in st["queued"] if not (isinstance(q, dict) and q.get("job_id") == job_id)]
+                self._save(st)
+                return {"ready": True, "status": "ok", "launch_at_ms": now, "cooldown_ms": 0}
+        except TimeoutError:
+            return {"ready": False, "status": "held", "launch_at_ms": now + self.stagger_ms, "cooldown_ms": self.stagger_ms, "reason": "lease_lock_held"}
     def release(self, job_id: str) -> None:
-        st = self._load(); st["active_slots"] = [s for s in (st.get("active_slots") or []) if s != job_id]; self._save(st)
+        try:
+            with _file_lease(self.lock_path, timeout_s=self._lock_timeout_s, ttl_ms=self._lock_ttl_ms, clock_ms=self._clock, probe=self._probe):
+                st = self._load()
+                if st is None: return
+                st["active_slots"] = [s for s in st["active_slots"] if not (s == job_id or (isinstance(s, dict) and s.get("job_id") == job_id))]
+                self._save(st)
+        except TimeoutError: return
 
 def _run_hidden(argv: list, *, env: Mapping[str, str], cwd: Optional[str] = None, stdin_text: Optional[str] = None):
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
