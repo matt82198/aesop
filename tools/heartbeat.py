@@ -64,7 +64,7 @@ def _heartbeat_files(state_dir):
     registries = [("state", state_dir / "heartbeats"),
                   ("brain", Path.home() / ".claude" / ".heartbeats")]
     if conductor is not None:
-        registries.append(("conductor3", conductor / "state" / ".heartbeats"))
+        registries.append((conductor.name, conductor / "state" / ".heartbeats"))
     for label, directory in registries:
         if directory.is_dir():
             for path in sorted(directory.iterdir()):

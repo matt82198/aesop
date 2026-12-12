@@ -8,8 +8,8 @@ from pathlib import Path
 
 
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
-FLEET = Path("C:/Users/Mattt/scripts")
-requires_fleet = unittest.skipUnless(FLEET.is_dir(), "fleet reference C:/Users/Mattt/scripts is absent")
+FLEET = Path(os.environ.get("AESOP_FLEET_SCRIPTS_DIR") or Path.home() / "scripts").resolve()
+requires_fleet = unittest.skipUnless(FLEET.is_dir(), f"fleet reference {FLEET} is absent")
 STAMP = "2026-12-12T10:00:00Z"
 NEXT = "2026-12-12T10:01:00Z"
 NOW = 1800000000
