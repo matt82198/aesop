@@ -5,7 +5,7 @@ PURPOSE: a killed worker must not hold a pool slot or the inbox lock for good,
 and two workers must never be admitted against one slot.
 """
 
-import itertools, json, os, subprocess, sys, tempfile, threading, time, unittest
+import itertools, json, multiprocessing, os, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -24,6 +24,37 @@ def _spawn_dead_pid() -> int:
     finally:
         if proc.poll() is None: proc.kill(); proc.wait(timeout=5)
     return proc.pid
+
+
+def _paused_admission(path, loaded, resume, result):
+    gov = worker_pool.AgyPoolGovernor(path, max_slots=1, stagger_ms=0, clock_ms=lambda: 0)
+    load = gov._load
+
+    def pause_after_load():
+        snapshot = load()
+        loaded.set()
+        if not resume.wait(10):
+            raise RuntimeError("contender did not finish")
+        return snapshot
+
+    with mock.patch.object(gov, "_load", pause_after_load):
+        result.send(gov.acquire("first", 0))
+    result.close()
+
+
+def _crash_without_hardlinks(lock):
+    real_open = os.open
+
+    def exit_after_publication(path, flags, *args):
+        fd = real_open(path, flags, *args)
+        if Path(path) == lock and flags & os.O_EXCL:
+            os._exit(17)
+        return fd
+
+    with mock.patch.object(os, "link", side_effect=OSError("hard links unavailable")), \
+            mock.patch.object(os, "open", side_effect=exit_after_publication):
+        with worker_pool._file_lease(lock):
+            os._exit(17)
 
 
 class TestWorkerPoolLeases(unittest.TestCase):
@@ -81,37 +112,143 @@ class TestWorkerPoolLeases(unittest.TestCase):
         self._write_state({"active_slots": [{}], "last_launch_ms": 0, "queued": []})
         self.assertFalse(gov.acquire("after-empty-slot", 86_400_000)["ready"])
 
-    def test_two_simultaneous_admissions_against_one_slot_admit_one(self):
-        gov = worker_pool.AgyPoolGovernor(self.state_path, max_slots=1, stagger_ms=0)
-        orig_load, first_entered, load_guard, load_calls = gov._load, threading.Event(), threading.Lock(), [0]
-
-        def slow_first_load():
-            with load_guard:
-                load_calls[0] += 1
-                is_first = load_calls[0] == 1
-            data = orig_load()
-            if is_first:
-                first_entered.set()
-                time.sleep(0.15)
-            return data
-
-        results, errors = {}, []
-
-        def worker(job_id: str, wait_first: bool) -> None:
-            try:
-                if wait_first: first_entered.wait(timeout=2.0)
-                results[job_id] = gov.acquire(job_id, 5_000)
-            except BaseException as exc: errors.append(exc)
-
-        with mock.patch.object(gov, "_load", side_effect=slow_first_load):
-            t1, t2 = threading.Thread(target=worker, args=("job-a", False)), threading.Thread(target=worker, args=("job-b", True))
-            t1.start(); t2.start(); t1.join(timeout=5.0); t2.join(timeout=5.0)
-        self.assertEqual(errors, [])
-        self.assertEqual(len(results), 2)
-        admitted = [jid for jid, res in results.items() if res["ready"]]
-        self.assertEqual(len(admitted), 1, f"expected exactly 1 admitted, got {results}")
+    def _check_contention(self, contender_clock):
+        ctx = multiprocessing.get_context("spawn")
+        loaded, resume = ctx.Event(), ctx.Event()
+        receiver, sender = ctx.Pipe(duplex=False)
+        self.addCleanup(receiver.close)
+        proc = ctx.Process(target=_paused_admission, args=(self.state_path, loaded, resume, sender))
+        proc.start()
+        sender.close()
+        try:
+            self.assertTrue(loaded.wait(10))
+            gov = worker_pool.AgyPoolGovernor(self.state_path, max_slots=1, stagger_ms=0,
+                                              clock_ms=lambda: contender_clock, lock_timeout_s=0.1)
+            second = gov.acquire("second", contender_clock)
+        finally:
+            resume.set()
+            proc.join(10)
+            if proc.is_alive():
+                proc.kill()
+                proc.join(5)
+        self.assertEqual(proc.exitcode, 0)
+        first = receiver.recv()
+        admitted = [job for job, res in (("first", first), ("second", second)) if res["ready"]]
+        self.assertEqual(admitted, ["first"])
         saved = json.loads(self.state_path.read_text(encoding="utf-8"))
         self.assertEqual([s["job_id"] for s in saved["active_slots"]], admitted)
+
+    def test_two_simultaneous_admissions_against_one_slot_admit_one(self):
+        self._check_contention(contender_clock=0)
+
+    def test_paused_state_writer_keeps_lock_past_lock_ttl(self):
+        self._check_contention(contender_clock=30_001)
+
+    def test_missing_procfs_does_not_prove_pid_dead(self):
+        # Isolate the Linux OS calls even when the test host is Windows.
+        pid = os.getpid()
+        with mock.patch.object(worker_pool, "os", wraps=os) as linux_os, \
+                mock.patch.object(sys, "platform", "linux"), \
+                mock.patch.object(Path, "read_text", side_effect=FileNotFoundError):
+            linux_os.name = "posix"
+            linux_os.kill.return_value = None
+            self.assertEqual(worker_pool._probe_process(pid), ("unknown", None))
+            linux_os.kill.assert_called_once_with(pid, 0)
+            linux_os.kill.side_effect = ProcessLookupError
+            self.assertEqual(worker_pool._probe_process(pid), ("dead", None))
+
+    def test_child_pid_without_token_keeps_live_slot(self):
+        child = os.getpid() + 1
+        gov = worker_pool.AgyPoolGovernor(self.state_path, max_slots=1, stagger_ms=0,
+                                          pid_probe=lambda pid: ("alive", f"birth:{pid}"))
+        self.assertTrue(gov.acquire("child", 0, pid=child)["ready"])
+        self.assertFalse(gov.acquire("next", 1)["ready"])
+
+    def test_recovered_probe_keeps_slot_with_synthetic_birth(self):
+        probe = mock.Mock(return_value=("unknown", None))
+        gov = worker_pool.AgyPoolGovernor(self.state_path, max_slots=1, stagger_ms=0, pid_probe=probe)
+        self.assertTrue(gov.acquire("worker", 0)["ready"])
+        probe.return_value = ("alive", "os-birth")
+        self.assertFalse(gov.acquire("next", 1)["ready"])
+        saved = json.loads(self.state_path.read_text(encoding="utf-8"))
+        saved["active_slots"][0]["birth_token"] = f"self:{os.getpid()}:legacy"
+        self._write_state(saved)
+        self.assertFalse(gov.acquire("next", 1)["ready"])
+        probe.return_value = ("dead", None)
+        self.assertTrue(gov.acquire("replacement", 2)["ready"])
+
+    def test_crash_without_hardlinks_releases_lock(self):
+        gov = worker_pool.AgyPoolGovernor(self.state_path, lock_timeout_s=0.1)
+        proc = multiprocessing.get_context("spawn").Process(target=_crash_without_hardlinks,
+                                                            args=(gov.lock_path,))
+        proc.start()
+        proc.join(10)
+        if proc.is_alive():
+            proc.kill()
+            proc.join(5)
+        self.assertEqual(proc.exitcode, 17)
+        self.assertTrue(gov.acquire("survivor")["ready"])
+
+    def test_stale_reaper_observation_cannot_unlink_fresh_gate(self):
+        gov = worker_pool.AgyPoolGovernor(self.state_path, lock_timeout_s=0.1)
+        gate = gov.lock_path.with_suffix(".lock.reap")
+        stale = dict(holder_id="abandoned", pid=_spawn_dead_pid(), birth_token="old",
+                     expires_at_ms=0)
+        stale_raw = json.dumps(stale)
+        gov.lock_path.write_text(stale_raw, encoding="utf-8")
+        gate.write_text(stale_raw, encoding="utf-8")
+        pending = [gate.read_text(encoding="utf-8")]
+        # A competing reaper takes the gate just after this caller snapshots it.
+        fresh = dict(stale, holder_id="replacement", pid=os.getpid(),
+                     birth_token=worker_pool._probe_process(os.getpid())[1],
+                     expires_at_ms=int(time.time() * 1000) + 60_000)
+        fresh_raw = json.dumps(fresh)
+        gate.write_text(fresh_raw, encoding="utf-8")
+        read = Path.read_text
+
+        def delayed_read(path, *args, **kwargs):
+            if path == gate and pending:
+                return pending.pop()
+            return read(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", delayed_read):
+            gov.acquire("contender")
+        self.assertTrue(gate.exists(), "stale reader removed replacement gate")
+        self.assertEqual(gate.read_text(encoding="utf-8"), fresh_raw)
+
+    def test_delayed_release_keeps_same_job_retry(self):
+        original = worker_pool.AgyPoolGovernor(self.state_path, max_slots=1, stagger_ms=0, ttl_ms=10)
+        retry = worker_pool.AgyPoolGovernor(self.state_path, max_slots=1, stagger_ms=0, ttl_ms=10)
+        first = original.acquire("same", 0)
+        second = retry.acquire("same", 10)
+        self.assertTrue(first["ready"] and second["ready"])
+        original.release("same")
+        self.assertFalse(retry.acquire("third", 11)["ready"])
+        self.assertNotEqual(first["lease_id"], second["lease_id"])
+        original.release("same", lease_id=first["lease_id"])
+        self.assertFalse(retry.acquire("third", 12)["ready"])
+        retry.release("same", lease_id=second["lease_id"])
+        self.assertTrue(retry.acquire("third", 13)["ready"])
+
+        third = retry.acquire("third", 23)
+        self.assertTrue(third["ready"])
+        with self.assertRaises(ValueError):
+            retry.release("third")
+        self.assertFalse(retry.acquire("challenger", 24)["ready"])
+        retry.release("third", lease_id=third["lease_id"])
+        self.assertTrue(retry.acquire("challenger", 24)["ready"])
+
+    def test_invalid_utf8_lock_is_unreadable(self):
+        gov = worker_pool.AgyPoolGovernor(self.state_path, lock_timeout_s=0)
+        gov.lock_path.write_bytes(b"\xff")
+        self.assertEqual(gov.acquire("contender")["reason"], "lease_lock_held")
+
+    def test_release_surfaces_lock_timeout(self):
+        gov = worker_pool.AgyPoolGovernor(self.state_path, lock_timeout_s=0)
+        self.assertTrue(gov.acquire("worker")["ready"])
+        with worker_pool._file_lease(gov.lock_path):
+            with self.assertRaises(TimeoutError):
+                gov.release("worker")
 
     def test_retrying_same_job_does_not_duplicate_queue_entry(self):
         gov = worker_pool.AgyPoolGovernor(self.state_path, max_slots=1, stagger_ms=60_000)
