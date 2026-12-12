@@ -96,7 +96,7 @@ def tearDownModule():
 
 _MERGE_DECISION = {
     "verdict": "merge",
-    "evidence": ["test exit code 0; no red flags"],
+    "evidence": ['"test_passed": true'],
     "confidence": 0.95,
 }
 
@@ -632,12 +632,7 @@ class TestN3RecoveryShip(unittest.TestCase):
         driver = ShipFakeDriver(sched_repo)
         _seed_verified_journal(
             state_dir,
-            {
-                "slug": "rs3-resume",
-                "prompt": "Fix",
-                "ownsFiles": ["a.py"],
-                "testCmd": "test",
-            },
+            ws.build_wave_manifest([tracker_item], driver)[0]["items"][0],
             ["a.py"],
             repo=sched_repo,
         )

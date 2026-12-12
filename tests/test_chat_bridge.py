@@ -166,10 +166,12 @@ class TestPendingTurnsInbox(unittest.TestCase):
             with self.subTest(turn=turn):
                 self.inbox.write_bytes(f"- [x] chat({turn}): hello\n".encode())
                 chunk = f"one{sep}two"
-                self.bridge.append_reply(turn, chunk, final=True)
+                self.bridge.append_reply(turn, chunk)
                 self.assertEqual([r["chunk"] for r in self.bridge.read_records(turn)], [chunk])
+                self.bridge.append_reply(turn, "next", final=True)
                 self.assertEqual(self.bridge.pending_turns(), [])
-                self.bridge.append_reply(turn, "next")
+                with self.assertRaisesRegex(ValueError, "after final"):
+                    self.bridge.append_reply(turn, "too late")
                 self.assertEqual([r["seq"] for r in self.bridge.read_records(turn)], [0, 1])
 
     def _assert_damaged_reply_is_isolated(self, data):
@@ -201,6 +203,12 @@ class TestPendingTurnsInbox(unittest.TestCase):
         for record in ({"turn_id": "bad", "final": "false"}, None, {"turn_id": "other", "final": True}):
             with self.subTest(record=record):
                 self._assert_damaged_reply_is_isolated(json.dumps(record).encode() + b"\n")
+
+    def test_reply_sequence_and_payload_must_match_the_writer(self):
+        for seq, chunk in ((1, "late"), (False, "text"), (0, 17)):
+            with self.subTest(seq=seq, chunk=chunk):
+                row = {"turn_id": "bad", "seq": seq, "chunk": chunk, "final": True}
+                self._assert_damaged_reply_is_isolated(json.dumps(row).encode() + b"\n")
 
     def test_reply_damage_anywhere_invalidates_a_final(self):
         final = b'{"turn_id":"bad","final":true}\n'

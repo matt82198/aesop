@@ -252,6 +252,8 @@ def dispatch_item(
             )
             result = driver.dispatch_worker(replace(request, prompt=prompt + regen_note))
 
+        review_evidence = ({"reviewer_output": result.text or result.error or ""}
+                           if item.get("captureReviewEvidence") else {})
         if not result.ok:
             # Worker dispatch failed (malformed JSON, ownership violation, etc.).
             return {
@@ -261,6 +263,7 @@ def dispatch_item(
                 "filesWritten": None,
                 "error": f"dispatch_worker failed: {result.error}",
                 "workerId": result.worker_id,
+                **review_evidence,
                 "verified": False,  # Not verified (dispatch failed)
                 "gateFailures": gate_failures,
                 "testStdout": "",
@@ -280,6 +283,7 @@ def dispatch_item(
                 "filesWritten": list(result.files_written or []),
                 "error": "no testCmd: cannot verify, refusing to report success",
                 "workerId": result.worker_id,
+                **review_evidence,
                 "verified": False,  # Not verified (no test to run)
                 "reason": "no_test_command",
                 "gateFailures": gate_failures,
@@ -299,6 +303,7 @@ def dispatch_item(
             "filesWritten": list(result.files_written or []),
             "error": None if ok else f"test failed with exit {test_result.exit_code}",
             "workerId": result.worker_id,
+            **review_evidence,
             "verified": ok,  # Verified if and only if test passed (exit 0)
             "gateFailures": gate_failures,
             "testStdout": test_result.stdout,

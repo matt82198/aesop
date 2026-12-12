@@ -162,6 +162,19 @@ class HostHeaderTestCase(unittest.TestCase):
 class TestHostHeaderAllowed(HostHeaderTestCase):
     """Test that allowed Host values are accepted."""
 
+    def test_submit_decodes_one_utf8_message_and_refuses_malformed_payloads(self):
+        from unittest.mock import patch
+        from tools import inbox_drain
+        headers = {"X-Aesop-Token": self.token, "Content-Type": "application/json"}
+        text = "  first\r\n- [other] second\u2028last  "
+        self.assertEqual(self._post("/submit", {"text": text}, headers=headers)[0], 200)
+        inbox = self.fixture_root / "state/ui-inbox.md"
+        with patch.object(inbox_drain, "INBOX_PATH", inbox):
+            self.assertEqual([body for _, body in inbox_drain.read_inbox()], [text])
+            for raw in (b'{"text":"\xff"}', b'{"text":null}', b'[]'):
+                self.assertEqual(self._request("POST", "/submit", raw, headers)[0], 400)
+            self.assertEqual([body for _, body in inbox_drain.read_inbox()], [text])
+
     def test_get_root_with_127_0_0_1_allowed(self):
         """GET / with Host: 127.0.0.1 should be allowed."""
         status, body = self._get("/", host="127.0.0.1")

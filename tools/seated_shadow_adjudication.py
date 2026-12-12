@@ -785,7 +785,7 @@ def main():
         print("Running in OFFLINE mode (FakeOrchestratorBackend)")
         if args.model is None:
             args.model = DEFAULT_CHALLENGER_MODEL
-        # Fake backend with canned responses (verdict/evidence as strings for validation).
+        # Use the same ordered findings the offline run passes to the decision driver.
         canned = []
         for i in range(len(corpus) * args.repeat):
             # Alternate between different classifications for variety
@@ -793,8 +793,8 @@ def main():
             classification = classifications[i % len(classifications)]
             canned.append({
                 "verdict": classification,
-                "evidence": f"Reasoning for verdict {i+1}",
-                "confidence": 0.9 - (i * 0.01),
+                "evidence": ["FINDING: " + corpus[i % len(corpus)].finding_text],
+                "confidence": 0.9,
             })
         backend = FakeOrchestratorBackend(canned_responses=canned)
     elif args.live:

@@ -1,0 +1,34 @@
+{
+  "lines": [
+    "{status}",
+    "TASK {task}",
+    "PURPOSE: {purpose}; status: {purpose_status}",
+    "SENDER {sender}",
+    "RECIPIENT {recipient}",
+    "REPLY-TO {reply_to}",
+    "WORKTREE {worktree}",
+    "BRANCH {branch}",
+    "BASE-SHA {base_sha}",
+    "BRIEF-PATH {brief_path}",
+    "BRIEF-SHA256 {brief_sha256}",
+    "REPORT-PATH {report_path}",
+    "DISPATCH-ROOT {dispatch_root}",
+    "HEAD-SHA {head_sha}",
+    "LS-REMOTE {ls_remote}",
+    "DISCOVERY-COST {discovery_cost}",
+    "FAILURE-CLASS {failure_class}"
+  ],
+  "detail": [
+    "summary",
+    "evidence",
+    "next_action"
+  ],
+  "repeat": {
+    "field": "gh_requests",
+    "line": "GH-REQUEST {task} {item}"
+  },
+  "optional_detail": [
+    "discoveries",
+    "findings"
+  ]
+}

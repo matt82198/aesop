@@ -347,6 +347,17 @@ class TestDrainTrackerInbox(CollectorsFixtureCase):
         titles = [i["title"] for i in tracker["items"]]
         self.assertEqual(sorted(titles), ["Task X", "Task Y"])  # no duplicate Task X
 
+    def test_normal_and_recovery_drains_isolate_bad_rows_and_keep_unicode(self):
+        for recovered in (False, True):
+            title = f"part\u2028two {recovered}"
+            path = self._inbox_file()
+            if recovered:
+                path = path.with_name(path.name + ".processing-test")
+            good = json.dumps({"title": title}, ensure_ascii=False).encode()
+            path.write_bytes(b'{"source":1,"title":"invalid"}\n' + b'\xff\n' + good + b'\n')
+            self.assertEqual([item["title"] for item in collectors.drain_tracker_inbox()], [title])
+            self.assertFalse(path.exists())
+
     def test_malformed_lines_are_rejected_not_raised(self):
         lines = [
             json.dumps({"title": "Good entry", "source": "audit-scan"}),

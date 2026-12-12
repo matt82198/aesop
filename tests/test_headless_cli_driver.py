@@ -186,6 +186,26 @@ class TestCodexExecArgv(_RepoCase):
 
 
 class TestCodexExecResult(_RepoCase):
+    def test_zero_exit_without_valid_final_does_not_publish(self):
+        target = self.workdir / "previous.txt"
+        target.write_bytes(b"prior")
+        for final in (None, b"", b" \r\n", b"\xff", b"line1\r\nline2\r"):
+            with self.subTest(final=final):
+                def fake(argv, **kwargs):
+                    if final is not None:
+                        Path(argv[argv.index("--output-last-message") + 1]).write_bytes(final)
+                    return subprocess.CompletedProcess(argv, 0, stdout="progress only", stderr="")
+                driver = HeadlessCliDriver("codex-exec")
+                with mock.patch("headless_cli_driver.subprocess.run", side_effect=fake):
+                    res = driver.dispatch_worker(self.request(), persist_output_path=str(target))
+                if final and final.startswith(b"line1"):
+                    self.assertTrue(res.ok)
+                    self.assertEqual(res.text.encode(), final)
+                    self.assertEqual(target.read_bytes(), final)
+                else:
+                    self.assertFalse(res.ok)
+                    self.assertEqual(target.read_bytes(), b"prior")
+
     def test_text_is_last_message_file(self):
         fake, _ = _make_fake_run(last_message="FINAL ANSWER 42")
         result = self.dispatch("codex-exec", fake)
@@ -293,6 +313,14 @@ class TestOpenWeightCodex(_RepoCase):
 
 
 class TestAgyHeadless(_RepoCase):
+    def test_zero_exit_requires_an_answer_in_the_json_envelope(self):
+        for raw in ("progress", "{}", '{"result":" "}', '{"is_error":true,"result":"failure"}',
+                    '{"text":"one","result":"two"}', '{"error":"quota","text":"details"}',
+                    '{"result":"old","result":"new"}', '{"result":"ok","data":NaN}', b'{"result":"\xff"}'):
+            with self.subTest(raw=raw):
+                result = self.dispatch("agy-headless", _make_fake_run(stdout=raw)[0])
+                self.assertFalse(result.ok)
+
     def test_argv_is_agy_print_json_with_prompt_as_one_element(self):
         # agy --help: -p/--print/--prompt; --output-format (text, json, stream-json);
         # --print-timeout (0 waits until the turn completes).

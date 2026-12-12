@@ -21,12 +21,9 @@ Isolation and secrets:
     echoed into errors.
   * Never sets WorkerResult.verified; wave_bridge owns that field.
 
-Unverified: the ``agy --output-format json`` payload shape has not been checked
-against a live agy run. _parse_agy_text() therefore reads a known text field if
-one is present and otherwise falls back to the raw stdout.
+The accepted agy answer fields are defined in templates/transfer-v1/agy-answer.schema.json.
 """
 
-import json
 import os
 import re
 import shutil
@@ -41,12 +38,14 @@ if __package__:
         WORKER_DONE, WORKER_FAILED, WORKER_UNKNOWN, AgentDriver, CommandResult,
         DriverCapabilities, WorkerRequest, WorkerResult, WorkerStatus,
     )
+    from .native_returns import agy_json, codex_answer
     from .proc_util import run_shell_bounded
 else:  # Standalone callers run with the driver directory on their import path.
     from agent_driver import (
         WORKER_DONE, WORKER_FAILED, WORKER_UNKNOWN, AgentDriver, CommandResult,
         DriverCapabilities, WorkerRequest, WorkerResult, WorkerStatus,
     )
+    from native_returns import agy_json, codex_answer
     from proc_util import run_shell_bounded
 
 PROFILES = ("codex-exec", "agy-headless")
@@ -90,7 +89,6 @@ DEFAULT_ENV_ALLOWLIST = (
 )
 
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_AGY_TEXT_FIELDS = ("result", "text", "response", "output")
 
 # Captured before any caller can patch subprocess.run. git status is a local,
 # read-only probe, not a worker invocation, so it must not appear as the
@@ -141,25 +139,6 @@ def validate_headless_options(
         or timeout_s <= 0
     ):
         raise ValueError("'timeout_s' must be a positive number")
-
-
-def _parse_agy_text(stdout: str) -> str:
-    """Return the text payload from agy stdout (UNVERIFIED JSON shape).
-
-    Reads the first string field named in _AGY_TEXT_FIELDS when stdout is a JSON
-    object. Otherwise returns the stripped raw stdout.
-    """
-    raw = (stdout or "").strip()
-    try:
-        payload = json.loads(raw)
-    except ValueError:
-        return raw
-    if isinstance(payload, dict):
-        for key in _AGY_TEXT_FIELDS:
-            value = payload.get(key)
-            if isinstance(value, str):
-                return value
-    return raw
 
 
 def _changed_files(workdir: str, env: Dict[str, str]) -> Tuple[str, ...]:
@@ -283,6 +262,10 @@ class HeadlessCliDriver(AgentDriver):
             if self._profile == "codex-exec":
                 kwargs["input"] = request.prompt
 
+            else:
+                # Preserve the native JSON bytes until validation, including malformed UTF-8.
+                del kwargs["encoding"], kwargs["errors"]
+
             try:
                 completed = subprocess.run(argv, **kwargs)
             except subprocess.TimeoutExpired:
@@ -307,7 +290,10 @@ class HeadlessCliDriver(AgentDriver):
 
             files = _changed_files(workdir, env)
             if completed.returncode != 0:
-                tail = (completed.stderr or "").strip()[-_STDERR_TAIL_CHARS:]
+                err = completed.stderr
+                if isinstance(err, bytes):
+                    err = err.decode("utf-8", errors="replace")
+                tail = (err or "").strip()[-_STDERR_TAIL_CHARS:]
                 return self._result(
                     worker_id,
                     ok=False,
@@ -318,14 +304,17 @@ class HeadlessCliDriver(AgentDriver):
                     ),
                 )
 
-            if self._profile == "codex-exec":
-                text = _read_text_if_exists(last_message)
-            else:
-                text = _parse_agy_text(completed.stdout)
-            out_p = persist_output_path or (os.path.join(self._output_dir, f"{worker_id}.txt") if self._output_dir else None)
-            if out_p:
-                Path(out_p).parent.mkdir(parents=True, exist_ok=True)
-                Path(out_p).write_text(text, encoding="utf-8")
+            try:
+                if self._profile == "codex-exec":
+                    text = codex_answer(last_message)
+                else:
+                    text = agy_json(completed.stdout or b"")
+                out_p = persist_output_path or (os.path.join(self._output_dir, f"{worker_id}.txt") if self._output_dir else None)
+                if out_p:
+                    _persist_answer(Path(out_p), text)
+            except (ValueError, OSError) as exc:
+                return self._result(worker_id, ok=False, files_written=files,
+                                    error=f"{self._profile} answer unavailable: {exc}")
             return self._result(worker_id, ok=True, text=text, files_written=files)
 
     # -- Operation 3: status -----------------------------------------------
@@ -443,9 +432,12 @@ def _resolve_binary(name: str, env: Dict[str, str]) -> str:
     return found or name
 
 
-def _read_text_if_exists(path: str) -> str:
-    """Return the file's text, or '' when it was never written."""
-    target = Path(path)
-    if not target.exists():
-        return ""
-    return target.read_text(encoding="utf-8", errors="replace")
+def _persist_answer(target: Path, text: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=target.parent)
+    try:
+        with os.fdopen(fd, "wb") as output:
+            output.write(text.encode("utf-8"))
+        os.replace(name, target)
+    finally:
+        Path(name).unlink(missing_ok=True)

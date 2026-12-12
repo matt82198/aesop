@@ -41,12 +41,15 @@ async function waitFor(pred, ms = 3000) {
 }
 
 /** Appends bridge replies for a turn id: [{chunk, final}] in order. */
+const replySequences = new Map();
 function bridgeReply(root, turnId, items) {
+  const start = replySequences.get(turnId) ?? 0;
+  replySequences.set(turnId, start + items.length);
   mkdirSync(join(root, 'chat'), { recursive: true });
   items.forEach((it, i) => {
     appendFileSync(
       join(root, 'chat', `${turnId}.jsonl`),
-      `${JSON.stringify({ turn_id: turnId, seq: i, chunk: it.chunk ?? '', final: Boolean(it.final) })}\n`,
+      `${JSON.stringify({ turn_id: turnId, seq: start + i, chunk: it.chunk ?? '', final: Boolean(it.final) })}\n`,
     );
   });
 }
@@ -341,4 +344,17 @@ test('f1_unicode_separator_turn_is_one_inbox_line_and_one_bridge_turn', async ()
       rm(root);
     }
   }
+});
+
+test('an addressed final cannot skip missing chunks', async () => {
+  const { orchestratorSource } = await import(srcUrl);
+  const root = tmp();
+  try {
+    const run = collect(orchestratorSource({stateRoot: root, timeoutMs: 1500})('message'));
+    assert.ok(await waitFor(() => inboxLines(root).length === 1));
+    const id = LINE_RE.exec(inboxLines(root)[0])[2];
+    mkdirSync(join(root, 'chat'), { recursive: true });
+    appendFileSync(join(root, 'chat', id + '.jsonl'), JSON.stringify({turn_id:id, seq:1, chunk:'late', final:true}) + '\n');
+    await assert.rejects(run, /reply/);
+  } finally { rm(root); }
 });

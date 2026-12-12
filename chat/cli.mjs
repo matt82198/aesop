@@ -26,7 +26,7 @@ import { detectMode } from '../stdio/tty.mjs';
 import { PASTE_IDLE_MS, applyKey, createInputState, parseSlash } from './input.mjs';
 import { driverSource } from './driver_source.mjs';
 import { applyFeedEvent, feedPath, lastJobs, tailFeed } from './activity_feed.mjs';
-import { PEER_COMMANDS, runPeerCommand, useReceiptLine } from './peer_bus.mjs';
+import { PEER_COMMANDS, dispatchPoolTarget, parseTargetMention, runPeerCommand, useReceiptLine } from './peer_bus.mjs';
 import { applyDefaultProvider, authLines, detectLines, harnessSource, listModelLines, loadRegistry, matchRoute, probeProvider, resolveSelection } from './harness.mjs';
 // Stdlib-only history store. A missing, unreadable or malformed file starts with empty history.
 // AESOP_CHAT_BACKEND values. Unset or empty means pipe. Any other value is an error line (H-R28).
@@ -437,6 +437,14 @@ function runInteractive({ argv, stdin, stdout, env, source }) {
       chain = chain.then(async () => {
         if (/^\/feed(\s|$)/.test(line.trim())) {
           feedCommand(line.trim().split(/\s+/)[1]);
+          return;
+        }
+        const mention = parseTargetMention(line);
+        if (mention) {
+          dispatchPoolTarget({ ...mention, env }).catch(err => {
+            session.state.transcript.push({ role: 'system', text: 'worker dispatch failed: ' + err.message });
+            session.emit();
+          });
           return;
         }
         const peerSlash = parseSlash(line.trim());

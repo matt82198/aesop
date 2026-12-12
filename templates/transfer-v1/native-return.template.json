@@ -1,0 +1,7 @@
+{
+  "queue": "^Queued message ([A-Za-z0-9._:-]+) for thread ([A-Za-z0-9._:-]+)$",
+  "app": "^SENT ([A-Za-z0-9._:-]+)$",
+  "console": "^SENT pid=([1-9][0-9]*) chars=([0-9]+)$",
+  "exit": "^(0|[1-9][0-9]{0,2})$",
+  "launcher": "#!/usr/bin/env bash\nexec bash {launcher} {brief}\n"
+}

@@ -1,0 +1,4 @@
+{
+  "line": "- [{timestamp}] chat({turn_id}): {text}\n",
+  "pattern": "^- \\[[^\\]\\r\\n]+\\] chat\\(([A-Za-z0-9_-]+)\\): (.*)$"
+}

@@ -6,6 +6,8 @@
 - In worktrees use ABSOLUTE paths under the worktree for every write.
 - Domain docs stay minimal-but-complete; update this file in the same PR as code it describes.
 
+The portable transfer inventory maps each route to its regression suites in `templates/transfer-v1/audit_routes.py`.
+
 ## Test Suite Map & Run Commands
 
 Suite counts are computed LIVE from `git ls-files` (no stored artifact; `tests/SUITE-COUNTS.json` was removed in #830). Run `python tools/gen_suite_counts.py --json` for the current Node/Shell/Python counts.

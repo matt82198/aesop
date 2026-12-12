@@ -1,0 +1,13 @@
+{
+  "lines": [
+    "RECEIPT {stage}",
+    "TASK {task}",
+    "MANIFEST-ROOT {root}",
+    "BODY-SHA256 {body_sha256}",
+    "ACTOR {actor}"
+  ],
+  "detail": [
+    "native_id",
+    "writer_row"
+  ]
+}

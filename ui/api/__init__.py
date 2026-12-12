@@ -78,6 +78,8 @@ def validate_mutation(headers, body_bytes, content_length_error="Invalid Content
     if content_length <= 0 or content_length > MAX_BODY_BYTES:
         return False, (400, {"error": content_length_error})
 
-    body_str = (body_bytes or b'').decode('utf-8', errors='ignore')
+    if len(body_bytes or b'') != content_length:
+        return False, (400, {"error": content_length_error})
+    body_str = (body_bytes or b'').decode('utf-8')
     parsed = json.loads(body_str)
     return True, parsed

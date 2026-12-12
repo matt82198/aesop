@@ -355,29 +355,14 @@ def _journal_key_for_item(item: Dict[str, Any]) -> str:
 # ========================================================================
 
 def _item_fingerprint(item: Dict[str, Any]) -> str:
-    """Stable identity fingerprint of a manifest item (RS3-W N10).
-
-    Journal entries persist across waves in state_dir. Without an identity
-    check, a NEW tracker item that reuses a prior wave's slug would inherit
-    that stale entry's verified=True and be silently skipped from build.
-    The fingerprint binds a journal entry to the item CONTENT (slug, prompt,
-    ownsFiles, testCmd), so resume-skip only applies to the same work.
-
-    Args:
-        item: manifest item dict.
-
-    Returns:
-        str: hex sha1 over the canonical identity fields.
-    """
-    basis = {
-        "slug": item.get("slug"),
-        "prompt": item.get("prompt"),
-        "ownsFiles": sorted(str(f) for f in (item.get("ownsFiles") or [])),
-        "testCmd": item.get("testCmd"),
-    }
-    return hashlib.sha1(
-        json.dumps(basis, sort_keys=True, default=str).encode("utf-8")
-    ).hexdigest()
+    """Root of the v1 manifest for this complete dispatch, including acceptance criteria."""
+    # The journal key separately binds the normalized repository (filled in by preflight).
+    assignment = {key: value for key, value in item.items() if key != 'repo'}
+    payload = json.dumps(assignment, ensure_ascii=False, sort_keys=True, allow_nan=False,
+                         separators=(",", ":")).encode("utf-8")
+    leaf = {"path": "dispatch.json", "bytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
+    manifest = json.dumps([leaf], sort_keys=True, separators=(",", ":")).encode("ascii")
+    return hashlib.sha256(manifest).hexdigest()
 
 
 def _write_journal_entry(state_dir: str, slug: str, phase: str, data: Dict[str, Any], repo: str = None) -> bool:
@@ -1178,6 +1163,22 @@ def _quarantine_blocked_files(
             outcome["errors"].append({"file": raw, "error": str(exc)})
 
 
+def _review_head(driver, workdir):
+    try:
+        head = driver.run_command("git rev-parse HEAD", cwd=workdir)
+        sha = (head.stdout or "").strip()
+        if head.exit_code == 0 and re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", sha):
+            return sha
+    except (OSError, RuntimeError):
+        pass
+    return None
+
+
+def _review_digest(value):
+    raw = json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(raw).hexdigest()
+
+
 def _dispatch_adversarial_review(
     driver: Any,
     item: Dict[str, Any],
@@ -1205,6 +1206,15 @@ def _dispatch_adversarial_review(
     owned_files = item.get("ownsFiles", [])
     original_prompt = item.get("prompt", "")
 
+    reviewed_head = _review_head(driver, workdir)
+    if reviewed_head is None:
+        item_result.update(verified=False, adversarial_review="review_failed", review_error="cannot identify reviewed head")
+        if state_dir:
+            _write_journal_entry(state_dir, slug, "adversarial_failed", {
+                "verified": False, "error": item_result["review_error"],
+            }, repo=item.get("repo"))
+        return False
+
     # Build a review prompt: ask reviewer to refute the change
     review_prompt = (
         f"You are a code reviewer. Examine the following change and attempt to refute it. "
@@ -1219,23 +1229,32 @@ def _dispatch_adversarial_review(
 
     review_item = dict(item)
     review_item["prompt"] = review_prompt
+    review_item["captureReviewEvidence"] = True
     manifest_item = build_manifest_item(driver, review_item)
 
     try:
         from wave_bridge import dispatch_item
 
         review_result = dispatch_item(driver, manifest_item, workdir=workdir)
+        if _review_head(driver, workdir) != reviewed_head:
+            raise ValueError("checkout changed during review; fresh review required")
 
         # Refuted = reviewer found issues (ok=False), approved = no issues found (ok=True)
         refuted = not review_result.get("verified", False)
 
         if refuted:
             item_result["adversarial_review"] = "refuted"
-            item_result["review_error"] = review_result.get("error", "Issues found")
+            observation = review_result.get("error") or "Review did not verify"
+            evidence = {key: review_result.get(key) for key in
+                        ("testExit", "testStdout", "testStderr", "workerId", "reason", "reviewer_output")}
+            finding = {"dispatch_root": _item_fingerprint(item), "reviewed_head": reviewed_head,
+                       "observation": observation, "evidence_sha256": _review_digest(evidence)}
+            finding["finding_id"] = _review_digest(finding)
+            item_result.update(review_error=observation, review_finding=finding, review_evidence=evidence)
             if state_dir:
                 _write_journal_entry(state_dir, slug, "adversarial_refuted", {
                     "verified": False,
-                    "refuted_reason": review_result.get("error"),
+                    "refuted_reason": observation, "review_finding": finding, "review_evidence": evidence,
                 }, repo=item.get("repo"))
         else:
             item_result["adversarial_review"] = "approved"
@@ -1248,6 +1267,7 @@ def _dispatch_adversarial_review(
 
     except Exception as exc:
         # Review dispatch failed; conservative: mark as requiring attention
+        item_result["verified"] = False
         item_result["adversarial_review"] = "review_failed"
         item_result["review_error"] = str(exc)
         if state_dir:
@@ -1360,6 +1380,8 @@ def _orchestrator_final_catch(
         review["decisions"] += 1
         verdict = str(decision.get("verdict", "DECISION_FAILED"))
         item_result["final_catch"] = verdict
+        if "citations" in decision:
+            item_result["final_catch_citations"] = decision["citations"]
 
         if verdict == "block":
             review["verdict_counts"]["block"] += 1
@@ -2515,14 +2537,17 @@ def _repair_refuted_item(
             }, repo=item.get("repo"))
         return
 
-    # Build repair prompt: append review findings
-    original_prompt = item.get("prompt", "")
-    review_error = item_result.get("review_error", "Issues found by reviewer")
-    repair_prompt = (
-        original_prompt
-        + f"\n\nReviewer found issues: {review_error}\n"
-        + "Please fix the identified issues."
-    )
+    finding = item_result["review_finding"]
+    identity = {key: value for key, value in finding.items() if key != "finding_id"}
+    if (_review_head(driver, workdir) != finding["reviewed_head"]
+            or _item_fingerprint(item) != finding["dispatch_root"]
+            or _review_digest(item_result["review_evidence"]) != finding["evidence_sha256"]
+            or _review_digest(identity) != finding["finding_id"]):
+        item_result.update(verified=False, error="review target changed; fresh review required")
+        return
+    packet = {"finding": finding, "evidence": item_result["review_evidence"]}
+    repair_prompt = (item.get("prompt", "") + "\n\nRepair the finding recorded below.\n"
+                     + json.dumps(packet, ensure_ascii=False, sort_keys=True))
 
     repair_item = dict(item)
     repair_item["prompt"] = repair_prompt

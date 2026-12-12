@@ -44,6 +44,15 @@ class TestCrossLlmBus(unittest.TestCase):
         with open(cond / "state/ui-inbox.md", "a", encoding="utf-8") as fh: fh.write("- [2026-11-30T02:09:00Z] codex: to=agy fresh\n")
         self.assertEqual([(e["from_agent"], e["to_agent"], e["body"]) for e in CrossLlmBus(env=env).poll()], [("codex", "agy", "to=agy fresh")])
 
+    def test_unicode_separator_and_damaged_neighbor_do_not_split_a_message(self):
+        path = self.root / "rows"
+        from driver.cross_llm_bus import tail_jsonl
+        row = {"body": "one\u2028two"}
+        raw = json.dumps(row, ensure_ascii=False).encode() + b"\n"
+        path.write_bytes(b"\xff\n" + raw + b'{"partial":true}')
+        self.assertEqual(tail_jsonl(path), [row])
+        self.assertEqual(tail_jsonl(path, len(raw) + len(b'{"partial":true}')), [row])
+
     def test_cursor_advances_only_past_complete_lines(self):
         aesop, claude, cond = self.root / "a3", self.root / "cl3", self.root / "co3"
         for p in (aesop / "state/chat", claude / "state", cond / "state"): p.mkdir(parents=True, exist_ok=True)

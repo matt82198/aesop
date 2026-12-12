@@ -610,3 +610,29 @@ test('chat_bracketed_paste_coalesces_intermediate_repaints_and_flushes_if_paste_
     safeRm(dir);
   }
 });
+
+test('interactive worker mention delivers through the validated pool and leaves ordinary mentions in chat', async () => {
+  const { runChat } = await loadChatCliModule();
+  const dir = freshTempDir(), io = fakeChatTTY(), seen = [];
+  const feed = join(dir, 'activity.jsonl');
+  const env = { ...process.env, HOME: dir, USERPROFILE: dir, AESOP_CHAT_HISTORY: join(dir, 'history.json'),
+    AESOP_ACTIVITY_FEED: feed, AESOP_CAS_ROOT: join(dir, 'cas'), AESOP_CONDUCTOR_HOME: join(dir, 'cond') };
+  delete env.CONDUCTOR_ROOT;
+  const source = async function* (line) { seen.push(line); yield 'ok'; };
+  const done = runChat({ ...io, env, source });
+  try {
+    assert.ok(await waitUntil(() => io.text().includes('\x1b[?2004h')));
+    io.stdin.write('@agy transfer from terminal\r');
+    assert.ok(await waitUntil(() => fs.existsSync(feed) && readFileSync(feed, 'utf8').includes('"output_ptr"')));
+    const rows = readFileSync(feed, 'utf8').trim().split('\n').map(JSON.parse);
+    assert.equal(rows.at(-1).status, 'ok');
+    assert.equal(readFileSync(rows[0].input_ptr.path, 'utf8'), 'transfer from terminal');
+    io.stdin.write('@teammate ordinary prose\r');
+    assert.ok(await waitUntil(() => seen.includes('@teammate ordinary prose')));
+    assert.deepEqual(seen, ['@teammate ordinary prose']);
+  } finally {
+    io.stdin.write('\x03\x03');
+    await resolvesWithin(done);
+    safeRm(dir);
+  }
+});

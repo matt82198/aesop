@@ -1,11 +1,17 @@
 #!/usr/bin/env python3
 """Uniform 4-stage CAS pointer worker pool router and AgyPoolGovernor (P5)."""
 
-import argparse, hashlib, io, json, os, subprocess, sys, tempfile, time, uuid
+import argparse, hashlib, io, json, os, re, subprocess, sys, tempfile, time, uuid
 from collections import namedtuple
-from datetime import datetime, timezone
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterable, Mapping, Optional
+
+if __package__:
+    from .native_returns import agy_stream, app_receipt, codex_answer
+else:
+    from native_returns import agy_stream, app_receipt, codex_answer
 
 AGY_STREAM_ARGV = ("agy", "--print", "--input-format", "text", "--output-format", "stream-json")
 
@@ -18,20 +24,17 @@ MemPointer.to_dict = lambda self: dict(self._asdict())  # type: ignore[attr-defi
 def _home(env: Mapping[str, str]) -> Path:
     return Path(env.get("HOME") or env.get("USERPROFILE") or os.path.expanduser("~"))
 
-def _atomic_write(dest: Path, raw: bytes, link_only: bool = False) -> None:
+def _atomic_write(dest: Path, raw: bytes) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(dest.parent), suffix=".tmp")
     try:
         with os.fdopen(fd, "wb") as fh: fh.write(raw)
-        if link_only:
-            try: os.link(tmp, dest); return
-            except FileExistsError: return
-            except OSError: pass
         os.replace(tmp, dest)
     finally:
         if os.path.exists(tmp): os.unlink(tmp)
 
-def _locked_append(dest: Path, raw: bytes) -> None:
+@contextmanager
+def _file_lock(dest: Path):
     dest.parent.mkdir(parents=True, exist_ok=True)
     lock, deadline = dest.with_name(dest.name + ".lock"), time.monotonic() + 5.0
     while True:
@@ -40,25 +43,88 @@ def _locked_append(dest: Path, raw: bytes) -> None:
             if time.monotonic() >= deadline: raise TimeoutError(f"timed out waiting for {lock}") from None
             time.sleep(0.02)
     try:
-        with dest.open("a+b", buffering=0) as fh:
-            end = fh.seek(0, 2)
-            if end:
-                fh.seek(-1, 2)
-                if fh.read(1) != b"\n": raw = b"\n" + raw
-            fh.write(raw)
+        yield
     finally:
         lock.unlink(missing_ok=True)
 
 def _seal_blob(raw: bytes, env: Mapping[str, str]) -> MemPointer:
-    try:
-        from driver import cas_store  # type: ignore
-        res = cas_store.seal_bytes(raw, env=env)
-        return res if isinstance(res, MemPointer) else MemPointer(**res)
-    except (ImportError, AttributeError): pass
     sha, lines = hashlib.sha256(raw).hexdigest(), (0 if not raw else raw.count(b"\n") + (0 if raw.endswith(b"\n") else 1))
     dest = Path(env.get("AESOP_CAS_ROOT") or (_home(env) / ".aesop/state/cas")) / "blobs" / sha[:2] / f"{sha}.blob"
-    if not dest.exists(): _atomic_write(dest, raw, link_only=True)
+    try:
+        from driver import cas_store
+    except ImportError:
+        cas_store = None
+    if hasattr(cas_store, "seal_bytes"):
+        res = cas_store.seal_bytes(raw, env=env)
+        supplied = res if isinstance(res, MemPointer) else MemPointer(**res)
+        if (Path(supplied.path).resolve(), supplied.sha256, supplied.bytes, supplied.lines) != (dest.resolve(), sha, len(raw), lines):
+            raise PoolRefused("refused: CAS adapter returned inconsistent metadata")
+    elif not dest.exists():
+        with _file_lock(dest):
+            if not dest.exists():
+                _atomic_write(dest, raw)
+    if dest.is_symlink() or not dest.is_file():
+        raise PoolRefused("refused: invalid CAS blob")
+    with dest.open("rb") as source:
+        if source.read(len(raw) + 1) != raw:
+            raise PoolRefused("refused: existing CAS blob differs from its digest")
     return MemPointer(dest.as_posix(), sha, len(raw), lines)
+
+def _publish_peer(state, sender, recipient, job_id, body, ptr, now):
+    raw = body.encode("utf-8")
+    if len(raw) > 16 * 1024 * 1024:
+        raise PoolRefused("refused: peer body exceeds transfer limit")
+    if not recipient.isprintable() or any(ch.isspace() for ch in recipient):
+        raise PoolRefused("refused: peer recipient must be one name")
+    preview = next((line.strip() for line in body.splitlines() if line.strip()), "msg")
+    preview = "".join(c if c.isprintable() and c != "|" else " " for c in preview)
+    preview = preview.encode("utf-8")[:72].decode("utf-8", errors="ignore").strip() or "msg"
+    directory = (state / "inbox-msgs").resolve()
+    if not str(directory).isprintable():
+        raise PoolRefused("refused: invalid peer inbox path")
+    directory.mkdir(parents=True, exist_ok=True)
+    inbox = state / "ui-inbox.md"
+    template = Path(__file__).resolve().parents[1] / "templates/transfer-v1/peer-index.template.json"
+    layout = json.loads(template.read_bytes())["line"]
+    with _file_lock(inbox), inbox.open("a+b", buffering=0) as index:
+        index.seek(0)
+        used = {line[3:].partition(b"]")[0] for line in index if line.startswith(b"- [")}
+        instant = datetime.fromtimestamp(now / 1000.0, tz=timezone.utc)
+        while True:
+            iso = instant.isoformat(timespec="microseconds").replace("+00:00", "Z")
+            name = f"{instant:%Y%m%dT%H%M%S.%fZ}-{sender}-v1-{ptr.sha256[:8]}.md"
+            leaf = directory / name
+            if iso.encode() not in used and not leaf.exists():
+                break
+            instant += timedelta(microseconds=1)
+        fields = dict(timestamp=iso, sender=sender, recipient=recipient, subject=f"[tui job={job_id}] {preview}",
+                      size=len(raw), lines=len(raw.splitlines()), digest=ptr.sha256)
+        row = layout.format(path=leaf, **fields).encode("utf-8")
+        if len(row) >= 400:
+            row = layout.format(path="inbox-msgs/" + name, **fields).encode("utf-8")
+        if len(row) >= 400 or len(row.splitlines()) != 1:
+            raise PoolRefused("refused: invalid peer index line")
+        leaves = [{"path": "body.md", "bytes": len(raw), "sha256": ptr.sha256},
+                  {"path": "index-row.txt", "bytes": len(row), "sha256": hashlib.sha256(row).hexdigest()}]
+        manifest = json.dumps(leaves, sort_keys=True, separators=(",", ":")).encode()
+        archive = directory / (hashlib.sha256(manifest).hexdigest() + ".manifest.json")
+        end = index.seek(0, 2)
+        separator = b""
+        if end:
+            index.seek(-1, 2)
+            separator = b"" if index.read(1) == b"\n" else b"\n"
+        # The index is the publication point. Both immutable objects must exist first.
+        _atomic_write(leaf, raw)
+        _atomic_write(archive, manifest)
+        entry = separator + row
+        try:
+            if index.write(entry) != len(entry):
+                raise OSError("incomplete peer inbox append")
+        except OSError:
+            index.truncate(end)
+            raise
+    return leaf, row.decode("utf-8")
+
 
 def _classify(target: str) -> tuple:
     t = (target or "").strip()
@@ -99,9 +165,24 @@ def seal_input_ptr(body: str, *, target: str, worktree: Optional[str] = None, br
 def seal_output_ptr(data, *, env: Optional[Mapping[str, str]] = None) -> MemPointer:
     return _seal_blob(data if isinstance(data, bytes) else str(data).encode("utf-8"), os.environ if env is None else env)
 
+def _notice(kind, ptr, path):
+    template = Path(__file__).resolve().parents[1] / "templates/transfer-v1/pool-pointer.template.json"
+    layout = json.loads(template.read_bytes())
+    locator = Path(path).as_posix()
+    if kind not in layout["kinds"] or not locator.isprintable():
+        raise PoolRefused("refused: invalid pool pointer notice")
+    return layout["line"].format(kind=kind, **dict(ptr.to_dict(), path=locator))
+
+
+def _pool_contract():
+    path = Path(__file__).resolve().parents[1] / "templates/transfer-v1/pool-result.template.json"
+    return json.loads(path.read_bytes())
+
+
 def format_return_card(status: str, summary: str, ptr: MemPointer) -> str:
     clean = (summary or "-").replace("\r", " ").replace("\n", " ").strip() or "-"
-    return f"{status.upper()}\n{clean}\n{ptr.path} ({ptr.bytes} B, {ptr.lines} lines, {ptr.sha256})"
+    layout = _pool_contract()["card"]
+    return layout.format(status=status.upper(), summary=clean, **ptr.to_dict())
 
 class AgyPoolGovernor:
     def __init__(self, state_path: Path, *, max_slots: int = 3, stagger_ms: int = 60_000, clock_ms=None):
@@ -122,8 +203,11 @@ class AgyPoolGovernor:
     def release(self, job_id: str) -> None:
         st = self._load(); st["active_slots"] = [s for s in (st.get("active_slots") or []) if s != job_id]; self._save(st)
 
-def _run_hidden(argv: list, *, env: Mapping[str, str], cwd: Optional[str] = None, stdin_text: Optional[str] = None):
+def _run_hidden(argv: list, *, env: Mapping[str, str], cwd: Optional[str] = None, stdin_text: Optional[str] = None, binary=False):
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    if binary:
+        return subprocess.run(argv, cwd=cwd, env=dict(env), input=stdin_text.encode("utf-8"), capture_output=True,
+                              timeout=600, check=False, creationflags=flags)
     return subprocess.run(argv, cwd=cwd, env=dict(env), input=stdin_text, capture_output=True, encoding="utf-8", errors="replace", timeout=600, check=False, creationflags=flags)
 
 def dispatch(target: str, body: str, *, worktree: Optional[str] = None, branch: Optional[str] = None, owned_files: Iterable[str] = (), ping_console: bool = False, env: Optional[Mapping[str, str]] = None, now_ms: Optional[int] = None, qwen_runner=None) -> dict:
@@ -144,44 +228,64 @@ def dispatch(target: str, body: str, *, worktree: Optional[str] = None, branch: 
     elif surface == "codex-app":
         thread = sub or peers.get("codex_app_thread") or ""
         if not thread: raise PoolRefused("refused: codex-app requires thread id")
-        msg = f"AESOP-PTR v1 kind=dispatch_brief ptr={in_ptr.sha256} path={in_ptr.path} bytes={in_ptr.bytes} lines={in_ptr.lines}"
+        msg = _notice("dispatch_brief", in_ptr, in_ptr.path)
         proc = _run_hidden([py, env.get("AESOP_PEER_CODEX_SEND") or str(_home(env) / "scripts/codex_send.py"), "--thread", thread, "--message", msg], env=env)
-        status, out_text = ("ok" if proc.returncode == 0 else "failed"), (proc.stdout or proc.stderr)
+        if proc.returncode:
+            status, out_text = "failed", proc.stderr or proc.stdout
+        else:
+            try:
+                out_text = app_receipt(proc.stdout or "", proc.stderr or "", thread)
+            except ValueError as exc:
+                status, out_text = "failed", str(exc)
     elif surface == "codex-cli":
         lane = env.get("AESOP_CODEX_LANE_SCRIPT")
         if lane:
             proc = _run_hidden([py, lane, "start", "--brief", in_ptr.path, "--sha256", in_ptr.sha256, "--worktree", str(wt)], env=env, cwd=str(wt), stdin_text=body)
             out_text = proc.stdout or proc.stderr
         else:
-            out_f = _home(env) / f".aesop/state/worker-outputs/{job_id}.txt"; out_f.parent.mkdir(parents=True, exist_ok=True)
-            proc = _run_hidden(["codex", "exec", "--approve-for-me", "-s", "workspace-write", "-C", str(wt), "--json", "-o", str(out_f), "-"], env=env, cwd=str(wt), stdin_text=body)
-            out_text = out_f.read_text(encoding="utf-8") if out_f.is_file() else (proc.stdout or proc.stderr)
-        status = "ok" if proc.returncode == 0 else "failed"
+            parent = _home(env) / ".aesop/state/worker-outputs"
+            parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=parent, prefix=f"{job_id}-") as attempt:
+                output = Path(attempt) / "final.txt"
+                proc = _run_hidden(["codex", "exec", "--approve-for-me", "-s", "workspace-write", "-C", str(wt),
+                                    "--json", "-o", str(output), "-"], env=env, cwd=str(wt), stdin_text=body)
+                if proc.returncode:
+                    out_text = proc.stderr or proc.stdout
+                else:
+                    try:
+                        out_text = codex_answer(output)
+                        _atomic_write(parent / f"{job_id}.txt", out_text.encode("utf-8"))
+                    except (OSError, ValueError) as exc:
+                        out_text = f"Missing or invalid Codex final answer: {exc}"
+                        status = "failed"
+        if proc.returncode:
+            status = "failed"
     elif surface == "agy-cli":
         gov = AgyPoolGovernor(_home(env) / ".aesop/state/agy-lanes/pool-state.json")
         slot = gov.acquire(job_id, now)
         if not slot["ready"]: status, cooldown_ms, launch_at_ms, out_text = "staggered", slot["cooldown_ms"], slot["launch_at_ms"], json.dumps(slot)
         else:
             try:
-                proc = _run_hidden([env.get("AESOP_AGY_BIN", AGY_STREAM_ARGV[0]), *AGY_STREAM_ARGV[1:]], env=env, cwd=str(wt), stdin_text=body)
-                status, out_text = ("ok" if proc.returncode == 0 else "failed"), (proc.stdout or proc.stderr)
+                proc = _run_hidden([env.get("AESOP_AGY_BIN", AGY_STREAM_ARGV[0]), *AGY_STREAM_ARGV[1:]], env=env, cwd=str(wt), stdin_text=body, binary=True)
+                if proc.returncode:
+                    status, out_text = "failed", proc.stderr or proc.stdout
+                else:
+                    try:
+                        raw = proc.stdout or b""
+                        out_text = agy_stream(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+                    except ValueError as exc:
+                        status, out_text = "failed", f"Invalid agy stream: {exc}"
             finally: gov.release(job_id)
     else:
         cond = Path(env.get("CONDUCTOR_ROOT") or env.get("AESOP_CONDUCTOR_HOME") or (_home(env) / "conductor3")) / "state"  # default sibling root
         ip_script = _home(env) / "scripts/inbox_post.py"
         sender = "agy" if (ip_script.is_file() and '"tui"' not in ip_script.read_text(encoding="utf-8", errors="ignore")) else "tui"
         rcp = "orchestrator" if target == "claude:orch" else target
-        dt, sha8 = datetime.fromtimestamp(now / 1000.0, tz=timezone.utc), in_ptr.sha256[:8]
-        iso = dt.isoformat(timespec="microseconds").replace("+00:00", "Z")
-        leaf = (cond / "inbox-msgs" / f"{dt:%Y%m%dT%H%M%S.%fZ}-{sender}-{sha8}.md").resolve()
-        _atomic_write(leaf, body.encode("utf-8"))
-        subj = next((ln.strip() for ln in body.splitlines() if ln.strip()), "msg").replace("|", "/").encode("utf-8")[:72].decode("utf-8", errors="ignore")
-        row = f"- [{iso}] {sender}: to={rcp} [tui job={job_id}] {subj} | body={leaf} | {in_ptr.bytes} B | {in_ptr.lines} lines | {sha8}\n"
-        _locked_append(cond / "ui-inbox.md", row.encode("utf-8"))
+        leaf, row = _publish_peer(cond, sender, rcp, job_id, body, in_ptr, now)
         if ping_console and surface == "agy":
             with tempfile.TemporaryDirectory(prefix="aesop-ping-") as td:
                 pf = Path(td) / "ptr.txt"
-                pf.write_text(f"AESOP-PTR v1 kind=inbox_msg ptr={in_ptr.sha256} path={leaf.as_posix()} bytes={in_ptr.bytes} lines={in_ptr.lines}", encoding="utf-8")
+                pf.write_text(_notice("inbox_msg", in_ptr, leaf), encoding="utf-8")
                 _run_hidden([py, env.get("AESOP_PEER_CONSOLE_SEND") or str(_home(env) / "scripts/console_send.py"), "send", str(env.get("AESOP_AGY_PID") or peers.get("agy_pid") or 77648), str(pf)], env=env)
         elif surface == "claude:orch" and (ping_console or (not env.get("AESOP_CONDUCTOR_HOME") and not env.get("AESOP_CAS_ROOT") and env.get("AESOP_NO_CONSOLE_PING") != "1")):
             cs_script = Path(env.get("AESOP_PEER_CONSOLE_SEND") or (_home(env) / "scripts/console_send.py"))
@@ -191,7 +295,7 @@ def dispatch(target: str, body: str, *, worktree: Optional[str] = None, branch: 
                 cli_js = (Path(__file__).resolve().parent.parent / "bin/cli.js").as_posix()
                 with tempfile.TemporaryDirectory(prefix="aesop-cping-") as td:
                     pf = Path(td) / "ptr.txt"
-                    pf.write_text(f"[TUI -> Claude] User sent message at {leaf.as_posix()} -- read it and reply to TUI via: node {cli_js} post --from claude \"<reply>\"", encoding="ascii", errors="ignore")
+                    pf.write_text(f"[TUI -> Claude] User sent message at {leaf.as_posix()} -- read it and reply to TUI via: node {cli_js} post --from claude \"<reply>\"", encoding="utf-8")
                     _run_hidden([py, str(cs_script), "send", str(cpid), str(pf)], env=env)
         out_text = row.strip()
     out_ptr = seal_output_ptr(out_text, env=env)
@@ -203,11 +307,31 @@ def main(argv=None, *, env=None, stdin=None, stdout=None) -> int:
     d = p.add_subparsers(dest="cmd", required=True).add_parser("dispatch")
     for flag, kw in (("--target", {"required": True}), ("--worktree", {}), ("--branch", {}), ("--files", {"default": ""}), ("--ping-console", {"action": "store_true"})): d.add_argument(flag, **kw)
     g = d.add_mutually_exclusive_group(required=True); g.add_argument("--body-stdin", action="store_true"); g.add_argument("--message", default=None)
+    d.add_argument("--request-id", help="opaque correlation ID from the calling chat")
     args = p.parse_args(argv)
-    try: res = dispatch(args.target, stdin.read() if args.body_stdin else (args.message or ""), worktree=args.worktree, branch=args.branch, owned_files=[x for x in args.files.split(",") if x], ping_console=args.ping_console, env=env)
-    except PoolRefused as exc: stdout.write(json.dumps({"ok": False, "job_id": None, "target": args.target, "status": "refused", "cooldown_ms": 0, "input_ptr": None, "output_ptr": None, "error": str(exc)}) + "\n"); return 6
-    stdout.write(json.dumps(res) + "\n"); return 0 if res["ok"] else 1
+    if args.request_id is not None and not re.fullmatch(r"[0-9a-f]{32}", args.request_id):
+        p.error("invalid request ID")
+    try:
+        body = args.message
+        if args.body_stdin:
+            try:
+                body = stdin.buffer.read().decode("utf-8") if hasattr(stdin, "buffer") else stdin.read()
+            except UnicodeDecodeError as exc:
+                raise PoolRefused("refused: dispatch body must be UTF-8") from exc
+        res = dispatch(args.target, body,
+                       worktree=args.worktree, branch=args.branch,
+                       owned_files=[x for x in args.files.split(",") if x],
+                       ping_console=args.ping_console, env=env)
+    except PoolRefused as exc:
+        res = {"ok": False, "job_id": None, "target": args.target, "status": "refused",
+               "cooldown_ms": 0, "input_ptr": None, "output_ptr": None, "error": str(exc)}
+    if args.request_id is not None:
+        res["request_id"] = args.request_id
+    stdout.write(json.dumps(res) + "\n")
+    return _pool_contract()["states"][res["status"]]["exit"]
 
 if __name__ == "__main__":
+    # Chat invokes this file by absolute path, including from unrelated working directories.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     if hasattr(sys.stdin, "reconfigure"): sys.stdin.reconfigure(encoding="utf-8", errors="replace"); sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     raise SystemExit(main())
