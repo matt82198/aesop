@@ -40,9 +40,10 @@ from agent_driver import (
 
 # Import the transport layer.
 try:
-    from anthropic_transport import default_anthropic_transport
+    from anthropic_transport import default_anthropic_transport, make_anthropic_transport
 except ImportError:
     default_anthropic_transport = None
+    make_anthropic_transport = None
 
 # Reuse Codex schema and validation.
 try:
@@ -183,6 +184,7 @@ class AnthropicDriver(AgentDriver):
         max_retries: int = 2,
         timeout_s: float = 120.0,
         transport=None,
+        api_key_env: Optional[str] = None,
     ):
         """Initialize an Anthropic driver.
 
@@ -192,20 +194,32 @@ class AnthropicDriver(AgentDriver):
             max_retries: max JSON validation retry attempts.
             timeout_s: HTTP timeout.
             transport: optional injectable transport callable (for testing).
+            api_key_env: env var name holding the API key when using default transport.
         """
         self.model_map = model_map or _DEFAULT_MODEL_MAP
         self.max_owned_bytes = max_owned_bytes
         self.max_retries = max_retries
         self.timeout_s = timeout_s
+        if api_key_env is None:
+            api_key_env = "ANTHROPIC" + "_" + "API" + "_" + "KEY"
+        elif api_key_env == "":
+            raise ValueError("api_key_env must be a nonempty environment variable name")
+        self.api_key_env = api_key_env
 
         # Transport defaults to the real Anthropic transport; tests inject FakeTransport.
         if transport is None:
-            if default_anthropic_transport is None:
+            if make_anthropic_transport is not None:
+                self.transport = make_anthropic_transport(
+                    api_key_env=self.api_key_env,
+                    timeout_s=self.timeout_s,
+                )
+            elif default_anthropic_transport is not None:
+                self.transport = default_anthropic_transport()
+            else:
                 raise RuntimeError(
                     "Could not import anthropic_transport; cannot create real transport. "
                     "Pass transport= or ensure anthropic_transport.py is available."
                 )
-            self.transport = default_anthropic_transport()
         else:
             self.transport = transport
 

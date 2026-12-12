@@ -21,9 +21,15 @@ for _p in (str(BENCH_DIR), str(DRIVER_DIR)):
         sys.path.insert(0, _p)
 
 from agent_driver import DriverCapabilities  # noqa: E402
+from anthropic_driver import AnthropicDriver  # noqa: E402
+from backend_config import build_driver  # noqa: E402
+import anthropic_transport  # noqa: E402
 import run_seam_s  # noqa: E402
 
 _BENCH_KEY_VAR = "BENCH" + "_" + "API" + "_" + "KEY"
+_ANTH_KEY_VAR = "ANTHROPIC" + "_" + "API" + "_" + "KEY"
+_OAI_KEY_VAR = "OPENAI" + "_" + "API" + "_" + "KEY"
+_CUSTOM_KEY_VAR = "CUSTOM_PILOT" + "_" + "KEY"
 
 
 class FakeDriver:
@@ -94,6 +100,191 @@ def _read_jsonl(path: Path) -> List[dict]:
         for line in path.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
+
+
+def test_api_key_env_uses_exact_variable_no_fallback_and_refuses_when_unset(
+    tmp_path, monkeypatch, capsys
+):
+    tasks_dir = tmp_path / "tasks"
+    _make_task_dir(tasks_dir, task_id="st_key")
+
+    build_calls = {"n": 0}
+    dispatch_calls = {"n": 0}
+
+    def spy_build(cfg):
+        build_calls["n"] += 1
+        return FakeDriver()
+
+    def spy_dispatch(driver, item, workdir=None):
+        dispatch_calls["n"] += 1
+        return {
+            "route": "driver",
+            "ok": True,
+            "testExit": 0,
+            "filesWritten": ["calc.py"],
+            "error": None,
+        }
+
+    # Subcase A: default BENCH_API_KEY unset while ANTHROPIC_API_KEY and OPENAI_API_KEY are set.
+    monkeypatch.delenv(_BENCH_KEY_VAR, raising=False)
+    monkeypatch.setenv(_ANTH_KEY_VAR, "v-anth")
+    monkeypatch.setenv(_OAI_KEY_VAR, "v-oai")
+    monkeypatch.setattr(run_seam_s, "build_driver", spy_build)
+    monkeypatch.setattr(run_seam_s, "dispatch_item", spy_dispatch)
+
+    with pytest.raises(SystemExit) as exc_a:
+        run_seam_s.main([
+            "--tasks-dir", str(tasks_dir),
+            "--tiers", "claude-haiku-4-5-20251001",
+            "--repeats", "1",
+            "--checkpoint", str(tmp_path / "ckpt-key-a.jsonl"),
+        ])
+
+    assert exc_a.value.code == 14
+    assert capsys.readouterr().err.strip() == "ERROR: the environment variable named by --api-key-env is not set"
+    assert build_calls["n"] == 0
+    assert dispatch_calls["n"] == 0
+
+    # Subcase B: --api-key-env CUSTOM_PILOT_KEY unset while BENCH_API_KEY and ANTHROPIC_API_KEY set.
+    monkeypatch.setenv(_BENCH_KEY_VAR, "v-bench")
+    monkeypatch.setenv(_ANTH_KEY_VAR, "v-anth")
+    monkeypatch.delenv(_CUSTOM_KEY_VAR, raising=False)
+
+    with pytest.raises(SystemExit) as exc_b:
+        run_seam_s.main([
+            "--tasks-dir", str(tasks_dir),
+            "--tiers", "claude-haiku-4-5-20251001",
+            "--repeats", "1",
+            "--checkpoint", str(tmp_path / "ckpt-key-b.jsonl"),
+            "--api-key-env", _CUSTOM_KEY_VAR,
+        ])
+
+    assert exc_b.value.code == 14
+    assert build_calls["n"] == 0
+    assert dispatch_calls["n"] == 0
+
+    # Subcase C: transport reads ONLY the exact configured var (no fallback) end-to-end.
+    monkeypatch.undo()
+    monkeypatch.setenv(_CUSTOM_KEY_VAR, "v-cust")
+    monkeypatch.setenv(_BENCH_KEY_VAR, "v-bench")
+    monkeypatch.setenv(_ANTH_KEY_VAR, "v-anth")
+
+    seen_headers: List[dict] = []
+
+    class _FakeResp:
+        def __init__(self, body_bytes: bytes):
+            self._body = body_bytes
+
+        def read(self, _n: int = -1) -> bytes:
+            return self._body
+
+    class _FakeOpener:
+        def open(self, req, timeout=None):
+            seen_headers.append({k.lower(): v for k, v in req.header_items()})
+            payload = {
+                "id": "msg_key",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-haiku-4-5-20251001",
+                "stop_reason": "tool_use",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_k",
+                        "name": "submit_work",
+                        "input": {
+                            "files": [
+                                {"path": "calc.py", "contents": "def add(a, b):\n    return a + b\n"}
+                            ],
+                            "summary": "Fixed",
+                            "done": True,
+                        },
+                    }
+                ],
+                "usage": {"input_tokens": 100, "output_tokens": 25},
+            }
+            return _FakeResp(json.dumps(payload).encode("utf-8"))
+
+    monkeypatch.setattr(
+        anthropic_transport.urllib.request,
+        "build_opener",
+        lambda *args, **kwargs: _FakeOpener(),
+    )
+
+    ckpt_c = tmp_path / "ckpt-key-c.jsonl"
+    log_c = tmp_path / "attempts-key-c.jsonl"
+    run_seam_s.main([
+        "--tasks-dir", str(tasks_dir),
+        "--tiers", "claude-haiku-4-5-20251001",
+        "--repeats", "1",
+        "--repair-cap", "0",
+        "--checkpoint", str(ckpt_c),
+        "--attempt-log", str(log_c),
+        "--api-key-env", _CUSTOM_KEY_VAR,
+    ])
+
+    assert len(seen_headers) == 1
+    assert seen_headers[0]["x-api-key"] == "v-cust"
+
+    # Direct transport check: unsetting _CUSTOM_KEY_VAR must raise RuntimeError (no fallback).
+    monkeypatch.delenv(_CUSTOM_KEY_VAR, raising=False)
+    strict_transport = anthropic_transport.make_anthropic_transport(api_key_env=_CUSTOM_KEY_VAR)
+    with pytest.raises(RuntimeError):
+        strict_transport({"model": "claude-haiku-4-5-20251001", "messages": []})
+
+
+@pytest.mark.parametrize(
+    ("tiers", "key_env", "exit_code"),
+    [
+        pytest.param("claude-sonnet-5,gpt-4o-mini", _CUSTOM_KEY_VAR, 2, id="mixed-providers"),
+        pytest.param("claude-sonnet-5", " " + _CUSTOM_KEY_VAR, 14, id="padded-key-name"),
+    ],
+)
+def test_invalid_key_selection_stops_before_dispatch(tmp_path, monkeypatch, tiers, key_env, exit_code):
+    tasks_dir = tmp_path / "tasks"
+    _make_task_dir(tasks_dir)
+    output_dir = tmp_path / "results"
+    built = []
+    dispatched = []
+
+    def build(config):
+        built.append(config["backend"])
+        return FakeDriver(model=config["model"])
+
+    def dispatch(driver, item, workdir=None):
+        dispatched.append(driver.model)
+        return {"route": "driver", "ok": False, "testExit": 1, "filesWritten": []}
+
+    monkeypatch.setenv(_CUSTOM_KEY_VAR, "stub")
+    monkeypatch.setattr(run_seam_s, "build_driver", build)
+    monkeypatch.setattr(run_seam_s, "dispatch_item", dispatch)
+    with pytest.raises(SystemExit) as exc:
+        run_seam_s.main([
+            "--tasks-dir", str(tasks_dir), "--tiers", tiers, "--api-key-env", key_env,
+            "--checkpoint", str(output_dir / "checkpoint.jsonl"),
+            "--attempt-log", str(output_dir / "attempts.jsonl"),
+            "--repeats", "1", "--repair-cap", "0",
+        ])
+    assert exc.value.code == exit_code
+    assert dispatched == []
+    assert built == []
+    assert not output_dir.exists()
+
+
+@pytest.mark.parametrize(
+    ("options", "expected_key_env"),
+    [({}, _ANTH_KEY_VAR), ({"api_key_env": _CUSTOM_KEY_VAR}, _CUSTOM_KEY_VAR)],
+    ids=["default", "configured"],
+)
+def test_build_anthropic_driver_selects_key_env(options, expected_key_env):
+    driver = build_driver({"backend": "anthropic", **options})
+    assert driver.api_key_env == expected_key_env
+
+
+def test_anthropic_driver_rejects_explicit_empty_key_name(monkeypatch):
+    monkeypatch.setenv(_ANTH_KEY_VAR, "stub")
+    with pytest.raises(ValueError, match="api_key_env"):
+        AnthropicDriver(api_key_env="", transport=lambda payload: {})
 
 
 def test_unknown_tier_refused_before_any_call(tmp_path, monkeypatch):

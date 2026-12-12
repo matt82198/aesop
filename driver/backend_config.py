@@ -794,6 +794,7 @@ def build_driver(config: Optional[dict] = None) -> AgentDriver:
 
         return AnthropicDriver(
             model_map=model_map or None,
+            api_key_env=api_key_env,
             transport=None,  # Will use default; key read at call time.
             max_owned_bytes=config.get("max_owned_bytes", 200_000),
             max_retries=config.get("max_retries", 2),
