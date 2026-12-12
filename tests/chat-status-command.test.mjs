@@ -111,6 +111,66 @@ function outcomeRow(repo, pr, head, s3Verdict, verdict = 'MERGE-OK') {
   });
 }
 
+const reviewHead = '1234567890abcdef1234567890abcdef12345678';
+
+async function reviewBoard(t) {
+  const path = await fixture(t);
+  await writeFile(path, [header, separator,
+    `| acme/widget#21 | OPEN, merge CLEAN | https://github.com/acme/widget/pull/21 (${reviewHead}) | 5m | |`,
+  ].join('\n'));
+  return { HOME: dirname(path), AESOP_STATUS_FILE: path };
+}
+
+async function displayedVerdict(env) {
+  const session = new Session({ env });
+  await session.submit('/status prs');
+  return session.state.transcript[0].text.split('\n')[2].split('|')[5].trim();
+}
+
+test('/status prs keeps the other default review source when either path is overridden', async (t) => {
+  const env = await reviewBoard(t);
+  const ledger = join(env.HOME, '.aesop-review', 'ledger.jsonl');
+  const outcomes = join(env.HOME, '.claude', 'state', 'review-pipeline-outcomes.jsonl');
+  await mkdir(dirname(ledger), { recursive: true });
+  await mkdir(dirname(outcomes), { recursive: true });
+  await writeFile(ledger, reviewRow('acme/widget', 21, reviewHead, 'CHANGES_REQUESTED'));
+  await writeFile(outcomes, outcomeRow('acme/widget', 21, reviewHead, 'CHANGES_REQUESTED'));
+  const moved = join(env.HOME, 'moved.jsonl');
+  await writeFile(moved, reviewRow('acme/widget', 21, reviewHead, 'APPROVED'));
+  const movedLedger = await displayedVerdict({ ...env, AESOP_REVIEW_LEDGER: moved });
+  await writeFile(moved, outcomeRow('acme/widget', 21, reviewHead, 'APPROVED'));
+  const movedOutcomes = await displayedVerdict({ ...env, AESOP_REVIEW_OUTCOMES_FILE: moved });
+  assert.deepEqual([movedLedger, movedOutcomes], ['CONFLICT', 'CONFLICT']);
+});
+
+test('/status prs accepts review_run verdicts only with explicit boolean trust', async (t) => {
+  const env = await reviewBoard(t);
+  env.AESOP_REVIEW_LEDGER = join(env.HOME, 'ledger.jsonl');
+  const verdicts = [];
+  for (const trusted of [undefined, null, 'true', true]) {
+    await writeFile(env.AESOP_REVIEW_LEDGER, reviewRow('acme/widget', 21, reviewHead, 'APPROVED', { trusted }));
+    verdicts.push(await displayedVerdict(env));
+  }
+  assert.deepEqual(verdicts, ['UNTRUSTED', 'UNTRUSTED', 'UNTRUSTED', 'APPROVED']);
+});
+
+test('/status prs reconciles unique SHA prefixes and withholds approval for collisions', async (t) => {
+  const env = await reviewBoard(t);
+  env.AESOP_REVIEW_LEDGER = join(env.HOME, 'ledger.jsonl');
+  env.AESOP_REVIEW_OUTCOMES_FILE = join(env.HOME, 'outcomes.jsonl');
+  const approval = reviewRow('acme/widget', 21, reviewHead, 'APPROVED');
+  const prefix = reviewHead.slice(0, 7);
+  await writeFile(env.AESOP_REVIEW_LEDGER, approval);
+  await writeFile(env.AESOP_REVIEW_OUTCOMES_FILE, outcomeRow('acme/widget', 21, prefix, 'CHANGES_REQUESTED'));
+  const conflict = await displayedVerdict(env);
+  await writeFile(env.AESOP_REVIEW_OUTCOMES_FILE, outcomeRow('acme/widget', 21, prefix, 'APPROVED'));
+  const agreement = await displayedVerdict(env);
+  const otherHead = prefix.padEnd(40, 'f');
+  await writeFile(env.AESOP_REVIEW_LEDGER, [approval, reviewRow('acme/widget', 21, otherHead, 'APPROVED')].join('\n'));
+  const collision = await displayedVerdict(env);
+  assert.deepEqual([conflict, agreement, collision], ['CONFLICT', 'APPROVED', 'AMBIGUOUS']);
+});
+
 test('/status prs joins open/draft PRs with ACR verdicts, flags stale heads, and orders ready PRs first', async (t) => {
   const boardPath = await fixture(t);
   const dir = dirname(boardPath);
@@ -182,7 +242,7 @@ test('/status prs fails closed on corrupt, non-object, directory, untrusted, col
     } else {
       await mkdir(badPath);
     }
-    const session = new Session({ env: { AESOP_STATUS_FILE: boardPath, AESOP_REVIEW_LEDGER: badPath } });
+    const session = new Session({ env: { HOME: dir, AESOP_STATUS_FILE: boardPath, AESOP_REVIEW_LEDGER: badPath } });
     await session.submit('/status prs');
     const text = session.state.transcript[0].text;
     assert.ok(text.includes('| ledger unreadable |'), `${kind}: must fail closed as ledger unreadable: ${text}`);
@@ -192,7 +252,7 @@ test('/status prs fails closed on corrupt, non-object, directory, untrusted, col
 
   const untrustedPath = join(dir, 'ledger-untrusted.jsonl');
   await writeFile(untrustedPath, `${reviewRow('acme/widget', 21, '22222222aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'APPROVED', { trusted: false })}\n`);
-  const untrustedSession = new Session({ env: { AESOP_STATUS_FILE: boardPath, AESOP_REVIEW_LEDGER: untrustedPath } });
+  const untrustedSession = new Session({ env: { HOME: dir, AESOP_STATUS_FILE: boardPath, AESOP_REVIEW_LEDGER: untrustedPath } });
   await untrustedSession.submit('/status prs');
   assert.ok(untrustedSession.state.transcript[0].text.includes('| UNTRUSTED |'));
   assert.ok(!untrustedSession.state.transcript[0].text.includes('| APPROVED |'));
@@ -202,7 +262,7 @@ test('/status prs fails closed on corrupt, non-object, directory, untrusted, col
     reviewRow('acme/widget', 21, '22222222aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'APPROVED'),
     reviewRow('acme/widget', 21, '22222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'CHANGES_REQUESTED'),
   ].join('\n'));
-  const collideSession = new Session({ env: { AESOP_STATUS_FILE: boardPath, AESOP_REVIEW_LEDGER: collidePath } });
+  const collideSession = new Session({ env: { HOME: dir, AESOP_STATUS_FILE: boardPath, AESOP_REVIEW_LEDGER: collidePath } });
   await collideSession.submit('/status prs');
   assert.ok(collideSession.state.transcript[0].text.includes('| AMBIGUOUS |'));
   assert.ok(!collideSession.state.transcript[0].text.includes('| APPROVED |'));
@@ -230,7 +290,7 @@ test('/status prs handles missing ledger, 40-row cap, /status prs all, /status p
   });
   await writeFile(boardPath, [header, separator, ...manyPrs].join('\n'));
 
-  const env = { AESOP_STATUS_FILE: boardPath, AESOP_REVIEW_LEDGER: missingLedger };
+  const env = { HOME: dir, AESOP_STATUS_FILE: boardPath, AESOP_REVIEW_LEDGER: missingLedger };
   const session = new Session({ env });
   await session.submit('/status pr');
   const cappedLines = session.state.transcript[0].text.split('\n');
@@ -245,7 +305,7 @@ test('/status prs handles missing ledger, 40-row cap, /status prs all, /status p
 
   const noPrPath = join(dir, 'no-prs.md');
   await writeFile(noPrPath, [header, separator, '| Worker report | INCOMPLETE | report | 5m | |'].join('\n'));
-  const emptyPrSession = new Session({ env: { AESOP_STATUS_FILE: noPrPath, AESOP_REVIEW_LEDGER: missingLedger } });
+  const emptyPrSession = new Session({ env: { ...env, AESOP_STATUS_FILE: noPrPath } });
   await emptyPrSession.submit('/status prs');
   assert.equal(emptyPrSession.state.transcript[0].text, `No open pull requests on status board. ${noPrPath}`);
 

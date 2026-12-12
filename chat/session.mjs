@@ -116,12 +116,10 @@ function splitMarkdownRow(line) {
 }
 
 function resolveReviewLedgerPaths(env, home) {
-  const ledger = env.AESOP_REVIEW_LEDGER;
-  const outcomes = env.AESOP_REVIEW_OUTCOMES_FILE;
-  if (ledger && outcomes) return [ledger, outcomes];
-  if (ledger) return [ledger];
-  if (outcomes) return [outcomes];
-  return [join(home, '.aesop-review', 'ledger.jsonl'), join(home, '.claude', 'state', 'review-pipeline-outcomes.jsonl')];
+  return [
+    env.AESOP_REVIEW_LEDGER || join(home, '.aesop-review', 'ledger.jsonl'),
+    env.AESOP_REVIEW_OUTCOMES_FILE || join(home, '.claude', 'state', 'review-pipeline-outcomes.jsonl'),
+  ];
 }
 
 async function loadOneReviewFile(path) {
@@ -143,7 +141,7 @@ async function loadOneReviewFile(path) {
     if (obj.kind === 'review_run' && obj.payload && typeof obj.payload === 'object' && !Array.isArray(obj.payload)) {
       const p = obj.payload;
       if (typeof p.repo_slug === 'string' && Number.isInteger(p.pr_number) && typeof p.head_sha === 'string' && HEX_SHA_RE.test(p.head_sha)) {
-        const verdict = p.trusted === false ? 'UNTRUSTED' : (typeof p.verdict === 'string' && p.verdict.trim() ? cleanField(p.verdict) : 'NO_VERDICT');
+        const verdict = p.trusted !== true ? 'UNTRUSTED' : (typeof p.verdict === 'string' && p.verdict.trim() ? cleanField(p.verdict) : 'NO_VERDICT');
         records.push({ repo: p.repo_slug.toLowerCase(), pr: p.pr_number, head: p.head_sha.toLowerCase(), verdict });
       }
     } else if (typeof obj.repo === 'string' && Number.isInteger(obj.pr) && typeof obj.head === 'string' && HEX_SHA_RE.test(obj.head)) {
@@ -169,24 +167,31 @@ function resolvePrAcr(prItem, ledgerState) {
   if (ledgerState.error) return 'ledger unreadable';
   if (!prItem.head) return 'unknown-head';
   const repoKey = prItem.repo.toLowerCase();
-  const matchedHeads = new Set();
+  const knownHeads = new Set();
+  let shortest = prItem.head;
+  let longest = prItem.head;
   const matchedVerdicts = new Set();
   let stale = null;
   for (const records of ledgerState.files) {
-    const byHead = new Map();
     let latest = null;
+    let matched = null;
     for (const rec of records) {
       if (rec.repo !== repoKey || rec.pr !== prItem.pr) continue;
-      byHead.set(rec.head, rec.verdict);
+      knownHeads.add(rec.head);
       latest = rec;
+      if (rec.head.startsWith(prItem.head) || prItem.head.startsWith(rec.head)) {
+        if (rec.head.length < shortest.length) shortest = rec.head;
+        if (rec.head.length > longest.length) longest = rec.head;
+        matched = rec;
+      }
     }
     if (!stale && latest) stale = latest;
-    for (const [fullHead, verdict] of byHead) {
-      const matches = prItem.head.length === 40 ? fullHead === prItem.head : (fullHead.length >= prItem.head.length && fullHead.startsWith(prItem.head));
-      if (matches) { matchedHeads.add(fullHead); matchedVerdicts.add(verdict); }
-    }
+    if (matched) matchedVerdicts.add(matched.verdict);
   }
-  if (matchedHeads.size > 1) return 'AMBIGUOUS';
+  // Every head sharing the shortest matching prefix must belong to one prefix chain.
+  for (const head of knownHeads) {
+    if (head.startsWith(shortest) && !longest.startsWith(head)) return 'AMBIGUOUS';
+  }
   if (matchedVerdicts.size > 1) return 'CONFLICT';
   if (matchedVerdicts.size === 1) return [...matchedVerdicts][0];
   return stale ? `none (stale ${stale.verdict} @${stale.head.slice(0, 8)})` : 'none';
