@@ -318,7 +318,7 @@ class TestScopedFallbackUsesInjectedRegistry(_IsolatedMatrixLock, unittest.TestC
                 return git_diff_output
             return real_git(repo, *args)
 
-        def fake_run_matrix(repo, names, registry=None, jobs=1, wsl_status_fn=None):
+        def fake_run_matrix(repo, names, registry=None, jobs=1, wsl_status_fn=None, *, environ=None):
             captured["names"] = list(names)
             raise _MatrixCaptured()
 

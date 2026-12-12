@@ -352,12 +352,34 @@ def _check_receipt(
             f"receipt: handback head_sha {hb_head[:12]} != checkout {head_sha[:12]}"
         )
 
-    rc_lane = resolved_env["receipt"].get("lane")
+    receipt_obj = resolved_env["receipt"]
     hb_lane = handback.get("lane")
+    hb_lane_ok = isinstance(hb_lane, str) and bool(hb_lane.strip())
+    if not hb_lane_ok:
+        prefixed.append("receipt: handback.lane must be a non-empty, non-blank string")
+
+    has_actor = "actor" in receipt_obj
+    has_top_lane = "lane" in receipt_obj and receipt_obj.get("lane") is not None
+    if has_actor:
+        actor = receipt_obj.get("actor")
+        actor_lane = actor.get("lane") if isinstance(actor, dict) else None
+        if not isinstance(actor, dict):
+            prefixed.append("receipt: receipt.actor must be an object")
+        elif not isinstance(actor_lane, str) or not actor_lane.strip():
+            prefixed.append("receipt: receipt.actor.lane must be a non-empty string")
+        elif hb_lane_ok and actor_lane != hb_lane:
+            prefixed.append(f"receipt: receipt actor.lane {actor_lane!r} != handback lane {hb_lane!r}")
+
+    rc_lane = receipt_obj.get("lane")
     if rc_lane is not None and not isinstance(rc_lane, str):
         prefixed.append("receipt: receipt.lane must be a string when present")
     elif isinstance(rc_lane, str) and hb_lane != rc_lane:
         prefixed.append(f"receipt: receipt lane {rc_lane!r} != handback lane {hb_lane!r}")
+
+    if not has_actor and not has_top_lane:
+        sv = receipt_obj.get("schema_version")
+        if isinstance(sv, bool) or (sv is not None and (not isinstance(sv, int) or sv >= 3)):
+            prefixed.append("receipt: schema_version 3 receipt requires actor.lane")
 
     if v_code != 0 or prefixed:
         if not prefixed:
