@@ -11,10 +11,9 @@ import subprocess
 import sys
 import tempfile
 
-if __package__:
-    from . import ci_receipt_statement as receipt
-else:
-    import ci_receipt_statement as receipt
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import ci_receipt_statement as receipt
 
 
 def git(repo, *args):

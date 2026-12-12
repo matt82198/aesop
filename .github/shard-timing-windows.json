@@ -392,6 +392,7 @@
   "tests/test_ui_quality_scorecard.py": 0.027,
   "tests/test_ui_wave_audit_tail.py": 0.023,
   "tests/test_ui_wave_context.py": 0.028,
+  "tests/test_verify_ci_attestation.py": 4.154,
   "tests/test_verify_gates_wired.py": 0.721,
   "tests/test_verify_handback.py": 66.52,
   "tests/test_verify_no_lint_evasion.py": 11.564,
