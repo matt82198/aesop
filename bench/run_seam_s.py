@@ -26,7 +26,7 @@ USAGE
 -----
   python bench/run_seam_s.py \
     --tasks-dir bench/seam_tasks \
-    --tiers claude-fable-5,claude-opus-5,claude-sonnet-5,claude-haiku-4-5-20251001,gpt-4o-mini \
+    --tiers claude-fable-5,claude-opus-5,claude-sonnet-5,claude-haiku-4-5-20251001 \
     --repeats 3 \
     --workers 1 \
     --checkpoint bench/results/seam-s-checkpoint.jsonl \
@@ -1183,8 +1183,8 @@ def main(argv: Optional[List[str]] = None):
     parser.add_argument(
         "--tiers",
         type=str,
-        default="claude-haiku-4-5-20251001,gpt-4o-mini",
-        help="Comma-separated tier models",
+        required=True,
+        help="Comma-separated tier models from one provider",
     )
     parser.add_argument(
         "--repeats",
@@ -1286,8 +1286,14 @@ def main(argv: Optional[List[str]] = None):
         )
         sys.exit(EXIT_UNKNOWN_TIER)
 
+    if len({TIER_TO_BACKEND[tier] for tier in tiers}) > 1:
+        parser.error("--tiers must use one provider per run because --api-key-env selects a single key")
+
     # Validate exact API key env var before any call; no fallback to any other variable.
-    key_env = (args.api_key_env or "").strip()
+    key_env = args.api_key_env
+    if key_env != key_env.strip():
+        print("ERROR: --api-key-env has surrounding whitespace", file=sys.stderr)
+        sys.exit(EXIT_MISSING_API_KEY)
     if not key_env or not os.environ.get(key_env):
         print(
             f"ERROR: required API key environment variable {key_env!r} is not set",

@@ -21,6 +21,7 @@ for _p in (str(BENCH_DIR), str(DRIVER_DIR)):
         sys.path.insert(0, _p)
 
 from agent_driver import DriverCapabilities  # noqa: E402
+from anthropic_driver import AnthropicDriver  # noqa: E402
 import anthropic_transport  # noqa: E402
 import run_seam_s  # noqa: E402
 
@@ -228,6 +229,50 @@ def test_api_key_env_uses_exact_variable_no_fallback_and_refuses_when_unset(
     strict_transport = anthropic_transport.make_anthropic_transport(api_key_env=_CUSTOM_KEY_VAR)
     with pytest.raises(RuntimeError):
         strict_transport({"model": "claude-haiku-4-5-20251001", "messages": []})
+
+
+@pytest.mark.parametrize(
+    ("tiers", "key_env", "exit_code"),
+    [
+        pytest.param("claude-sonnet-5,gpt-4o-mini", _CUSTOM_KEY_VAR, 2, id="mixed-providers"),
+        pytest.param("claude-sonnet-5", " " + _CUSTOM_KEY_VAR, 14, id="padded-key-name"),
+    ],
+)
+def test_invalid_key_selection_stops_before_dispatch(tmp_path, monkeypatch, tiers, key_env, exit_code):
+    tasks_dir = tmp_path / "tasks"
+    _make_task_dir(tasks_dir)
+    output_dir = tmp_path / "results"
+    built = []
+    dispatched = []
+
+    def build(config):
+        built.append(config["backend"])
+        return FakeDriver(model=config["model"])
+
+    def dispatch(driver, item, workdir=None):
+        dispatched.append(driver.model)
+        return {"route": "driver", "ok": False, "testExit": 1, "filesWritten": []}
+
+    monkeypatch.setenv(_CUSTOM_KEY_VAR, "stub")
+    monkeypatch.setattr(run_seam_s, "build_driver", build)
+    monkeypatch.setattr(run_seam_s, "dispatch_item", dispatch)
+    with pytest.raises(SystemExit) as exc:
+        run_seam_s.main([
+            "--tasks-dir", str(tasks_dir), "--tiers", tiers, "--api-key-env", key_env,
+            "--checkpoint", str(output_dir / "checkpoint.jsonl"),
+            "--attempt-log", str(output_dir / "attempts.jsonl"),
+            "--repeats", "1", "--repair-cap", "0",
+        ])
+    assert exc.value.code == exit_code
+    assert dispatched == []
+    assert built == []
+    assert not output_dir.exists()
+
+
+def test_anthropic_driver_rejects_explicit_empty_key_name(monkeypatch):
+    monkeypatch.setenv(_ANTH_KEY_VAR, "stub")
+    with pytest.raises(ValueError, match="api_key_env"):
+        AnthropicDriver(api_key_env="", transport=lambda payload: {})
 
 
 def test_unknown_tier_refused_before_any_call(tmp_path, monkeypatch):

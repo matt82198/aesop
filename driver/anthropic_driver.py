@@ -200,7 +200,11 @@ class AnthropicDriver(AgentDriver):
         self.max_owned_bytes = max_owned_bytes
         self.max_retries = max_retries
         self.timeout_s = timeout_s
-        self.api_key_env = api_key_env or ("ANTHROPIC" + "_" + "API" + "_" + "KEY")
+        if api_key_env is None:
+            api_key_env = "ANTHROPIC" + "_" + "API" + "_" + "KEY"
+        elif api_key_env == "":
+            raise ValueError("api_key_env must be a nonempty environment variable name")
+        self.api_key_env = api_key_env
 
         # Transport defaults to the real Anthropic transport; tests inject FakeTransport.
         if transport is None:
