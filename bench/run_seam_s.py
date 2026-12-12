@@ -48,6 +48,19 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 LITERAL_FEEDBACK_MAX_CHARS = 8000
+# Distinct nonzero exit codes for runner stops and preflight refusals.
+EXIT_UNKNOWN_TIER = 15
+
+TIER_TO_BACKEND: Dict[str, str] = {
+    "claude-fable-5": "anthropic",
+    "claude-opus-5": "anthropic",
+    "claude-opus-4-1-20250805": "anthropic",
+    "claude-sonnet-5": "anthropic",
+    "claude-3-5-sonnet-20241022": "anthropic",
+    "claude-haiku-4-5-20251001": "anthropic",
+    "gpt-4o-mini": "codex",
+    "gpt-4o": "codex",
+}
 
 # Add driver to path.
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -1241,6 +1254,20 @@ def main(argv: Optional[List[str]] = None):
             f"(got --feedback {args.feedback} --rules {args.rules})"
         )
 
+    # Parse and validate tiers before any call or filesystem write.
+    tiers = [t.strip() for t in args.tiers.split(",") if t.strip()]
+    if not tiers:
+        print("ERROR: --tiers must name at least one known tier", file=sys.stderr)
+        sys.exit(EXIT_UNKNOWN_TIER)
+    unknown_tiers = [t for t in tiers if t not in TIER_TO_BACKEND]
+    if unknown_tiers:
+        print(
+            f"ERROR: unknown tier id(s): {', '.join(unknown_tiers)}; "
+            f"known tiers: {', '.join(sorted(TIER_TO_BACKEND))}",
+            file=sys.stderr,
+        )
+        sys.exit(EXIT_UNKNOWN_TIER)
+
     # Default rule cache lives in the run's output directory (the checkpoint's parent),
     # never in the current working directory.
     if args.rule_cache is None:
@@ -1275,24 +1302,10 @@ def main(argv: Optional[List[str]] = None):
         print("ERROR: no tasks loaded")
         sys.exit(1)
 
-    # Parse tiers.
-    tiers = [t.strip() for t in args.tiers.split(",")]
-
     # Load checkpoint.
     completed = load_checkpoint(args.checkpoint)
     run_id = f"seam-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{os.getpid()}"
 
-    # Build model-to-backend mapping.
-    tier_to_backend = {
-        "claude-fable-5": "anthropic",
-        "claude-opus-5": "anthropic",
-        "claude-opus-4-1-20250805": "anthropic",
-        "claude-sonnet-5": "anthropic",
-        "claude-3-5-sonnet-20241022": "anthropic",
-        "claude-haiku-4-5-20251001": "anthropic",
-        "gpt-4o-mini": "codex",
-        "gpt-4o": "codex",
-    }
 
     # Main loop.
     runs_done = 0
@@ -1310,8 +1323,8 @@ def main(argv: Optional[List[str]] = None):
                     print(f"Reached max_runs limit ({args.max_runs})")
                     sys.exit(0)
 
-                # Determine backend from tier.
-                backend_name = tier_to_backend.get(tier, "anthropic")
+                # Determine backend from known tier (unknown tiers refused above).
+                backend_name = TIER_TO_BACKEND[tier]
 
                 # Build driver config.
                 config = {
