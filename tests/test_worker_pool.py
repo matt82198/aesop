@@ -74,3 +74,112 @@ class TestWorkerPool(unittest.TestCase):
             res = HeadlessCliDriver("codex-exec", output_dir=str(self.root / "outdir")).dispatch_worker(WorkerRequest(prompt="go", owned_files=(), workdir=str(self.wt)), persist_output_path=str(persisted))
         self.assertTrue(res.ok and persisted.read_text(encoding="utf-8") == "persisted-text")
         if os.name == "nt": self.assertEqual(seen_kw.get("creationflags"), subprocess.CREATE_NO_WINDOW)
+
+    def test_crash_only_locked_append_slot_lease_reclaim_and_inflight_artifact(self):
+        import queue, threading
+        clean_env = {**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")}, **self.env}
+        # 1. SIGKILL while holding _locked_append OS lock must not brick subsequent appends.
+        inbox = self.root / "cond-state" / "state" / "ui-inbox.md"
+        repo_root = Path(__file__).resolve().parent.parent
+        holder_code = (
+            "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from driver import worker_pool as wp\n"
+            "with wp._os_file_lock(Path(sys.argv[2])):\n"
+            "    print('READY', flush=True); sys.stdin.read()\n"
+        )
+        proc = subprocess.Popen([sys.executable, "-c", holder_code, str(repo_root), str(inbox)],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                encoding="utf-8", errors="replace", env=clean_env)
+        q: queue.Queue[str] = queue.Queue(maxsize=1)
+        threading.Thread(target=lambda: q.put(proc.stdout.readline()), daemon=True).start()
+        try:
+            self.assertEqual(q.get(timeout=10.0).strip(), "READY")
+        finally:
+            proc.kill(); proc.wait(timeout=10)
+            for s in (proc.stdin, proc.stdout, proc.stderr):
+                if s:
+                    try: s.close()
+                    except OSError: pass
+        worker_pool._locked_append(inbox, b"- post-kill row\n")
+        self.assertIn("post-kill row", inbox.read_text(encoding="utf-8"))
+
+        # 2. SIGKILL on dead slot holder + expired TTL must reclaim AgyPoolGovernor slots immediately.
+        victim = subprocess.Popen([sys.executable, "-c", "import sys; print('READY', flush=True); sys.stdin.read()"],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  encoding="utf-8", errors="replace", env=clean_env)
+        vq: queue.Queue[str] = queue.Queue(maxsize=1)
+        threading.Thread(target=lambda: vq.put(victim.stdout.readline()), daemon=True).start()
+        try:
+            self.assertEqual(vq.get(timeout=10.0).strip(), "READY")
+            gov = worker_pool.AgyPoolGovernor(self.root / "crash-pool.json", max_slots=1, stagger_ms=0, slot_ttl_ms=660_000)
+            self.assertTrue(gov.acquire("dead-job", 1000, pid=victim.pid)["ready"])
+            self.assertEqual(gov.acquire("rival", 2000)["status"], "staggered")
+        finally:
+            victim.kill(); victim.wait(timeout=10)
+            for s in (victim.stdin, victim.stdout, victim.stderr):
+                if s:
+                    try: s.close()
+                    except OSError: pass
+        reclaimed = gov.acquire("successor", 3000)
+        self.assertTrue(reclaimed["ready"])
+        st = json.loads((self.root / "crash-pool.json").read_text(encoding="utf-8"))
+        self.assertIn("dead-job", st.get("reclaimed_slots", []))
+        self.assertEqual(st["active_slots"], ["successor"])
+
+        # 3. Pre-flight in_flight run artifact is written before _run_hidden and updated to ok in finally.
+        seen_pre = []
+        def fake_agy(argv, **kw):
+            runs = list((self.root / ".aesop/state/agy-lanes/runs").glob("*.json"))
+            seen_pre.extend(json.loads(p.read_text(encoding="utf-8"))["status"] for p in runs)
+            return subprocess.CompletedProcess(argv, 0, stdout='{"result":"ok"}', stderr="")
+        with mock.patch("driver.worker_pool.subprocess.run", side_effect=fake_agy):
+            res = worker_pool.dispatch("agy-cli", "brief", worktree=str(self.wt), env=self.env, now_ms=500_000)
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(seen_pre, ["in_flight"])
+        run_art = self.root / f".aesop/state/agy-lanes/runs/{res['job_id']}.json"
+        self.assertEqual(json.loads(run_art.read_text(encoding="utf-8"))["status"], "ok")
+
+    def test_proactive_hardening_schema_fencing_release_darwin_mode_and_tmp_sweep(self):
+        import stat
+        # 1. Fail-closed schema validation on malformed slot_leases and last_launch_ms
+        bad_pool = self.root / "bad-pool.json"
+        for bad_doc in ({"active_slots": [], "slot_leases": ["not-a-dict"]}, {"active_slots": [], "last_launch_ms": True}):
+            bad_pool.write_text(json.dumps(bad_doc), encoding="utf-8")
+            with self.assertRaises(worker_pool.PoolRefused):
+                worker_pool.AgyPoolGovernor(bad_pool).acquire("j", 1000)
+        # 2. Fenced release(job_id, holder_id=...) never drops a slot owned by a newer holder
+        gov = worker_pool.AgyPoolGovernor(self.root / "fence-pool.json", max_slots=1, stagger_ms=0, slot_ttl_ms=100)
+        s1 = gov.acquire("j-same", 1000); self.assertTrue(s1["ready"] and s1.get("holder_id"))
+        s2 = gov.acquire("j-same", 5000); self.assertTrue(s2["ready"] and s2["holder_id"] != s1["holder_id"])
+        gov.release("j-same", holder_id=s1["holder_id"])
+        self.assertEqual(json.loads((self.root / "fence-pool.json").read_text(encoding="utf-8"))["active_slots"], ["j-same"])
+        gov.release("j-same", holder_id=s2["holder_id"])
+        self.assertEqual(json.loads((self.root / "fence-pool.json").read_text(encoding="utf-8"))["active_slots"], [])
+        # 3. Initial in_flight run-artifact OSError still releases the acquired pool slot
+        real_aw = worker_pool._atomic_write
+        def fail_run_art(dest, raw, link_only=False):
+            if "agy-lanes" in str(dest) and "runs" in str(dest): raise OSError("disk full")
+            return real_aw(dest, raw, link_only=link_only)
+        with mock.patch("driver.worker_pool._atomic_write", side_effect=fail_run_art):
+            with self.assertRaises(OSError):
+                worker_pool.dispatch("agy-cli", "brief", worktree=str(self.wt), env=self.env, now_ms=900_000)
+        pool_st = json.loads((self.root / ".aesop/state/agy-lanes/pool-state.json").read_text(encoding="utf-8"))
+        self.assertEqual(pool_st["active_slots"], [])
+        # 4. Mode preservation and dead-PID orphan ._wptmp_. sweep in _atomic_write
+        tgt = self.root / "state.json"; tgt.write_text("old\n", encoding="utf-8")
+        exp_mode, seen_modes, real_chmod = stat.S_IMODE(tgt.lstat().st_mode), [], os.chmod
+        dead_tmp = self.root / ".state.json._wptmp_.99999999.dead.tmp"; dead_tmp.write_text("x", encoding="utf-8")
+        live_tmp = self.root / f".state.json._wptmp_.{os.getpid()}.live.tmp"; live_tmp.write_text("y", encoding="utf-8")
+        with mock.patch("driver.worker_pool.os.chmod", side_effect=lambda p, m: (seen_modes.append(m), real_chmod(p, m))):
+            worker_pool._atomic_write(tgt, b"new\n")
+        self.assertIn(exp_mode, seen_modes); self.assertFalse(dead_tmp.exists()); self.assertTrue(live_tmp.exists())
+        # 5. Darwin ps birth/zombie fallback when /proc is absent
+        ps_out = ["S+ Fri Dec 12 19:00:00 2026\n"]
+        with mock.patch.object(worker_pool.sys, "platform", "darwin"), \
+             mock.patch("driver.worker_pool.os.kill", return_value=None), \
+             mock.patch("driver.worker_pool.Path.read_text", side_effect=FileNotFoundError("no /proc")), \
+             mock.patch("driver.worker_pool.subprocess.run", side_effect=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, stdout=ps_out[0], stderr="")):
+            a1, t1 = worker_pool._pid_state(4242); self.assertTrue(a1 and t1 and t1.isdigit())
+            ps_out[0] = "S+ Fri Dec 12 19:05:00 2026\n"
+            a2, t2 = worker_pool._pid_state(4242); self.assertTrue(a2 and t2 and t2 != t1)
+            ps_out[0] = "Z+ Fri Dec 12 19:05:00 2026\n"
+            self.assertEqual(worker_pool._pid_state(4242), (False, None))
