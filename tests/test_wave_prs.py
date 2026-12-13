@@ -41,7 +41,12 @@ if a[:2] == ["pr", "list"]:
         e = [{k: v for k, v in item.items() if k in fields} if isinstance(item, dict) else item for item in e]
     sys.stdout.write(json.dumps(e)); sys.exit(0)
 if a[:2] == ["pr", "view"]:
-    d = s.get("pr_view", {}).get(f"{r}#{a[2]}"); sys.exit(1) if not d else (sys.stdout.write(json.dumps(d)), sys.exit(0))
+    d = s.get("pr_view", {}).get(f"{r}#{a[2]}")
+    if not d: sys.exit(1)
+    if "--json" in a and isinstance(d, dict):
+        fields = [f.strip() for f in a[a.index("--json") + 1].split(",") if f.strip()]
+        d = {k: v for k, v in d.items() if k in fields}
+    sys.stdout.write(json.dumps(d)); sys.exit(0)
 if a[:2] == ["run", "list"]:
     fields = None
     if "--json" in a:
@@ -176,7 +181,7 @@ class TestFleetPrBoardApi(FleetWaveApiCase):
         self.assertIn("matt82198/claude-scripts", body_err["error"] or "")
 
     def test_wave_failure_repo_query_param_and_cache_isolation(self):
-        self.fake_gh_spec.write_text(json.dumps({"pr_view": {"matt82198/claude-scripts#42": {"headRefName": "feat/s42"}, "matt82198/aesop#42": {"headRefName": "feat/a42"}}, "run_list": {"matt82198/claude-scripts:feat/s42": [{"databaseId": 901, "name": "CI", "status": "completed", "conclusion": "failure", "url": "u"}], "matt82198/aesop:feat/a42": [{"databaseId": 902, "name": "CI", "status": "completed", "conclusion": "failure", "url": "u"}]}, "run_view": {"matt82198/claude-scripts:901": {"jobs": [{"databaseId": 7001, "name": "pytest", "status": "completed", "conclusion": "failure", "url": "u1"}]}, "matt82198/aesop:902": {"jobs": [{"databaseId": 7002, "name": "shard", "status": "completed", "conclusion": "failure", "url": "u2"}]}}, "api": {"repos/matt82198/claude-scripts/actions/jobs/7001/logs": "FAIL scripts_suite\n", "repos/matt82198/aesop/actions/jobs/7002/logs": "FAIL aesop_suite\n"}}), encoding="utf-8")
+        self.fake_gh_spec.write_text(json.dumps({"pr_view": {"matt82198/claude-scripts#42": {"headRefName": "feat/s42", "headRefOid": "a" * 40}, "matt82198/aesop#42": {"headRefName": "feat/a42", "headRefOid": "b" * 40}}, "run_list": {"matt82198/claude-scripts:feat/s42": [{"databaseId": 901, "name": "CI", "status": "completed", "conclusion": "failure", "url": "u", "headSha": "a" * 40}], "matt82198/aesop:feat/a42": [{"databaseId": 902, "name": "CI", "status": "completed", "conclusion": "failure", "url": "u", "headSha": "b" * 40}]}, "run_view": {"matt82198/claude-scripts:901": {"jobs": [{"databaseId": 7001, "name": "pytest", "status": "completed", "conclusion": "failure", "url": "u1"}]}, "matt82198/aesop:902": {"jobs": [{"databaseId": 7002, "name": "shard", "status": "completed", "conclusion": "failure", "url": "u2"}]}}, "api": {"repos/matt82198/claude-scripts/actions/jobs/7001/logs": "FAIL scripts_suite\n", "repos/matt82198/aesop/actions/jobs/7002/logs": "FAIL aesop_suite\n"}}), encoding="utf-8")
         os.environ["AESOP_GH_BIN"] = str(self.fake_gh_py); self._reload_server()
         _, body_a = self._get_json("/api/wave/failure?pr=42&repo=matt82198/claude-scripts")
         _, body_b = self._get_json("/api/wave/failure?pr=42&repo=matt82198/aesop")
@@ -188,8 +193,8 @@ class TestFleetPrBoardApi(FleetWaveApiCase):
 
     def test_wave_failure_requests_database_id_and_normalizes_ids(self):
         self.fake_gh_spec.write_text(json.dumps({
-            "pr_view": {"matt82198/aesop#77": {"headRefName": "feat/dbid"}},
-            "run_list": {"matt82198/aesop:feat/dbid": [{"databaseId": 9901, "name": "CI", "status": "completed", "conclusion": "failure", "url": "https://github.com/matt82198/aesop/actions/runs/9901"}]},
+            "pr_view": {"matt82198/aesop#77": {"headRefName": "feat/dbid", "headRefOid": "c" * 40}},
+            "run_list": {"matt82198/aesop:feat/dbid": [{"databaseId": 9901, "name": "CI", "status": "completed", "conclusion": "failure", "url": "https://github.com/matt82198/aesop/actions/runs/9901", "headSha": "c" * 40}]},
             "run_view": {"matt82198/aesop:9901": {"jobs": [{"databaseId": 8801, "name": "unit", "status": "completed", "conclusion": "failure", "url": "https://github.com/matt82198/aesop/actions/runs/9901/job/8801"}]}},
             "api": {"repos/matt82198/aesop/actions/jobs/8801/logs": "FAIL dbid_log_line\n"},
         }), encoding="utf-8")
@@ -204,10 +209,10 @@ class TestFleetPrBoardApi(FleetWaveApiCase):
 
     def test_wave_failure_run_command_failure_reports_unavailable(self):
         self.fake_gh_spec.write_text(json.dumps({
-            "pr_view": {"matt82198/aesop#78": {"headRefName": "feat/err"}, "matt82198/aesop#79": {"headRefName": "feat/viewerr"}, "matt82198/aesop#80": {"headRefName": "feat/noruns"}},
+            "pr_view": {"matt82198/aesop#78": {"headRefName": "feat/err", "headRefOid": "d" * 40}, "matt82198/aesop#79": {"headRefName": "feat/viewerr", "headRefOid": "e" * 40}, "matt82198/aesop#80": {"headRefName": "feat/noruns", "headRefOid": "f" * 40}},
             "run_list": {
                 "matt82198/aesop:feat/err": {"error": "HTTP 500: GitHub API failed"},
-                "matt82198/aesop:feat/viewerr": [{"databaseId": 9902, "name": "CI", "status": "completed", "conclusion": "failure", "url": "u"}],
+                "matt82198/aesop:feat/viewerr": [{"databaseId": 9902, "name": "CI", "status": "completed", "conclusion": "failure", "url": "u", "headSha": "e" * 40}],
                 "matt82198/aesop:feat/noruns": [],
             },
             "run_view": {"matt82198/aesop:9902": {"error": "HTTP 503: run view unavailable"}},
@@ -611,6 +616,185 @@ class TestFleetPrBoardApi(FleetWaveApiCase):
         demo_all = wave_prs.get_wave_prs()
         self.assertTrue(demo_all["available"])
         self.assertTrue(len(demo_all["prs"]) > 0)
+
+    def _collect_single_approved_pr_with_rollup(self, rollup, number):
+        (self.fixture_root / "aesop.config.json").write_text(json.dumps({"repos": ["acme/widgets"]}), encoding="utf-8")
+        pr_item = {
+            "number": number,
+            "title": f"pr {number}",
+            "headRefName": f"feat/pr-{number}",
+            "headRefOid": "c" * 40,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "isDraft": False,
+            "url": f"https://github.com/acme/widgets/pull/{number}",
+            "createdAt": "2026-12-12T20:00:00Z",
+            "reviewDecision": "APPROVED",
+            "statusCheckRollup": rollup,
+        }
+        self.fake_gh_spec.write_text(json.dumps({"pr_list": {"acme/widgets": [pr_item]}}), encoding="utf-8")
+        os.environ["AESOP_GH_BIN"] = str(self.fake_gh_py)
+        self._reload_server()
+        return self._get_json("/api/wave/prs")
+
+    def test_rollup_empty_object_never_passes_or_lands(self):
+        import wave_prs
+        self.assertNotEqual(wave_prs._rollup_ci([{}]), "passing")
+        st, body = self._collect_single_approved_pr_with_rollup([{}], number=970)
+        self.assertEqual(st, 200)
+        if body["available"]:
+            self.assertEqual(len(body["prs"]), 1)
+            row = body["prs"][0]
+            self.assertEqual(row["ci"], "unknown")
+            self.assertNotEqual(row["lifecycle_state"], "READY_TO_LAND")
+            self.assertNotEqual(row["next_action"], "land")
+            self.assertIsNotNone(row["blocker"])
+
+    def test_rollup_name_only_entry_never_passes_or_lands(self):
+        import wave_prs
+        rollup = [{"name": "pytest"}]
+        self.assertNotEqual(wave_prs._rollup_ci(rollup), "passing")
+        st, body = self._collect_single_approved_pr_with_rollup(rollup, number=971)
+        self.assertEqual(st, 200)
+        if body["available"]:
+            self.assertEqual(len(body["prs"]), 1)
+            row = body["prs"][0]
+            self.assertEqual(row["ci"], "unknown")
+            self.assertNotEqual(row["lifecycle_state"], "READY_TO_LAND")
+            self.assertNotEqual(row["next_action"], "land")
+            self.assertIsNotNone(row["blocker"])
+
+    def test_rollup_pass_mixed_with_empty_object_never_passes_or_lands(self):
+        import wave_prs
+        rollup = [{"status": "COMPLETED", "conclusion": "SUCCESS"}, {}]
+        self.assertNotEqual(wave_prs._rollup_ci(rollup), "passing")
+        st, body = self._collect_single_approved_pr_with_rollup(rollup, number=972)
+        self.assertEqual(st, 200)
+        if body["available"]:
+            self.assertEqual(len(body["prs"]), 1)
+            row = body["prs"][0]
+            self.assertEqual(row["ci"], "unknown")
+            self.assertNotEqual(row["lifecycle_state"], "READY_TO_LAND")
+            self.assertNotEqual(row["next_action"], "land")
+            self.assertIsNotNone(row["blocker"])
+
+    def test_pr_board_contradictory_failing_ci_never_yields_ready_to_land(self):
+        bp = self.fixture_root / "state" / "pr-board.json"
+        row = {
+            "repo": "acme/widgets",
+            "pr": 973,
+            "head_sha": "d" * 40,
+            "lifecycle_state": "READY_TO_LAND",
+            "owner": "orchestrator",
+            "next_action": "land",
+            "ci": "failing",
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "isDraft": False,
+            "reviewDecision": "APPROVED",
+        }
+        bp.write_text(json.dumps([row]), encoding="utf-8")
+        self.serve.config.reload()
+        st, body = self._get_json("/api/wave/prs?force=1")
+        self.assertEqual((st, body["available"], body.get("source")), (200, True, "pr-board"))
+        self.assertEqual(len(body["prs"]), 1)
+        out = body["prs"][0]
+        self.assertEqual(out["ci"], "failing")
+        self.assertEqual(out["blocker"], "CI failing")
+        self.assertNotEqual(out["lifecycle_state"], "READY_TO_LAND")
+        self.assertNotEqual(out["next_action"], "land")
+        self.assertEqual((out["lifecycle_state"], out["next_action"]), ("UNSTABLE", "fix checks"))
+
+    def test_pr_board_contradictory_explicit_blockers_suppress_land(self):
+        bp = self.fixture_root / "state" / "pr-board.json"
+        base = {
+            "repo": "acme/widgets",
+            "lifecycle_state": "READY_TO_LAND",
+            "owner": "orchestrator",
+            "next_action": "land",
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "isDraft": False,
+            "reviewDecision": "APPROVED",
+            "ci": "passing",
+        }
+        rows = [
+            {**base, "pr": 974, "head_sha": "1" * 40, "is_draft": True},
+            {**base, "pr": 975, "head_sha": "2" * 40, "mergeable": "CONFLICTING"},
+            {**base, "pr": 976, "head_sha": "3" * 40, "mergeStateStatus": "BLOCKED"},
+            {**base, "pr": 977, "head_sha": "4" * 40, "ci": "pending"},
+            {**base, "pr": 978, "head_sha": "5" * 40, "review_decision": "CHANGES_REQUESTED"},
+            {**base, "pr": 979, "head_sha": "6" * 40, "ci": "none"},
+            {**{k: v for k, v in base.items() if k != "ci"}, "pr": 980, "head_sha": "7" * 40, "statusCheckRollup": [{}]},
+        ]
+        bp.write_text(json.dumps(rows), encoding="utf-8")
+        self.serve.config.reload()
+        st, body = self._get_json("/api/wave/prs?force=1")
+        self.assertEqual((st, body["available"], body.get("source")), (200, True, "pr-board"))
+        by_num = {p["number"]: p for p in body["prs"]}
+        self.assertEqual(set(by_num.keys()), {974, 975, 976, 977, 978, 979, 980})
+        for num, out in by_num.items():
+            self.assertNotEqual(out["lifecycle_state"], "READY_TO_LAND", num)
+            self.assertNotEqual(out["next_action"], "land", num)
+            self.assertIsNotNone(out["blocker"], num)
+
+    def test_wave_failure_selects_run_matching_pr_head_sha_on_same_branch(self):
+        fork_sha = "1" * 40
+        base_main_sha = "2" * 40
+        self.fake_gh_spec.write_text(json.dumps({
+            "pr_view": {
+                "matt82198/aesop#91": {"headRefName": "main", "headRefOid": fork_sha},
+            },
+            "run_list": {
+                "matt82198/aesop:main": [
+                    {"databaseId": 5002, "name": "CI", "status": "completed", "conclusion": "failure", "url": "https://github.com/matt82198/aesop/actions/runs/5002", "headSha": base_main_sha},
+                    {"databaseId": 5001, "name": "CI", "status": "completed", "conclusion": "failure", "url": "https://github.com/matt82198/aesop/actions/runs/5001", "headSha": fork_sha},
+                ],
+            },
+            "run_view": {
+                "matt82198/aesop:5002": {"jobs": [{"databaseId": 8002, "name": "base-job", "status": "completed", "conclusion": "failure", "url": "u2"}]},
+                "matt82198/aesop:5001": {"jobs": [{"databaseId": 8001, "name": "fork-job", "status": "completed", "conclusion": "failure", "url": "u1"}]},
+            },
+            "api": {
+                "repos/matt82198/aesop/actions/jobs/8002/logs": "FAIL base_main_other_commit\n",
+                "repos/matt82198/aesop/actions/jobs/8001/logs": "FAIL fork_pr_matching_sha\n",
+            },
+        }), encoding="utf-8")
+        os.environ["AESOP_GH_BIN"] = str(self.fake_gh_py)
+        self._reload_server()
+        st, body = self._get_json("/api/wave/failure?pr=91&repo=matt82198/aesop")
+        self.assertEqual((st, body["available"], body["error"]), (200, True, None))
+        self.assertIsNotNone(body["latest_run"])
+        self.assertEqual(body["latest_run"]["id"], "5001")
+        self.assertEqual([j["id"] for j in body["jobs"]], [8001])
+        self.assertIn("fork_pr_matching_sha", body["jobs"][0]["log_excerpt"] or "")
+        self.assertNotIn("base_main_other_commit", body["jobs"][0]["log_excerpt"] or "")
+
+    def test_wave_failure_returns_empty_when_no_run_matches_pr_head_sha(self):
+        fork_sha = "3" * 40
+        base_main_sha = "2" * 40
+        self.fake_gh_spec.write_text(json.dumps({
+            "pr_view": {
+                "matt82198/aesop#92": {"headRefName": "main", "headRefOid": fork_sha},
+            },
+            "run_list": {
+                "matt82198/aesop:main": [
+                    {"databaseId": 5002, "name": "CI", "status": "completed", "conclusion": "failure", "url": "https://github.com/matt82198/aesop/actions/runs/5002", "headSha": base_main_sha},
+                ],
+            },
+            "run_view": {
+                "matt82198/aesop:5002": {"jobs": [{"databaseId": 8002, "name": "base-job", "status": "completed", "conclusion": "failure", "url": "u2"}]},
+            },
+            "api": {
+                "repos/matt82198/aesop/actions/jobs/8002/logs": "FAIL base_main_other_commit\n",
+            },
+        }), encoding="utf-8")
+        os.environ["AESOP_GH_BIN"] = str(self.fake_gh_py)
+        self._reload_server()
+        st, body = self._get_json("/api/wave/failure?pr=92&repo=matt82198/aesop")
+        self.assertEqual((st, body["available"], body["error"]), (200, True, None))
+        self.assertIsNone(body["latest_run"])
+        self.assertEqual(body["jobs"], [])
 
 
 class TestFleetWaveApiCaseCleanup(unittest.TestCase):

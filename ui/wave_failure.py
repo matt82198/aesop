@@ -115,19 +115,39 @@ def _run(cmd: List[str]) -> Tuple[bool, str, str]:
     return proc.returncode == 0, proc.stdout or "", proc.stderr or ""
 
 
+def _get_pr_head(pr_number: int, repo: Optional[str] = None) -> Tuple[Optional[str], Optional[str]]:
+    """Get (headRefName, headRefOid) for a PR number via gh pr view.
+
+    Returns (branch, head_sha) or (None, None) if lookup fails or lacks head SHA.
+    """
+    ok, out, _err = _run(
+        _gh_cmd("pr", "view", str(pr_number), "--json", "headRefName,headRefOid")
+        + (["--repo", repo] if repo else [])
+    )
+    if not ok or not out.strip():
+        return None, None
+    try:
+        data = json.loads(out)
+    except (ValueError, TypeError):
+        return None, None
+    if not isinstance(data, dict):
+        return None, None
+    raw_branch = data.get("headRefName")
+    raw_sha = data.get("headRefOid")
+    branch = raw_branch.strip() if isinstance(raw_branch, str) and raw_branch.strip() else None
+    head_sha = raw_sha.strip().lower() if isinstance(raw_sha, str) and raw_sha.strip() else None
+    if not branch or not head_sha:
+        return None, None
+    return branch, head_sha
+
+
 def _get_branch_for_pr(pr_number: int, repo: Optional[str] = None) -> Optional[str]:
     """Get the branch name for a PR number via gh pr view.
 
     Returns the headRefName (branch) for the PR, or None if lookup fails.
     """
-    ok, out, _err = _run(_gh_cmd("pr", "view", str(pr_number), "--json", "headRefName") + (["--repo", repo] if repo else []))
-    if not ok or not out.strip():
-        return None
-    try:
-        data = json.loads(out)
-        return data.get("headRefName")
-    except (ValueError, TypeError):
-        return None
+    branch, _head_sha = _get_pr_head(pr_number, repo=repo)
+    return branch
 
 
 def _first_err_line(err: str, fallback: str) -> str:
@@ -135,14 +155,27 @@ def _first_err_line(err: str, fallback: str) -> str:
     return lines[0] if lines else fallback
 
 
-def _get_latest_run(branch: str, repo: Optional[str] = None) -> Tuple[bool, Optional[str], Optional[Dict[str, Any]]]:
-    """Get the latest workflow run for a branch.
+def _get_latest_run(
+    branch: str,
+    repo: Optional[str] = None,
+    head_sha: Optional[str] = None,
+) -> Tuple[bool, Optional[str], Optional[Dict[str, Any]]]:
+    """Get the latest workflow run matching a PR's branch and head commit SHA.
 
-    Shells: gh run list --branch <branch> --limit 1 --json databaseId,name,status,conclusion,url
-    Returns (ok, error, run) where run is None when the command succeeded with no runs.
+    Shells: gh run list --branch <branch> --commit <head_sha> --limit 20 --json databaseId,name,status,conclusion,url,headSha
+    Returns (ok, error, run) where run is None when no run matches the PR's head SHA.
     """
+    target_sha = head_sha.strip().lower() if isinstance(head_sha, str) and head_sha.strip() else ""
+    if not target_sha:
+        return False, "Missing PR head commit SHA for workflow run lookup.", None
     ok, out, err = _run(
-        _gh_cmd("run", "list", "--branch", branch, "--limit", "1", "--json", "databaseId,name,status,conclusion,url")
+        _gh_cmd(
+            "run", "list",
+            "--branch", branch,
+            "--commit", target_sha,
+            "--limit", "20",
+            "--json", "databaseId,name,status,conclusion,url,headSha",
+        )
         + (["--repo", repo] if repo else [])
     )
     if not ok:
@@ -157,10 +190,17 @@ def _get_latest_run(branch: str, repo: Optional[str] = None) -> Tuple[bool, Opti
         return False, "Invalid gh run list output.", None
     if not data:
         return True, None, None
-    raw_run = data[0]
-    if not isinstance(raw_run, dict):
-        return False, "Invalid gh run list entry.", None
-    run = dict(raw_run)
+    matched_run = None
+    for raw_run in data:
+        if not isinstance(raw_run, dict):
+            return False, "Invalid gh run list entry.", None
+        if matched_run is None:
+            raw_sha = raw_run.get("headSha")
+            if isinstance(raw_sha, str) and raw_sha.strip().lower() == target_sha:
+                matched_run = raw_run
+    if matched_run is None:
+        return True, None, None
+    run = dict(matched_run)
     run_id = run.get("databaseId")
     if run_id is None:
         run_id = run.get("id")
@@ -245,13 +285,13 @@ def _get_failure_details(pr_number: int, repo: Optional[str] = None) -> Tuple[bo
       - latest_run: run object or None
       - jobs: list of job objects with log_excerpt fields
     """
-    # Get the branch for the PR
-    branch = _get_branch_for_pr(pr_number, repo=repo)
-    if not branch:
-        return False, f"Could not find branch for PR #{pr_number}", None, []
+    # Get the branch and current head SHA for the PR
+    branch, head_sha = _get_pr_head(pr_number, repo=repo)
+    if not branch or not head_sha:
+        return False, f"Could not find head commit for PR #{pr_number}", None, []
 
-    # Get the latest run for the branch
-    run_ok, run_err, run = _get_latest_run(branch, repo=repo)
+    # Get the latest run matching the PR's head commit SHA
+    run_ok, run_err, run = _get_latest_run(branch, repo=repo, head_sha=head_sha)
     if not run_ok:
         return False, run_err or "gh run list failed", None, []
     if not run:

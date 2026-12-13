@@ -33,6 +33,14 @@ _GH_FIELDS = (
 _LIFECYCLE_STATES = ("INTAKE", "ACR_SEAT", "FIX_R1", "FIX_R2", "READY_TO_LAND", "HELD_MATT", "SUPERSEDED_CANDIDATE")
 _HEAD_BOUND_STATES = ("ACR_SEAT", "FIX_R1", "FIX_R2", "READY_TO_LAND")
 _READY_MERGE_STATES = frozenset({"CLEAN", "HAS_HOOKS"})
+_FAILING_CHECK_STATES = frozenset({"FAILURE", "ERROR"})
+_FAILING_CHECK_CONCLUSIONS = frozenset({
+    "FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE",
+})
+_PENDING_CHECK_STATES = frozenset({"PENDING", "EXPECTED"})
+_PENDING_CHECK_STATUSES = frozenset({"QUEUED", "IN_PROGRESS", "PENDING", "WAITING", "REQUESTED"})
+_PASSING_CHECK_STATES = frozenset({"SUCCESS"})
+_PASSING_CHECK_CONCLUSIONS = frozenset({"SUCCESS", "NEUTRAL", "SKIPPED"})
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 _SCP_GITHUB_RE = re.compile(r"^(?:[A-Za-z0-9._-]+@)?github\.com:/*([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)/?$", re.IGNORECASE)
 _GIT_REPO_ENV_VARS = frozenset({
@@ -109,26 +117,42 @@ def _is_valid_status_check_rollup(status_check_rollup):
 def _rollup_ci(status_check_rollup):
     """Reduce gh's statusCheckRollup list to one state.
 
-    Returns one of: 'passing', 'failing', 'pending', 'none'. Color-independent
-    label; the frontend pairs it with an icon + text so status never rides on
-    color alone.
+    Returns one of: 'passing', 'failing', 'pending', 'unknown', 'none'.
+    Color-independent label; the frontend pairs it with an icon + text so
+    status never rides on color alone.
     """
     if not status_check_rollup:
         return "none"
     saw_pending = False
+    saw_unknown = False
     for check in status_check_rollup:
         # CheckRun uses `status`/`conclusion`; StatusContext uses `state`.
-        state = (check.get("state") or "").upper()
-        status = (check.get("status") or "").upper()
-        conclusion = (check.get("conclusion") or "").upper()
+        state = (check.get("state") or "").strip().upper()
+        status = (check.get("status") or "").strip().upper()
+        conclusion = (check.get("conclusion") or "").strip().upper()
 
-        if state in ("FAILURE", "ERROR") or conclusion in (
-            "FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE",
-        ):
+        if state in _FAILING_CHECK_STATES or conclusion in _FAILING_CHECK_CONCLUSIONS:
             return "failing"
-        if state == "PENDING" or status in ("QUEUED", "IN_PROGRESS", "PENDING", "WAITING"):
+        if state in _PENDING_CHECK_STATES or status in _PENDING_CHECK_STATUSES:
             saw_pending = True
-    return "pending" if saw_pending else "passing"
+            continue
+        if state and state not in _PASSING_CHECK_STATES:
+            saw_unknown = True
+            continue
+        if status and status != "COMPLETED":
+            saw_unknown = True
+            continue
+        if conclusion and conclusion not in _PASSING_CHECK_CONCLUSIONS:
+            saw_unknown = True
+            continue
+        if state in _PASSING_CHECK_STATES or conclusion in _PASSING_CHECK_CONCLUSIONS:
+            continue
+        saw_unknown = True
+    if saw_unknown:
+        return "unknown"
+    if saw_pending:
+        return "pending"
+    return "passing"
 
 
 def _blocker(ci, mergeable, is_draft, review_decision, merge_state=""):
@@ -142,6 +166,8 @@ def _blocker(ci, mergeable, is_draft, review_decision, merge_state=""):
         return "Merge conflict"
     if ci == "pending":
         return "CI pending"
+    if ci == "unknown":
+        return "CI status unknown"
     if (review_decision or "").upper() == "CHANGES_REQUESTED":
         return "Changes requested"
     if (review_decision or "").upper() == "REVIEW_REQUIRED":
@@ -181,7 +207,7 @@ def _classify_gh_pr(ci, mergeable, merge_state, is_draft, review):
         if review_u == "REVIEW_REQUIRED":
             return "INTAKE", "orchestrator", "seat"
         return "BLOCKED", "orchestrator", "unblock"
-    if ms not in _READY_MERGE_STATES or mergeable_u != "MERGEABLE":
+    if ci != "passing" or ms not in _READY_MERGE_STATES or mergeable_u != "MERGEABLE":
         if review_u != "APPROVED":
             return "INTAKE", "orchestrator", "seat"
         return "UNKNOWN", "orchestrator", "recheck"
@@ -260,6 +286,7 @@ def _read_pr_board(board_path):
             return False, f"Invalid lifecycle fields in pr-board.json for {repo}#{pr}", []
         raw_ci = str(row.get("ci") or row.get("ci_state") or "").strip().lower()
         rollup = row.get("statusCheckRollup")
+        has_explicit_ci = rollup is not None or bool(raw_ci)
         if rollup is not None:
             if not _is_valid_status_check_rollup(rollup):
                 return False, f"Invalid statusCheckRollup in pr-board.json for {repo}#{pr}", []
@@ -277,9 +304,24 @@ def _read_pr_board(board_path):
         if not (isinstance(raw_ms, str) and raw_ms.strip()):
             raw_ms = row.get("mergeStateStatus")
         merge_state = raw_ms.strip().upper() if isinstance(raw_ms, str) and raw_ms.strip() else ""
-        blocker = _blocker(ci, mergeable, is_draft, review, merge_state=merge_state) or {"READY_TO_LAND": None, "ACR_SEAT": "ACR review in progress", "FIX_R1": "Changes requested (fix r1)", "FIX_R2": "Changes requested (fix r2)", "HELD_MATT": "Held for Matt", "SUPERSEDED_CANDIDATE": "Superseded candidate", "INTAKE": "Awaiting review seat"}.get(state)
-        verdict = row.get("acr_verdict") or ("APPROVED" if state == "READY_TO_LAND" else "CHANGES_REQUESTED" if state in ("FIX_R1", "FIX_R2") else "PENDING" if state == "ACR_SEAT" else None)
-        prs.append({"repo": repo, "number": pr, "title": str(row.get("title") or f"{repo}#{pr}"), "branch": str(row.get("branch") or row.get("headRefName") or (head_sha[:8] if head_sha else "")), "head_sha": head_sha, "url": str(row.get("url") or f"https://github.com/{repo}/pull/{pr}"), "ci": ci, "mergeable": mergeable, "merge_state_status": merge_state or None, "is_draft": is_draft, "review_decision": review, "created_at": str(row.get("created_at") or row.get("createdAt") or ""), "lifecycle_state": state, "owner": owner.strip(), "next_action": action.strip(), "acr_verdict": verdict, "blocker": blocker, "has_pr": True})
+        explicit_blocker = _blocker(ci, mergeable, is_draft, review, merge_state=merge_state)
+        state_out, owner_out, action_out = state, owner.strip(), action.strip()
+        if state_out == "READY_TO_LAND" and (explicit_blocker is not None or (has_explicit_ci and ci != "passing")):
+            state_out, owner_out, action_out = _classify_gh_pr(ci, mergeable, merge_state, is_draft, review)
+            if state_out == "READY_TO_LAND" or action_out.lower() == "land":
+                state_out, owner_out, action_out = "UNKNOWN", "orchestrator", "recheck"
+        blocker = explicit_blocker or {
+            "READY_TO_LAND": None,
+            "ACR_SEAT": "ACR review in progress",
+            "FIX_R1": "Changes requested (fix r1)",
+            "FIX_R2": "Changes requested (fix r2)",
+            "HELD_MATT": "Held for Matt",
+            "SUPERSEDED_CANDIDATE": "Superseded candidate",
+            "INTAKE": "Awaiting review seat",
+            "UNKNOWN": "CI status unknown" if has_explicit_ci and ci != "passing" else "Merge readiness unknown",
+        }.get(state_out)
+        verdict = row.get("acr_verdict") or ("APPROVED" if state_out == "READY_TO_LAND" else "CHANGES_REQUESTED" if state_out in ("FIX_R1", "FIX_R2") else "PENDING" if state_out == "ACR_SEAT" else None)
+        prs.append({"repo": repo, "number": pr, "title": str(row.get("title") or f"{repo}#{pr}"), "branch": str(row.get("branch") or row.get("headRefName") or (head_sha[:8] if head_sha else "")), "head_sha": head_sha, "url": str(row.get("url") or f"https://github.com/{repo}/pull/{pr}"), "ci": ci, "mergeable": mergeable, "merge_state_status": merge_state or None, "is_draft": is_draft, "review_decision": review, "created_at": str(row.get("created_at") or row.get("createdAt") or ""), "lifecycle_state": state_out, "owner": owner_out, "next_action": action_out, "acr_verdict": verdict, "blocker": blocker, "has_pr": True})
     prs.sort(key=lambda p: (p["repo"].lower(), -(p["number"] or 0)))
     return True, None, prs
 
