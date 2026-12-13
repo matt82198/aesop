@@ -752,7 +752,8 @@ def arm_auto_merge(pr_number, head, repo=None):
     return True, ""
 
 
-def recheck_before_arm(pr_number, planned_head, *, repo, trunk, ledger_path):
+def recheck_before_arm(pr_number, planned_head, *, repo, trunk, ledger_path,
+                       held_matt_prs=None, manifest_path=None):
     """Re-read everything an arm depends on, immediately before that arm (rule b).
 
     Returns (ok, head, reason). ok is True only when the PR is still OPEN, not a
@@ -768,7 +769,17 @@ def recheck_before_arm(pr_number, planned_head, *, repo, trunk, ledger_path):
         return False, "", "gh read failed: %s" % exc
     head = state["headRefOid"]
     changes = []
-    if has_held_matt_label(state):
+    if manifest_path is not None:
+        try:
+            active_now, _, _ = load_repos_manifest(manifest_path)
+            entry = next((e for e in active_now if e["repo"].lower() == _norm_repo_key(repo)), None)
+            if entry is None:
+                changes.append("repo %s not active in manifest" % repo)
+            elif pr_number in entry["held_matt_prs"]:
+                changes.append("HELD_MATT")
+        except ManifestError as exc:
+            changes.append("repos manifest invalid: %s" % exc)
+    if (pr_number in (held_matt_prs or ()) or has_held_matt_label(state)) and "HELD_MATT" not in changes:
         changes.append("HELD_MATT")
     if state.get("state") != "OPEN":
         changes.append("PR is %s" % state.get("state"))
@@ -798,12 +809,13 @@ def recheck_before_arm(pr_number, planned_head, *, repo, trunk, ledger_path):
     return True, head, ""
 
 
-def make_arm_recheck(repo, trunk, ledger_path):
+def make_arm_recheck(repo, trunk, ledger_path, held_matt_prs=None, manifest_path=None):
     """Bind recheck_before_arm to one sweep's repo, trunk and ledger path, in the
     (pr_number, planned_head) shape execute_plan expects."""
     def arm_recheck(pr_number, planned_head):
         return recheck_before_arm(pr_number, planned_head, repo=repo, trunk=trunk,
-                                  ledger_path=ledger_path)
+                                  ledger_path=ledger_path, held_matt_prs=held_matt_prs,
+                                  manifest_path=manifest_path)
     return arm_recheck
 
 
@@ -996,7 +1008,7 @@ def _format_review_ledger_label(examined_paths):
 
 
 def build_plan(open_prs, repo, now, queue_path, behind_cap=DEFAULT_BEHIND_CAP,
-               review_ledger=None):
+               review_ledger=None, *, held_matt_prs=None, trunk=None, fail_closed_reads=False):
     """Pure(ish) planning pass: gh reads only, no mutation. Returns a list of action
     dicts consumed by execute_plan(). `review_ledger` is the ACR ledger path (None
     means no verdict can be found, so nothing is armed).
@@ -1010,7 +1022,7 @@ def build_plan(open_prs, repo, now, queue_path, behind_cap=DEFAULT_BEHIND_CAP,
     # which has no protection and no CI, and `gh pr view` would then report MERGED
     # for content that never reached the trunk. A stacked PR found armed at the
     # fresh read with no approving verdict for its head is disarmed like any other.
-    trunk = default_branch(repo)
+    trunk = default_branch(repo) if trunk is None else trunk
     open_by_head = {p.get("headRefName"): p["number"] for p in open_prs
                     if p.get("headRefName")}
     ledger_row_lists, verdict_error, examined_paths = _load_review_ledgers_with_paths(review_ledger)
@@ -1025,10 +1037,10 @@ def build_plan(open_prs, repo, now, queue_path, behind_cap=DEFAULT_BEHIND_CAP,
               "disarmed." % (ledger_text, " ".join(verdict_error.split()),
                              REVIEW_LEDGER_ENV), file=sys.stderr)
     disarm_nums = set()
-    held_matt_nums = set()
+    held_matt_nums = set(held_matt_prs or ())
     for p in open_prs:
         num = p["number"]
-        if has_held_matt_label(p):
+        if num in held_matt_nums or has_held_matt_label(p):
             held_matt_nums.add(num)
             actions.append({"kind": "hold", "pr": num, "url": p.get("url", ""),
                             "head": p.get("headRefOid", "") or "",
@@ -1037,6 +1049,8 @@ def build_plan(open_prs, repo, now, queue_path, behind_cap=DEFAULT_BEHIND_CAP,
         try:
             state = read_pr_state(num, repo)
         except GhError as exc:
+            if fail_closed_reads:
+                raise
             actions.append({"kind": "hold", "pr": num, "url": p.get("url", ""), "head": "",
                             "reason": "gh read failed: %s" % exc})
             continue
@@ -1307,16 +1321,101 @@ def execute_plan(actions, repo, dry_run, queue_path, log_path=None, arm_recheck=
     return lines, results
 
 
+def _run_multi_repo_manifest(args, parsed_manifest, queue_path, log_path, now, ledger_resolver):
+    active_entries, excluded_repos, held_repos = parsed_manifest
+    # Phase 1: all reads and planning across every active repo before any write.
+    planned = []
+    for entry in active_entries:
+        repo = entry["repo"]
+        try:
+            trunk = default_branch(repo, reject_archived=True)
+        except GhError as exc:
+            print("ERROR: read failed, acted on nothing: %s" % exc, file=sys.stderr)
+            return 3
+        try:
+            prs = list_open_prs(repo)
+        except GhError as exc:
+            print("ERROR: failed to list PRs for %s: %s" % (repo, exc), file=sys.stderr)
+            return 2
+        draft_count = sum(1 for p in prs if p.get("isDraft"))
+        open_prs = [p for p in prs if not p.get("isDraft")]
+        try:
+            actions = build_plan(open_prs, repo, now, queue_path, behind_cap=args.behind_cap,
+                                 review_ledger=ledger_resolver, held_matt_prs=entry["held_matt_prs"],
+                                 trunk=trunk, fail_closed_reads=True)
+        except GhError as exc:
+            print("ERROR: read failed, acted on nothing: %s" % exc, file=sys.stderr)
+            return 3
+        planned.append((repo, trunk, entry["held_matt_prs"], open_prs, draft_count, actions))
+    # Phase 2: preflight succeeded across all repos; flush pending receipts then execute.
+    if not args.dry_run:
+        _flush_receipts_if_possible()
+    all_lines, per_repo = [], {}
+    totals = {"armed": 0, "stacked_refused": 0, "behind_refused": 0, "signaled": 0,
+              "retriggered": 0, "disarmed": 0, "held": 0, "errors": []}
+    total_open, total_drafts = 0, 0
+    for ex in excluded_repos:
+        all_lines.append("SKIP-REPO %s (%s)" % (ex["repo"], ex["reason"]))
+    for hrepo in held_repos:
+        all_lines.append("HOLD-REPO %s (HELD_MATT)" % hrepo)
+    for repo, trunk, held_prs, open_prs, draft_count, actions in planned:
+        total_open += len(open_prs)
+        total_drafts += draft_count
+        arm_recheck = (None if args.dry_run or not any(a["kind"] == "arm" for a in actions)
+                       else make_arm_recheck(repo, trunk, ledger_resolver, held_matt_prs=held_prs,
+                                             manifest_path=args.repos_manifest))
+        try:
+            lines, res = execute_plan(actions, repo, args.dry_run, queue_path, log_path,
+                                      arm_recheck=arm_recheck)
+        except GhError as exc:
+            print("ERROR: write failed, sweep stopped: %s" % exc, file=sys.stderr)
+            return 1
+        all_lines.extend("[%s] %s" % (repo, ln) for ln in lines)
+        per_repo[repo] = {"open_prs": len(open_prs), "draft_skipped": draft_count, "results": res}
+        for k in ("armed", "stacked_refused", "behind_refused", "signaled", "retriggered", "disarmed", "held"):
+            totals[k] += res.get(k, 0)
+        totals["errors"].extend("[%s] %s" % (repo, e) for e in res["errors"])
+    prefix = "[DRY-RUN] " if args.dry_run else ""
+    for line in all_lines:
+        print(prefix + line)
+    if args.json:
+        print(json.dumps({
+            "dry_run": args.dry_run, "repos_swept": [r[0] for r in planned],
+            "excluded_repos": excluded_repos, "held_repos": held_repos,
+            "open_prs": total_open, "draft_skipped": total_drafts,
+            "plan": all_lines, "per_repo": per_repo, "results": totals,
+        }, indent=2))
+    if totals["errors"]:
+        print("ERROR: %d PR action(s) failed:" % len(totals["errors"]), file=sys.stderr)
+        for message in totals["errors"]:
+            print("ERROR: " + message, file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--dry-run", action="store_true", help="print the plan, act on nothing")
     parser.add_argument("--json", action="store_true", help="also print a JSON summary")
     parser.add_argument("--repo", help="owner/name (default: resolved via `gh repo view`)")
+    parser.add_argument("--repos-manifest", help="JSON manifest of fleet repos (mutually exclusive with --repo)")
     parser.add_argument("--queue-path", help="override signal-hub queue path (testing)")
     parser.add_argument("--behind-cap", type=int, default=DEFAULT_BEHIND_CAP,
                          help="max BEHIND PRs reported per run (default 2; never server-updated)")
     parser.add_argument("--log-path", help="override sweep log path (testing)")
     args = parser.parse_args(argv)
+
+    if args.repo is not None and args.repos_manifest is not None:
+        print("ERROR: --repo and --repos-manifest are mutually exclusive", file=sys.stderr)
+        return 2
+
+    parsed_manifest = None
+    if args.repos_manifest is not None:
+        try:
+            parsed_manifest = load_repos_manifest(args.repos_manifest)
+        except ManifestError as exc:
+            print("ERROR: invalid repos manifest: %s" % exc, file=sys.stderr)
+            return 2
 
     if not gh_auth_ok():
         print("ERROR: gh auth missing or invalid -- run `gh auth login` first", file=sys.stderr)
@@ -1326,10 +1425,9 @@ def main(argv=None):
     # session-independent actor that completes receipt publication.
     # Errors are logged but do not block the sweep. A dry run posts
     # nothing, so it skips the flush (receipts post to GitHub commits).
-    if not args.dry_run:
+    if args.repos_manifest is None and not args.dry_run:
         _flush_receipts_if_possible()
 
-    repo = resolve_repo(args.repo)
     # Fail closed before any write: a default queue/log path needs the conductor root,
     # and an unresolved root must never be guessed (exit 2, nothing acted on).
     try:
@@ -1338,6 +1436,14 @@ def main(argv=None):
     except ConductorRootUnresolved as exc:
         print("ERROR: %s" % exc, file=sys.stderr)
         return 2
+
+    if args.repos_manifest is not None:
+        return _run_multi_repo_manifest(
+            args, parsed_manifest, queue_path,
+            Path(args.log_path) if args.log_path else default_log,
+            datetime.now(timezone.utc), default_review_ledger_paths)
+
+    repo = resolve_repo(args.repo)
 
     try:
         prs = list_open_prs(repo)
