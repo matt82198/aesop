@@ -93,7 +93,7 @@ def git_facts(repo, base, head):
     headers = git_output(repo, "cat-file", "-p", head).partition(b"\n\n")[0]
     parents = re.findall(rb"^parent ([0-9a-f]+)$", headers, re.M)
     if parents:
-        names = git_output(repo, "diff", "--name-only", "-z", parents[0].decode("ascii"), head)
+        names = git_output(repo, "diff", "--no-renames", "--name-only", "-z", parents[0].decode("ascii"), head)
     else:
         names = git_output(repo, "ls-tree", "-r", "--name-only", "-z", head)
     count = None
@@ -191,7 +191,7 @@ def batch_self_checks(manifest, bash=None):
         return grade_suite(run(command, cwd=str(root), timeout_s=900), command, manifest)
 
     if commands is not None:
-        first = [run_suite(commands[0])] if items else []
+        first = [run_suite(commands[0])]
         with ThreadPoolExecutor() as pool:
             suites = first + list(pool.map(run_suite, commands[len(first):]))
         result["integrations"] = [{"index": i, "command": commands[i], **s} for i, s in enumerate(suites)]
@@ -225,7 +225,7 @@ def main():
         if args.command == "git":
             value = git_facts(args.repo, args.base, args.head)
         elif args.command in ("owners", "self"):
-            payload = sys.stdin.read() if str(args.manifest) == "-" else args.manifest.read_text(encoding="utf-8")
+            payload = (sys.stdin.buffer.read().decode("utf-8") if hasattr(sys.stdin, "buffer") else sys.stdin.read()) if str(args.manifest) == "-" else args.manifest.read_text(encoding="utf-8")
             if args.command == "self" and args.url_encoded:
                 payload = unquote(payload, errors="strict")
             manifest = json.loads(payload)
