@@ -357,12 +357,19 @@ class Store:
                 out.append(ev)
         return out
 
-    def _prepare_tail_under_lock(self, files):
-        """Verify framing under _append_lock, recover a head-proven trailing LF, return (last, seq)."""
-        prev_raw = None
-        last_raw = None
-        last_ev = None
-        tail_file = None
+    def _prepare_tail_under_lock(self, files, target):
+        """Validate full v2 chain under _append_lock, recover head-proven LF, sync durability."""
+        self.__dict__.pop("_locked_meta", None)
+        meta_path = self.path / "store.json"
+        try:
+            meta = json.loads(_read_meta_with_retry(meta_path))
+        except (OSError, ValueError) as exc:
+            raise StoreError("cannot read %s: %s" % (meta_path, exc))
+        if not isinstance(meta, dict):
+            raise StoreError("%s must hold a JSON object" % meta_path)
+        head = meta.get("head")
+        prev_raw = last_raw = last_ev = tail_file = None
+        expected_seq = 0
         tail_unterminated = False
         for idx, f in enumerate(files):
             lines, unterminated = self._framed_lines(f)
@@ -378,49 +385,63 @@ class Store:
                 if not isinstance(obj, dict):
                     raise StoreError("non-object JSON record in %s:%d; append refused, nothing written"
                                      % (f.name, lno))
-                last_ev = obj
+                expected_seq += 1
+                seq = obj.get("seq")
+                want_prev = "" if last_raw is None else line_sha(last_raw)
+                if (obj.get("v") != 2 or isinstance(obj.get("v"), bool)
+                        or not isinstance(seq, int) or isinstance(seq, bool)
+                        or seq != expected_seq or obj.get("prev") != want_prev):
+                    raise StoreError("broken chain at %s:%d; append refused, nothing written"
+                                     % (f.name, lno))
+                prev_raw, last_raw, last_ev = last_raw, raw, obj
             if unterminated and idx != len(files) - 1:
                 raise StoreError("missing trailing newline in %s; append refused, nothing written" % f.name)
-            if not lines:
-                continue
-            prev_raw = lines[-2] if len(lines) >= 2 else last_raw
-            last_raw = lines[-1]
-            tail_file = f
-            tail_unterminated = unterminated
+            if lines:
+                tail_file, tail_unterminated = f, unterminated
+        pending_marker = self.path / ".recovery-sync-pending"
         if last_raw is None:
-            return None, 0
-        ev = last_ev
-        seq = ev.get("seq")
-        if not isinstance(seq, int) or isinstance(seq, bool) or seq < 1:
-            raise StoreError("malformed last line in %s; append refused, nothing written" % tail_file.name)
+            if head is not None:
+                raise StoreError("store.json head does not match empty store; append refused, nothing written")
+            if pending_marker.exists():
+                pending_marker.unlink()
+            return None, 0, dict(meta)
+        tail_sha = line_sha(last_raw)
         if tail_unterminated:
-            meta_path = self.path / "store.json"
-            try:
-                meta = json.loads(_read_meta_with_retry(meta_path))
-            except (OSError, ValueError) as exc:
-                raise StoreError("cannot read %s: %s" % (meta_path, exc))
-            head = meta.get("head") if isinstance(meta, dict) else None
-            chain_ok = False
-            if (tail_file == files[-1] and _is_sha256(head) and line_sha(last_raw) == head
-                    and ev.get("v") == 2 and encode_event(ev) == last_raw):
-                if prev_raw is None:
-                    chain_ok = (ev.get("prev") == "" and seq == 1)
-                else:
-                    try:
-                        prev_ev = json.loads(prev_raw.decode("utf-8"))
-                    except (UnicodeDecodeError, ValueError):
-                        prev_ev = None
-                    pseq = prev_ev.get("seq") if isinstance(prev_ev, dict) else None
-                    chain_ok = (isinstance(pseq, int) and not isinstance(pseq, bool)
-                                and seq == pseq + 1 and ev.get("prev") == line_sha(prev_raw))
-            if not chain_ok:
+            if not (tail_file == files[-1] and _is_sha256(head) and head == tail_sha
+                    and encode_event(last_ev) == last_raw):
                 raise StoreError("unterminated ambiguous tail in %s; append refused, nothing written"
                                  % tail_file.name)
+        else:
+            head_exact = _is_sha256(head) and head == tail_sha
+            crash_behind = (
+                encode_event(last_ev) == last_raw
+                and ((prev_raw is None and head is None and expected_seq == 1)
+                     or (prev_raw is not None and _is_sha256(head) and head == line_sha(prev_raw)))
+            )
+            if not (head_exact or crash_behind):
+                raise StoreError("store.json head does not match tail in %s; append refused, nothing written"
+                                 % tail_file.name)
+        tail_synced = False
+        if tail_unterminated:
+            pending_marker.write_text(tail_file.name, encoding="utf-8")
             with open(tail_file, "ab") as rfh:
                 rfh.write(b"\n")
                 rfh.flush()
                 os.fsync(rfh.fileno())
-        return last_raw, seq
+            pending_marker.unlink()
+            tail_synced = True
+        elif pending_marker.exists():
+            p_name = pending_marker.read_text(encoding="utf-8").strip()
+            p_file = (self.events_dir / p_name) if (p_name and DAY_FILE.match(p_name)) else tail_file
+            if p_file is not None and p_file.exists():
+                with open(p_file, "ab") as pfh:
+                    os.fsync(pfh.fileno())
+            pending_marker.unlink()
+            tail_synced = (p_file == tail_file)
+        if tail_file is not None and target != tail_file and not tail_synced:
+            with open(tail_file, "ab") as pfh:
+                os.fsync(pfh.fileno())
+        return last_raw, expected_seq, dict(meta)
 
     def _tail(self):
         """(last line bytes, last seq) across the store, or (None, 0)."""
@@ -452,16 +473,19 @@ class Store:
             if files and day < files[-1].stem:
                 raise StoreError("ts %s is older than latest day file %s"
                                  % (ts, files[-1].name))
-            last, seq = self._prepare_tail_under_lock(files)
+            target = self.events_dir / (day + ".jsonl")
+            last, seq, meta = self._prepare_tail_under_lock(files, target)
             event = {"v": 2, "ts": ts, "seq": seq + 1, "kind": kind, "actor": actor,
                      "session": session or "", "text": text, "refs": dict(refs or {}),
                      "prev": line_sha(last) if last is not None else ""}
-            target = self.events_dir / (day + ".jsonl")
             encoded = encode_event(event)
             # A crash after this line and before _write_head leaves store.json head stale:
             # verify reports it, and the next locked append rewrites head, so it self-repairs.
             with open(target, "ab") as fh:
                 fh.write(encoded + b"\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            self._locked_meta = meta
             try:
                 self._write_head(line_sha(encoded))
             except (OSError, StoreError) as exc:
@@ -471,6 +495,8 @@ class Store:
                 raise cls("store.json head update failed after the line was appended "
                           "(event durable at seq %d; do not retry): %s"
                           % (event["seq"], exc)) from exc
+            finally:
+                self.__dict__.pop("_locked_meta", None)
         return event
 
     def _write_head(self, head):
@@ -481,7 +507,9 @@ class Store:
         to check. Only the one key changes; other keys are kept.
         """
         meta_path = self.path / "store.json"
-        meta = json.loads(_read_meta_with_retry(meta_path))
+        meta = self.__dict__.pop("_locked_meta", None)
+        if meta is None:
+            meta = json.loads(_read_meta_with_retry(meta_path))
         meta["head"] = head
         tmp = self.path / "store.json.tmp"
         try:
@@ -543,9 +571,9 @@ class Store:
                                     % where)
                 seq = ev.get("seq")
                 if v2:
-                    if ev.get("v") != 2:
+                    if ev.get("v") != 2 or isinstance(ev.get("v"), bool):
                         problems.append("%s: v is not 2" % where)
-                    if seq != last_seq + 1:
+                    if isinstance(seq, bool) or seq != last_seq + 1:
                         problems.append("%s: seq %r, expected %d" % (where, seq, last_seq + 1))
                 elif not isinstance(seq, int) or seq != file_seq + 1 and not (
                         n == 1 and seq == last_seq + 1):

@@ -584,190 +584,176 @@ class StoreFramingAndRecoveryTests(unittest.TestCase):
                 loaded = Store(root).load()
                 self.assertEqual([e["seq"] for e in loaded], list(range(1, expect_count + 1)))
 
+    def _assert_refused(self, root, day, *, expect_prefix="", check_verify=True, check_load=True,
+                        next_ts="2026-10-02T10:00:00Z", label=""):
+        before_day = day.read_bytes() if day is not None else None
+        before_meta = (root / "store.json").read_bytes()
+        if check_verify:
+            problems = Store(root).verify()
+            if expect_prefix:
+                self.assertTrue(any(p.startswith(expect_prefix) for p in problems), "%s: %r" % (label, problems))
+            else:
+                self.assertTrue(problems, label)
+        if check_load:
+            with self.assertRaises(StoreError):
+                Store(root).load()
+        with self.assertRaises(StoreError):
+            Store(root).append("note", "o", "next", ts=next_ts)
+        if day is not None:
+            self.assertEqual(day.read_bytes(), before_day)
+        self.assertEqual((root / "store.json").read_bytes(), before_meta)
+
     def test_f3_ambiguous_unterminated_tails_refused_without_writing(self):
         from event_store.store import encode_event
-        # (a) 2-byte truncation (missing '}\n')
-        root_2b = self._seed("f3-2byte", [("one", "2026-10-01T10:00:00Z")])
-        d_2b = root_2b / "events" / "2026-10-01.jsonl"
-        d_2b.write_bytes(d_2b.read_bytes()[:-2])
-        # (b) uncommitted unterminated seq=2 while head still points to seq=1
-        root_uncomm = self._seed("f3-uncomm", [("one", "2026-10-01T10:00:00Z")])
-        d_uncomm = root_uncomm / "events" / "2026-10-01.jsonl"
-        rec1 = d_uncomm.read_bytes()[:-1]
-        rec2 = encode_event({"v": 2, "ts": "2026-10-01T11:00:00Z", "seq": 2, "kind": "note",
-                             "actor": "o", "session": "", "text": "two", "refs": {}, "prev": sha(rec1)})
-        d_uncomm.write_bytes(rec1 + b"\n" + rec2)
-        # (c) trailing space instead of '\n' (valid JSON, sha != head)
-        root_sp = self._seed("f3-space", [("one", "2026-10-01T10:00:00Z")])
-        d_sp = root_sp / "events" / "2026-10-01.jsonl"
-        d_sp.write_bytes(d_sp.read_bytes()[:-1] + b" ")
-        # (d) missing head in store.json with unterminated tail
-        root_nohead = self._seed("f3-nohead", [("one", "2026-10-01T10:00:00Z")])
-        d_nh = root_nohead / "events" / "2026-10-01.jsonl"
-        d_nh.write_bytes(d_nh.read_bytes()[:-1])
-        (root_nohead / "store.json").write_text(json.dumps({"project": "keyrun", "schema": 2}), encoding="utf-8")
-        # (e) matching head on unterminated seq=2 whose prev does not match seq=1
-        root_badprev = self._seed("f3-badprev", [("one", "2026-10-01T10:00:00Z")])
-        d_bp = root_badprev / "events" / "2026-10-01.jsonl"
-        r1 = d_bp.read_bytes()[:-1]
-        bad_r2 = encode_event({"v": 2, "ts": "2026-10-01T11:00:00Z", "seq": 2, "kind": "note",
-                               "actor": "o", "session": "", "text": "two", "refs": {}, "prev": "0" * 64})
-        d_bp.write_bytes(r1 + b"\n" + bad_r2)
-        (root_badprev / "store.json").write_text(
-            json.dumps({"project": "keyrun", "schema": 2, "head": sha(bad_r2)}), encoding="utf-8")
-        for label, root, day in [
-            ("2-byte-trunc", root_2b, d_2b), ("uncommitted-seq2", root_uncomm, d_uncomm),
-            ("trailing-space", root_sp, d_sp), ("missing-head", root_nohead, d_nh),
-            ("broken-prev-chain", root_badprev, d_bp),
+        def _case(name, fn):
+            r = self._seed("f3-" + name, [("one", "2026-10-01T10:00:00Z")])
+            d = r / "events" / "2026-10-01.jsonl"
+            fn(r, d)
+            return r, d
+        def _uncomm(r, d):
+            r1 = d.read_bytes()[:-1]
+            r2 = encode_event({"v": 2, "ts": "2026-10-01T11:00:00Z", "seq": 2, "kind": "note",
+                               "actor": "o", "session": "", "text": "two", "refs": {}, "prev": sha(r1)})
+            d.write_bytes(r1 + b"\n" + r2)
+        def _badprev(r, d):
+            r1 = d.read_bytes()[:-1]
+            bad = encode_event({"v": 2, "ts": "2026-10-01T11:00:00Z", "seq": 2, "kind": "note",
+                                "actor": "o", "session": "", "text": "two", "refs": {}, "prev": "0" * 64})
+            d.write_bytes(r1 + b"\n" + bad)
+            (r / "store.json").write_text(json.dumps({"project": "keyrun", "schema": 2, "head": sha(bad)}), encoding="utf-8")
+        for label, fn in [
+            ("2-byte-trunc", lambda r, d: d.write_bytes(d.read_bytes()[:-2])),
+            ("uncommitted-seq2", _uncomm),
+            ("trailing-space", lambda r, d: d.write_bytes(d.read_bytes()[:-1] + b" ")),
+            ("missing-head", lambda r, d: (d.write_bytes(d.read_bytes()[:-1]),
+                                           (r / "store.json").write_text(json.dumps({"project": "keyrun", "schema": 2}), encoding="utf-8"))),
+            ("broken-prev-chain", _badprev),
         ]:
             with self.subTest(case=label):
-                before_day = day.read_bytes()
-                before_meta = (root / "store.json").read_bytes()
-                with self.assertRaises(StoreError):
-                    Store(root).append("note", "o", "next", ts="2026-10-01T12:00:00Z")
-                self.assertEqual(day.read_bytes(), before_day)
-                self.assertEqual((root / "store.json").read_bytes(), before_meta)
+                root, day = _case(label, fn)
+                self._assert_refused(root, day, check_verify=False, check_load=False, next_ts="2026-10-01T12:00:00Z", label=label)
 
     def test_f4_every_record_boundary_checked_by_verify_load_and_append(self):
-        def mutate_leading_blank(root):
-            d = root / "events" / "2026-10-01.jsonl"
-            d.write_bytes(b"\n" + d.read_bytes())
-            return d, "2026-10-01.jsonl:1:"
-
-        def mutate_middle_blank(root):
-            d = root / "events" / "2026-10-01.jsonl"
-            lines = d.read_bytes().split(b"\n")[:-1]
-            d.write_bytes(lines[0] + b"\n\n" + lines[1] + b"\n")
-            return d, "2026-10-01.jsonl:2:"
-
-        def mutate_trailing_blank(root):
-            d = root / "events" / "2026-10-02.jsonl"
-            d.write_bytes(d.read_bytes() + b"\n")
-            return d, "2026-10-02.jsonl:2:"
-
-        def mutate_earlier_day_no_lf(root):
-            d = root / "events" / "2026-10-01.jsonl"
-            d.write_bytes(d.read_bytes()[:-1])
-            return d, "2026-10-01.jsonl:2:"
-
-        def mutate_crlf(root):
-            d = root / "events" / "2026-10-02.jsonl"
-            d.write_bytes(d.read_bytes().replace(b"\n", b"\r\n"))
-            return d, "2026-10-02.jsonl:1:"
-
-        base_events = [
-            ("one", "2026-10-01T10:00:00Z"),
-            ("two", "2026-10-01T11:00:00Z"),
-            ("three", "2026-10-02T09:00:00Z"),
-        ]
-        for label, mutator in [
-            ("leading-blank", mutate_leading_blank),
-            ("middle-blank", mutate_middle_blank),
-            ("trailing-blank", mutate_trailing_blank),
-            ("earlier-day-missing-lf", mutate_earlier_day_no_lf),
-            ("crlf", mutate_crlf),
+        base = [("one", "2026-10-01T10:00:00Z"), ("two", "2026-10-01T11:00:00Z"), ("three", "2026-10-02T09:00:00Z")]
+        def _mut(day_name, prefix, fn):
+            def _run(root):
+                d = root / "events" / day_name
+                d.write_bytes(fn(d.read_bytes()))
+                return d, prefix
+            return _run
+        for label, mut in [
+            ("leading-blank", _mut("2026-10-01.jsonl", "2026-10-01.jsonl:1:", lambda b: b"\n" + b)),
+            ("middle-blank", _mut("2026-10-01.jsonl", "2026-10-01.jsonl:2:", lambda b: b"\n\n".join(b.split(b"\n")[:-1]) + b"\n")),
+            ("trailing-blank", _mut("2026-10-02.jsonl", "2026-10-02.jsonl:2:", lambda b: b + b"\n")),
+            ("earlier-day-missing-lf", _mut("2026-10-01.jsonl", "2026-10-01.jsonl:2:", lambda b: b[:-1])),
+            ("crlf", _mut("2026-10-02.jsonl", "2026-10-02.jsonl:1:", lambda b: b.replace(b"\n", b"\r\n"))),
         ]:
             with self.subTest(case=label):
-                root = self._seed("f4-" + label, base_events)
-                day, expect_prefix = mutator(root)
-                before_day = day.read_bytes()
-                before_meta = (root / "store.json").read_bytes()
-                problems = Store(root).verify()
-                self.assertTrue(any(p.startswith(expect_prefix) for p in problems),
-                                "%s: %r" % (label, problems))
-                with self.assertRaises(StoreError):
-                    Store(root).load()
-                with self.assertRaises(StoreError):
-                    Store(root).append("note", "o", "four", ts="2026-10-02T10:00:00Z")
-                self.assertEqual(day.read_bytes(), before_day)
-                self.assertEqual((root / "store.json").read_bytes(), before_meta)
+                root = self._seed("f4-" + label, base)
+                day, prefix = mut(root)
+                self._assert_refused(root, day, expect_prefix=prefix, label=label)
 
     def test_f5_whitespace_only_record_before_valid_tail_refused_by_verify_load_and_append(self):
-        base_events = [("one", "2026-10-01T10:00:00Z"), ("two", "2026-10-01T11:00:00Z")]
+        base = [("one", "2026-10-01T10:00:00Z"), ("two", "2026-10-01T11:00:00Z")]
         for label, make_bytes in [
-            ("middle-spaces-tabs", lambda lines: lines[0] + b"\n   \t  \n" + lines[1] + b"\n"),
-            ("leading-spaces", lambda lines: b"   \n" + lines[0] + b"\n" + lines[1] + b"\n"),
+            ("middle-spaces-tabs", lambda ls: ls[0] + b"\n   \t  \n" + ls[1] + b"\n"),
+            ("leading-spaces", lambda ls: b"   \n" + ls[0] + b"\n" + ls[1] + b"\n"),
         ]:
             with self.subTest(case=label):
-                root = self._seed("f5-" + label, base_events)
+                root = self._seed("f5-" + label, base)
                 day = root / "events" / "2026-10-01.jsonl"
-                lines = day.read_bytes().split(b"\n")[:-1]
-                day.write_bytes(make_bytes(lines))
-                before_day = day.read_bytes()
-                before_meta = (root / "store.json").read_bytes()
-                problems = Store(root).verify()
-                self.assertTrue(any("2026-10-01.jsonl:" in p for p in problems), problems)
-                with self.assertRaises(StoreError):
-                    Store(root).load()
-                with self.assertRaises(StoreError):
-                    Store(root).append("note", "o", "three", ts="2026-10-01T12:00:00Z")
-                self.assertEqual(day.read_bytes(), before_day)
-                self.assertEqual((root / "store.json").read_bytes(), before_meta)
+                day.write_bytes(make_bytes(day.read_bytes().split(b"\n")[:-1]))
+                self._assert_refused(root, day, expect_prefix="2026-10-01.jsonl:", next_ts="2026-10-01T12:00:00Z", label=label)
 
     def test_f6_cross_day_delimiter_recovery_fsyncs_repaired_file_before_next_day_write(self):
         from unittest import mock
         root = self._seed("f6-fsync", [("one", "2026-10-01T10:00:00Z")])
-        day1 = root / "events" / "2026-10-01.jsonl"
-        day2 = root / "events" / "2026-10-02.jsonl"
+        day1, day2 = root / "events" / "2026-10-01.jsonl", root / "events" / "2026-10-02.jsonl"
         day1.write_bytes(day1.read_bytes()[:-1])
-        real_fsync = os.fsync
-        observed = []
-
+        real_fsync, observed = os.fsync, []
         def spy_fsync(fd):
-            observed.append((
-                os.path.samestat(os.fstat(fd), day1.stat()),
-                day1.read_bytes().endswith(b"\n"),
-                day2.exists(),
-            ))
+            observed.append((os.path.samestat(os.fstat(fd), day1.stat()), day1.read_bytes().endswith(b"\n"), day2.exists()))
             return real_fsync(fd)
-
         with mock.patch("event_store.store.os.fsync", side_effect=spy_fsync):
             ev2 = Store(root).append("note", "o", "two", ts="2026-10-02T09:00:00Z")
         self.assertEqual(ev2["seq"], 2)
-        self.assertEqual(observed, [(True, True, False)])
+        self.assertEqual(observed, [(True, True, False), (False, True, True)])
         self.assertEqual(Store(root).verify(), [])
 
-    def test_f7_joined_records_and_non_object_lines_refused_by_verify_load_and_append(self):
-        same_day = [
-            ("one", "2026-10-01T10:00:00Z"),
-            ("two", "2026-10-01T11:00:00Z"),
-            ("three", "2026-10-01T12:00:00Z"),
-        ]
-        two_day = [
-            ("one", "2026-10-01T10:00:00Z"),
-            ("two", "2026-10-01T11:00:00Z"),
-            ("three", "2026-10-02T09:00:00Z"),
-        ]
-        cases = [
-            ("same-day-joined-1-2-before-valid-3", same_day,
-             lambda ls: ls[0] + ls[1] + b"\n" + ls[2] + b"\n"),
-            ("same-day-space-joined-1-2-before-valid-3", same_day,
-             lambda ls: ls[0] + b" " + ls[1] + b"\n" + ls[2] + b"\n"),
-            ("same-day-cr-joined-1-2-before-valid-3", same_day,
-             lambda ls: ls[0] + b"\r" + ls[1] + b"\n" + ls[2] + b"\n"),
-            ("earlier-day-joined-1-2-later-day-valid-3", two_day,
-             lambda ls: ls[0] + ls[1] + b"\n"),
-            ("tail-joined-2-3", same_day,
-             lambda ls: ls[0] + b"\n" + ls[1] + ls[2] + b"\n"),
-            ("non-object-json-line-before-valid-tail", same_day[:2],
-             lambda ls: b"[1,2]\n" + ls[1] + b"\n"),
-        ]
-        for label, events, mutate in cases:
+    def test_f7_full_chain_lost_record_joined_line_missing_lf_and_failed_fsync_table(self):
+        from unittest import mock
+        from event_store.store import encode_event
+        d1_only = [("one", "2026-10-01T10:00:00Z"), ("two", "2026-10-01T11:00:00Z"), ("three", "2026-10-01T12:00:00Z")]
+        two_day = [("one", "2026-10-01T10:00:00Z"), ("two", "2026-10-01T11:00:00Z"), ("three", "2026-10-02T09:00:00Z")]
+        def _mut_d1(fn, load_fails=True):
+            def _m(root):
+                d = root / "events" / "2026-10-01.jsonl"
+                d.write_bytes(fn(d.read_bytes().split(b"\n")[:-1]))
+                return d, load_fails
+            return _m
+        def _drop_day1_lf(root):
+            (root / "events" / "2026-10-01.jsonl").unlink()
+            d2 = root / "events" / "2026-10-02.jsonl"
+            d2.write_bytes(d2.read_bytes()[:-1])
+            return d2, True
+        def _uncomm(root):
+            d = root / "events" / "2026-10-01.jsonl"
+            r1 = d.read_bytes()[:-1]
+            r2 = encode_event({"v": 2, "ts": "2026-10-01T11:00:00Z", "seq": 2, "kind": "note",
+                               "actor": "o", "session": "", "text": "two", "refs": {}, "prev": sha(r1)})
+            d.write_bytes(r1 + b"\n" + r2)
+            return d, True
+        for label, events, mutate in [
+            ("lost-first-event-plus-missing-lf", d1_only, _mut_d1(lambda ls: ls[1] + b"\n" + ls[2])),
+            ("lost-first-day-plus-missing-lf", two_day, _drop_day1_lf),
+            ("lost-all-day-files-stale-head", d1_only[:2], lambda r: ((r / "events" / "2026-10-01.jsonl").unlink(), (None, False))[1]),
+            ("deleted-last-event-stale-head", d1_only, _mut_d1(lambda ls: b"\n".join(ls[:-1]) + b"\n", False)),
+            ("tampered-last-event-text", d1_only, _mut_d1(lambda ls: b"\n".join(ls[:-1] + [ls[-1].replace(b'"three"', b'"tampered"')]) + b"\n", False)),
+            ("same-day-joined-1-2-before-3", d1_only, _mut_d1(lambda ls: ls[0] + ls[1] + b"\n" + ls[2] + b"\n")),
+            ("same-day-space-joined-1-2", d1_only, _mut_d1(lambda ls: ls[0] + b" " + ls[1] + b"\n" + ls[2] + b"\n")),
+            ("same-day-cr-joined-1-2", d1_only, _mut_d1(lambda ls: ls[0] + b"\r" + ls[1] + b"\n" + ls[2] + b"\n")),
+            ("earlier-day-joined-1-2", two_day, _mut_d1(lambda ls: ls[0] + ls[1] + b"\n")),
+            ("tail-joined-2-3", d1_only, _mut_d1(lambda ls: ls[0] + b"\n" + ls[1] + ls[2] + b"\n")),
+            ("non-object-json-line", d1_only[:2], _mut_d1(lambda ls: b"[1,2]\n" + ls[1] + b"\n")),
+            ("earlier-day-missing-lf", two_day, _mut_d1(lambda ls: b"\n".join(ls))),
+            ("uncommitted-tail-missing-lf", d1_only[:1], _uncomm),
+        ]:
             with self.subTest(case=label):
                 root = self._seed("f7-" + label, events)
-                day = root / "events" / "2026-10-01.jsonl"
-                lines = day.read_bytes().split(b"\n")[:-1]
-                day.write_bytes(mutate(lines))
-                before_day = day.read_bytes()
+                target_day, load_fails = mutate(root)
+                self._assert_refused(root, target_day, check_load=load_fails, label=label)
+        real_fsync = os.fsync
+        for label, next_ts, fail_calls, check_day2 in [
+            ("intact-3-event-missing-lf-recovers", "2026-10-02T10:00:00Z", 0, True),
+            ("failed-fsync-cross-day-retry", "2026-10-02T10:00:00Z", 2, True),
+            ("failed-fsync-same-day-retry", "2026-10-01T13:00:00Z", 2, False),
+        ]:
+            with self.subTest(case=label):
+                root = self._seed("f7-" + label, d1_only)
+                day1, day2 = root / "events" / "2026-10-01.jsonl", root / "events" / "2026-10-02.jsonl"
+                day1.write_bytes(day1.read_bytes()[:-1])
                 before_meta = (root / "store.json").read_bytes()
-                problems = Store(root).verify()
-                self.assertTrue(any("2026-10-01.jsonl:" in p for p in problems), problems)
-                with self.assertRaises(StoreError):
-                    Store(root).load()
-                with self.assertRaises(StoreError):
-                    Store(root).append("note", "o", "four", ts="2026-10-02T10:00:00Z")
-                self.assertEqual(day.read_bytes(), before_day)
-                self.assertEqual((root / "store.json").read_bytes(), before_meta)
+                calls = {"n": 0, "synced_day1_before_next": False}
+                def flaky_fsync(fd):
+                    calls["n"] += 1
+                    if calls["n"] <= fail_calls:
+                        raise OSError(5, "simulated fsync failure")
+                    if os.path.samestat(os.fstat(fd), day1.stat()) and (not check_day2 or not day2.exists()) and count_events(root) == 3:
+                        calls["synced_day1_before_next"] = True
+                    return real_fsync(fd)
+                with mock.patch("event_store.store.os.fsync", side_effect=flaky_fsync):
+                    for _ in range(fail_calls):
+                        with self.assertRaises(OSError):
+                            Store(root).append("note", "o", "four", ts=next_ts)
+                        self.assertEqual(count_events(root), 3)
+                        if check_day2:
+                            self.assertFalse(day2.exists())
+                        self.assertEqual((root / "store.json").read_bytes(), before_meta)
+                    ev4 = Store(root).append("note", "o", "four", ts=next_ts)
+                self.assertEqual(ev4["seq"], 4)
+                self.assertTrue(calls["synced_day1_before_next"], label)
+                self.assertEqual(Store(root).verify(), [])
+                self.assertFalse((root / ".recovery-sync-pending").exists())
 
 
 if __name__ == "__main__":
