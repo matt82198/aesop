@@ -226,7 +226,7 @@ def _post_otlp_json(url: str, payload: Dict[str, Any], timeout: float = 10.0) ->
     req = urllib_request.Request(url, data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
     with _OTLP_OPENER.open(req, timeout=timeout) as resp:
         raw, status = resp.read(), getattr(resp, "status", 200)
-        if not (200 <= status < 300): raise RuntimeError(f"OTLP collector returned HTTP {status} for {url}")
+        if status != 200: raise RuntimeError(f"OTLP collector returned HTTP {status} for {url}")
         if not raw or not raw.strip(): raise RuntimeError(f"OTLP collector returned empty response body for {url}")
         data = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_dup_pairs)
         if not isinstance(data, dict): raise RuntimeError(f"OTLP collector returned non-object JSON for {url}")
@@ -588,13 +588,14 @@ class OTelSink:
         self.last_export_ok = False
         try:
             if self._exporter is not None:
-                shut_fail = False
+                shut_fail, missing = False, [m for m in ("export_spans", "export_metrics", "force_flush", "shutdown") if not callable(getattr(self._exporter, m, None))]
                 try:
+                    if missing: return f"ERROR: Exporter missing required methods: {', '.join(missing)}"
                     if _export_failed(self._exporter.export_spans(list(self.spans))): return "ERROR: Exporter export_spans failed"
                     if _export_failed(self._exporter.export_metrics(list(self.metrics))): return "ERROR: Exporter export_metrics failed"
-                    if hasattr(self._exporter, "force_flush") and _export_failed(self._exporter.force_flush()): return "ERROR: Export flush returned False"
+                    if _export_failed(self._exporter.force_flush()): return "ERROR: Export flush returned False"
                 finally:
-                    if hasattr(self._exporter, "shutdown") and _export_failed(self._exporter.shutdown()): shut_fail = True
+                    if callable(getattr(self._exporter, "shutdown", None)) and _export_failed(self._exporter.shutdown()): shut_fail = True
                 if shut_fail: return "ERROR: Exporter shutdown failed"
                 self.last_export_ok = True
                 return f"VERIFIED: Exported {len(self.spans)} spans and {len(self.metrics)} metrics via exporter"
@@ -630,7 +631,7 @@ class OTelSink:
                 finally: shut_m = self._meter_provider.shutdown()
             if any(_export_failed(r) for r in (flushed_t, flushed_m, shut_t, shut_m)): return "ERROR: OTLP SDK flush/shutdown failed"
             if self._sdk_export_failures: return f"ERROR: OTLP SDK export failed: {'; '.join(self._sdk_export_failures)}"
-            if (self.spans and self._sdk_export_counts.get("spans", 0) <= 0) or (self.metrics and self._sdk_export_counts.get("metrics", 0) <= 0) or (not self.spans and not self.metrics and self._sdk_export_calls.get("spans", 0) <= 0):
+            if (self.spans and self._sdk_export_counts.get("spans", 0) != len(self.spans)) or (self.metrics and self._sdk_export_counts.get("metrics", 0) <= 0) or (not self.spans and not self.metrics and self._sdk_export_calls.get("spans", 0) <= 0):
                 return "ERROR: OTLP SDK completed without observed signal delivery"
             self.last_export_ok = True
             return f"VERIFIED: Exported {len(self.spans)} spans and {len(self.metrics)} metrics to {self.endpoint}"

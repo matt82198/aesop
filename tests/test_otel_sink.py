@@ -439,6 +439,9 @@ class TestOTLPRealDeliveryAndFailureModes(unittest.TestCase):
         from tools.otel_sink import FakeExporter, _PostRedirectHandler
         class Result(enum.Enum): SUCCESS = 0; FAILURE = 1
         # 1. HTTP 200 partialSuccess (camel+snake+dup+unknown), empty/malformed bodies, redirects (Host + HTTPS downgrade), query URL, traceIds & empty probe
+        col_202 = _LocalOTLPCollector(202, response_body=b"{}"); self.addCleanup(col_202.close)
+        s_202 = OTelSink(state_dir=self.state_dir, endpoint=col_202.url, dry_run=False); s_202.ingest_all(); o_202 = s_202.export()
+        self.assertTrue(not s_202.last_export_ok and o_202.startswith("ERROR:"), o_202)
         for body in (b"", b"   \n", b"not-json", b'{"error":"unauthorized"}', b'{"partialSuccess":{"unknown":1}}', b'{"partialSuccess":{"rejectedSpans":1,"rejectedSpans":0}}', b'{"partialSuccess":{"rejectedSpans":1}}', b'{"partial_success":{"rejected_spans":1}}', b'{"partialSuccess":{"rejected_data_points":"1"}}',
                      b'{"partial_success":{"error_message":"bad"}}', b'{"partialSuccess":{"rejectedDataPoints":"2"}}', b'{"partialSuccess":{"rejectedSpans":[]}}', b'{"partialSuccess":{"rejectedSpans":0.5}}', b'{"partialSuccess":{"rejectedSpans":true}}',
                      b'{"partialSuccess":{"rejectedSpans":-1}}', b'{"partialSuccess":{"rejectedSpans":""}}', b'{"partialSuccess":{"rejectedSpans":"\xd9\xa2"}}', b'{"partialSuccess":{"errorMessage":"dropped"}}', b'{"partialSuccess":{"errorMessage":123}}'):
@@ -467,6 +470,9 @@ class TestOTLPRealDeliveryAndFailureModes(unittest.TestCase):
         for name, overrides, ok in (("ok_enum", {"export_spans": lambda self, sp: Result.SUCCESS, "export_metrics": lambda self, mt: Result.SUCCESS}, True), ("span_false", {"export_spans": lambda self, sp: False}, False), ("span_fail", {"export_spans": lambda self, sp: Result.FAILURE}, False), ("metric_false", {"export_metrics": lambda self, mt: False}, False), ("flush_false", {"force_flush": lambda self: False}, False), ("shut_false", {"shutdown": lambda self: (setattr(self, "shut_down", True) or False)}, False)):
             exp = type(f"Exp_{name}", (FakeExporter,), overrides)(); s = OTelSink(state_dir=self.state_dir, dry_run=False, exporter=exp); s.ingest_all()
             out = s.export(); self.assertTrue(s.last_export_ok is ok and exp.shut_down and out.startswith("VERIFIED:" if ok else "ERROR:"), (name, out))
+        for has_shut in (True, False):
+            shut = []; exp = types.SimpleNamespace(export_spans=lambda sp: None, export_metrics=lambda mt: None, **({"shutdown": lambda: shut.append(1)} if has_shut else {"force_flush": lambda: True}))
+            s = OTelSink(state_dir=self.state_dir, dry_run=False, exporter=exp); out = s.export(); self.assertTrue(not s.last_export_ok and out.startswith("ERROR:") and bool(shut) is has_shut, (has_shut, shut, out))
         # 3. SDK path: observed export required (unsampled/empty drop fails), FAILURE/raise fails, child-before-parent + reuse re-init
         def _flush_list(items, payload, drop=False, empty=False):
             if not drop:
@@ -474,11 +480,11 @@ class TestOTLPRealDeliveryAndFailureModes(unittest.TestCase):
                     try: it.exporter.export([] if empty else payload)
                     except Exception: pass
             return True
-        for mode, ok in (("ok", True), ("span_fail", False), ("metric_raise", False), ("unsampled", False), ("empty_batch", False)):
+        for mode, ok in (("ok", True), ("span_fail", False), ("metric_raise", False), ("unsampled", False), ("empty_batch", False), ("partial_span", False)):
             calls, procs, readers = {"starts": [], "shut_t": 0, "shut_m": 0}, [], []
             def _mk_tracer():
                 pl = []; procs.append(pl)
-                return types.SimpleNamespace(add_span_processor=pl.append, get_tracer=lambda _: types.SimpleNamespace(start_span=lambda nm, **kw: (calls["starts"].append((nm, kw.get("context"))) or types.SimpleNamespace(name=nm, add_event=lambda *a, **k: None, end=lambda **k: None))), force_flush=lambda pl=pl: _flush_list(pl, ["s"], drop=(mode == "unsampled"), empty=(mode == "empty_batch")), shutdown=lambda: (calls.__setitem__("shut_t", calls["shut_t"] + 1) or True))
+                return types.SimpleNamespace(add_span_processor=pl.append, get_tracer=lambda _: types.SimpleNamespace(start_span=lambda nm, **kw: (calls["starts"].append((nm, kw.get("context"))) or types.SimpleNamespace(name=nm, add_event=lambda *a, **k: None, end=lambda **k: None))), force_flush=lambda pl=pl: _flush_list(pl, ["s"] if mode == "partial_span" else ["s", "s"], drop=(mode == "unsampled"), empty=(mode == "empty_batch")), shutdown=lambda: (calls.__setitem__("shut_t", calls["shut_t"] + 1) or True))
             def _mk_meter(metric_readers):
                 rl = list(metric_readers); readers.append(rl)
                 return types.SimpleNamespace(get_meter=lambda _: types.SimpleNamespace(create_gauge=lambda n: types.SimpleNamespace(set=lambda *a, **k: None)), force_flush=lambda rl=rl: _flush_list(rl, ["m"]), shutdown=lambda: (calls.__setitem__("shut_m", calls["shut_m"] + 1) or True))
