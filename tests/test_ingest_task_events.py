@@ -422,6 +422,9 @@ class TaskEventIngestLeaseLivenessTests(unittest.TestCase):
         tmp = self.root / "next.tmp"
         tmp.write_bytes((_rec("a2", "general-purpose") + "\n").encode("utf-8"))
         os.replace(tmp, self.jsonl)
+        # P1 (:620): check() and status() must use file-id rotation parity before ingest runs
+        self.assertEqual(ite.check(self.jsonl, self.state), ite.EXIT_CHECK_PENDING)
+        self.assertEqual(ite.status(self.jsonl, self.state)["lag_bytes"], self.jsonl.stat().st_size)
         res2 = ite.ingest(self.jsonl, self.state)
         self.assertEqual((res2["exit_code"], res2["ingested"]), (ite.EXIT_OK, 1))
         self.assertEqual(self._task_ids(), ["a1", "a2"])
@@ -479,17 +482,73 @@ class TaskEventIngestLeaseLivenessTests(unittest.TestCase):
             with mock.patch.object(ite, "_ps_lstart", return_value=None):
                 self.assertIsNone(ite._unix_process_birth(44))
         self.assertFalse(ite.terminate_verified(os.getpid(), f"posix:{os.getpid()}"))
-        killed = []
+        killed, pidfd_sent, closed_fds = [], [], []
         with mock.patch.object(os, "name", "posix"), mock.patch.object(ite, "_unix_process_birth", return_value="b99"), \
              mock.patch.object(os, "kill", side_effect=lambda p, s: killed.append((p, s))), \
              mock.patch.object(os, "pidfd_open", None, create=True):
+            # P1 (:524): refuse unverified POSIX SIGKILL when pidfd is unavailable
+            self.assertFalse(ite.terminate_verified(99999, "b99"))
+            self.assertEqual(killed, [])
+        with mock.patch.object(os, "name", "posix"), mock.patch.object(ite, "_unix_process_birth", return_value="b99"), \
+             mock.patch.object(os, "pidfd_open", return_value=77, create=True), \
+             mock.patch.object(signal, "pidfd_send_signal", side_effect=lambda fd, s: pidfd_sent.append((fd, s)), create=True), \
+             mock.patch.object(os, "close", side_effect=lambda fd: closed_fds.append(fd)):
             self.assertTrue(ite.terminate_verified(99999, "b99"))
             self.assertFalse(ite.terminate_verified(99999, "wrong"))
-        self.assertEqual(killed, [(99999, getattr(signal, "SIGKILL", 9))])
+        self.assertEqual(pidfd_sent, [(77, getattr(signal, "SIGKILL", 9))])
+        self.assertEqual(closed_fds, [77, 77])
         big = (_rec("b1", "general-purpose") + "\n") * 800
         self.jsonl.write_bytes((big + '{"partial').encode("utf-8"))
         self.assertEqual(ite._complete_bytes(self.jsonl), len(big.encode("utf-8")))
         self.assertEqual(self._run_cli("--liveness", "--check").returncode, 2)
+
+    def test_rotation_single_fd_quarantine_file_id_lease_lock_and_noprogress_sla(self):
+        import concurrent.futures, time, unittest.mock as mock
+        # P1 (:370, :462): single-fd open/stat/scan + quarantine rows carry file_id and dedupe per file generation
+        self.jsonl.write_bytes(b"bad1\n" + (_rec("q1", "general-purpose") + "\n").encode("utf-8"))
+        orig_open = open
+        q_opens = []
+        def spy_open(p, *a, **kw):
+            if Path(p) == self.jsonl:
+                q_opens.append(1)
+            return orig_open(p, *a, **kw)
+        with mock.patch("builtins.open", side_effect=spy_open):
+            r1 = ite.ingest(self.jsonl, self.state)
+        self.assertEqual((r1["exit_code"], r1["quarantined"], r1["ingested"], len(q_opens)), (ite.EXIT_OK, 1, 1, 1))
+        tmp = self.root / "rot2.tmp"
+        tmp.write_bytes(b"bad2\n" + (_rec("q2", "general-purpose") + "\n").encode("utf-8"))
+        os.replace(tmp, self.jsonl)
+        r2 = ite.ingest(self.jsonl, self.state)
+        self.assertEqual((r2["exit_code"], r2["quarantined"], r2["ingested"]), (ite.EXIT_OK, 1, 1))
+        qrows = [json.loads(ln) for ln in ite._quarantine_path(self.jsonl).read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertEqual(len(qrows), 2)
+        self.assertTrue(all(row.get("file_id") for row in qrows))
+        # P1 (:550): write_lease serializes under lease lock and concurrent calls never duplicate generations
+        lease_locks = []
+        orig_lock = ite._os_lock
+        def spy_lock(p, *a, **kw):
+            lease_locks.append(Path(p).name)
+            return orig_lock(p, *a, **kw)
+        with mock.patch.object(ite, "_os_lock", side_effect=spy_lock):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                gens = [f.result()["generation"] for f in [pool.submit(ite.write_lease, self.state, self.jsonl, 1000 + i, f"b{i}") for i in range(4)]]
+        self.assertEqual(sorted(gens), [1, 2, 3, 4])
+        self.assertIn(ite.LEASE_FILENAME, lease_locks)
+        # P1 (:593): repeated no-progress retries on malformed tail must go STALE past SLA
+        pid, old = os.getpid(), time.time() - 120.0
+        ite.write_lease(self.state, self.jsonl, pid, ite.process_birth(pid), armed_at=old)
+        with open(self.jsonl, "ab") as fh:
+            fh.write(b"broken-tail\n")
+        os.utime(self.jsonl, (old, old))
+        cur_p = self.state / ite.CURSOR_FILENAME
+        c0 = json.loads(cur_p.read_text(encoding="utf-8"))
+        c0["updated_at"] = old
+        cur_p.write_text(json.dumps(c0), encoding="utf-8")
+        os.utime(cur_p, (old, old))
+        self.assertEqual(ite.ingest(self.jsonl, self.state)["exit_code"], ite.EXIT_FAIL_CLOSED)
+        self.assertEqual(ite.ingest(self.jsonl, self.state)["exit_code"], ite.EXIT_FAIL_CLOSED)
+        live = ite.consumer_liveness(self.jsonl, self.state, sla_s=30.0)
+        self.assertEqual((live["alive"], live["status"], live["reason"]), (False, "STALE", "lag_sla_exceeded"))
 
 
 if __name__ == "__main__":
