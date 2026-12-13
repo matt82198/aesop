@@ -504,13 +504,11 @@ class TaskEventIngestLeaseLivenessTests(unittest.TestCase):
 
     def test_rotation_single_fd_quarantine_file_id_lease_lock_and_noprogress_sla(self):
         import concurrent.futures, time, unittest.mock as mock
-        # P1 (:370, :462): single-fd open/stat/scan + quarantine rows carry file_id and dedupe per file generation
+        # P1 (:370, :462): single-fd open/stat/scan + quarantine rows carry file_id and dedupe per generation
         self.jsonl.write_bytes(b"bad1\n" + (_rec("q1", "general-purpose") + "\n").encode("utf-8"))
-        orig_open = open
-        q_opens = []
+        orig_open, q_opens = open, []
         def spy_open(p, *a, **kw):
-            if Path(p) == self.jsonl:
-                q_opens.append(1)
+            if Path(p) == self.jsonl: q_opens.append(1)
             return orig_open(p, *a, **kw)
         with mock.patch("builtins.open", side_effect=spy_open):
             r1 = ite.ingest(self.jsonl, self.state)
@@ -521,15 +519,10 @@ class TaskEventIngestLeaseLivenessTests(unittest.TestCase):
         r2 = ite.ingest(self.jsonl, self.state)
         self.assertEqual((r2["exit_code"], r2["quarantined"], r2["ingested"]), (ite.EXIT_OK, 1, 1))
         qrows = [json.loads(ln) for ln in ite._quarantine_path(self.jsonl).read_text(encoding="utf-8").splitlines() if ln.strip()]
-        self.assertEqual(len(qrows), 2)
-        self.assertTrue(all(row.get("file_id") for row in qrows))
+        self.assertTrue(len(qrows) == 2 and all(row.get("file_id") for row in qrows))
         # P1 (:550): write_lease serializes under lease lock and concurrent calls never duplicate generations
-        lease_locks = []
-        orig_lock = ite._os_lock
-        def spy_lock(p, *a, **kw):
-            lease_locks.append(Path(p).name)
-            return orig_lock(p, *a, **kw)
-        with mock.patch.object(ite, "_os_lock", side_effect=spy_lock):
+        lease_locks, orig_lock = [], ite._os_lock
+        with mock.patch.object(ite, "_os_lock", side_effect=lambda p, *a, **kw: (lease_locks.append(Path(p).name), orig_lock(p, *a, **kw))[1]):
             with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
                 gens = [f.result()["generation"] for f in [pool.submit(ite.write_lease, self.state, self.jsonl, 1000 + i, f"b{i}") for i in range(4)]]
         self.assertEqual(sorted(gens), [1, 2, 3, 4])
@@ -537,16 +530,12 @@ class TaskEventIngestLeaseLivenessTests(unittest.TestCase):
         # P1 (:593): repeated no-progress retries on malformed tail must go STALE past SLA
         pid, old = os.getpid(), time.time() - 120.0
         ite.write_lease(self.state, self.jsonl, pid, ite.process_birth(pid), armed_at=old)
-        with open(self.jsonl, "ab") as fh:
-            fh.write(b"broken-tail\n")
+        with open(self.jsonl, "ab") as fh: fh.write(b"broken-tail\n")
         os.utime(self.jsonl, (old, old))
         cur_p = self.state / ite.CURSOR_FILENAME
-        c0 = json.loads(cur_p.read_text(encoding="utf-8"))
-        c0["updated_at"] = old
-        cur_p.write_text(json.dumps(c0), encoding="utf-8")
-        os.utime(cur_p, (old, old))
-        self.assertEqual(ite.ingest(self.jsonl, self.state)["exit_code"], ite.EXIT_FAIL_CLOSED)
-        self.assertEqual(ite.ingest(self.jsonl, self.state)["exit_code"], ite.EXIT_FAIL_CLOSED)
+        c0 = json.loads(cur_p.read_text(encoding="utf-8")); c0["updated_at"] = old
+        cur_p.write_text(json.dumps(c0), encoding="utf-8"); os.utime(cur_p, (old, old))
+        self.assertEqual((ite.ingest(self.jsonl, self.state)["exit_code"], ite.ingest(self.jsonl, self.state)["exit_code"]), (ite.EXIT_FAIL_CLOSED, ite.EXIT_FAIL_CLOSED))
         live = ite.consumer_liveness(self.jsonl, self.state, sla_s=30.0)
         self.assertEqual((live["alive"], live["status"], live["reason"]), (False, "STALE", "lag_sla_exceeded"))
 

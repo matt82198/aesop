@@ -184,18 +184,17 @@ def _quarantine_path(jsonl_path: Path) -> Path:
 def _quarantined_offsets(path: Path) -> set:
     if not path.exists():
         return set()
-    return {json.loads(line)["offset"] for line in path.read_text(encoding="utf-8").splitlines() if line.strip()}
+    offsets = set()
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            offsets.add(json.loads(line)["offset"])
+    return offsets
 
 
 def _quarantined_keys(path: Path) -> set:
     if not path.exists():
         return set()
-    keys = set()
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if line.strip():
-            row = json.loads(line)
-            keys.add((row.get("file_id"), row["offset"]))
-    return keys
+    return {(r.get("file_id"), r["offset"]) for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip() for r in (json.loads(ln),)}
 
 
 def _quarantine_count(path: Path) -> int:
@@ -222,36 +221,38 @@ def _read_cursor(cursor_path: Path) -> int:
 
 def _write_cursor(cursor_path: Path, offset: int, source: str, file_id=None, updated_at=None) -> None:
     tmp = cursor_path.with_suffix(".json.tmp")
-    now = time.time() if updated_at is None else float(updated_at)
-    body = {"offset": offset, "source": source, "updated": datetime.now(timezone.utc).isoformat(), "updated_at": now}
-    if file_id:
-        body["file_id"] = file_id
+    body = {
+        "offset": offset,
+        "source": source,
+        "updated": datetime.now(timezone.utc).isoformat(),
+        "updated_at": time.time() if updated_at is None else float(updated_at),
+    }
+    if file_id: body["file_id"] = file_id
     tmp.write_text(json.dumps(body, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, cursor_path)
 
 
-def _scan_fh(fh, offset: int, max_bytes: int = 0, size: int | None = None):
-    if size is None:
-        size = os.fstat(fh.fileno()).st_size
-    fh.seek(offset)
-    blob = fh.read(max_bytes) if max_bytes > 0 else fh.read()
-    complete = []
-    start = 0
-    while True:
-        nl = blob.find(b"\n", start)
-        if nl == -1:
-            break
-        raw = blob[start:nl].rstrip(b"\r")
-        record, error = _parse_line(raw)
-        complete.append((offset + start, offset + nl + 1, raw, error, record))
-        start = nl + 1
-    return complete, size
-
-
 def _scan(jsonl_path: Path, offset: int, max_bytes: int = 0):
-    """Split the unconsumed tail into complete lines."""
+    """Split the unconsumed tail into complete lines.
+
+    Returns (complete, size) where complete is a list of
+    (start_offset, end_offset, raw_bytes_without_newline, parse_error_or_None,
+    record_or_None). A trailing partial line (no newline yet) is excluded.
+    size is the true source size. max_bytes > 0 reads at most that many bytes
+    past offset, so only lines that end inside the window are returned.
+    """
     with open(jsonl_path, "rb") as fh:
         return _scan_fh(fh, offset, max_bytes)
+
+
+def _scan_fh(fh, offset: int, max_bytes: int = 0, size: int | None = None):
+    if size is None: size = os.fstat(fh.fileno()).st_size
+    fh.seek(offset); blob = fh.read(max_bytes) if max_bytes > 0 else fh.read()
+    complete, start = [], 0
+    while (nl := blob.find(b"\n", start)) != -1:
+        raw = blob[start:nl].rstrip(b"\r"); record, error = _parse_line(raw)
+        complete.append((offset + start, offset + nl + 1, raw, error, record)); start = nl + 1
+    return complete, size
 
 
 def _parse_line(raw: bytes):
@@ -267,22 +268,27 @@ def _parse_line(raw: bytes):
     return record, None
 
 
+def _open_and_scan(jsonl_path: Path, cursor_path: Path, max_bytes: int = 0):
+    try: fh = open(jsonl_path, "rb")
+    except FileNotFoundError: return None
+    with fh:
+        st = os.fstat(fh.fileno()); fid, size = _stat_file_id(st), st.st_size
+        cur = _read_json_dict(cursor_path); off = _effective_offset_for_fid(cur, fid)
+        return (cur, fid, off, size, None if off > size else _scan_fh(fh, off, max_bytes, size=size)[0])
+
+
 def check(jsonl_path, state_dir) -> int:
     """Return 0 iff every complete line in the JSONL is consumed (cursor at EOF) and none are malformed."""
-    jsonl_path, state_dir = Path(jsonl_path), Path(state_dir)
-    try:
-        fh = open(jsonl_path, "rb")
-    except FileNotFoundError:
+    jsonl_path = Path(jsonl_path)
+    state_dir = Path(state_dir)
+    snap = _open_and_scan(jsonl_path, state_dir / CURSOR_FILENAME)
+    if snap is None:
         print(f"task-events check: source missing: {jsonl_path}", file=sys.stderr)
         return EXIT_CHECK_PENDING
-    with fh:
-        st = os.fstat(fh.fileno())
-        size, fid = st.st_size, _stat_file_id(st)
-        offset = _effective_offset_for_fid(_read_json_dict(state_dir / CURSOR_FILENAME), fid)
-        if offset > size:
-            print(f"task-events check: FAILED source shrank below cursor ({size} < {offset})", file=sys.stderr)
-            return EXIT_CHECK_PENDING
-        complete, _ = _scan_fh(fh, offset, size=size)
+    _, _, offset, size, complete = snap
+    if offset > size:
+        print(f"task-events check: FAILED source shrank below cursor ({size} < {offset})", file=sys.stderr)
+        return EXIT_CHECK_PENDING
     pending = len(complete)
     malformed = sum(1 for _, _, _, err, _ in complete if err)
     if pending == 0:
@@ -294,19 +300,24 @@ def check(jsonl_path, state_dir) -> int:
 
 def status(jsonl_path, state_dir, now=None, stale_after_s=STALE_HEARTBEAT_SECONDS,
            lag_cap_bytes=STALE_LAG_BYTES) -> dict:
-    """Read-only freshness report for the ingest. Writes nothing."""
-    jsonl_path, state_dir = Path(jsonl_path), Path(state_dir)
+    """Read-only freshness report for the ingest. Writes nothing.
+
+    STALE when any of: heartbeat missing or unreadable; heartbeat age > stale_after_s
+    (age exactly equal to the threshold is fresh); lag (source bytes minus cursor)
+    > lag_cap_bytes; cursor past the source end. A missing source is NO-SOURCE and
+    not stale. Raises on an unreadable cursor file (callers fail closed).
+    """
+    jsonl_path = Path(jsonl_path)
+    state_dir = Path(state_dir)
     now = time.time() if now is None else now
-    try:
-        st = jsonl_path.stat()
-    except FileNotFoundError:
+    if not jsonl_path.exists():
         return {
             "state": "NO-SOURCE", "stale": False, "source": str(jsonl_path), "source_bytes": None,
             "cursor": None, "lag_bytes": None, "heartbeat_age_s": None, "reasons": [],
             "line": f"INGEST: NO-SOURCE (no task-events source at {jsonl_path})",
         }
-    size, fid = st.st_size, _stat_file_id(st)
-    cursor = _effective_offset_for_fid(_read_json_dict(state_dir / CURSOR_FILENAME), fid)
+    st = jsonl_path.stat(); size = st.st_size
+    cursor = _effective_offset_for_fid(_read_json_dict(state_dir / CURSOR_FILENAME), _stat_file_id(st))
     lag = size - cursor
     reasons = []
     if cursor > size:
@@ -361,25 +372,20 @@ def _ingest_locked(jsonl_path, state_dir: Path, max_bytes: int = 0, max_events: 
     cursor_path = state_dir / CURSOR_FILENAME
     result = {"ingested": 0, "duplicates": 0, "malformed": 0, "quarantined": 0, "lifecycle": 0, "cursor": 0, "exit_code": EXIT_OK}
 
-    try:
-        fh = open(jsonl_path, "rb")
-    except FileNotFoundError:
+    snap = _open_and_scan(jsonl_path, cursor_path, max_bytes)
+    if snap is None:
         return result
-    with fh:
-        st = os.fstat(fh.fileno())
-        fid, size = _stat_file_id(st), st.st_size
-        cur_doc = _read_json_dict(cursor_path)
-        prev_fid = cur_doc.get("file_id")
-        rotated = bool(prev_fid and fid and prev_fid != fid)
-        offset = _effective_offset_for_fid(cur_doc, fid)
-        if offset > size:
-            result.update(
-                exit_code=EXIT_FAIL_CLOSED,
-                error=f"source shrank below cursor ({size} < {offset}); refusing to ingest",
-                cursor=offset,
-            )
-            return result
-        complete, _ = _scan_fh(fh, offset, max_bytes, size=size)
+    cur_doc, fid, offset, size, complete = snap
+    prev_fid = cur_doc.get("file_id")
+    rotated = bool(prev_fid and fid and prev_fid != fid)
+    if offset > size:
+        result.update(
+            exit_code=EXIT_FAIL_CLOSED,
+            error=f"source shrank below cursor ({size} < {offset}); refusing to ingest",
+            cursor=offset,
+        )
+        return result
+
     quarantine_path = _quarantine_path(jsonl_path)
     quarantined_keys = _quarantined_keys(quarantine_path)
     new_quarantine_rows = []
@@ -394,13 +400,19 @@ def _ingest_locked(jsonl_path, state_dir: Path, max_bytes: int = 0, max_events: 
                 break
             if error:
                 if end == size:
+                    # Last bytes in the file and newline-terminated with no newer
+                    # data: ambiguous (a slow writer may still be finishing it).
+                    # Hold the cursor; do not punish the writer by quarantining.
                     result["malformed"] += 1
                     contiguous = False
                     continue
+                # Bytes follow the malformed line, so it can never become valid
+                # (a torn record glued to the next one). Quarantine it and move on.
                 if (fid, start) not in quarantined_keys and (rotated or (None, start) not in quarantined_keys):
                     quarantined_keys.add((fid, start))
                     new_quarantine_rows.append({
-                        "offset": start, "file_id": fid,
+                        "offset": start,
+                        "file_id": fid,
                         "ts": datetime.now(timezone.utc).isoformat(),
                         "error": error,
                         "raw": raw.decode("utf-8", errors="replace"),
@@ -420,14 +432,15 @@ def _ingest_locked(jsonl_path, state_dir: Path, max_bytes: int = 0, max_events: 
                     seen.add(event_id)
                     result["ingested"] += 1
                 if classify_kind(record) == "agent":
+                    # Checked on duplicates too: a crash between the task append and
+                    # the lifecycle append must not leave the lane without its row.
                     _append_lifecycle(api, record, event_id, seen_lifecycle, result)
             if contiguous:
                 cursor = end
         if new_quarantine_rows:
             _append_quarantine(quarantine_path, new_quarantine_rows)
         result["cursor"] = cursor
-        progressed = (cursor != cur_doc.get("offset")) or (fid != prev_fid) or ("offset" not in cur_doc)
-        if progressed:
+        if (cursor != cur_doc.get("offset")) or (fid != prev_fid) or ("offset" not in cur_doc):
             _write_cursor(cursor_path, cursor, str(jsonl_path), fid)
     finally:
         api.close()
