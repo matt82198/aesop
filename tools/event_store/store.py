@@ -4,7 +4,7 @@ Schema 2 (new stores): one hash chain across the whole store. Each line's prev i
 sha256 of the previous line's bytes (no trailing newline), across day-file boundaries,
 and seq counts store-wide. The first event has prev "".
 
-Schema 1 (frozen stores written by conductor3): every day file restarts the chain at
+Schema 1 (frozen legacy v1 stores): every day file restarts the chain at
 prev "". Verified under those rules only.
 
 Append lock (full rules; tools/CLAUDE.md carries the summary):
@@ -275,7 +275,7 @@ class Store:
         self._meta = {}
         meta_path = self.path / "store.json"
         if not meta_path.exists() and self._is_v1_layout():
-            # conductor3 v1 log: day files with no store.json. Schema 1 is implied by the
+            # Legacy v1 log: day files with no store.json. Schema 1 is implied by the
             # layout and the project is the directory name. Opened read-only.
             self.project = self.path.name
             self.schema = 1
