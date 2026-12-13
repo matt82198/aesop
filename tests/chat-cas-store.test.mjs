@@ -24,6 +24,10 @@ test('resolveCasRoot, fixture vectors, resolveShortPtr, and ACR P1/P2 edge cases
   assert.equal(isQualifiedAbs('/cas', 'win32'), false);
   assert.equal(resolveCasRoot({ AESOP_STATE_ROOT: '//server/share/state', HOME: casRoot, USERPROFILE: casRoot }, 'win32'), path.win32.join('//server/share/state', 'cas'));
   assert.equal(resolveCasRoot({ AESOP_CAS_ROOT: '//server/share/cas/' }, 'win32'), '//server/share/cas');
+  // ACR P1 (5951a31e :18): explicit invalid/drive-relative AESOP_STATE_ROOT must throw instead of falling back to HOME
+  assert.throws(() => resolveCasRoot({ AESOP_STATE_ROOT: 'C:state', HOME: casRoot, USERPROFILE: casRoot }, 'win32'), /AESOP_STATE_ROOT must be absolute/);
+  assert.throws(() => resolveCasRoot({ AESOP_STATE_ROOT: 'rel/state', HOME: casRoot }, 'linux'), /AESOP_STATE_ROOT must be absolute/);
+  assert.throws(() => resolveCasRoot({ AESOP_STATE_ROOT: '/state', HOME: casRoot, USERPROFILE: casRoot }, 'win32'), /AESOP_STATE_ROOT must be absolute/);
   for (const c of FIXTURES) {
     const res = pinEnvelope(c.input, { casRoot });
     assert.deepEqual([res.payload_sha256, res.ptr_id, inspectPtr(c.ptr_id.slice(0, 10), { casRoot }).ptr_id], [c.payload_sha256, c.ptr_id, c.ptr_id]);
@@ -46,6 +50,8 @@ test('resolveCasRoot, fixture vectors, resolveShortPtr, and ACR P1/P2 edge cases
   const oneCharRoot = path.join(path.dirname(casRoot), 'cas-ds');
   const solo = pinEnvelope({ body: 'ds-store-safe', created_utc: '2026-12-05T00:00:00Z' }, { casRoot: oneCharRoot });
   fs.writeFileSync(path.join(oneCharRoot, 'envelopes', '.DS_Store'), 'junk');
+  // ACR P2 (d6f69daf :84): regular file with 2-hex name inside envelopes/ does not crash 1-char lookup with ENOTDIR
+  fs.writeFileSync(path.join(oneCharRoot, 'envelopes', `${solo.ptr_id[0]}${solo.ptr_id[1] === 'f' ? 'e' : 'f'}`), 'not-a-dir');
   assert.equal(resolveShortPtr(solo.ptr_id.slice(0, 1), null, { casRoot: oneCharRoot }), solo.ptr_id);
 }));
 
@@ -54,8 +60,10 @@ test('utf8 mid-codepoint base64, >256KB chunk paging, tamper, and symlink refusa
   assert.equal(mid.encoding, 'base64'); assert.deepEqual(Buffer.from(mid.data, 'base64'), Buffer.from(FIXTURES[1].input.body, 'utf8').subarray(0, 24));
   assert.deepEqual([clean.encoding, clean.data], ['utf-8', 'Alpha 🚀漢字']);
   for (const bad of [0, 4097]) assert.throws(() => slicePtr(u.ptr_id, { limit: bad, casRoot }));
-  const big = Buffer.alloc(300000, 0x61), pb = pinEnvelope({ body: big, created_utc: '2026-11-30T00:00:00Z' }, { casRoot }), parts = [];
+  const big = Buffer.alloc(300000); for (let i = 0; i < big.length; i += 1) big[i] = 0x41 + ((Math.floor(i / 65536) * 7 + i) % 26);
+  const pb = pinEnvelope({ body: big, created_utc: '2026-11-30T00:00:00Z' }, { casRoot }), parts = [];
   assert.equal(pb.fields.body.chunks.length, 5);
+  assert.equal(new Set(pb.fields.body.chunks).size, 5);
   for (let off = 0; off !== null;) { const p = slicePtr(pb.ptr_id, { offset: off, limit: 4096, casRoot }); parts.push(Buffer.from(p.data, 'utf8')); off = p.next_offset; }
   assert.deepEqual(Buffer.concat(parts), big);
   const c2 = pb.fields.body.chunks[2], blk = path.join(casRoot, 'chunks', c2.slice(0, 2), `${c2}.blk`);
@@ -104,5 +112,11 @@ test('putCas EXDEV fallback writes via shard-local temp + rename instead of dire
   assert.deepEqual(directCopies, []);
   assert.ok(tempRenames.length >= 2);
   assert.deepEqual(rawBytes(res.ptr_id, { casRoot }), Buffer.from('exdev-atomic-fallback-payload', 'utf8'));
+  // ACR P2 (5951a31e :45): EXDEV fallback must verify existing target instead of silently overwriting corruption
+  const blobPath = path.join(casRoot, 'blobs', res.payload_sha256.slice(0, 2), `${res.payload_sha256}.blob`);
+  fs.writeFileSync(blobPath, Buffer.from('corrupt-existing-blob'));
+  t.mock.method(fs, 'linkSync', () => { const err = new Error('cross-device link'); err.code = 'EXDEV'; throw err; });
+  assert.throws(() => pinEnvelope({ body: 'exdev-atomic-fallback-payload', created_utc: '2026-12-05T00:00:00Z' }, { casRoot }), CasIntegrityError);
+  t.mock.restoreAll();
   void realLink;
 }));

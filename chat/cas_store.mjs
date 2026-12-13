@@ -22,7 +22,7 @@ export class CasIntegrityError extends Error { constructor(msg) { super(msg); th
 export function resolveCasRoot(env = process.env, platform = process.platform) {
   const mod = platform === 'win32' ? path.win32 : path.posix;
   if (env.AESOP_CAS_ROOT) { if (!isQualifiedAbs(env.AESOP_CAS_ROOT, platform)) throw new Error(`AESOP_CAS_ROOT must be absolute: ${env.AESOP_CAS_ROOT}`); return trimSep(env.AESOP_CAS_ROOT, platform); }
-  if (env.AESOP_STATE_ROOT && isQualifiedAbs(env.AESOP_STATE_ROOT, platform)) return mod.join(trimSep(env.AESOP_STATE_ROOT, platform), 'cas');
+  if (env.AESOP_STATE_ROOT) { if (!isQualifiedAbs(env.AESOP_STATE_ROOT, platform)) throw new Error(`AESOP_STATE_ROOT must be absolute: ${env.AESOP_STATE_ROOT}`); return mod.join(trimSep(env.AESOP_STATE_ROOT, platform), 'cas'); }
   return mod.join(env.HOME || env.USERPROFILE || homedir(), '.aesop', 'state', 'cas');
 }
 const rootOf = (o = {}) => { const r = o.casRoot ?? resolveCasRoot(o.env); if (!isQualifiedAbs(r)) throw new Error(`casRoot must be absolute: ${r}`); return trimSep(r); };
@@ -49,7 +49,9 @@ function putCas(root, sub, ext, buf) {
           const sfd = fs.openSync(shardTmp, 'r+');
           try { fs.fsyncSync(sfd); } finally { fs.closeSync(sfd); }
           verifyFile(shardTmp, digest);
-          try { fs.renameSync(shardTmp, target); } catch (e2) { if (e2.code !== 'EEXIST') throw e2; }
+          let exists = false;
+          try { fs.lstatSync(target); exists = true; } catch (e3) { if (e3.code !== 'ENOENT') throw e3; }
+          if (!exists) { try { fs.renameSync(shardTmp, target); } catch (e2) { if (e2.code !== 'EEXIST') throw e2; } }
         } finally {
           fs.rmSync(shardTmp, { force: true });
         }
@@ -88,7 +90,7 @@ export function resolveShortPtr(prefix, ids, opts = {}) {
     const root = rootOf(opts), envD = path.join(root, 'envelopes'); noSymlink(root, envD);
     if (HEX64_RE.test(prefix)) { const sh = path.join(envD, prefix.slice(0, 2)), f = path.join(sh, `${prefix}.json`); noSymlink(sh, f); if (!fs.existsSync(f)) throw new Error(`ptr not found: ${prefix}`); return prefix; }
     const shards = prefix.length >= 2 ? [path.join(envD, prefix.slice(0, 2))] : (fs.existsSync(envD) ? fs.readdirSync(envD).filter((n) => HEX2_RE.test(n) && n.startsWith(prefix)).map((n) => path.join(envD, n)) : []);
-    pool = []; for (const sh of shards) { noSymlink(sh); if (fs.existsSync(sh)) for (const n of fs.readdirSync(sh)) if (n.endsWith('.json') && HEX64_RE.test(n.slice(0, -5))) pool.push(n.slice(0, -5)); }
+    pool = []; for (const sh of shards) { noSymlink(sh); if (fs.existsSync(sh) && fs.lstatSync(sh).isDirectory()) for (const n of fs.readdirSync(sh)) if (n.endsWith('.json') && HEX64_RE.test(n.slice(0, -5))) pool.push(n.slice(0, -5)); }
   }
   const hits = [...new Set([...pool].filter((c) => c.startsWith(prefix)))].sort();
   if (hits.length !== 1) throw new Error(hits.length === 0 ? `ptr not found: ${prefix}` : `ambiguous ptr prefix: ${prefix}`);
