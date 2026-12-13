@@ -227,8 +227,13 @@ scan_unpushed_commits() {
 }
 
 scan_commit_for_push() {
+  if [ "$1" = "--resolve" ]; then
+    local priv="refs/backup-fleet/probe-${BASHPID:-$$}-$(basename "$(mktemp -u)")" rsha=""
+    (cd "$2" && git fetch -q "$3" "+$4:$priv" >/dev/null 2>&1) && rsha=$(cd "$2" && git rev-parse --verify -q "$priv" 2>/dev/null || true)
+    (cd "$2" && git update-ref -d "$priv" >/dev/null 2>&1 || true); printf '%s' "$rsha"; return 0
+  fi
   local repo="$1" final_sha="$2" push_url="$3" target_ref="$4" dest_sha="" base_ref="$EMPTY_TREE_SHA"
-  (cd "$repo" && git fetch -q "$push_url" "$target_ref" >/dev/null 2>&1) && dest_sha=$(cd "$repo" && git rev-parse --verify -q FETCH_HEAD 2>/dev/null || true)
+  dest_sha=$(scan_commit_for_push --resolve "$repo" "$push_url" "$target_ref")
   [ -n "$dest_sha" ] && (cd "$repo" && git merge-base --is-ancestor "$dest_sha" "$final_sha" 2>/dev/null) && base_ref="$dest_sha"
   scan_unpushed_commits "$repo" "$final_sha" "$base_ref"
 }
@@ -318,20 +323,23 @@ classify_push_failure() {
 
 process_repo() {
   local repo="$1" result_file="${2:-}" push_out="${3:-}"
-  local name=$(basename "$repo") real_dir=$(cd "$repo" 2>/dev/null && pwd || echo "$repo") default=$(get_default_branch "$repo")
+  local name=$(basename "$repo") real_dir=$(cd "$repo" 2>/dev/null && pwd -P || echo "$repo") default=$(get_default_branch "$repo")
   _emit() { [ -n "$result_file" ] && printf '%s\0%s\0%s\0%s\0%s\0' "$1" "$name" "$real_dir" "$2" "$3" > "$result_file" || printf '%s\0%s\n' "$1" "$name"; }
+  _scan_all() { local u; for u in "${push_urls[@]}"; do scan_commit_for_push "$repo" "$1" "$u" "$2" || return 1; done; }
   _push_ref() {
-    local ok_state="$1" ref_id="$2" refspec="$3" rc=0 cap="${push_out:-/dev/null}"
-    git push -q "$push_url" "$refspec" >"$cap" 2>&1
-    rc=$?
-    if [ "$rc" -eq 0 ]; then [ -n "$push_out" ] && : > "$push_out"; _emit "$ok_state" "$ref_id" ""
-    else local reason=$(classify_push_failure "$rc" "$push_out"); [ -n "$push_out" ] && : > "$push_out"; log_err "PUSH FAILED ($real_dir): $reason"; _emit "FAILED" "" "$reason"; fi
+    local ok_state="$1" ref_id="$2" refspec="$3" rc=0 u cap="${push_out:-/dev/null}"
+    for u in "${push_urls[@]}"; do
+      git push -q "$u" "$refspec" >"$cap" 2>&1; rc=$?
+      if [ "$rc" -ne 0 ]; then local reason=$(classify_push_failure "$rc" "$push_out"); [ -n "$push_out" ] && : > "$push_out"; log_err "PUSH FAILED ($real_dir): $reason"; _emit "FAILED" "" "$reason"; return 1; fi
+    done
+    [ -n "$push_out" ] && : > "$push_out"; _emit "$ok_state" "$ref_id" ""
   }
 
   (
     cd "$repo" || exit 0
-    local push_url=$(git remote get-url --push origin 2>/dev/null || git remote get-url origin 2>/dev/null || echo "")
-    [ -z "$push_url" ] && { _emit "FAILED" "" "missing_push_url"; exit 0; }
+    local -a push_urls=(); local u
+    while IFS= read -r u; do [ -n "$u" ] && push_urls+=("$u"); done < <( { git remote get-url --push --all origin 2>/dev/null || git remote get-url --all origin 2>/dev/null || true; } | tr -d '\r' )
+    [ "${#push_urls[@]}" -eq 0 ] && { _emit "FAILED" "" "missing_push_url"; exit 0; }
     git fetch -q origin >/dev/null 2>&1
     local sym_ref=$(git symbolic-ref -q HEAD 2>/dev/null || echo "") branch sha
     if [ -n "$sym_ref" ]; then branch="${sym_ref#refs/heads/}"; sha=$(git rev-parse --verify -q "$sym_ref" 2>/dev/null || echo "")
@@ -355,9 +363,8 @@ process_repo() {
       fi
       if [ "$TREE" != "$HEADTREE" ]; then
         WIPREF="backup/wip-$(date +%Y%m%d)"
-        local parents=(-p "$sha") prev_wip=""
-        if git fetch -q "$push_url" "refs/heads/$WIPREF" >/dev/null 2>&1; then prev_wip=$(git rev-parse --verify -q FETCH_HEAD 2>/dev/null || true); fi
-        [ -n "$prev_wip" ] && [ "$prev_wip" != "$sha" ] && parents+=(-p "$prev_wip")
+        local parents=(-p "$sha") seen_p=" $sha " prev_wip=""
+        for u in "${push_urls[@]}"; do prev_wip=$(scan_commit_for_push --resolve "$repo" "$u" "refs/heads/$WIPREF"); [ -n "$prev_wip" ] && [[ "$seen_p" != *" $prev_wip "* ]] && { parents+=(-p "$prev_wip"); seen_p="$seen_p$prev_wip "; }; done
         COMMIT=$(git commit-tree "$TREE" "${parents[@]}" -m "wip $(ts) — $uncommitted files" 2>/dev/null)
         # SEM-7: refuse empty COMMIT so push never sends a delete refspec.
         if [ -z "$COMMIT" ]; then
@@ -365,8 +372,8 @@ process_repo() {
           _emit "FAILED" "" "commit-tree failed for WIP snapshot"
           exit 0
         fi
-        # SEM-3: scan working tree AND final COMMIT against actual push destination.
-        if ! scan_tracked_files "$repo" || ! scan_commit_for_push "$repo" "$COMMIT" "$push_url" "refs/heads/$WIPREF"; then _emit "BLOCKED" "" "blocked by secret-scan gate"; exit 0; fi
+        # SEM-3: scan working tree AND final COMMIT against all configured push destinations.
+        if ! scan_tracked_files "$repo" || ! _scan_all "$COMMIT" "refs/heads/$WIPREF"; then _emit "BLOCKED" "" "blocked by secret-scan gate"; exit 0; fi
         _push_ref "SNAPSHOTTED" "refs/heads/$WIPREF@$COMMIT" "$COMMIT:refs/heads/$WIPREF"
         exit 0
       fi
@@ -391,13 +398,12 @@ process_repo() {
       if [ "$branch" = "$default" ]; then
         WIPREF="backup/master-wip-$(date +%Y%m%d)"
         local prev_mw=""
-        if git fetch -q "$push_url" "refs/heads/$WIPREF" >/dev/null 2>&1; then prev_mw=$(git rev-parse --verify -q FETCH_HEAD 2>/dev/null || true); fi
-        [ -n "$prev_mw" ] && ! git merge-base --is-ancestor "$prev_mw" "$sha" 2>/dev/null && WIPREF="$WIPREF-${sha:0:8}"
-        if ! scan_commit_for_push "$repo" "$sha" "$push_url" "refs/heads/$WIPREF"; then _emit "BLOCKED" "" "blocked by secret-scan gate"; exit 0; fi
+        for u in "${push_urls[@]}"; do prev_mw=$(scan_commit_for_push --resolve "$repo" "$u" "refs/heads/$WIPREF"); [ -n "$prev_mw" ] && ! git merge-base --is-ancestor "$prev_mw" "$sha" 2>/dev/null && { WIPREF="$WIPREF-${sha:0:8}"; break; }; done
+        if ! _scan_all "$sha" "refs/heads/$WIPREF"; then _emit "BLOCKED" "" "blocked by secret-scan gate"; exit 0; fi
         _push_ref "SNAPSHOTTED" "refs/heads/$WIPREF@$sha" "$sha:refs/heads/$WIPREF"
         exit 0
       else
-        if ! scan_commit_for_push "$repo" "$sha" "$push_url" "refs/heads/$branch"; then _emit "BLOCKED" "" "blocked by secret-scan gate"; exit 0; fi
+        if ! _scan_all "$sha" "refs/heads/$branch"; then _emit "BLOCKED" "" "blocked by secret-scan gate"; exit 0; fi
         _push_ref "PUSHED" "refs/heads/$branch@$sha" "$sha:refs/heads/$branch"
         exit 0
       fi
