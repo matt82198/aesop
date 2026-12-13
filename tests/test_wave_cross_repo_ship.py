@@ -89,8 +89,8 @@ def _init_repo(repo_path: Path, repo_name: str) -> None:
     subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(repo_path), capture_output=True, check=True)
     subprocess.run(["git", "config", "user.name", "Test User"], cwd=str(repo_path), capture_output=True, check=True)
     (repo_path / "README.md").write_text(f"Fixture {repo_name}\n")
-    subprocess.run(["git", "add", "README.md"], cwd=str(repo_path), capture_output=True, encoding="utf-8", errors="replace", check=True)
-    subprocess.run(["git", "commit", "-m", "Initial commit"], cwd=str(repo_path), capture_output=True, encoding="utf-8", errors="replace", check=True)
+    subprocess.run(["git", "add", "README.md"], cwd=str(repo_path), capture_output=True, check=True)
+    subprocess.run(["git", "commit", "-m", "Initial commit"], cwd=str(repo_path), capture_output=True, check=True)
     bare = repo_path.parent / f"{repo_path.name}-origin.git"
     subprocess.run(["git", "init", "--bare", "-q", str(bare)], capture_output=True, encoding="utf-8", errors="replace", check=True)
     subprocess.run(["git", "remote", "add", "origin", str(bare)], cwd=str(repo_path), capture_output=True, encoding="utf-8", errors="replace", check=True)
@@ -303,16 +303,8 @@ class TestPerRepoShip(unittest.TestCase):
                 ["git", "clean", "-fd"],
                 cwd=str(repo_path),
                 capture_output=True,
-                encoding="utf-8",
-                errors="replace",
             )
-            subprocess.run(
-                ["git", "push", "--force", "origin", "HEAD"],
-                cwd=str(repo_path),
-                capture_output=True,
-                encoding="utf-8",
-                errors="replace",
-            )
+            subprocess.run(["git", "push", "--force", "origin", "HEAD"], cwd=str(repo_path), capture_output=True, encoding="utf-8", errors="replace")
 
     def test_two_repo_manifest_two_commits(self):
         """Two verified items in different repos produce TWO separate commits."""
