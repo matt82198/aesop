@@ -499,5 +499,66 @@ else
   exit 1
 fi
 
+echo "=== Test 10: PR sweep tracks attempts, retries a failed read once and recovers ==="
+(
+  source "$REPO_ROOT/daemons/run-watchdog.sh"
+  root="$TMP_DIR/sweep fixture"
+  mkdir -p "$root/state" "$root/tools"
+  : > "$root/tools/pr_sweep.py"
+  stamp="$root/state/.pr-sweep-state"
+  log="$root/state/sweep.log"
+  calls=0
+  date() { echo "$clock"; }
+  fake_python() {
+    [ "$1" = "$root/tools/pr_sweep.py" ] || return 99
+    calls=$((calls + 1))
+    return "$result"
+  }
+  tick() {
+    clock=$1 result=$2
+    run_pr_sweep_throttled "$root" fake_python "$log"
+    if [ "$calls" != "$3" ] || [ "$(cat "$stamp" 2>/dev/null)" != "$4" ]; then
+      echo "FAIL: tick $clock expected $3 calls and '$4', got $calls and '$(cat "$stamp" 2>/dev/null)'"
+      exit 1
+    fi
+  }
+
+  # Legacy timestamps include failures. Respect their cooldown without claiming success.
+  echo 10000 > "$root/state/.pr-sweep-last"
+  clock=10899 result=0
+  run_pr_sweep_throttled "$root" fake_python "$log"
+  [ "$calls" = 0 ]
+  tick 10900 3 1 "10900 0 300"
+  tick 11199 0 1 "10900 0 300"
+  tick 11200 3 2 "11200 0 900"
+  tick 11500 0 2 "11200 0 900"
+  tick 12100 3 3 "12100 0 900"
+  tick 13000 0 4 "13000 13000 900"
+  tick 13899 0 4 "13000 13000 900"
+  tick 13900 3 5 "13900 13000 300"
+  tick 14200 0 6 "14200 14200 900"
+  grep -q 'sweep failed (exit 3)' "$log"
+
+  # Partial writes and configuration errors must not trigger fast replays.
+  tick 15100 1 7 "15100 14200 900"
+  tick 15400 0 7 "15100 14200 900"
+  tick 16000 0 8 "16000 16000 900"
+  tick 16900 2 9 "16900 16000 900"
+  tick 17200 0 9 "16900 16000 900"
+
+  echo "999999 0 900" > "$stamp"
+  tick 17300 0 10 "17300 17300 900"
+  echo "bad+epoch 0 900" > "$stamp"
+  tick 17400 0 11 "17400 17400 900"
+
+  # If the preflight stamp cannot be committed, skip the sweep and stay advisory.
+  mv "$stamp" "$stamp.saved"
+  mkdir "$stamp"
+  clock=19000 result=0
+  run_pr_sweep_throttled "$root" fake_python "$log"
+  [ "$calls" = 11 ]
+  grep -q 'cannot record PR sweep attempt' "$log"
+)
+echo "PASS: advisory PR sweep backs off and preserves the last successful attempt"
 echo ""
 echo "=== All tests passed ==="
