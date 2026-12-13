@@ -25,12 +25,15 @@ CLI:
 """
 
 import argparse
+import json
 import os
+import secrets
 import sys
 import time
 from datetime import datetime
 from pathlib import Path
 from typing import List, Dict, Any, Optional
+from urllib import error as urllib_error, parse as urllib_parse, request as urllib_request
 
 # Ensure tools module is importable
 repo_root = Path(__file__).parent.parent
@@ -112,6 +115,8 @@ class FakeExporter:
     def __init__(self):
         self.spans: List[SpanContext] = []
         self.metrics: List[Metric] = []
+        self.flushed: bool = False
+        self.shut_down: bool = False
 
     def export_spans(self, spans: List[SpanContext]):
         """Collect spans for inspection."""
@@ -121,8 +126,93 @@ class FakeExporter:
         """Collect metrics for inspection."""
         self.metrics.extend(metrics)
 
+    def force_flush(self) -> bool:
+        """Record flush and succeed."""
+        self.flushed = True
+        return True
+
     def shutdown(self):
-        """No-op shutdown."""
+        """Record shutdown."""
+        self.shut_down = True
+
+
+def _unix_ns(ts: Optional[float]) -> str:
+    return str(int(round((ts if ts is not None else time.time()) * 1_000_000_000)))
+
+
+def _otlp_value(val: Any) -> Dict[str, Any]:
+    if isinstance(val, bool):
+        return {"boolValue": val}
+    if isinstance(val, int):
+        return {"intValue": str(val)}
+    if isinstance(val, float):
+        return {"doubleValue": val}
+    return {"stringValue": str(val)}
+
+
+def _otlp_attrs(attrs: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    return [{"key": str(k), "value": _otlp_value(v)} for k, v in (attrs or {}).items()]
+
+
+def _build_otlp_traces_payload(spans: List[SpanContext]) -> Dict[str, Any]:
+    trace_id = secrets.token_hex(16)
+    id_map = {id(s): secrets.token_hex(8) for s in spans}
+    otlp_spans = []
+    for s in spans:
+        entry: Dict[str, Any] = {
+            "traceId": trace_id,
+            "spanId": id_map[id(s)],
+            "name": s.name,
+            "kind": 1,
+            "startTimeUnixNano": _unix_ns(s.start_time),
+            "endTimeUnixNano": _unix_ns(s.end_time if s.end_time is not None else s.start_time),
+            "attributes": _otlp_attrs(s.attributes),
+            "events": [
+                {"name": ev.name, "timeUnixNano": _unix_ns(ev.start_time), "attributes": _otlp_attrs(ev.attributes)}
+                for ev in s.events
+            ],
+        }
+        if s.parent_span is not None and id(s.parent_span) in id_map:
+            entry["parentSpanId"] = id_map[id(s.parent_span)]
+        otlp_spans.append(entry)
+    return {
+        "resourceSpans": [{
+            "resource": {"attributes": _otlp_attrs({"service.name": "aesop"})},
+            "scopeSpans": [{"scope": {"name": "aesop.otel_sink"}, "spans": otlp_spans}],
+        }]
+    }
+
+
+def _build_otlp_metrics_payload(metrics: List[Metric]) -> Dict[str, Any]:
+    otlp_metrics = []
+    for m in metrics:
+        ts_ns = _unix_ns(m.timestamp)
+        attrs = _otlp_attrs(m.attributes)
+        if m.metric_type == "counter":
+            dp = {"timeUnixNano": ts_ns, "asDouble": float(m.value), "attributes": attrs}
+            otlp_metrics.append({"name": m.name, "sum": {"dataPoints": [dp], "aggregationTemporality": 2, "isMonotonic": True}})
+        elif m.metric_type == "histogram":
+            dp = {"timeUnixNano": ts_ns, "count": "1", "sum": float(m.value), "bucketCounts": ["1"], "explicitBounds": [], "attributes": attrs}
+            otlp_metrics.append({"name": m.name, "histogram": {"dataPoints": [dp], "aggregationTemporality": 2}})
+        else:
+            dp = {"timeUnixNano": ts_ns, "asDouble": float(m.value), "attributes": attrs}
+            otlp_metrics.append({"name": m.name, "gauge": {"dataPoints": [dp]}})
+    return {
+        "resourceMetrics": [{
+            "resource": {"attributes": _otlp_attrs({"service.name": "aesop"})},
+            "scopeMetrics": [{"scope": {"name": "aesop.otel_sink"}, "metrics": otlp_metrics}],
+        }]
+    }
+
+
+def _post_otlp_json(url: str, payload: Dict[str, Any], timeout: float = 10.0) -> None:
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib_request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+    with urllib_request.urlopen(req, timeout=timeout) as resp:
+        resp.read()
+        status = getattr(resp, "status", 200)
+        if not (200 <= status < 300):
+            raise RuntimeError(f"OTLP collector returned HTTP {status} for {url}")
 
 
 class OTelSink:
@@ -132,49 +222,51 @@ class OTelSink:
         self,
         state_dir: Optional[Path] = None,
         endpoint: Optional[str] = None,
-        dry_run: bool = False
+        dry_run: bool = False,
+        exporter: Optional[Any] = None,
     ):
         """Initialize OTel sink.
 
         Args:
             state_dir: State directory (default: from common.get_state_dir())
             endpoint: OTLP endpoint (default: env OTEL_EXPORTER_OTLP_ENDPOINT)
-            dry_run: If True, print span tree instead of exporting
+            dry_run: If True, print preview span tree instead of exporting
+            exporter: Optional exporter implementing export_spans/export_metrics/force_flush/shutdown
         """
         self.state_dir = Path(state_dir) if state_dir else get_state_dir()
         self.state_dir.mkdir(parents=True, exist_ok=True)
-
-        # Initialize read API facade for state surfaces
         self.api = ReadAPI(self.state_dir)
-
-        # Get endpoint from parameter or env var
         self.endpoint = endpoint or os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT")
-
         self.dry_run = dry_run
+        self._exporter = exporter
+        self.last_export_ok = False
         self.spans: List[SpanContext] = []
         self.metrics: List[Metric] = []
         self._sdk_available = False
 
-        # Check if SDK is available (don't fail if not)
         self._check_sdk_availability()
-
-        if not dry_run and self.endpoint and self._sdk_available:
+        if not dry_run and not exporter and self.endpoint and not self._is_http_endpoint() and self._sdk_available:
             self._init_exporter()
 
+    def _is_http_endpoint(self) -> bool:
+        if not self.endpoint:
+            return False
+        parsed = urllib_parse.urlparse(self.endpoint)
+        return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+
     def _check_sdk_availability(self):
-        """Check if opentelemetry-sdk is available."""
+        """Check if opentelemetry-sdk (not just API namespace) is installed."""
         try:
-            import opentelemetry  # noqa: F401 -- import-success is the check; no attribute use needed
+            import opentelemetry.sdk.trace  # noqa: F401 -- import-success check
             self._sdk_available = True
-        except ImportError:
-            if not self.dry_run and self.endpoint:
-                # Only warn if we actually need it for export
-                print(
-                    "WARNING: opentelemetry-sdk not installed. "
-                    "Install with: pip install 'opentelemetry-sdk' or use --dry-run.",
-                    file=sys.stderr
-                )
+        except (ImportError, ModuleNotFoundError):
             self._sdk_available = False
+        if not self._sdk_available and not self.dry_run and self.endpoint and not self._is_http_endpoint():
+            print(
+                "WARNING: opentelemetry-sdk not installed for non-HTTP endpoint. "
+                "Install opentelemetry-sdk or use an HTTP OTLP endpoint / --dry-run.",
+                file=sys.stderr,
+            )
 
     def _init_exporter(self):
         """Initialize the real OTLP exporter (if SDK available)."""
@@ -404,25 +496,19 @@ class OTelSink:
         self.metrics.append(metric)
 
     def export(self) -> str:
-        """Export spans/metrics.
-
-        In --dry-run mode, returns a formatted string representation of the span tree.
-        In normal mode with SDK, exports via OTLP to the configured endpoint.
-
-        Returns:
-            str: In dry-run mode, span tree as string. In normal mode, status message.
-        """
+        """Export spans/metrics or render dry-run preview."""
         if self.dry_run:
+            self.last_export_ok = True
             return self._export_dry_run()
-        elif self._sdk_available and self.endpoint:
+        if self._exporter is not None or self.endpoint:
             return self._export_otlp()
-        else:
-            return "No endpoint configured or SDK unavailable. Use --dry-run to test."
+        self.last_export_ok = False
+        return "ERROR: No endpoint configured (PREVIEW requires --dry-run)."
 
     def _export_dry_run(self) -> str:
-        """Export as formatted span tree (no network, no SDK required)."""
+        """Export as formatted preview span tree (no network, no SDK required)."""
         lines = []
-        lines.append("=== OpenTelemetry Span Tree (--dry-run) ===\n")
+        lines.append("=== OpenTelemetry Span Tree (PREVIEW --dry-run, not exported) ===\n")
 
         # Spans
         if self.spans:
@@ -470,20 +556,55 @@ class OTelSink:
         return "\n".join(lines)
 
     def _export_otlp(self) -> str:
-        """Export via OTLP to configured endpoint (requires SDK)."""
-        if not self._sdk_available:
-            return "ERROR: SDK not available for OTLP export"
-
+        """Convert, transmit, and flush recorded spans and metrics via OTLP."""
+        self.last_export_ok = False
         try:
-            # In a real implementation, we'd convert our spans/metrics
-            # to SDK types and export. For now, just confirm export intent.
-            msg = (
-                f"Exporting {len(self.spans)} spans and {len(self.metrics)} metrics "
-                f"to {self.endpoint}"
-            )
-            # TODO: Implement real OTLP export with SDK spans/metrics
-            return msg
-        except Exception as e:
+            if self._exporter is not None:
+                self._exporter.export_spans(list(self.spans))
+                self._exporter.export_metrics(list(self.metrics))
+                if hasattr(self._exporter, "force_flush") and self._exporter.force_flush() is False:
+                    return "ERROR: Export flush returned False"
+                if hasattr(self._exporter, "shutdown"):
+                    self._exporter.shutdown()
+                self.last_export_ok = True
+                return f"VERIFIED: Exported {len(self.spans)} spans and {len(self.metrics)} metrics via exporter"
+
+            if self._is_http_endpoint():
+                base = self.endpoint.rstrip("/")
+                for suffix in ("/v1/traces", "/v1/metrics"):
+                    if base.endswith(suffix):
+                        base = base[: -len(suffix)]
+                _post_otlp_json(f"{base}/v1/traces", _build_otlp_traces_payload(self.spans))
+                if self.metrics:
+                    _post_otlp_json(f"{base}/v1/metrics", _build_otlp_metrics_payload(self.metrics))
+                self.last_export_ok = True
+                return f"VERIFIED: Exported {len(self.spans)} spans and {len(self.metrics)} metrics to {self.endpoint}"
+
+            if not self._sdk_available or not hasattr(self, "_tracer"):
+                return "ERROR: SDK not available for non-HTTP OTLP export"
+
+            for s in self.spans:
+                sdk_span = self._tracer.start_span(s.name, start_time=int(s.start_time * 1_000_000_000), attributes=s.attributes)
+                for ev in s.events:
+                    sdk_span.add_event(ev.name, attributes=ev.attributes, timestamp=int(ev.start_time * 1_000_000_000))
+                sdk_span.end(end_time=int((s.end_time if s.end_time is not None else s.start_time) * 1_000_000_000))
+            for m in self.metrics:
+                if m.metric_type == "counter":
+                    self._meter.create_counter(m.name).add(m.value, attributes=m.attributes)
+                elif m.metric_type == "histogram":
+                    self._meter.create_histogram(m.name).record(m.value, attributes=m.attributes)
+                else:
+                    self._meter.create_gauge(m.name).set(m.value, attributes=m.attributes)
+            flushed_t = self._trace_provider.force_flush()
+            flushed_m = self._meter_provider.force_flush()
+            self._trace_provider.shutdown()
+            self._meter_provider.shutdown()
+            if flushed_t is False or flushed_m is False:
+                return "ERROR: OTLP SDK flush failed"
+            self.last_export_ok = True
+            return f"VERIFIED: Exported {len(self.spans)} spans and {len(self.metrics)} metrics to {self.endpoint}"
+        except (urllib_error.HTTPError, urllib_error.URLError, OSError, RuntimeError, ValueError) as e:
+            self.last_export_ok = False
             return f"ERROR: Export failed: {e}"
 
     def ingest_all(self):
@@ -533,8 +654,10 @@ def main():
 
     # Export
     output = sink.export()
+    if not sink.last_export_ok:
+        print(output, file=sys.stderr)
+        sys.exit(1)
     print(output)
-
     sys.exit(0)
 
 
