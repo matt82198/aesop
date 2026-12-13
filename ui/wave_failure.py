@@ -53,6 +53,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -67,6 +68,7 @@ _GIT_REPO_ENV_VARS = wave_prs._GIT_REPO_ENV_VARS
 
 # Module-level cache: {(root, repo, pr_number, gh): (expires_at_epoch, payload_dict)}
 _cache: Dict[Any, Tuple[float, Dict[str, Any]]] = {}
+_cache_lock = threading.Lock()
 
 
 def _gh_bin() -> str:
@@ -327,13 +329,13 @@ def get_wave_failure(pr_number: int, force: bool = False, repo: Optional[str] = 
     if repo is not None and not config.is_valid_repo_slug(repo):
         return {"available": False, "error": "Invalid repo parameter (expected owner/repo).", "repo": repo, "pr_number": pr_number, "branch": "", "latest_run": None, "jobs": []}
     now = time.time()
-    for k in [k for k, (exp, _) in list(_cache.items()) if now >= exp]:
-        _cache.pop(k, None)
     cache_key = (str(config.AESOP_ROOT), (repo or "").lower(), pr_number, _gh_bin())
-    if not force and cache_key in _cache:
-        expires, payload = _cache[cache_key]
-        if now < expires:
-            return payload
+    with _cache_lock:
+        for k in [k for k, (exp, _) in list(_cache.items()) if now >= exp]:
+            _cache.pop(k, None)
+        cached = None if force else _cache.get(cache_key)
+    if cached is not None and now < cached[0]:
+        return cached[1]
 
     try:
         available, error, run, jobs = _get_failure_details(pr_number, repo=repo)
@@ -367,9 +369,10 @@ def get_wave_failure(pr_number: int, force: bool = False, repo: Optional[str] = 
         }
 
     finished = time.time()
-    for k in [k for k, (exp, _) in list(_cache.items()) if finished >= exp]:
-        _cache.pop(k, None)
-    while len(_cache) >= _CACHE_MAX_ENTRIES and cache_key not in _cache:
-        _cache.pop(min(_cache, key=lambda k: _cache[k][0]), None)
-    _cache[cache_key] = (finished + _CACHE_TTL_SECONDS, payload)
+    with _cache_lock:
+        for k in [k for k, (exp, _) in list(_cache.items()) if finished >= exp]:
+            _cache.pop(k, None)
+        while len(_cache) >= _CACHE_MAX_ENTRIES and cache_key not in _cache:
+            _cache.pop(min(_cache, key=lambda k: _cache[k][0]), None)
+        _cache[cache_key] = (finished + _CACHE_TTL_SECONDS, payload)
     return payload

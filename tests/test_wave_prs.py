@@ -1121,20 +1121,9 @@ class TestFleetPrBoardApi(FleetWaveApiCase):
     def test_wave_failure_strips_caller_git_env_for_gh_and_evicts_expired_cache(self):
         self._init_fixture_git_repo("ssh://git@github.com:22/acme/dotted.io.git")
         env_Probe = self.fixture_root / "gh_env_probe.py"
-        env_Probe.write_text(
-            "import json, os, sys\n"
-            "if any(k in os.environ for k in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE')):\n"
-            "    sys.stderr.write('leaked GIT_DIR into gh\\n'); sys.exit(1)\n"
-            + FAKE_GH,
-            encoding="utf-8",
-        )
+        env_Probe.write_text("import json, os, sys\nif any(k in os.environ for k in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE')): sys.stderr.write('leaked GIT_DIR into gh\\n'); sys.exit(1)\n" + FAKE_GH, encoding="utf-8")
         sha = "7" * 40
-        self.fake_gh_spec.write_text(json.dumps({
-            "pr_view": {"#55": {"headRefName": "feat/env", "headRefOid": sha}},
-            "run_list": {":feat/env": [{"databaseId": 710, "name": "CI", "status": "completed", "conclusion": "failure", "url": "u", "headSha": sha}]},
-            "run_view": {":710": {"jobs": [{"databaseId": 711, "name": "lint", "status": "completed", "conclusion": "failure", "url": "u"}]}},
-            "api": {"repos/acme/dotted.io/actions/jobs/711/logs": "FAIL clean_git_env_log\n"},
-        }), encoding="utf-8")
+        self.fake_gh_spec.write_text(json.dumps({"pr_view": {"#55": {"headRefName": "feat/env", "headRefOid": sha}}, "run_list": {":feat/env": [{"databaseId": 710, "name": "CI", "status": "completed", "conclusion": "failure", "url": "u", "headSha": sha}]}, "run_view": {":710": {"jobs": [{"databaseId": 711, "name": "lint", "status": "completed", "conclusion": "failure", "url": "u"}]}}, "api": {"repos/acme/dotted.io/actions/jobs/711/logs": "FAIL clean_git_env_log\n"}}), encoding="utf-8")
         saved = {k: os.environ.get(k) for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}
         self.addCleanup(lambda: [os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v) for k, v in saved.items()])
         os.environ.update({"GIT_DIR": "/tmp/wrong/.git", "GIT_WORK_TREE": "/tmp/wrong", "GIT_INDEX_FILE": "/tmp/wrong/index", "AESOP_GH_BIN": str(env_Probe)})
@@ -1194,6 +1183,34 @@ class TestFleetPrBoardApi(FleetWaveApiCase):
         self.assertIsNotNone(by_num[1203]["blocker"])
         self.assertNotEqual(by_num[1204]["lifecycle_state"], "READY_TO_LAND")
         self.assertIn("receipt", by_num[1204]["blocker"] or "")
+
+    def test_seat_1624_r1_p1_and_p2_regressions(self):
+        import wave_failure, wave_prs
+        sha = "e" * 40
+        base = {"repo": "acme/widgets", "head_sha": sha, "lifecycle_state": "READY_TO_LAND", "owner": "orchestrator", "next_action": "land", "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "acr_verdict": "APPROVED"}
+        by_num = self._read_single_pr_board_rows([
+            {**base, "pr": 1301, "checks_exempt": "false"},
+            {**base, "pr": 1302, "ci": "passing", "head_verdict": {"head_sha": sha, "overall": "MERGEABLE", "failing_parts": ["receipt"]}},
+            {**base, "pr": 1303, "checks_exempt": True, "ci": "none", "statusCheckRollup": []},
+        ])
+        self.assertEqual((by_num[1301]["ci"], by_num[1301]["readiness_state"]), ("none", "no_checks"))
+        self.assertNotEqual(by_num[1301]["lifecycle_state"], "READY_TO_LAND")
+        self.assertNotEqual(by_num[1302]["lifecycle_state"], "READY_TO_LAND")
+        self.assertIn("receipt", by_num[1302]["blocker"] or "")
+        self.assertEqual((by_num[1303]["ci"], by_num[1303]["lifecycle_state"], by_num[1303]["blocker"]), ("exempt", "READY_TO_LAND", None))
+        bp = self.fixture_root / "state" / "pr-board.json"
+        bp.write_text(json.dumps([{**base, "pr": 1304, "ci": "passing", "head_verdict": {"head_sha": sha, "overall": "NOT_MERGEABLE", "failing_parts": 7}}]), encoding="utf-8")
+        self.serve.config.reload()
+        bad = wave_prs.get_wave_prs(force=True)
+        self.assertEqual((bad["available"], bad["prs"]), (False, []))
+        rel_parent = Path(tempfile.mkdtemp(prefix="aesop-relpath-"))
+        self.addCleanup(_rmtree_strict, rel_parent); (rel_parent / "tools").mkdir()
+        (rel_parent / "tools" / "rel_gh.py").write_text(FAKE_GH, encoding="utf-8"); (rel_parent / "tools" / "rel_gh.py").chmod(0o755)
+        old_cwd, old_path = os.getcwd(), os.environ.get("PATH", "")
+        os.chdir(rel_parent)
+        try: os.environ["PATH"] = "tools" + os.pathsep + old_path; resolved = wave_prs._resolve_gh_script("rel_gh.py")
+        finally: os.chdir(old_cwd); os.environ["PATH"] = old_path
+        self.assertTrue(os.path.isabs(resolved) and hasattr(wave_failure, "_cache_lock"), resolved)
 
 
 class TestFleetWaveApiCaseCleanup(unittest.TestCase):

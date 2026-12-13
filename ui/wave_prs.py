@@ -84,14 +84,11 @@ def _gh_bin():
 
 
 def _resolve_gh_script(gh):
-    if os.path.basename(gh) != gh or os.path.splitdrive(gh)[0]:
-        return gh
+    if os.path.basename(gh) != gh or os.path.splitdrive(gh)[0]: return gh
     found = shutil.which(gh)
-    if found:
-        return found
+    if found: return os.path.abspath(found)
     for entry in os.environ.get("PATH", "").split(os.pathsep):
-        if entry and os.path.isfile(os.path.join(entry, gh)):
-            return os.path.join(entry, gh)
+        if entry and os.path.isfile(os.path.join(entry, gh)): return os.path.abspath(os.path.join(entry, gh))
     return gh
 
 
@@ -416,7 +413,8 @@ def _read_pr_board(board_path):
         if state not in _LIFECYCLE_STATES or (head_sha is None and state in _HEAD_BOUND_STATES) or not isinstance(owner, str) or not owner.strip() or not isinstance(action, str) or not action.strip() or (action.strip().lower() == "land" and state != "READY_TO_LAND"):
             return False, f"Invalid lifecycle fields in pr-board.json for {repo}#{pr}", []
         raw_ci = str(row.get("ci") or row.get("ci_state") or "").strip().lower()
-        is_exempt = raw_ci == "exempt" or bool(row.get("checks_exempt") or row.get("ci_exempt"))
+        exempt_flags = [row[k] for k in ("checks_exempt", "ci_exempt") if k in row]
+        is_exempt = (bool(exempt_flags) and all(v is True for v in exempt_flags)) or (not exempt_flags and raw_ci == "exempt")
         rollup = row.get("statusCheckRollup")
         if "statusCheckRollup" in row:
             if not _is_valid_status_check_rollup(rollup):
@@ -455,6 +453,8 @@ def _read_pr_board(board_path):
             elif norm_ci in _PENDING_CI_STRINGS:
                 ci_pending = True
                 ci_ready = False
+            elif norm_ci in ("none", "no_checks") and is_exempt:
+                continue
             elif norm_ci not in (_PASSING_CI_STRINGS | {"exempt"}):
                 ci_ready = False
         is_draft = bool(row.get("is_draft") or row.get("isDraft"))
@@ -516,13 +516,20 @@ def _read_pr_board(board_path):
                 is_stale = True
                 hv_blocker = "Stale evidence for previous head"
         hv = row.get("head_verdict")
+        if hv is not None and not isinstance(hv, (dict, str)):
+            return False, f"Invalid head_verdict in pr-board.json for {repo}#{pr}", []
         if isinstance(hv, dict):
+            raw_parts = hv.get("failing_parts")
+            if raw_parts is not None and (not isinstance(raw_parts, list) or any(not isinstance(x, str) or not x.strip() for x in raw_parts)):
+                return False, f"Invalid head_verdict.failing_parts in pr-board.json for {repo}#{pr}", []
+            parts_fail = [x.strip() for x in (raw_parts or [])]
             hv_sha = hv.get("head_sha")
+            if hv_sha is not None and not isinstance(hv_sha, str):
+                return False, f"Invalid head_verdict.head_sha in pr-board.json for {repo}#{pr}", []
             if isinstance(hv_sha, str) and hv_sha.strip() and head_sha and hv_sha.strip().lower() != head_sha:
                 is_stale = True
                 hv_blocker = "Stale head verdict for previous commit"
-            elif str(hv.get("overall") or "").strip().upper() != "MERGEABLE":
-                parts_fail = [str(x) for x in (hv.get("failing_parts") or []) if str(x).strip()]
+            elif parts_fail or str(hv.get("overall") or "").strip().upper() != "MERGEABLE":
                 hv_blocker = f"Head verdict not mergeable ({', '.join(parts_fail)})" if parts_fail else "Head verdict not mergeable"
         elif isinstance(hv, str) and hv.strip() and hv.strip().upper() != "MERGEABLE":
             hv_blocker = "Head verdict not mergeable"
