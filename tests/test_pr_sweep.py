@@ -908,6 +908,21 @@ class TestArmRecheckBeforeEachArm(PrSweepTestCase):
         self.assertIn("HOLD #965 (re-check before arm: ", out)
         self.assertIn("gh read failed", out)
 
+    def test_blank_checks_after_passing_plan_hold_the_pr(self):
+        def blank_checks(fake):
+            fake.checks_by_pr[967] = ""
+
+        pr = make_pr(967, auto_merge=False, now=self.now)
+        fake = RacingFakeGh([pr], 967, blank_checks,
+                            checks_by_pr={967: [{"name": "ci", "bucket": "pass"}]})
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = self.run_sweep(fake)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(fake.calls_matching("pr", "checks", "967")), 2)
+        self.assertEqual(fake.calls_matching("pr", "merge"), [])
+        self.assertIn("HOLD #967 (re-check before arm: gh read failed", out.getvalue())
+
     def test_unchanged_state_arms_pinned_to_the_reread_head(self):
         fake, rc, out, _ = self.racing_run(966, lambda f: None)
         self.assertEqual(rc, 0)
@@ -1679,6 +1694,23 @@ class TestNoChecksIsolationAndRepoDedup(PrSweepTestCase):
         self.assertTrue(any(l.startswith("HOLD #201") and "no checks reported" in l for l in summary["plan"]))
         self.assertTrue(any(l.startswith("HOLD #202") for l in summary["plan"]))
 
+    def test_no_checks_on_stacked_and_disarm_prs_leaves_behind_slot_for_checked_pr(self):
+        prs = [
+            make_pr(201, merge_state="BEHIND", created_min_ago=300, now=self.now,
+                    auto_merge=False, base="feature-203"),
+            make_pr(202, merge_state="BEHIND", created_min_ago=200, now=self.now),
+            make_pr(203, merge_state="BEHIND", created_min_ago=100, now=self.now),
+        ]
+        no_checks = {"error": "no checks reported", "rc": 1}
+        fake = FakeGh(prs, checks_by_pr={201: no_checks, 202: no_checks,
+                                         203: [{"name": "ci", "bucket": "pass"}]})
+        write_ledger(self.ledger_path, [ledger_row(203, prs[2]["headRefOid"], "APPROVED")])
+        with patch.object(self.module, "gh", fake):
+            actions = self.module.build_plan(prs, fake.repo, self.now, self.queue_path,
+                                             behind_cap=1, review_ledger=self.ledger_path)
+        self.assertCountEqual([(a["pr"], a["kind"]) for a in actions],
+                              [(201, "stacked"), (202, "disarm"), (203, "behind")])
+
     def test_malformed_queue_repo_warns_with_line_number_and_does_not_abort(self):
         head = "d" * 40
         self.queue_path.write_text(
@@ -1701,6 +1733,91 @@ class TestNoChecksIsolationAndRepoDedup(PrSweepTestCase):
 
 
 class TestReposManifestLoaderAndGuards(PrSweepTestCase):
+    def test_manifest_rejects_explicit_null_hold_lists(self):
+        path = Path(self._tmp.name) / "repos.json"
+        for field in ("held_matt_prs", "held_prs", "prs"):
+            with self.subTest(field=field):
+                path.write_text(json.dumps([{"repo": "acme/a", field: None}]), encoding="utf-8")
+                with self.assertRaisesRegex(self.module.ManifestError, field):
+                    self.module.load_repos_manifest(path)
+
+    def test_list_open_prs_requires_merge_state_and_nullable_auto_merge_request(self):
+        row = make_pr(11, auto_merge=False)
+        with patch.object(self.module, "gh", return_value=[row]):
+            self.assertEqual(self.module.list_open_prs("acme/a"), [row])
+        for field, invalid_values in (("mergeStateStatus", [None, "", 1]), ("autoMergeRequest", [False, []])):
+            missing = row.copy()
+            del missing[field]
+            for bad in [missing] + [dict(row, **{field: v}) for v in invalid_values]:
+                with self.subTest(row=bad), patch.object(self.module, "gh", return_value=[row, bad]):
+                    with self.assertRaisesRegex(self.module.GhError, field):
+                        self.module.list_open_prs("acme/a")
+
+    def test_manifest_rejects_null_held_matt_flag(self):
+        path = Path(self._tmp.name) / "repos.json"
+        path.write_text(json.dumps([{"repo": "acme/a", "held_matt": None}]), encoding="utf-8")
+        with self.assertRaisesRegex(self.module.ManifestError, "held_matt must be a boolean"):
+            self.module.load_repos_manifest(path)
+
+    def test_list_open_prs_rejects_malformed_labels(self):
+        for labels in ({"name": "held-matt"}, 1, None, ["held-matt"], [{}], [{"name": 1}]):
+            row = {"number": 11, "labels": labels}
+            with self.subTest(labels=labels), patch.object(self.module, "gh", return_value=[row]):
+                with self.assertRaises(self.module.GhError):
+                    self.module.list_open_prs("acme/a")
+
+    def test_empty_repo_lists_rejected_but_all_excluded_manifest_is_valid(self):
+        path = Path(self._tmp.name) / "repos.json"
+        path.write_text(json.dumps([{"repo": "acme/old", "archived": True}]), encoding="utf-8")
+        self.assertEqual(self.module.load_repos_manifest(path),
+                         ([], [{"repo": "acme/old", "reason": "archived"}], []))
+        for doc in ([], {"repos": []}):
+            with self.subTest(doc=doc):
+                path.write_text(json.dumps(doc), encoding="utf-8")
+                with self.assertRaises(self.module.ManifestError):
+                    self.module.load_repos_manifest(path)
+
+    def test_unknown_pr_lifecycle_status_rejects_manifest(self):
+        path = Path(self._tmp.name) / "repos.json"
+        for field in ("status", "lifecycle_state", "state"):
+            with self.subTest(field=field):
+                repos = [{"repo": "acme/a", "prs": [{"pr": 10, field: "HELD_MAT"}]}]
+                path.write_text(json.dumps(repos), encoding="utf-8")
+                with self.assertRaises(self.module.ManifestError):
+                    self.module.load_repos_manifest(path)
+
+    def test_held_matt_disarms_unapproved_fresh_head_for_either_label_source(self):
+        listed = make_pr(11, auto_merge=False, labels=["held-matt"], head=HEAD_A)
+        fresh = make_pr(12, auto_merge=True, head=HEAD_B)
+        fake = FakeGh([listed, fresh], view_by_pr={
+            11: {"headRefOid": HEAD_B, "autoMergeRequest": fresh["autoMergeRequest"], "labels": []},
+            12: {"labels": [{"name": "held-matt"}]},
+        })
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = self.run_sweep(fake, verdicts=[ledger_row(11, HEAD_A, "APPROVED")])
+        self.assertEqual(rc, 0)
+        self.assertCountEqual([call[2:4] for call in fake.calls_matching("pr", "merge")],
+                              [("11", "--disable-auto"), ("12", "--disable-auto")])
+        for num in (11, 12):
+            self.assertIn("HOLD #%d (HELD_MATT" % num, out.getvalue())
+
+    def test_held_matt_disarms_approved_fresh_head_for_either_label_source(self):
+        listed_hold = make_pr(13, auto_merge=False, labels=["held-matt"])
+        fresh_hold = make_pr(14, auto_merge=True)
+        fake = FakeGh([listed_hold, fresh_hold], view_by_pr={
+            13: {"labels": [], "autoMergeRequest": fresh_hold["autoMergeRequest"]},
+            14: {"labels": [{"name": "held-matt"}]},
+        })
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(self.run_sweep(fake), 0)
+        self.assertCountEqual([call[2:4] for call in fake.calls_matching("pr", "merge")],
+                              [("13", "--disable-auto"), ("14", "--disable-auto")])
+        for num in (13, 14):
+            self.assertIn("HOLD #%d (HELD_MATT" % num, out.getvalue())
+            self.assertIn("DISARM #%d (HELD_MATT" % num, out.getvalue())
+
     def test_load_repos_manifest_valid_schema_and_fail_closed_rejections(self):
         good = Path(self._tmp.name) / "repos.json"
         good.write_text(json.dumps({"default_owner": "acme", "repos": [
@@ -1830,6 +1947,53 @@ class TestReposManifestMultiRepo(PrSweepTestCase):
                 redirect_stdout(out), redirect_stderr(err):
             rc = self.module.main(argv)
         return rc, out.getvalue(), err.getvalue()
+
+    def test_manifest_hold_added_while_checks_run(self):
+        manifest = Path(self._tmp.name) / "repos.json"
+        manifest.write_text('[{"repo":"acme/a"}]', encoding="utf-8")
+        pr = make_pr(1, auto_merge=False, head=HEAD_A, now=self.now)
+        fake = MultiRepoFakeGh({"acme/a": {"prs": [pr]}})
+
+        def during_checks(*args):
+            result = fake(*args)
+            if args[:2] == ("pr", "checks") and len(fake.calls_matching("pr", "view")) == 2:
+                manifest.write_text('[{"repo":"acme/a","held_matt_prs":[1]}]', encoding="utf-8")
+            return result
+
+        verdicts = [ledger_row(1, HEAD_A, "APPROVED", repo="acme/a")]
+        rc, out, err = self._run_manifest(during_checks, manifest, verdicts)
+        self.assertEqual((rc, fake.calls_matching("pr", "merge")), (0, []), err)
+        self.assertIn("HELD_MATT", out)
+
+    def test_manifest_default_branch_changes_during_recheck(self):
+        manifest = Path(self._tmp.name) / "repos.json"
+        manifest.write_text('[{"repo":"acme/a"}]', encoding="utf-8")
+        cfg = {"prs": [make_pr(1, auto_merge=False, head=HEAD_A, now=self.now)]}
+        fake = MultiRepoFakeGh({"acme/a": cfg}, on_second_view=lambda *_: cfg.update(branch="new-main"))
+        rc, out, err = self._run_manifest(fake, manifest, [ledger_row(1, HEAD_A, "APPROVED", repo="acme/a")])
+        self.assertEqual((rc, fake.calls_matching("pr", "merge")), (0, []), err)
+        self.assertIn("new-main", out)
+
+    def test_later_repo_ledger_failure_aborts_before_first_write(self):
+        manifest = Path(self._tmp.name) / "repos.json"
+        manifest.write_text('[{"repo":"acme/a"},{"repo":"acme/b"}]', encoding="utf-8")
+        fake = MultiRepoFakeGh({
+            "acme/a": {"prs": [make_pr(1, auto_merge=False, head=HEAD_A, now=self.now)]},
+            "acme/b": {"prs": [make_pr(2, auto_merge=True, head=HEAD_B, now=self.now)]},
+        })
+
+        def lose_ledger(*args):
+            if args[:2] == ("pr", "list") and fake._repo_from(args) == "acme/b":
+                self.ledger_path.rename(self.ledger_path.with_suffix(".offline"))
+            return fake(*args)
+
+        flushes = []
+        verdicts = [ledger_row(1, HEAD_A, "APPROVED", repo="acme/a"),
+                    ledger_row(2, HEAD_B, "APPROVED", repo="acme/b")]
+        rc, _, err = self._run_manifest(lose_ledger, manifest, verdicts, flush_mock=lambda: flushes.append(1))
+        self.assertEqual((rc, fake.calls_matching("pr", "merge"), flushes, self.queue_path.exists()),
+                         (3, [], [], False), err)
+        self.assertIn("ledger", err)
 
     def test_multi_repo_manifest_honors_held_matt_and_excludes_archived_removed(self):
         manifest = Path(self._tmp.name) / "repos.json"

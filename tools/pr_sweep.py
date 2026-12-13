@@ -23,6 +23,8 @@ What it does, per open non-draft PR of the target repo:
       - auto-merge armed and the current head is NOT approved -> disarm:
         `gh pr merge <N> --disable-auto`, logged `DISARM #N (armed on a head with no
         review verdict)`. An unreadable or missing ledger counts as no verdict.
+      - A held-matt label in the listing or fresh state holds the PR and disarms
+        any current auto-merge request, even on an approved head.
       Arms use the literal PR number and never an admin-override merge.
       A stacked base (not the default branch) is refused on the list AND on the
       fresh read, so a PR armed in the list cannot be armed as a stack after its
@@ -251,8 +253,8 @@ def _parse_pos_int(val, field):
 def _bool_group(entry, *keys):
     vals = set()
     for key in keys:
-        val = entry.get(key)
-        if val is not None:
+        if key in entry:
+            val = entry[key]
             if not isinstance(val, bool):
                 raise ManifestError("%s must be a boolean, got %r" % (key, val))
             vals.add(val)
@@ -291,6 +293,8 @@ def load_repos_manifest(path):
         rows = doc
     else:
         raise ManifestError("manifest root must be a list or an object with 'repos'")
+    if not rows:
+        raise ManifestError("manifest must contain at least one repository")
     active, excluded, held_repos, seen = [], [], [], set()
     for idx, entry in enumerate(rows):
         if not isinstance(entry, dict):
@@ -332,20 +336,14 @@ def load_repos_manifest(path):
         if len(modes) > 1 or (arch_b is False and st_norm == "ARCHIVED") or (rem_b is False and st_norm == "REMOVED") or (held_b is False and st_norm == "HELD_MATT"):
             raise ManifestError("manifest entry %s has contradictory lifecycle state" % slug)
         mode = next(iter(modes), "ACTIVE")
-        if mode in ("ARCHIVED", "REMOVED"):
-            excluded.append({"repo": slug, "reason": mode.lower()})
-            continue
-        if mode == "HELD_MATT":
-            held_repos.append(slug)
-            continue
         held_prs = set()
         for fld in ("held_matt_prs", "held_prs"):
-            if entry.get(fld) is not None:
+            if fld in entry:
                 if not isinstance(entry[fld], list):
                     raise ManifestError("manifest entry %s %s must be a list" % (slug, fld))
                 for n in entry[fld]:
                     held_prs.add(_parse_pos_int(n, fld))
-        if entry.get("prs") is not None:
+        if "prs" in entry:
             if not isinstance(entry["prs"], list):
                 raise ManifestError("manifest entry %s prs must be a list" % slug)
             for row in entry["prs"]:
@@ -358,14 +356,19 @@ def load_repos_manifest(path):
                 p_sts = set()
                 for sf in ("status", "lifecycle_state", "state"):
                     if row.get(sf) is not None:
-                        if not isinstance(row[sf], str) or not row[sf].strip():
+                        if not isinstance(row[sf], str) or row[sf].strip().upper() not in _MANIFEST_STATUSES:
                             raise ManifestError("manifest entry %s pr #%d invalid %s" % (slug, ids[0], sf))
                         p_sts.add(row[sf].strip().upper())
                 if len(p_sts) > 1 or (p_held is True and p_sts - {"HELD_MATT"}) or (p_held is False and "HELD_MATT" in p_sts):
                     raise ManifestError("manifest entry %s pr #%d conflicting hold state" % (slug, ids[0]))
                 if p_held is True or "HELD_MATT" in p_sts:
                     held_prs.add(ids[0])
-        active.append({"repo": slug, "held_matt_prs": frozenset(held_prs)})
+        if mode in ("ARCHIVED", "REMOVED"):
+            excluded.append({"repo": slug, "reason": mode.lower()})
+        elif mode == "HELD_MATT":
+            held_repos.append(slug)
+        else:
+            active.append({"repo": slug, "held_matt_prs": frozenset(held_prs)})
     return active, excluded, held_repos
 
 
@@ -384,6 +387,17 @@ def list_open_prs(repo=None):
     if len(result) >= PR_LIST_LIMIT:
         raise GhError("PR listing reached the %d-row cap; refusing a partial sweep"
                       % PR_LIST_LIMIT)
+    for row in result:
+        labels = row.get("labels")
+        if not isinstance(labels, list) or not all(
+                isinstance(label, dict) and isinstance(label.get("name"), str)
+                for label in labels):
+            raise GhError("pr list #%s has malformed labels" % row["number"])
+        merge_state = row.get("mergeStateStatus")
+        if not isinstance(merge_state, str) or not merge_state.strip():
+            raise GhError("pr list #%s has missing or malformed mergeStateStatus" % row["number"])
+        if "autoMergeRequest" not in row or not isinstance(row["autoMergeRequest"], (dict, type(None))):
+            raise GhError("pr list #%s has missing or malformed autoMergeRequest" % row["number"])
     return result
 
 
@@ -431,8 +445,6 @@ def classify_required_checks(pr_number, repo=None):
         if NO_CHECKS_MARK in low:
             return [], "no_checks"
         raise GhError("pr checks #%s failed: %s" % (pr_number, result["error"]))
-    if result == "":
-        return [], "exempt"
     if isinstance(result, str):
         low = result.lower()
         if NO_REQUIRED_CHECKS_MARK in low:
@@ -769,17 +781,7 @@ def recheck_before_arm(pr_number, planned_head, *, repo, trunk, ledger_path,
         return False, "", "gh read failed: %s" % exc
     head = state["headRefOid"]
     changes = []
-    if manifest_path is not None:
-        try:
-            active_now, _, _ = load_repos_manifest(manifest_path)
-            entry = next((e for e in active_now if e["repo"].lower() == _norm_repo_key(repo)), None)
-            if entry is None:
-                changes.append("repo %s not active in manifest" % repo)
-            elif pr_number in entry["held_matt_prs"]:
-                changes.append("HELD_MATT")
-        except ManifestError as exc:
-            changes.append("repos manifest invalid: %s" % exc)
-    if (pr_number in (held_matt_prs or ()) or has_held_matt_label(state)) and "HELD_MATT" not in changes:
+    if pr_number in (held_matt_prs or ()) or has_held_matt_label(state):
         changes.append("HELD_MATT")
     if state.get("state") != "OPEN":
         changes.append("PR is %s" % state.get("state"))
@@ -791,7 +793,7 @@ def recheck_before_arm(pr_number, planned_head, *, repo, trunk, ledger_path,
         changes.append("label %s added" % HOLD_LABEL)
     if state["baseRefName"] != trunk:
         changes.append("base is %r, not %r" % (state["baseRefName"], trunk))
-    if state.get("autoMergeRequest"):
+    if state["autoMergeRequest"] is not None:
         changes.append("auto-merge already armed")
     try:
         _checks, check_state = classify_required_checks(pr_number, repo)
@@ -804,6 +806,22 @@ def recheck_before_arm(pr_number, planned_head, *, repo, trunk, ledger_path,
         changes.append("review ledger unreadable: %s" % ledger_error)
     elif not head_has_approving_verdict_in_ledgers(ledger_row_lists, repo, pr_number, head):
         changes.append("no APPROVED verdict for head %s in the ledger" % head[:12])
+    if manifest_path is not None:
+        try:
+            live_trunk = default_branch(repo, reject_archived=True)
+            if live_trunk != trunk:
+                changes.append("default branch changed to %r" % live_trunk)
+            # A hold may have arrived during any of the preceding remote reads.
+            active_now, _, _ = load_repos_manifest(manifest_path)
+            entry = next((e for e in active_now if e["repo"].lower() == _norm_repo_key(repo)), None)
+            if entry is None:
+                changes.append("repo %s not active in manifest" % repo)
+            elif pr_number in entry["held_matt_prs"] and "HELD_MATT" not in changes:
+                changes.append("HELD_MATT")
+        except GhError as exc:
+            changes.append("repo read failed: %s" % exc)
+        except ManifestError as exc:
+            changes.append("repos manifest invalid: %s" % exc)
     if changes:
         return False, head, "; ".join(changes)
     return True, head, ""
@@ -1027,6 +1045,8 @@ def build_plan(open_prs, repo, now, queue_path, behind_cap=DEFAULT_BEHIND_CAP,
                     if p.get("headRefName")}
     ledger_row_lists, verdict_error, examined_paths = _load_review_ledgers_with_paths(review_ledger)
     if verdict_error:
+        if fail_closed_reads:
+            raise GhError("review ledger unreadable for %s: %s" % (repo, verdict_error))
         if examined_paths is None:
             ledger_text = (os.environ.get(REVIEW_LEDGER_ENV)
                            or ("(no path configured)" if review_ledger is None else "(checkout review ledgers)"))
@@ -1040,12 +1060,14 @@ def build_plan(open_prs, repo, now, queue_path, behind_cap=DEFAULT_BEHIND_CAP,
     held_matt_nums = set(held_matt_prs or ())
     for p in open_prs:
         num = p["number"]
-        if num in held_matt_nums or has_held_matt_label(p):
-            held_matt_nums.add(num)
+        # Manifest exclusions are hands-off. GitHub labels still require the
+        # fresh-state disarm check introduced by the single-repo sweep.
+        if num in held_matt_nums:
             actions.append({"kind": "hold", "pr": num, "url": p.get("url", ""),
-                            "head": p.get("headRefOid", "") or "",
-                            "reason": "HELD_MATT: held for Matt"})
+                            "head": p.get("headRefOid", ""), "reason": "HELD_MATT: manifest"})
             continue
+        if has_held_matt_label(p):
+            held_matt_nums.add(num)
         try:
             state = read_pr_state(num, repo)
         except GhError as exc:
@@ -1055,17 +1077,20 @@ def build_plan(open_prs, repo, now, queue_path, behind_cap=DEFAULT_BEHIND_CAP,
                             "reason": "gh read failed: %s" % exc})
             continue
         head = state["headRefOid"]
-        if has_held_matt_label(state):
+        if num in held_matt_nums or has_held_matt_label(state):
             held_matt_nums.add(num)
             actions.append({"kind": "hold", "pr": num, "url": p.get("url", ""), "head": head,
                             "reason": "HELD_MATT: label held-matt"})
-            continue
         approved = head_has_approving_verdict_in_ledgers(ledger_row_lists, repo, num, head)
-        if state.get("autoMergeRequest"):
-            if not approved:
+        if state["autoMergeRequest"] is not None:
+            if num in held_matt_nums or not approved:
+                reason = ("HELD_MATT: label held-matt" if num in held_matt_nums
+                          else "armed on a head with no review verdict")
                 disarm_nums.add(num)
                 actions.append({"kind": "disarm", "pr": num, "url": p.get("url", ""),
-                                "head": head})
+                                "head": head, "reason": reason})
+            continue
+        if num in held_matt_nums:
             continue
         fresh_base = state["baseRefName"]
         if fresh_base != trunk:
@@ -1086,6 +1111,7 @@ def build_plan(open_prs, repo, now, queue_path, behind_cap=DEFAULT_BEHIND_CAP,
     red_keys = read_existing_keys(queue_path, "pr.red", repo=repo)
     dirty_keys = read_existing_keys(queue_path, "pr.dirty", repo=repo)
     signal_actions = []
+    no_checks_nums = set()
     for p in open_prs:
         num = p["number"]
         if num in held_matt_nums:
@@ -1098,6 +1124,7 @@ def build_plan(open_prs, repo, now, queue_path, behind_cap=DEFAULT_BEHIND_CAP,
 
         checks, check_state = classify_required_checks(num, repo)
         if check_state == "no_checks":
+            no_checks_nums.add(num)
             handled = False
             for idx, act in enumerate(actions):
                 if act.get("pr") != num:
@@ -1132,7 +1159,7 @@ def build_plan(open_prs, repo, now, queue_path, behind_cap=DEFAULT_BEHIND_CAP,
                                "url": p.get("url", ""), "checks": [c.get("name", "") for c in failing]})
 
     # (b) BEHIND, cap behind_cap, oldest (by createdAt) first, 20-min throttle
-    held_nums = {a["pr"] for a in actions if a["kind"] == "hold"}
+    held_nums = no_checks_nums | {a["pr"] for a in actions if a["kind"] == "hold"}
     behind_eligible = []
     for p in open_prs:
         if p["number"] in held_nums or p.get("mergeStateStatus") != "BEHIND":
@@ -1149,7 +1176,7 @@ def build_plan(open_prs, repo, now, queue_path, behind_cap=DEFAULT_BEHIND_CAP,
     # (e) zero-check armed PRs: reads only here, writes happen in execute_plan.
     # A PR being disarmed by the review gate is not also zero-check handled.
     for p in open_prs:
-        if p["number"] in held_matt_nums or not p.get("autoMergeRequest") or p["number"] in disarm_nums:
+        if p["number"] in held_matt_nums or p["autoMergeRequest"] is None or p["number"] in disarm_nums:
             continue
         state = read_zero_check_state(p["number"], repo)
         decision = decide_zero_check(p, state, now)
@@ -1210,7 +1237,7 @@ def execute_plan(actions, repo, dry_run, queue_path, log_path=None, arm_recheck=
             lines.append("HOLD #%s (%s)" % (a["pr"], a["reason"]))
             results["held"] += 1
         elif a["kind"] == "disarm":
-            reason = "armed on a head with no review verdict"
+            reason = a["reason"]
             lines.append("DISARM #%s (%s)" % (a["pr"], reason))
             if not dry_run:
                 disarm_args = ["pr", "merge", str(a["pr"]), "--disable-auto"]
@@ -1223,8 +1250,7 @@ def execute_plan(actions, repo, dry_run, queue_path, log_path=None, arm_recheck=
                     continue
                 results["disarmed"] += 1
                 append_sweep_log(log_path, a["pr"], "disarm", reason,
-                                 "auto-merge disarmed; head %s had no review verdict"
-                                 % (a.get("head") or "")[:12])
+                                 "auto-merge disarmed; head %s" % (a.get("head") or "")[:12])
         elif a["kind"] == "stacked":
             lines.append("STACKED #%s (not armed: %s) %s" % (a["pr"], a["reason"], a.get("url", "")))
             if not dry_run:
