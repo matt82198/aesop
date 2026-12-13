@@ -893,6 +893,7 @@ def build_plan(open_prs, repo, now, queue_path, behind_cap=DEFAULT_BEHIND_CAP,
     red_keys = read_existing_keys(queue_path, "pr.red", repo=repo)
     dirty_keys = read_existing_keys(queue_path, "pr.dirty", repo=repo)
     signal_actions = []
+    no_checks_nums = set()
     for p in open_prs:
         num = p["number"]
         head = p.get("headRefOid", "") or ""
@@ -903,6 +904,7 @@ def build_plan(open_prs, repo, now, queue_path, behind_cap=DEFAULT_BEHIND_CAP,
 
         checks, check_state = classify_required_checks(num, repo)
         if check_state == "no_checks":
+            no_checks_nums.add(num)
             handled = False
             for idx, act in enumerate(actions):
                 if act.get("pr") != num:
@@ -937,7 +939,7 @@ def build_plan(open_prs, repo, now, queue_path, behind_cap=DEFAULT_BEHIND_CAP,
                                "url": p.get("url", ""), "checks": [c.get("name", "") for c in failing]})
 
     # (b) BEHIND, cap behind_cap, oldest (by createdAt) first, 20-min throttle
-    held_nums = {a["pr"] for a in actions if a["kind"] == "hold"}
+    held_nums = no_checks_nums | {a["pr"] for a in actions if a["kind"] == "hold"}
     behind_eligible = []
     for p in open_prs:
         if p["number"] in held_nums or p.get("mergeStateStatus") != "BEHIND":
