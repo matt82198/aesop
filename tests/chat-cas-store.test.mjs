@@ -25,7 +25,7 @@ test('resolveCasRoot, fixture vectors, resolveShortPtr, and ACR P1/P2 edge cases
   assert.equal(isQualifiedAbs('//./share/cas', 'win32'), false);
   assert.equal(isQualifiedAbs('//server', 'win32'), false);
   assert.equal(isQualifiedAbs('/cas', 'win32'), false);
-  assert.equal(resolveCasRoot({ HOME: '/c/Users/msys', USERPROFILE: 'C:\\Users\\real' }, 'win32'), path.win32.join('C:\\Users\\real', '.aesop', 'state', 'cas'));
+  assert.equal(resolveCasRoot({ HOME: '/c/posix/home', USERPROFILE: 'C:\\fixture\\home' }, 'win32'), path.win32.join('C:\\fixture\\home', '.aesop', 'state', 'cas'));
   assert.equal(resolveCasRoot({ AESOP_STATE_ROOT: '//server/share/state', HOME: casRoot, USERPROFILE: casRoot }, 'win32'), path.win32.join('//server/share/state', 'cas'));
   assert.equal(resolveCasRoot({ AESOP_CAS_ROOT: '//server/share/cas/' }, 'win32'), '//server/share/cas');
   // ACR P1 (5951a31e :18): explicit invalid/drive-relative AESOP_STATE_ROOT must throw instead of falling back to HOME

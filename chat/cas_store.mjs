@@ -23,7 +23,8 @@ export function resolveCasRoot(env = process.env, platform = process.platform) {
   const mod = platform === 'win32' ? path.win32 : path.posix;
   if (env.AESOP_CAS_ROOT) { if (!isQualifiedAbs(env.AESOP_CAS_ROOT, platform)) throw new Error(`AESOP_CAS_ROOT must be absolute: ${env.AESOP_CAS_ROOT}`); return trimSep(env.AESOP_CAS_ROOT, platform); }
   if (env.AESOP_STATE_ROOT) { if (!isQualifiedAbs(env.AESOP_STATE_ROOT, platform)) throw new Error(`AESOP_STATE_ROOT must be absolute: ${env.AESOP_STATE_ROOT}`); return mod.join(trimSep(env.AESOP_STATE_ROOT, platform), 'cas'); }
-  const home = platform === 'win32' ? (env.USERPROFILE || env.HOME || homedir()) : (env.HOME || env.USERPROFILE || homedir());
+  const cands = platform === 'win32' ? [env.USERPROFILE, env.HOME, homedir()] : [env.HOME, env.USERPROFILE, homedir()];
+  const home = cands.find((c) => isQualifiedAbs(c, platform)) || homedir();
   return mod.join(trimSep(home, platform), '.aesop', 'state', 'cas');
 }
 const rootOf = (o = {}) => { const r = o.casRoot ?? resolveCasRoot(o.env); if (!isQualifiedAbs(r)) throw new Error(`casRoot must be absolute: ${r}`); return trimSep(r); };
@@ -95,7 +96,7 @@ export function resolveShortPtr(prefix, ids, opts = {}) {
   let pool = ids;
   if (!pool) {
     const root = rootOf(opts), envD = path.join(root, 'envelopes'); noSymlink(root, envD);
-    if (HEX64_RE.test(prefix)) { const sh = path.join(envD, prefix.slice(0, 2)), f = path.join(sh, `${prefix}.json`); noSymlink(sh, f); if (!fs.existsSync(f)) throw new Error(`ptr not found: ${prefix}`); return prefix; }
+    if (HEX64_RE.test(prefix)) { const sh = path.join(envD, prefix.slice(0, 2)), f = path.join(sh, `${prefix}.json`); noSymlink(sh, f); let st; try { st = fs.lstatSync(f); } catch (e) { if (e.code === 'ENOENT') throw new Error(`ptr not found: ${prefix}`); throw e; } if (!st.isFile()) throw new Error(`ptr not found: ${prefix}`); return prefix; }
     const shards = prefix.length >= 2 ? [path.join(envD, prefix.slice(0, 2))] : (fs.existsSync(envD) ? fs.readdirSync(envD).filter((n) => HEX2_RE.test(n) && n.startsWith(prefix)).map((n) => path.join(envD, n)) : []);
     pool = [];
     for (const sh of shards) {
@@ -124,7 +125,7 @@ export function inspectPtr(ptrId, opts = {}) {
   let obj;
   try { obj = JSON.parse(utf8Strict.decode(verifyFile(path.join(sh, `${full}.json`), full))); } catch (e) { if (e instanceof CasIntegrityError) throw e; throw new CasIntegrityError(`invalid envelope json for ${full}`); }
   if (!obj || typeof obj !== 'object' || Array.isArray(obj) || obj.schema !== SCHEMA) throw new CasIntegrityError(`invalid envelope schema for ${full}`);
-  return { ptr_id: full, ...obj };
+  return { ...obj, ptr_id: full };
 }
 export function rawBytes(ptrId, { field = 'body', casRoot, env } = {}) {
   const root = rootOf({ casRoot, env }), fields = inspectPtr(ptrId, { casRoot: root }).fields;
