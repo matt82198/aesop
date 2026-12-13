@@ -231,34 +231,71 @@ run_receipt_flush() {
   return 0
 }
 
-# Session-independent PR sweep (tools/pr_sweep.py, STATE.md item 9 residual):
-# arms missing GitHub native auto-merge, nudges BEHIND branches (capped at 2),
-# and signals stuck-red/DIRTY PRs to the signal-hub queue. Throttled to at
-# most once every 15 minutes via a stamp file so it layers cheaply onto the
-# existing 5-minute --once cadence without spamming `gh`. Never blocks or
-# fails the watchdog cycle (|| true) -- a sweep failure is advisory, not a
-# backup-fleet outage.
+# The watchdog lock serializes writers. Replace both epochs and the next delay
+# together so a restart never sees half a record.
+write_pr_sweep_state() {
+  local file="$1" tmp
+  [ ! -d "$file" ] || return 1
+  tmp=$(mktemp "$file.XXXXXX") || return 1
+  if printf '%s %s %s\n' "$2" "$3" "$4" > "$tmp" && mv -f "$tmp" "$file"; then
+    return 0
+  fi
+  rm -f "$tmp"
+  return 1
+}
+
+# Both --once and the daemon call this under the watchdog lock. A read failure
+# (exit 3, no PR actions) gets one early retry. Never accelerate partial writes.
 run_pr_sweep_throttled() {
-  local aesop_root="$1"
-  local python_exe="$2"
-  local log_file="$3"
-  local stamp_file="$aesop_root/state/.pr-sweep-last"
+  local aesop_root="$1" python_exe="$2" log_file="$3"
+  local stamp="$aesop_root/state/.pr-sweep-state" legacy="$aesop_root/state/.pr-sweep-last"
+  local now record attempt=0 success=0 delay=900 rc=0
   if [ -z "$python_exe" ] || [ ! -f "$aesop_root/tools/pr_sweep.py" ]; then
-    return
+    return 0
   fi
-  local now_epoch
-  now_epoch=$(date +%s)
-  local last_epoch=0
-  if [ -f "$stamp_file" ]; then
-    last_epoch=$(cat "$stamp_file" 2>/dev/null || echo 0)
+  now=$(date +%s) || return 0
+  [[ $now =~ ^[1-9][0-9]{0,10}$ ]] || return 0
+  if [ -f "$stamp" ]; then
+    record=$(cat "$stamp") || return 0
+    # Validate before doing shell arithmetic, including rejecting octal forms.
+    if [[ $record =~ ^([1-9][0-9]{0,10})\ (0|[1-9][0-9]{0,10})\ (300|900)$ ]]; then
+      attempt=${BASH_REMATCH[1]}
+      success=${BASH_REMATCH[2]}
+      delay=${BASH_REMATCH[3]}
+    fi
+    if (( attempt > now || success > attempt || attempt == 0 )); then
+      echo "WARN: ignoring invalid PR sweep state" >> "$log_file" || true
+      attempt=0 success=0 delay=900
+    fi
+    if (( attempt && now - attempt < delay )); then
+      return 0
+    fi
+  elif [ -f "$legacy" ]; then
+    # Older watchdogs stamped failures too. Honor only the remaining cooldown.
+    record=$(cat "$legacy") || return 0
+    if [[ $record =~ ^[1-9][0-9]{0,10}$ ]] && (( record <= now && now - record < 900 )); then
+      return 0
+    fi
   fi
-  if [ -z "$last_epoch" ]; then
-    last_epoch=0
+
+  # If interrupted mid-sweep, conservatively assume a write may have occurred.
+  if ! write_pr_sweep_state "$stamp" "$now" "$success" 900; then
+    echo "WARN: cannot record PR sweep attempt, skipping" >> "$log_file" || true
+    return 0
   fi
-  if [ $((now_epoch - last_epoch)) -gt 900 ]; then
-    "$python_exe" "$aesop_root/tools/pr_sweep.py" >> "$log_file" 2>&1 || true
-    echo "$now_epoch" > "$stamp_file"
+  "$python_exe" "$aesop_root/tools/pr_sweep.py" >> "$log_file" 2>&1 || rc=$?
+  delay=900
+  if (( rc == 0 )); then
+    success=$now
+  else
+    if (( rc == 3 && attempt == success )); then
+      delay=300
+    fi
+    echo "WARN: PR sweep failed (exit $rc), next attempt in $delay seconds or later" >> "$log_file" || true
   fi
+  write_pr_sweep_state "$stamp" "$now" "$success" "$delay" ||
+    echo "WARN: cannot record PR sweep outcome" >> "$log_file" || true
+  return 0
 }
 
 # Session-independent task-event ingest (tools/ingest_task_events.py): tails
