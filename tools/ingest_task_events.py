@@ -64,12 +64,14 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import ctypes, signal, socket, subprocess, tempfile, uuid
 import hashlib
 import json
 import os
 import re
 import sys
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -211,13 +213,15 @@ def _read_cursor(cursor_path: Path) -> int:
     return int(data.get("offset", 0))
 
 
-def _write_cursor(cursor_path: Path, offset: int, source: str) -> None:
+def _write_cursor(cursor_path: Path, offset: int, source: str, file_id=None) -> None:
     tmp = cursor_path.with_suffix(".json.tmp")
     body = {
         "offset": offset,
         "source": source,
         "updated": datetime.now(timezone.utc).isoformat(),
     }
+    if file_id:
+        body["file_id"] = file_id
     tmp.write_text(json.dumps(body, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, cursor_path)
 
@@ -339,16 +343,21 @@ def status(jsonl_path, state_dir, now=None, stale_after_s=STALE_HEARTBEAT_SECOND
     }
 
 
-def ingest(jsonl_path, state_dir, max_bytes: int = 0) -> dict:
+def ingest(jsonl_path, state_dir, max_bytes: int = 0, max_events: int = 0) -> dict:
     """Ingest unconsumed complete lines from ``jsonl_path`` into the task stream.
 
     max_bytes > 0 bounds this run to the lines that end within that many bytes
     of the cursor; a later run picks up the rest. Returns a result dict with
     keys: ingested, duplicates, malformed, cursor, exit_code, and optionally error.
     """
+    sdir = Path(state_dir)
+    sdir.mkdir(parents=True, exist_ok=True)
+    with _os_lock(sdir / "task-events-ingest.ingest", wait_s=10.0, max_attempts=500):
+        return _ingest_locked(jsonl_path, sdir, max_bytes, max_events)
+
+
+def _ingest_locked(jsonl_path, state_dir: Path, max_bytes: int = 0, max_events: int = 0) -> dict:
     jsonl_path = Path(jsonl_path)
-    state_dir = Path(state_dir)
-    state_dir.mkdir(parents=True, exist_ok=True)
     cursor_path = state_dir / CURSOR_FILENAME
     result = {"ingested": 0, "duplicates": 0, "malformed": 0, "quarantined": 0, "lifecycle": 0, "cursor": 0, "exit_code": EXIT_OK}
 
@@ -357,7 +366,8 @@ def ingest(jsonl_path, state_dir, max_bytes: int = 0) -> dict:
         # no-op, never a failure -- otherwise run-watchdog --once exits non-zero.
         return result
 
-    offset = _read_cursor(cursor_path)
+    offset = _effective_offset(_read_json_dict(cursor_path), jsonl_path)
+    fid = _file_id(jsonl_path)
     size = jsonl_path.stat().st_size
     if offset > size:
         result.update(
@@ -378,6 +388,8 @@ def ingest(jsonl_path, state_dir, max_bytes: int = 0) -> dict:
         cursor = offset
         contiguous = True
         for start, end, raw, error, record in complete:
+            if max_events > 0 and result["ingested"] >= max_events:
+                break
             if error:
                 if end == size:
                     # Last bytes in the file and newline-terminated with no newer
@@ -419,7 +431,7 @@ def ingest(jsonl_path, state_dir, max_bytes: int = 0) -> dict:
         if new_quarantine_rows:
             _append_quarantine(quarantine_path, new_quarantine_rows)
         result["cursor"] = cursor
-        _write_cursor(cursor_path, cursor, str(jsonl_path))
+        _write_cursor(cursor_path, cursor, str(jsonl_path), fid)
     finally:
         api.close()
 
@@ -438,12 +450,160 @@ def _write_heartbeat(state_dir: Path) -> None:
     (state_dir / HEARTBEAT_FILENAME).write_text(str(int(time.time())) + "\n", encoding="utf-8")
 
 
+LEASE_FILENAME, _PROC_ROOT = "task-events-ingest.lease.json", Path("/proc")
+def _norm_qpath(p) -> str:
+    try: return str(Path(p).resolve())
+    except OSError: return os.path.abspath(str(p))
+def _file_id(p: Path):
+    try: st = Path(p).stat(); return f"{st.st_dev}:{st.st_ino}" if (st.st_dev or st.st_ino) else None
+    except OSError: return None
+def _effective_offset(cur: dict, qp: Path) -> int:
+    off, fid, cur_fid = int(cur.get("offset", 0) or 0), cur.get("file_id"), _file_id(qp)
+    return 0 if (fid and cur_fid and fid != cur_fid) else off
+def _atomic_json(path: Path, doc: dict) -> None:
+    path = Path(path); path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, sort_keys=True); fh.write("\n"); fh.flush(); os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    finally:
+        try: os.unlink(tmp)
+        except OSError: pass
+def _read_json_dict(path: Path) -> dict:
+    try: raw = Path(path).read_bytes()
+    except FileNotFoundError: return {}
+    try: d = json.loads(raw.decode("utf-8-sig"))
+    except (UnicodeDecodeError, ValueError) as exc: raise OSError(f"corrupt state {path}: {exc}") from exc
+    if not isinstance(d, dict): raise OSError(f"non-object state {path}")
+    return d
+def _ps_lstart(pid: int):
+    try:
+        r = subprocess.run(["ps", "-p", str(pid), "-o", "stat=,lstart="], capture_output=True, encoding="utf-8", errors="replace", timeout=5)
+        p = ((r.stdout or "").strip() if r.returncode == 0 else "").split(None, 1)
+        return p[1].strip() if (len(p) == 2 and not p[0].startswith("Z") and p[1].strip()) else None
+    except (OSError, subprocess.SubprocessError): return None
+def _unix_process_birth(pid: int):
+    try:
+        f = (_PROC_ROOT / str(pid) / "stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()
+        return None if not f or f[0] in ("Z", "X", "x") or len(f) <= 19 else f[19]
+    except OSError: return _ps_lstart(pid)
+def _win_handle_birth(k32, h):
+    from ctypes import wintypes
+    code, ts = wintypes.DWORD(), [wintypes.FILETIME() for _ in range(4)]
+    if not k32.GetExitCodeProcess(h, ctypes.byref(code)) or code.value != 259: return None
+    return str((ts[0].dwHighDateTime << 32) | ts[0].dwLowDateTime) if k32.GetProcessTimes(h, *(ctypes.byref(t) for t in ts)) else None
+def process_birth(pid: int):
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0: return None
+    if os.name == "nt":
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True); h = k32.OpenProcess(0x1000, False, pid)
+        if not h: return None
+        try: return _win_handle_birth(k32, h)
+        finally: k32.CloseHandle(h)
+    return _unix_process_birth(pid)
+def process_alive(pid, birth) -> bool:
+    cur = process_birth(pid) if (birth and not str(birth).startswith("posix:")) else None
+    return cur is not None and str(cur) == str(birth)
+def terminate_verified(pid, birth) -> bool:
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0 or pid == os.getpid() or not birth or str(birth).startswith("posix:"): return False
+    if os.name == "nt":
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True); h = k32.OpenProcess(0x1001, False, pid)
+        if not h: return False
+        try: return bool(_win_handle_birth(k32, h) == str(birth) and k32.TerminateProcess(h, 1))
+        finally: k32.CloseHandle(h)
+    sig = getattr(signal, "SIGKILL", 9)
+    if callable(getattr(os, "pidfd_open", None)) and callable(getattr(signal, "pidfd_send_signal", None)):
+        try: pfd = os.pidfd_open(pid, 0)
+        except OSError: return False
+        try:
+            if _unix_process_birth(pid) != str(birth): return False
+            signal.pidfd_send_signal(pfd, sig); return True
+        except OSError: return False
+        finally: os.close(pfd)
+    if _unix_process_birth(pid) != str(birth): return False
+    try: os.kill(pid, sig); return True
+    except ProcessLookupError: return True
+    except OSError: return False
+@contextmanager
+def _os_lock(path: Path, wait_s: float = 5.0, max_attempts: int = 250):
+    lf = Path(path).with_name(Path(path).name + ".lock"); lf.parent.mkdir(parents=True, exist_ok=True)
+    fd, locked = os.open(str(lf), os.O_CREAT | os.O_RDWR, 0o600), False
+    try:
+        deadline, limit = time.monotonic() + max(0.0, float(wait_s)), max(1, int(max_attempts))
+        for attempt in range(limit):
+            try:
+                if os.name == "nt": import msvcrt; os.lseek(fd, 0, os.SEEK_SET); msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else: import fcntl; fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True; break
+            except OSError:
+                if attempt + 1 >= limit or time.monotonic() >= deadline: raise OSError(f"lock busy: {lf}") from None
+                time.sleep(0.02)
+        yield
+    finally:
+        try:
+            if locked:
+                if os.name == "nt": import msvcrt; os.lseek(fd, 0, os.SEEK_SET); msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else: import fcntl; fcntl.flock(fd, fcntl.LOCK_UN)
+        finally: os.close(fd)
+def read_lease(state_dir) -> dict: return _read_json_dict(Path(state_dir) / LEASE_FILENAME)
+def write_lease(state_dir, jsonl_path, pid: int, birth, armed_at=None, reclaimed_from=None, startup_nonce=None) -> dict:
+    t, sdir = (time.time() if armed_at is None else float(armed_at)), Path(state_dir); prev = read_lease(sdir)
+    gen = int(prev.get("generation", 0) or 0) + (0 if prev.get("pid") == pid and str(prev.get("birth")) == str(birth) and not prev.get("released") else 1)
+    doc = {"holder_id": f"{socket.gethostname()}:{pid}:{birth}:{uuid.uuid4().hex[:8]}", "pid": int(pid), "birth": str(birth), "queue_path": _norm_qpath(jsonl_path),
+           "acquired_at": t, "armed_at": t, "expires_at": t + 14400.0, "generation": gen, "reclaimed_from": reclaimed_from or prev.get("reclaimed_from"), "released": False}
+    if startup_nonce: doc["startup_nonce"] = str(startup_nonce)
+    _atomic_json(sdir / LEASE_FILENAME, doc); return doc
+def _queue_bounds(jsonl_path: Path) -> tuple[int, int]:
+    try:
+        with Path(jsonl_path).open("rb") as fh:
+            size = pos = fh.seek(0, os.SEEK_END)
+            while pos > 0:
+                step = min(65536, pos); pos -= step; fh.seek(pos)
+                idx = fh.read(step).rfind(b"\n")
+                if idx >= 0: return pos + idx + 1, size
+            return 0, size
+    except FileNotFoundError: return 0, 0
+def _complete_bytes(jsonl_path: Path) -> int: return _queue_bounds(jsonl_path)[0]
+def _live(alive: bool, status: str, pid, lag, reason: str, hid=None) -> dict:
+    return {"alive": alive, "status": status, "pid": pid, "lag_bytes": lag, "reason": reason, "holder_id": hid}
+def consumer_liveness(jsonl_path, state_dir, sla_s: float = 30.0) -> dict:
+    sdir, qp = Path(state_dir), Path(jsonl_path); cur_p = sdir / CURSOR_FILENAME
+    try:
+        cur, lease = _read_json_dict(cur_p), read_lease(sdir)
+        tot, fsz = _queue_bounds(qp); off = _effective_offset(cur, qp)
+        lag, torn = (tot if off > tot else max(0, tot - off)), max(0, fsz - tot)
+    except (OSError, ValueError) as exc: return _live(False, "ERROR", None, None, f"unhealthy_state:{type(exc).__name__}")
+    hid = lease.get("holder_id")
+    if not lease.get("pid") or not lease.get("birth"): return _live(False, "DEAD", None, lag, "no_lease")
+    if lease.get("released"): return _live(False, "DEAD", lease["pid"], lag, "lease_released", hid)
+    if not process_alive(lease["pid"], lease["birth"]): return _live(False, "DEAD", lease["pid"], lag, "process_dead", hid)
+    if lease.get("queue_path") and _norm_qpath(lease["queue_path"]) != _norm_qpath(qp): return _live(False, "DEAD", lease["pid"], lag, "queue_mismatch", hid)
+    if off > fsz: return _live(False, "ERROR", lease["pid"], None, "cursor_past_eof", hid)
+    bp, now = sdir / "task-events-ingest.backlog.json", time.time()
+    if lag == 0 and torn == 0:
+        try: bp.unlink(missing_ok=True)
+        except OSError as exc: return _live(False, "ERROR", lease["pid"], 0, f"backlog_unlink:{type(exc).__name__}", hid)
+        return _live(True, "ALIVE", lease["pid"], 0, "armed_zero_lag", hid)
+    key = f"lag:{_norm_qpath(qp)}:{off}" if lag > 0 else f"torn:{_norm_qpath(qp)}:{tot}:{fsz}"
+    try:
+        b = _read_json_dict(bp)
+        ps = float(b["pending_since"]) if (b.get("key") == key and isinstance(b.get("pending_since"), (int, float))) else (min(now, qp.stat().st_mtime) if qp.exists() else now)
+        if b.get("key") != key: _atomic_json(bp, {"key": key, "pending_since": ps})
+    except (OSError, ValueError) as exc: return _live(False, "ERROR", lease["pid"], lag or torn, f"backlog_state:{type(exc).__name__}", hid)
+    upd = cur.get("updated_at"); ref = max(ps, float(upd) if isinstance(upd, (int, float)) else (cur_p.stat().st_mtime if cur_p.exists() else 0.0), float(lease.get("armed_at", 0) or 0))
+    ok = now - ref <= sla_s
+    if lag == 0: return _live(ok, "ALIVE" if ok else "ERROR", lease["pid"], 0 if ok else torn, "partial_tail_within_sla" if ok else "torn_tail_stalled", hid)
+    return _live(ok, "ALIVE" if ok else "STALE", lease["pid"], lag, "draining_within_sla" if ok else "lag_sla_exceeded", hid)
+
+
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description="Ingest task-events.jsonl into the state store task stream.")
+    parser = argparse.ArgumentParser(description="Ingest task-events.jsonl into the state store task stream.", allow_abbrev=False)
     parser.add_argument("--jsonl", default=DEFAULT_JSONL, help="path to task-events.jsonl")
     parser.add_argument("--state-dir", default=None, help="state directory (default: AESOP_STATE_ROOT or ./state)")
-    parser.add_argument("--check", action="store_true", help="assert cursor == EOF; no writes")
-    parser.add_argument("--status", action="store_true", help="print the INGEST freshness line; exit 1 when STALE; no writes")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="assert cursor == EOF; no writes")
+    mode.add_argument("--status", action="store_true", help="print the INGEST freshness line; exit 1 when STALE; no writes")
+    mode.add_argument("--liveness", action="store_true", help="print timerless consumer liveness JSON and exit")
     parser.add_argument("--max-bytes", type=int, default=0, help="bound this run to N bytes of JSONL (0 = unbounded)")
     args = parser.parse_args(argv)
     if args.max_bytes < 0:
@@ -451,6 +611,10 @@ def main(argv=None) -> int:
         return EXIT_USAGE
 
     state_dir = args.state_dir or os.environ.get("AESOP_STATE_ROOT") or str(REPO_ROOT / "state")
+    if args.liveness:
+        info = consumer_liveness(args.jsonl, state_dir)
+        print(json.dumps(info, sort_keys=True), flush=True)
+        return EXIT_FAIL_CLOSED if info.get("status") == "ERROR" else (EXIT_OK if info["alive"] else EXIT_CHECK_PENDING)
     if args.check:
         try:
             return check(args.jsonl, state_dir)
