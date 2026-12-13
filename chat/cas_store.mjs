@@ -11,7 +11,7 @@ const NUM_RE = /(?<![A-Za-z0-9_#./-])(-?[0-9]+(?:\.[0-9]+)?)(?![A-Za-z0-9_./])/g
 const PR_RE = /(?:(?<![A-Za-z0-9_])PR[ \t]*#?|(?<![A-Za-z0-9_])#)([1-9][0-9]{0,6})(?![A-Za-z0-9_])/g, SHA_RE = /(?<![A-Za-z0-9_])([0-9a-f]{7,64})(?![A-Za-z0-9_])/g;
 const sha256 = (buf) => createHash('sha256').update(buf).digest('hex'), utf8Strict = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const canon = (v) => (Array.isArray(v) ? v.map(canon) : (v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, canon(v[k])])) : v));
-export const isQualifiedAbs = (p, platform = process.platform) => (typeof p === 'string' && (platform === 'win32' ? path.win32.isAbsolute(p) && /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/?.]+(?:[\\/][^\\/]+)+|[\\/]{2}[.?][\\/](?:UNC[\\/][^\\/]+[\\/][^\\/]+|[A-Za-z]:[\\/]))/.test(p) : path.posix.isAbsolute(p)));
+export const isQualifiedAbs = (p, platform = process.platform) => (typeof p === 'string' && (platform === 'win32' ? path.win32.isAbsolute(p) && /^(?:[A-Za-z]:[\\/]|[\\/]{2}(?![.?](?:[\\/]|$))[^\\/]+(?:[\\/][^\\/]+)+|[\\/]{2}[.?][\\/](?:UNC[\\/][^\\/]+[\\/][^\\/]+|[A-Za-z]:[\\/]))/.test(p) : path.posix.isAbsolute(p)));
 const trimSep = (p, platform = process.platform) => {
   const root = (platform === 'win32' ? path.win32 : path.posix).parse(p).root;
   let s = p;
@@ -23,7 +23,8 @@ export function resolveCasRoot(env = process.env, platform = process.platform) {
   const mod = platform === 'win32' ? path.win32 : path.posix;
   if (env.AESOP_CAS_ROOT) { if (!isQualifiedAbs(env.AESOP_CAS_ROOT, platform)) throw new Error(`AESOP_CAS_ROOT must be absolute: ${env.AESOP_CAS_ROOT}`); return trimSep(env.AESOP_CAS_ROOT, platform); }
   if (env.AESOP_STATE_ROOT) { if (!isQualifiedAbs(env.AESOP_STATE_ROOT, platform)) throw new Error(`AESOP_STATE_ROOT must be absolute: ${env.AESOP_STATE_ROOT}`); return mod.join(trimSep(env.AESOP_STATE_ROOT, platform), 'cas'); }
-  return mod.join(env.HOME || env.USERPROFILE || homedir(), '.aesop', 'state', 'cas');
+  const home = platform === 'win32' ? (env.USERPROFILE || env.HOME || homedir()) : (env.HOME || env.USERPROFILE || homedir());
+  return mod.join(trimSep(home, platform), '.aesop', 'state', 'cas');
 }
 const rootOf = (o = {}) => { const r = o.casRoot ?? resolveCasRoot(o.env); if (!isQualifiedAbs(r)) throw new Error(`casRoot must be absolute: ${r}`); return trimSep(r); };
 const noSymlink = (...ps) => { for (const raw of ps) { const p = trimSep(String(raw)); try { if (fs.lstatSync(p).isSymbolicLink()) throw new CasIntegrityError(`symlink refused: ${p}`); } catch (e) { if (e instanceof CasIntegrityError || e.code !== 'ENOENT') throw e; } } };
@@ -42,20 +43,26 @@ function putCas(root, sub, ext, buf) {
     try {
       fs.linkSync(tmp, target);
     } catch (e) {
-      if (e.code !== 'EEXIST') {
+      if (e.code === 'EXDEV' || e.code === 'EPERM' || e.code === 'ENOTSUP' || e.code === 'ENOSYS') {
         const shardTmp = path.join(shard, `.${process.pid}-${randomBytes(8).toString('hex')}.tmp`);
         try {
           fs.copyFileSync(tmp, shardTmp, fs.constants.COPYFILE_EXCL);
           const sfd = fs.openSync(shardTmp, 'r+');
           try { fs.fsyncSync(sfd); } finally { fs.closeSync(sfd); }
           verifyFile(shardTmp, digest);
-          let exists = false;
-          try { fs.lstatSync(target); exists = true; } catch (e3) { if (e3.code !== 'ENOENT') throw e3; }
-          if (!exists) { try { fs.renameSync(shardTmp, target); } catch (e2) { if (e2.code !== 'EEXIST') throw e2; } }
+          try {
+            fs.linkSync(shardTmp, target);
+          } catch (e2) {
+            if (e2.code === 'EXDEV' || e2.code === 'EPERM' || e2.code === 'ENOTSUP' || e2.code === 'ENOSYS') {
+              let exists = false;
+              try { fs.lstatSync(target); exists = true; } catch (e3) { if (e3.code !== 'ENOENT') throw e3; }
+              if (!exists) { try { fs.renameSync(shardTmp, target); } catch (e4) { if (e4.code !== 'EEXIST') throw e4; } }
+            } else if (e2.code !== 'EEXIST') throw e2;
+          }
         } finally {
           fs.rmSync(shardTmp, { force: true });
         }
-      }
+      } else if (e.code !== 'EEXIST') throw e;
       verifyFile(target, digest);
     }
   } finally { fs.rmSync(tmp, { force: true }); }
@@ -90,7 +97,23 @@ export function resolveShortPtr(prefix, ids, opts = {}) {
     const root = rootOf(opts), envD = path.join(root, 'envelopes'); noSymlink(root, envD);
     if (HEX64_RE.test(prefix)) { const sh = path.join(envD, prefix.slice(0, 2)), f = path.join(sh, `${prefix}.json`); noSymlink(sh, f); if (!fs.existsSync(f)) throw new Error(`ptr not found: ${prefix}`); return prefix; }
     const shards = prefix.length >= 2 ? [path.join(envD, prefix.slice(0, 2))] : (fs.existsSync(envD) ? fs.readdirSync(envD).filter((n) => HEX2_RE.test(n) && n.startsWith(prefix)).map((n) => path.join(envD, n)) : []);
-    pool = []; for (const sh of shards) { noSymlink(sh); if (fs.existsSync(sh) && fs.lstatSync(sh).isDirectory()) for (const n of fs.readdirSync(sh)) if (n.endsWith('.json') && HEX64_RE.test(n.slice(0, -5))) pool.push(n.slice(0, -5)); }
+    pool = [];
+    for (const sh of shards) {
+      let shSt;
+      try { shSt = fs.lstatSync(sh); } catch (e) { if (e.code === 'ENOENT') continue; throw e; }
+      if (shSt.isSymbolicLink()) throw new CasIntegrityError(`symlink refused: ${sh}`);
+      if (!shSt.isDirectory()) continue;
+      let names;
+      try { names = fs.readdirSync(sh); } catch (e) { if (e.code === 'ENOENT') continue; throw e; }
+      for (const n of names) {
+        if (!n.endsWith('.json') || !HEX64_RE.test(n.slice(0, -5))) continue;
+        const ep = path.join(sh, n);
+        let eSt;
+        try { eSt = fs.lstatSync(ep); } catch (e) { if (e.code === 'ENOENT') continue; throw e; }
+        if (eSt.isSymbolicLink()) throw new CasIntegrityError(`symlink refused: ${ep}`);
+        if (eSt.isFile()) pool.push(n.slice(0, -5));
+      }
+    }
   }
   const hits = [...new Set([...pool].filter((c) => c.startsWith(prefix)))].sort();
   if (hits.length !== 1) throw new Error(hits.length === 0 ? `ptr not found: ${prefix}` : `ambiguous ptr prefix: ${prefix}`);
@@ -98,12 +121,14 @@ export function resolveShortPtr(prefix, ids, opts = {}) {
 }
 export function inspectPtr(ptrId, opts = {}) {
   const root = rootOf(opts), full = resolveShortPtr(ptrId, null, { casRoot: root }), sh = path.join(root, 'envelopes', full.slice(0, 2)); noSymlink(root, path.join(root, 'envelopes'), sh);
-  const obj = JSON.parse(verifyFile(path.join(sh, `${full}.json`), full).toString('utf8'));
-  if (!obj || obj.schema !== SCHEMA) throw new CasIntegrityError(`invalid envelope schema for ${full}`);
+  let obj;
+  try { obj = JSON.parse(utf8Strict.decode(verifyFile(path.join(sh, `${full}.json`), full))); } catch (e) { if (e instanceof CasIntegrityError) throw e; throw new CasIntegrityError(`invalid envelope json for ${full}`); }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj) || obj.schema !== SCHEMA) throw new CasIntegrityError(`invalid envelope schema for ${full}`);
   return { ptr_id: full, ...obj };
 }
 export function rawBytes(ptrId, { field = 'body', casRoot, env } = {}) {
-  const root = rootOf({ casRoot, env }), fmeta = inspectPtr(ptrId, { casRoot: root }).fields?.[field]; if (!fmeta) throw new Error(`unknown field: ${field}`);
+  const root = rootOf({ casRoot, env }), fields = inspectPtr(ptrId, { casRoot: root }).fields;
+  const fmeta = fields && typeof fields === 'object' && Object.hasOwn(fields, field) ? fields[field] : null; if (!fmeta) throw new Error(`unknown field: ${field}`);
   const bsha = String(fmeta.blob_sha256); if (!HEX64_RE.test(bsha)) throw new CasIntegrityError('invalid blob sha');
   const sh = path.join(root, 'blobs', bsha.slice(0, 2)); noSymlink(root, path.join(root, 'blobs'), sh);
   const blob = verifyFile(path.join(sh, `${bsha}.blob`), bsha); if (blob.length !== fmeta.byte_len) throw new CasIntegrityError('blob byte_len mismatch');
@@ -111,13 +136,23 @@ export function rawBytes(ptrId, { field = 'body', casRoot, env } = {}) {
 }
 export function slicePtr(ptrId, { field = 'body', offset = 0, limit = MAX_SLICE_BYTES, casRoot, env } = {}) {
   if (!Number.isInteger(limit) || limit < 1 || limit > MAX_SLICE_BYTES || !Number.isInteger(offset) || offset < 0) throw new RangeError('invalid offset or limit');
-  const root = rootOf({ casRoot, env }), envObj = inspectPtr(ptrId, { casRoot: root }), fmeta = envObj.fields?.[field]; if (!fmeta) throw new Error(`unknown field: ${field}`);
-  const total = fmeta.byte_len, chunks = fmeta.chunks ?? [], end = Math.min(total, offset + limit); if (offset > total) throw new RangeError(`offset ${offset} > byte_len ${total}`);
+  const root = rootOf({ casRoot, env }), envObj = inspectPtr(ptrId, { casRoot: root }), fields = envObj.fields;
+  const fmeta = fields && typeof fields === 'object' && Object.hasOwn(fields, field) ? fields[field] : null; if (!fmeta) throw new Error(`unknown field: ${field}`);
+  const total = fmeta.byte_len, chunks = fmeta.chunks ?? [];
+  if (!Number.isSafeInteger(total) || total < 0 || !Array.isArray(chunks)) throw new CasIntegrityError('invalid field metadata');
+  const end = Math.min(total, offset + limit); if (offset > total) throw new RangeError(`offset ${offset} > byte_len ${total}`);
   let part;
   if (chunks.length > 0) {
     if (chunks.length !== Math.ceil(total / CHUNK_BYTES)) throw new CasIntegrityError('chunk table length mismatch');
     const c0 = offset === end ? Math.floor((total - 1) / CHUNK_BYTES) : Math.floor(offset / CHUNK_BYTES), c1 = offset === end ? c0 : Math.floor((end - 1) / CHUNK_BYTES), blks = [];
-    for (let i = c0; i <= c1; i += 1) { const csha = String(chunks[i]); if (!HEX64_RE.test(csha)) throw new CasIntegrityError('invalid chunk sha'); const sh = path.join(root, 'chunks', csha.slice(0, 2)); noSymlink(root, path.join(root, 'chunks'), sh); blks.push(verifyFile(path.join(sh, `${csha}.blk`), csha)); }
+    for (let i = c0; i <= c1; i += 1) {
+      const csha = String(chunks[i]); if (!HEX64_RE.test(csha)) throw new CasIntegrityError('invalid chunk sha');
+      const sh = path.join(root, 'chunks', csha.slice(0, 2)); noSymlink(root, path.join(root, 'chunks'), sh);
+      const blk = verifyFile(path.join(sh, `${csha}.blk`), csha);
+      const expLen = i === chunks.length - 1 ? total - i * CHUNK_BYTES : CHUNK_BYTES;
+      if (blk.length !== expLen) throw new CasIntegrityError('chunk byte_len mismatch');
+      blks.push(blk);
+    }
     part = offset === end ? Buffer.alloc(0) : Buffer.concat(blks).subarray(offset - c0 * CHUNK_BYTES, end - c0 * CHUNK_BYTES);
   } else { part = rawBytes(envObj.ptr_id, { field, casRoot: root }).subarray(offset, end); }
   let encoding = 'utf-8', data; try { data = utf8Strict.decode(part); } catch { encoding = 'base64'; data = part.toString('base64'); }

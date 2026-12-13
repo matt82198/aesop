@@ -18,10 +18,14 @@ test('resolveCasRoot, fixture vectors, resolveShortPtr, and ACR P1/P2 edge cases
   }
   assert.equal(resolveCasRoot({ AESOP_CAS_ROOT: casRoot }), casRoot);
   assert.equal(resolveCasRoot({ HOME: casRoot }), path.join(casRoot, '.aesop', 'state', 'cas'));
-  // ACR P1 (:18): forward-slash UNC paths on Windows must be recognized as qualified absolute roots
+  // ACR P1 (:18): forward-slash UNC paths (including FQDN & IPv4) on Windows must be recognized as qualified absolute roots
   assert.equal(isQualifiedAbs('//server/share/state', 'win32'), true);
+  assert.equal(isQualifiedAbs('//files.corp.local/share/cas', 'win32'), true);
+  assert.equal(isQualifiedAbs('\\\\192.168.1.10\\share\\cas', 'win32'), true);
+  assert.equal(isQualifiedAbs('//./share/cas', 'win32'), false);
   assert.equal(isQualifiedAbs('//server', 'win32'), false);
   assert.equal(isQualifiedAbs('/cas', 'win32'), false);
+  assert.equal(resolveCasRoot({ HOME: '/c/Users/msys', USERPROFILE: 'C:\\Users\\real' }, 'win32'), path.win32.join('C:\\Users\\real', '.aesop', 'state', 'cas'));
   assert.equal(resolveCasRoot({ AESOP_STATE_ROOT: '//server/share/state', HOME: casRoot, USERPROFILE: casRoot }, 'win32'), path.win32.join('//server/share/state', 'cas'));
   assert.equal(resolveCasRoot({ AESOP_CAS_ROOT: '//server/share/cas/' }, 'win32'), '//server/share/cas');
   // ACR P1 (5951a31e :18): explicit invalid/drive-relative AESOP_STATE_ROOT must throw instead of falling back to HOME
@@ -53,6 +57,12 @@ test('resolveCasRoot, fixture vectors, resolveShortPtr, and ACR P1/P2 edge cases
   // ACR P2 (d6f69daf :84): regular file with 2-hex name inside envelopes/ does not crash 1-char lookup with ENOTDIR
   fs.writeFileSync(path.join(oneCharRoot, 'envelopes', `${solo.ptr_id[0]}${solo.ptr_id[1] === 'f' ? 'e' : 'f'}`), 'not-a-dir');
   assert.equal(resolveShortPtr(solo.ptr_id.slice(0, 1), null, { casRoot: oneCharRoot }), solo.ptr_id);
+  // Blind P1 (:93, :101): directory named <64hex>.json ignored; prototype field name rejected
+  const fakeHex = `${solo.ptr_id.slice(0, 4)}${'e'.repeat(60)}`;
+  fs.mkdirSync(path.join(oneCharRoot, 'envelopes', fakeHex.slice(0, 2), `${fakeHex}.json`), { recursive: true });
+  assert.equal(resolveShortPtr(solo.ptr_id.slice(0, 4), null, { casRoot: oneCharRoot }), solo.ptr_id);
+  assert.throws(() => rawBytes(solo.ptr_id, { field: 'toString', casRoot: oneCharRoot }), /unknown field/);
+  assert.throws(() => slicePtr(solo.ptr_id, { field: 'toString', casRoot: oneCharRoot }), /unknown field/);
 }));
 
 test('utf8 mid-codepoint base64, >256KB chunk paging, tamper, and symlink refusal', (t) => withCas((casRoot) => {
@@ -118,5 +128,23 @@ test('putCas EXDEV fallback writes via shard-local temp + rename instead of dire
   t.mock.method(fs, 'linkSync', () => { const err = new Error('cross-device link'); err.code = 'EXDEV'; throw err; });
   assert.throws(() => pinEnvelope({ body: 'exdev-atomic-fallback-payload', created_utc: '2026-12-05T00:00:00Z' }, { casRoot }), CasIntegrityError);
   t.mock.restoreAll();
+  // Blind P1 (:45): non-EXDEV link errors (EACCES) must rethrow instead of entering fallback
+  t.mock.method(fs, 'linkSync', () => { const err = new Error('denied'); err.code = 'EACCES'; throw err; });
+  assert.throws(() => pinEnvelope({ body: 'eacces-must-not-fallback', created_utc: '2026-12-05T00:00:00Z' }, { casRoot }), /denied/);
+  t.mock.restoreAll();
+  // Blind P1 (:120): chunk whose valid sha256 blob has wrong byte length must fail closed with CasIntegrityError
+  const big2 = Buffer.alloc(300000); for (let i = 0; i < big2.length; i += 1) big2[i] = 0x42 + (i % 20);
+  const pb2 = pinEnvelope({ body: big2, created_utc: '2026-12-05T00:00:00Z' }, { casRoot });
+  const shortChunk = pinEnvelope({ body: 'tiny', created_utc: '2026-12-05T00:00:00Z' }, { casRoot });
+  const tinyBuf = Buffer.from('tiny'), tinySha = shortChunk.payload_sha256;
+  fs.mkdirSync(path.join(casRoot, 'chunks', tinySha.slice(0, 2)), { recursive: true });
+  fs.writeFileSync(path.join(casRoot, 'chunks', tinySha.slice(0, 2), `${tinySha}.blk`), tinyBuf);
+  const forged = { ...pb2 }; delete forged.ptr_id;
+  forged.fields = { ...pb2.fields, body: { ...pb2.fields.body, chunks: [tinySha, ...pb2.fields.body.chunks.slice(1)] } };
+  const forgedRaw = Buffer.from(JSON.stringify(forged), 'utf8');
+  const badEnv = pinEnvelope({ body: forgedRaw, created_utc: '2026-12-05T00:00:00Z' }, { casRoot });
+  fs.mkdirSync(path.join(casRoot, 'envelopes', badEnv.payload_sha256.slice(0, 2)), { recursive: true });
+  fs.writeFileSync(path.join(casRoot, 'envelopes', badEnv.payload_sha256.slice(0, 2), `${badEnv.payload_sha256}.json`), forgedRaw);
+  assert.throws(() => slicePtr(badEnv.payload_sha256, { offset: 0, limit: 16, casRoot }), CasIntegrityError);
   void realLink;
 }));
