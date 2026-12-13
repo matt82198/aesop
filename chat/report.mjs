@@ -85,7 +85,12 @@ export async function makeReport(operation, raw, { root, fallback = false, qwen 
   const spec = prepare(operation, new TextDecoder('utf-8', { fatal: true }).decode(raw));
   const source = await sealSource(raw, root);
   const result = (backend, status, choice) => ({ operation, source, backend, status, result: spec.render(choice) });
-  if (!spec.choices.length) return result('source', 'no-options', spec.abstain);
+  const selected = await selectOption(spec, { fallback, qwen, haiku });
+  return result(selected.backend, selected.status, selected.choice);
+}
+
+export async function selectOption(spec, { fallback = false, qwen = localQwen, haiku = headlessHaiku } = {}) {
+  if (!spec.choices.length) return { backend: 'source', status: 'no-options', choice: spec.abstain };
   const schema = { enum: [...new Set([...spec.choices, spec.abstain])] };
   const prompt = spec.prompt + '\nOptions in order (last option abstains): ' + JSON.stringify(schema.enum);
   const seats = fallback ? [['qwen', qwen], ['haiku', haiku]] : [['qwen', qwen]];
@@ -97,9 +102,11 @@ export async function makeReport(operation, raw, { root, fallback = false, qwen 
     }
     let choice;
     try { choice = JSON.parse(reply.text); } catch { continue; }
-    if (schema.enum.includes(choice)) return result(backend, choice === spec.abstain ? 'abstained' : 'selected', choice);
+    if (schema.enum.includes(choice)) {
+      return { backend, status: choice === spec.abstain ? 'abstained' : 'selected', choice };
+    }
   }
-  return result('source', 'unavailable', spec.abstain);
+  return { backend: 'source', status: 'unavailable', choice: spec.abstain };
 }
 
 export async function runReport(argv) {

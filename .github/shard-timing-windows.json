@@ -78,6 +78,7 @@
   "tests/test_commit_lint.py": 2.409,
   "tests/test_common_freshness.py": 0.034,
   "tests/test_conflict_marker_check.py": 4.961,
+  "tests/test_context_evidence.py": 0.71,
   "tests/test_context_worker_spec.py": 0.13,
   "tests/test_cost_ceiling.py": 0.299,
   "tests/test_cost_ceiling_spike.py": 0.076,
