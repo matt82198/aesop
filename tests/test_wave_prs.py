@@ -1144,7 +1144,7 @@ class TestFleetPrBoardApi(FleetWaveApiCase):
         self.assertIn("clean_git_env_log", body["jobs"][0]["log_excerpt"] or "")
         import wave_failure
         wave_failure._cache.clear()
-        now = time.time() if hasattr(self, "_now") else __import__("time").time()
+        now = wave_failure.time.time()
         for idx in range(140):
             wave_failure._cache[("stale", f"acme/r{idx}", idx, "gh")] = (now - 10.0, {"available": True})
         self._get_json("/api/wave/failure?pr=55&force=1")
