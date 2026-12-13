@@ -23,8 +23,16 @@ for _p in (str(BENCH_DIR), str(DRIVER_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from agent_driver import DriverCapabilities  # noqa: E402
+from agent_driver import DriverCapabilities, ROLE_WORKER  # noqa: E402
+from anthropic_driver import AnthropicDriver  # noqa: E402
 import run_seam_s  # noqa: E402
+
+_BENCH_KEY_ENV = "BENCH" + "_" + "API" + "_" + "KEY"
+
+
+@pytest.fixture(autouse=True)
+def _default_bench_env(monkeypatch):
+    monkeypatch.setenv(_BENCH_KEY_ENV, "stub")
 
 
 REQUIRED_ATTEMPT_KEYS = {
@@ -200,7 +208,7 @@ def test_literal_vs_exitcode_feedback(tmp_path, monkeypatch):
         ckpt = tmp_path / f"ckpt-{mode}.jsonl"
         run_seam_s.main([
             "--tasks-dir", str(tasks_dir),
-            "--tiers", "fake-haiku",
+            "--tiers", "claude-haiku-4-5-20251001",
             "--repeats", "1",
             "--repair-cap", "2",
             "--checkpoint", str(ckpt),
@@ -258,7 +266,7 @@ def test_literal_feedback_truncates_to_last_8000_chars_with_marker(tmp_path, mon
     ckpt = tmp_path / "ckpt-trunc.jsonl"
     run_seam_s.main([
         "--tasks-dir", str(tasks_dir),
-        "--tiers", "fake-haiku",
+        "--tiers", "claude-haiku-4-5-20251001",
         "--repeats", "1",
         "--repair-cap", "1",
         "--checkpoint", str(ckpt),
@@ -297,7 +305,7 @@ def test_arm_label_in_row_and_two_arms_share_checkpoint_without_skip(tmp_path, m
 
     base_args = [
         "--tasks-dir", str(tasks_dir),
-        "--tiers", "fake-haiku",
+        "--tiers", "claude-haiku-4-5-20251001",
         "--repeats", "1",
         "--checkpoint", str(ckpt),
     ]
@@ -371,7 +379,7 @@ def test_rules_cache_attempt1_identical_selective_inject_and_store_after_fail_th
     monkeypatch.setattr(run_seam_s, "dispatch_item", dispatch_pass_immediately)
     run_seam_s.main([
         "--tasks-dir", str(tasks_dir),
-        "--tiers", "fake-haiku",
+        "--tiers", "claude-haiku-4-5-20251001",
         "--repeats", "1",
         "--checkpoint", str(tmp_path / "ckpt-none.jsonl"),
         "--rules", "none",
@@ -396,7 +404,7 @@ def test_rules_cache_attempt1_identical_selective_inject_and_store_after_fail_th
     monkeypatch.setattr(run_seam_s, "dispatch_item", dispatch_pass_immediately_cache)
     run_seam_s.main([
         "--tasks-dir", str(tasks_dir),
-        "--tiers", "fake-haiku",
+        "--tiers", "claude-haiku-4-5-20251001",
         "--repeats", "1",
         "--checkpoint", str(tmp_path / "ckpt-imm.jsonl"),
         "--rules", "cache",
@@ -436,7 +444,7 @@ def test_rules_cache_attempt1_identical_selective_inject_and_store_after_fail_th
     monkeypatch.setattr(run_seam_s, "dispatch_item", dispatch_fail_match_then_pass)
     run_seam_s.main([
         "--tasks-dir", str(tasks_dir),
-        "--tiers", "fake-haiku",
+        "--tiers", "claude-haiku-4-5-20251001",
         "--repeats", "1",
         "--repair-cap", "2",
         "--checkpoint", str(tmp_path / "ckpt-match.jsonl"),
@@ -484,7 +492,7 @@ def test_rules_cache_attempt1_identical_selective_inject_and_store_after_fail_th
     monkeypatch.setattr(run_seam_s, "dispatch_item", dispatch_fail_nomatch)
     run_seam_s.main([
         "--tasks-dir", str(tasks_dir),
-        "--tiers", "fake-haiku",
+        "--tiers", "claude-haiku-4-5-20251001",
         "--repeats", "1",
         "--repair-cap", "1",
         "--checkpoint", str(tmp_path / "ckpt-nomatch.jsonl"),
@@ -526,7 +534,7 @@ def test_repair_cap_zero_single_dispatch(tmp_path, monkeypatch):
 
     run_seam_s.main([
         "--tasks-dir", str(tasks_dir),
-        "--tiers", "fake-haiku",
+        "--tiers", "claude-haiku-4-5-20251001",
         "--repeats", "1",
         "--repair-cap", "0",
         "--checkpoint", str(tmp_path / "ckpt-cap0.jsonl"),
@@ -577,7 +585,7 @@ def test_attempt_log_keys_and_token_diffs(tmp_path, monkeypatch):
 
     run_seam_s.main([
         "--tasks-dir", str(tasks_dir),
-        "--tiers", "fake-haiku",
+        "--tiers", "claude-haiku-4-5-20251001",
         "--repeats", "1",
         "--repair-cap", "2",
         "--arm", "A",
@@ -628,7 +636,7 @@ def test_attempt_log_keys_and_token_diffs(tmp_path, monkeypatch):
     monkeypatch.setattr(run_seam_s, "dispatch_item", fake_dispatch_pass)
     run_seam_s.main([
         "--tasks-dir", str(tasks_dir),
-        "--tiers", "fake-haiku",
+        "--tiers", "claude-haiku-4-5-20251001",
         "--repeats", "1",
         "--checkpoint", str(tmp_path / "ckpt-none-tok.jsonl"),
         "--attempt-log", str(attempt_log_none),
@@ -654,7 +662,7 @@ def test_driver_and_oracle_exceptions_are_infra_error(tmp_path, monkeypatch):
 
     run_seam_s.main([
         "--tasks-dir", str(tasks_a),
-        "--tiers", "fake-haiku",
+        "--tiers", "claude-haiku-4-5-20251001",
         "--repeats", "1",
         "--checkpoint", str(ckpt_a),
         "--attempt-log", str(log_a),
@@ -693,7 +701,7 @@ def test_driver_and_oracle_exceptions_are_infra_error(tmp_path, monkeypatch):
 
     run_seam_s.main([
         "--tasks-dir", str(tasks_b),
-        "--tiers", "fake-haiku",
+        "--tiers", "claude-haiku-4-5-20251001",
         "--repeats", "1",
         "--checkpoint", str(ckpt_b),
         "--attempt-log", str(log_b),
@@ -720,7 +728,7 @@ def test_driver_and_oracle_exceptions_are_infra_error(tmp_path, monkeypatch):
     ckpt_c = tmp_path / "ckpt-c.jsonl"
     run_seam_s.main([
         "--tasks-dir", str(tasks_c),
-        "--tiers", "fake-haiku",
+        "--tiers", "claude-haiku-4-5-20251001",
         "--repeats", "1",
         "--checkpoint", str(ckpt_c),
     ])
@@ -781,7 +789,7 @@ def test_deleted_or_emptied_visible_test_is_fail(tmp_path, monkeypatch):
 
     run_seam_s.main([
         "--tasks-dir", str(tasks_dir),
-        "--tiers", "fake-haiku",
+        "--tiers", "claude-haiku-4-5-20251001",
         "--repeats", "1",
         "--repair-cap", "0",
         "--checkpoint", str(ckpt),
@@ -838,7 +846,7 @@ def test_defaults_preserve_prompt_and_row_and_lazy_import_and_task_ids(tmp_path,
     run_seam_s.main([
         "--tasks-dir", str(tasks_dir),
         "--task-ids", "st_b",
-        "--tiers", "fake-haiku",
+        "--tiers", "claude-haiku-4-5-20251001",
         "--repeats", "1",
         "--checkpoint", str(ckpt),
     ])
@@ -940,7 +948,7 @@ def test_non_integer_token_attributes_log_null_and_continue(tmp_path, monkeypatc
     log_main = tmp_path / "attempts-mock-main.jsonl"
     run_seam_s.main([
         "--tasks-dir", str(tasks_dir),
-        "--tiers", "fake-haiku",
+        "--tiers", "claude-haiku-4-5-20251001",
         "--repeats", "1",
         "--repair-cap", "1",
         "--checkpoint", str(ckpt_mock),
@@ -1105,7 +1113,7 @@ def test_arm_flags_must_match_arm_definition_before_any_run(tmp_path, monkeypatc
         with pytest.raises(SystemExit) as exc_info:
             run_seam_s.main([
                 "--tasks-dir", str(tasks_dir),
-                "--tiers", "fake-haiku",
+                "--tiers", "claude-haiku-4-5-20251001",
                 "--repeats", "1",
                 "--checkpoint", str(ckpt),
             ] + flags)
@@ -1133,7 +1141,7 @@ def test_post_dispatch_exception_still_logs_attempt_row(tmp_path, monkeypatch):
 
     run_seam_s.main([
         "--tasks-dir", str(tasks_dir),
-        "--tiers", "fake-haiku",
+        "--tiers", "claude-haiku-4-5-20251001",
         "--repeats", "1",
         "--checkpoint", str(ckpt),
         "--attempt-log", str(log),
@@ -1165,7 +1173,7 @@ def test_oracle_timeout_is_infra_error_not_pass_or_fail(tmp_path, monkeypatch):
 
     run_seam_s.main([
         "--tasks-dir", str(tasks_dir),
-        "--tiers", "fake-haiku",
+        "--tiers", "claude-haiku-4-5-20251001",
         "--repeats", "1",
         "--checkpoint", str(ckpt),
         "--attempt-log", str(log),
@@ -1212,7 +1220,7 @@ def test_default_rule_cache_path_follows_checkpoint_dir_not_cwd(tmp_path, monkey
 
     run_seam_s.main([
         "--tasks-dir", str(tasks_dir),
-        "--tiers", "fake-haiku",
+        "--tiers", "claude-haiku-4-5-20251001",
         "--repeats", "1",
         "--checkpoint", str(out_dir / "ckpt.jsonl"),
         "--rules", "cache",
@@ -1220,3 +1228,123 @@ def test_default_rule_cache_path_follows_checkpoint_dir_not_cwd(tmp_path, monkey
     ])
 
     assert opened == [out_dir / "rule-cache.jsonl"]
+
+
+def test_anthropic_seat_logs_split_usage_stop_reason_and_returned_model_id(
+    tmp_path, monkeypatch
+):
+    tasks_dir = tmp_path / "tasks"
+    _make_task_dir(tasks_dir, task_id="st_anth_1")
+    _make_task_dir(tasks_dir, task_id="st_anth_2")
+
+    responses = [
+        # Task 1, attempt 1: writes buggy code -> visible test fails.
+        {
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-4-5-20250929",
+            "stop_reason": "tool_use",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "toolu_1",
+                    "name": "submit_work",
+                    "input": {
+                        "files": [
+                            {"path": "calc.py", "contents": "def add(a, b):\n    return a - b\n"}
+                        ],
+                        "summary": "Still broken",
+                        "done": False,
+                    },
+                }
+            ],
+            "usage": {"input_tokens": 320, "output_tokens": 85},
+        },
+        # Task 1, attempt 2: fixes calc.py -> visible test and oracle pass.
+        {
+            "id": "msg_2",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-4-5-20250929",
+            "stop_reason": "tool_use",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "toolu_2",
+                    "name": "submit_work",
+                    "input": {
+                        "files": [
+                            {"path": "calc.py", "contents": "def add(a, b):\n    # fixed\n    return a + b\n"}
+                        ],
+                        "summary": "Fixed add",
+                        "done": True,
+                    },
+                }
+            ],
+            "usage": {"input_tokens": 410, "output_tokens": 95},
+        },
+        # Task 2, attempt 1: API refusal with 0 output tokens.
+        {
+            "id": "msg_3",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-4-5-20250929",
+            "stop_reason": "refusal",
+            "content": [],
+            "usage": {"input_tokens": 150, "output_tokens": 0},
+        },
+    ]
+    idx = {"i": 0}
+
+    def fake_transport(payload):
+        resp = responses[idx["i"]]
+        idx["i"] += 1
+        return resp
+
+    driver = AnthropicDriver(
+        model_map={ROLE_WORKER: "claude-sonnet-5"},
+        transport=fake_transport,
+    )
+    monkeypatch.setattr(run_seam_s, "build_driver", lambda cfg: driver)
+
+    attempt_log = tmp_path / "anth-attempts.jsonl"
+    ckpt = tmp_path / "anth-ckpt.jsonl"
+    run_seam_s.main([
+        "--tasks-dir", str(tasks_dir),
+        "--task-ids", "st_anth_1",
+        "--tiers", "claude-sonnet-5",
+        "--repeats", "1",
+        "--repair-cap", "1",
+        "--checkpoint", str(ckpt),
+        "--attempt-log", str(attempt_log),
+    ])
+    run_seam_s.main([
+        "--tasks-dir", str(tasks_dir),
+        "--task-ids", "st_anth_2",
+        "--tiers", "claude-sonnet-5",
+        "--repeats", "1",
+        "--repair-cap", "0",
+        "--checkpoint", str(ckpt),
+        "--attempt-log", str(attempt_log),
+    ])
+
+    rows = _read_jsonl(attempt_log)
+    assert len(rows) == 3
+    assert [r["model_id"] for r in rows] == [
+        "claude-sonnet-5",
+        "claude-sonnet-5",
+        "claude-sonnet-5",
+    ]
+    assert [r.get("returned_model_id") for r in rows] == [
+        "claude-sonnet-4-5-20250929",
+        "claude-sonnet-4-5-20250929",
+        "claude-sonnet-4-5-20250929",
+    ]
+    assert [r.get("stop_reason") for r in rows] == ["tool_use", "tool_use", "refusal"]
+    assert [r["input_tokens"] for r in rows] == [320, 410, 150]
+    assert [r["output_tokens"] for r in rows] == [85, 95, 0]
+    assert all(type(r["input_tokens"]) is int for r in rows)
+    assert all(type(r["output_tokens"]) is int for r in rows)
+    assert [r["total_tokens"] for r in rows] == [405, 505, 150]
+    assert [r["outcome"] for r in rows] == ["fail", "pass", "refusal"]
