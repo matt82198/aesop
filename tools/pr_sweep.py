@@ -202,7 +202,7 @@ def default_queue_path():
 
 PR_LIST_FIELDS = (
     "number,title,isDraft,autoMergeRequest,mergeStateStatus,updatedAt,"
-    "createdAt,headRefOid,headRefName,baseRefName,url,mergeable"
+    "createdAt,headRefOid,headRefName,baseRefName,url,mergeable,labels"
 )
 
 
@@ -248,19 +248,23 @@ def _parse_pos_int(val, field):
     return val
 
 
-def _opt_bool_field(entry, key):
-    val = entry.get(key)
-    if val is not None and not isinstance(val, bool):
-        raise ManifestError("%s must be a boolean, got %r" % (key, val))
-    return bool(val)
+def _bool_group(entry, *keys):
+    vals = set()
+    for key in keys:
+        val = entry.get(key)
+        if val is not None:
+            if not isinstance(val, bool):
+                raise ManifestError("%s must be a boolean, got %r" % (key, val))
+            vals.add(val)
+    if len(vals) > 1:
+        raise ManifestError("conflicting boolean fields %r" % (keys,))
+    return next(iter(vals), None)
 
 
 def load_repos_manifest(path):
-    """Load and strictly validate a --repos-manifest JSON file (fail closed).
-
-    Returns (active_entries, excluded_repos, held_repos) where each active entry
-    is {"repo": "owner/name", "held_matt_prs": frozenset[int]}.
-    """
+    """Load and strictly validate a --repos-manifest JSON file (fail closed)."""
+    if not isinstance(path, (str, os.PathLike)) or not str(path).strip():
+        raise ManifestError("empty manifest path")
     p = Path(path)
     if not p.is_file():
         raise ManifestError("manifest file not found or not a regular file: %s" % p)
@@ -291,53 +295,55 @@ def load_repos_manifest(path):
     for idx, entry in enumerate(rows):
         if not isinstance(entry, dict):
             raise ManifestError("manifest entry %d is not an object" % idx)
-        slug = entry.get("repo")
-        owner = entry.get("owner") or default_owner
-        name = entry.get("name")
-        if slug is None:
-            if isinstance(name, str) and "/" in name:
-                slug = name
-            elif isinstance(owner, str) and isinstance(name, str) and owner and name:
-                slug = "%s/%s" % (owner, name)
-            else:
-                raise ManifestError("manifest entry %d missing 'repo' or 'owner'+'name'" % idx)
-        elif isinstance(name, str) and isinstance(owner, str) and name and owner:
-            alt = name if "/" in name else "%s/%s" % (owner, name)
-            if alt.lower() != str(slug).lower():
-                raise ManifestError("manifest entry %d has conflicting repo/name: %r vs %r" % (idx, slug, alt))
+        raw_repo, raw_owner, raw_name = entry.get("repo"), entry.get("owner"), entry.get("name")
+        if raw_owner is not None and (not isinstance(raw_owner, str) or not _OWNER_RE.fullmatch(raw_owner) or raw_owner in (".", "..")):
+            raise ManifestError("manifest entry %d invalid owner: %r" % (idx, raw_owner))
+        if raw_name is not None and (not isinstance(raw_name, str) or not raw_name.strip() or raw_name != raw_name.strip()):
+            raise ManifestError("manifest entry %d invalid name: %r" % (idx, raw_name))
+        owner = raw_owner if raw_owner is not None else default_owner
+        name_slug = (raw_name if "/" in raw_name else ("%s/%s" % (owner, raw_name) if owner else None)) if raw_name else None
+        slug = raw_repo if raw_repo is not None else name_slug
         if not _valid_repo_slug(slug):
-            raise ManifestError("manifest entry %d has invalid repo slug: %r" % (idx, slug))
+            raise ManifestError("manifest entry %d missing or invalid repo slug: %r" % (idx, slug))
+        s_owner, s_name = slug.split("/", 1)
+        if (name_slug and name_slug.lower() != slug.lower()) or (raw_name and "/" not in raw_name and raw_name.lower() != s_name.lower()):
+            raise ManifestError("manifest entry %d conflicting repo/name: %r vs %r" % (idx, slug, raw_name))
+        if raw_owner is not None and raw_owner.lower() != s_owner.lower():
+            raise ManifestError("manifest entry %d conflicting owner: %r vs %r" % (idx, slug, raw_owner))
         key = slug.lower()
         if key in seen:
             raise ManifestError("duplicate repo in manifest: %s" % slug)
         seen.add(key)
-        archived = _opt_bool_field(entry, "archived") or _opt_bool_field(entry, "isArchived")
-        removed = _opt_bool_field(entry, "removed") or _opt_bool_field(entry, "retired")
-        held_flag = _opt_bool_field(entry, "held_matt")
-        raw_status = entry.get("status", entry.get("lifecycle_state", entry.get("state")))
-        status = None
-        if raw_status is not None:
-            if not isinstance(raw_status, str) or raw_status.strip().upper() not in _MANIFEST_STATUSES:
-                raise ManifestError("manifest entry %s has invalid status: %r" % (slug, raw_status))
-            status = raw_status.strip().upper()
-        if status == "ACTIVE" and (archived or removed or held_flag):
-            raise ManifestError("manifest entry %s has contradictory status ACTIVE" % slug)
-        if archived or status == "ARCHIVED":
-            excluded.append({"repo": slug, "reason": "archived"})
+        arch_b = _bool_group(entry, "archived", "isArchived")
+        rem_b = _bool_group(entry, "removed", "retired")
+        held_b = _bool_group(entry, "held_matt")
+        statuses = set()
+        for sf in ("status", "lifecycle_state", "state"):
+            sv = entry.get(sf)
+            if sv is not None:
+                if not isinstance(sv, str) or sv.strip().upper() not in _MANIFEST_STATUSES:
+                    raise ManifestError("manifest entry %s invalid %s: %r" % (slug, sf, sv))
+                statuses.add(sv.strip().upper())
+        if len(statuses) > 1:
+            raise ManifestError("manifest entry %s conflicting statuses: %r" % (slug, sorted(statuses)))
+        st_norm = "REMOVED" if statuses == {"RETIRED"} else next(iter(statuses), None)
+        modes = {m for m, flag in ((st_norm, bool(st_norm)), ("ARCHIVED", arch_b is True),
+                                   ("REMOVED", rem_b is True), ("HELD_MATT", held_b is True)) if flag}
+        if len(modes) > 1 or (arch_b is False and st_norm == "ARCHIVED") or (rem_b is False and st_norm == "REMOVED") or (held_b is False and st_norm == "HELD_MATT"):
+            raise ManifestError("manifest entry %s has contradictory lifecycle state" % slug)
+        mode = next(iter(modes), "ACTIVE")
+        if mode in ("ARCHIVED", "REMOVED"):
+            excluded.append({"repo": slug, "reason": mode.lower()})
             continue
-        if removed or status in ("REMOVED", "RETIRED"):
-            excluded.append({"repo": slug, "reason": "removed"})
-            continue
-        if held_flag or status == "HELD_MATT":
+        if mode == "HELD_MATT":
             held_repos.append(slug)
             continue
         held_prs = set()
         for fld in ("held_matt_prs", "held_prs"):
             if entry.get(fld) is not None:
-                vals = entry[fld]
-                if not isinstance(vals, list):
+                if not isinstance(entry[fld], list):
                     raise ManifestError("manifest entry %s %s must be a list" % (slug, fld))
-                for n in vals:
+                for n in entry[fld]:
                     held_prs.add(_parse_pos_int(n, fld))
         if entry.get("prs") is not None:
             if not isinstance(entry["prs"], list):
@@ -345,12 +351,20 @@ def load_repos_manifest(path):
             for row in entry["prs"]:
                 if not isinstance(row, dict):
                     raise ManifestError("manifest entry %s prs item is not an object" % slug)
-                pnum = _parse_pos_int(row.get("pr", row.get("number")), "pr")
-                pstate = row.get("lifecycle_state")
-                if pstate is not None and not isinstance(pstate, str):
-                    raise ManifestError("manifest entry %s pr #%d lifecycle_state invalid" % (slug, pnum))
-                if _opt_bool_field(row, "held_matt") or (pstate and pstate.strip().upper() == "HELD_MATT"):
-                    held_prs.add(pnum)
+                ids = [_parse_pos_int(row[k], k) for k in ("pr", "number") if row.get(k) is not None]
+                if not ids or len(set(ids)) > 1:
+                    raise ManifestError("manifest entry %s prs item missing or conflicting pr/number" % slug)
+                p_held = _bool_group(row, "held_matt")
+                p_sts = set()
+                for sf in ("status", "lifecycle_state", "state"):
+                    if row.get(sf) is not None:
+                        if not isinstance(row[sf], str) or not row[sf].strip():
+                            raise ManifestError("manifest entry %s pr #%d invalid %s" % (slug, ids[0], sf))
+                        p_sts.add(row[sf].strip().upper())
+                if len(p_sts) > 1 or (p_held is True and p_sts - {"HELD_MATT"}) or (p_held is False and "HELD_MATT" in p_sts):
+                    raise ManifestError("manifest entry %s pr #%d conflicting hold state" % (slug, ids[0]))
+                if p_held is True or "HELD_MATT" in p_sts:
+                    held_prs.add(ids[0])
         active.append({"repo": slug, "held_matt_prs": frozenset(held_prs)})
     return active, excluded, held_repos
 
@@ -363,12 +377,14 @@ def list_open_prs(repo=None):
     result = gh(*args)
     if isinstance(result, dict) and "error" in result:
         raise GhError(result["error"])
-    if isinstance(result, list):
-        if len(result) >= PR_LIST_LIMIT:
-            raise GhError("PR listing reached the %d-row cap; refusing a partial sweep"
-                          % PR_LIST_LIMIT)
-        return result
-    return []
+    if not isinstance(result, list) or not all(
+            isinstance(r, dict) and isinstance(r.get("number"), int) and not isinstance(r.get("number"), bool)
+            for r in result):
+        raise GhError("pr list returned unexpected output: %r" % (result,))
+    if len(result) >= PR_LIST_LIMIT:
+        raise GhError("PR listing reached the %d-row cap; refusing a partial sweep"
+                      % PR_LIST_LIMIT)
+    return result
 
 
 def default_branch(repo=None, *, reject_archived=False):
@@ -382,13 +398,15 @@ def default_branch(repo=None, *, reject_archived=False):
     result = gh(*args)
     if isinstance(result, dict) and "error" in result:
         raise GhError("repo view failed: %s" % result["error"])
-    if reject_archived and isinstance(result, dict):
+    if not isinstance(result, dict):
+        raise GhError("repo view returned non-object: %r" % (result,))
+    if reject_archived:
         is_arch = result.get("isArchived")
-        if is_arch is not None and not isinstance(is_arch, bool):
-            raise GhError("repo view returned non-boolean isArchived: %r" % (is_arch,))
-        if is_arch is True:
+        if not isinstance(is_arch, bool):
+            raise GhError("repo view returned missing or non-boolean isArchived: %r" % (is_arch,))
+        if is_arch:
             raise GhError("repo %s is archived on GitHub" % (repo or "(current)"))
-    ref = result.get("defaultBranchRef") if isinstance(result, dict) else None
+    ref = result.get("defaultBranchRef")
     name = ref.get("name") if isinstance(ref, dict) else None
     if not name:
         raise GhError("repo view returned no defaultBranchRef.name: %r" % (result,))
@@ -734,12 +752,15 @@ def arm_auto_merge(pr_number, head, repo=None):
     return True, ""
 
 
-def recheck_before_arm(pr_number, planned_head, *, repo, trunk, ledger_path, held_matt_prs=None):
+def recheck_before_arm(pr_number, planned_head, *, repo, trunk, ledger_path):
     """Re-read everything an arm depends on, immediately before that arm (rule b).
 
     Returns (ok, head, reason). ok is True only when the PR is still OPEN, not a
-    draft, unlabelled `hold`/`held-matt`, not yet armed, based on `trunk`, still on
-    `planned_head`, not lacking checks, and the ledger still holds an APPROVED verdict.
+    draft, unlabelled `hold`, not yet armed, based on `trunk`, still on
+    `planned_head`, and the ledger still holds an APPROVED verdict for that head.
+    Any change or read failure returns ok=False with the reason, so the caller
+    logs a HOLD and arms nothing. The returned head is the re-read head the arm
+    is pinned to.
     """
     try:
         state = read_pr_state(pr_number, repo)
@@ -747,7 +768,7 @@ def recheck_before_arm(pr_number, planned_head, *, repo, trunk, ledger_path, hel
         return False, "", "gh read failed: %s" % exc
     head = state["headRefOid"]
     changes = []
-    if pr_number in (held_matt_prs or ()) or has_held_matt_label(state):
+    if has_held_matt_label(state):
         changes.append("HELD_MATT")
     if state.get("state") != "OPEN":
         changes.append("PR is %s" % state.get("state"))
@@ -777,12 +798,12 @@ def recheck_before_arm(pr_number, planned_head, *, repo, trunk, ledger_path, hel
     return True, head, ""
 
 
-def make_arm_recheck(repo, trunk, ledger_path, held_matt_prs=None):
+def make_arm_recheck(repo, trunk, ledger_path):
     """Bind recheck_before_arm to one sweep's repo, trunk and ledger path, in the
     (pr_number, planned_head) shape execute_plan expects."""
     def arm_recheck(pr_number, planned_head):
         return recheck_before_arm(pr_number, planned_head, repo=repo, trunk=trunk,
-                                  ledger_path=ledger_path, held_matt_prs=held_matt_prs)
+                                  ledger_path=ledger_path)
     return arm_recheck
 
 
@@ -975,7 +996,7 @@ def _format_review_ledger_label(examined_paths):
 
 
 def build_plan(open_prs, repo, now, queue_path, behind_cap=DEFAULT_BEHIND_CAP,
-               review_ledger=None, *, held_matt_prs=None, trunk=None):
+               review_ledger=None):
     """Pure(ish) planning pass: gh reads only, no mutation. Returns a list of action
     dicts consumed by execute_plan(). `review_ledger` is the ACR ledger path (None
     means no verdict can be found, so nothing is armed).
@@ -989,7 +1010,7 @@ def build_plan(open_prs, repo, now, queue_path, behind_cap=DEFAULT_BEHIND_CAP,
     # which has no protection and no CI, and `gh pr view` would then report MERGED
     # for content that never reached the trunk. A stacked PR found armed at the
     # fresh read with no approving verdict for its head is disarmed like any other.
-    trunk = default_branch(repo) if trunk is None else trunk
+    trunk = default_branch(repo)
     open_by_head = {p.get("headRefName"): p["number"] for p in open_prs
                     if p.get("headRefName")}
     ledger_row_lists, verdict_error, examined_paths = _load_review_ledgers_with_paths(review_ledger)
@@ -1004,10 +1025,10 @@ def build_plan(open_prs, repo, now, queue_path, behind_cap=DEFAULT_BEHIND_CAP,
               "disarmed." % (ledger_text, " ".join(verdict_error.split()),
                              REVIEW_LEDGER_ENV), file=sys.stderr)
     disarm_nums = set()
-    held_matt_nums = set(held_matt_prs or ())
+    held_matt_nums = set()
     for p in open_prs:
         num = p["number"]
-        if num in held_matt_nums or has_held_matt_label(p):
+        if has_held_matt_label(p):
             held_matt_nums.add(num)
             actions.append({"kind": "hold", "pr": num, "url": p.get("url", ""),
                             "head": p.get("headRefOid", "") or "",
@@ -1286,101 +1307,16 @@ def execute_plan(actions, repo, dry_run, queue_path, log_path=None, arm_recheck=
     return lines, results
 
 
-def _run_multi_repo_manifest(args, queue_path, log_path, now, ledger_resolver):
-    try:
-        active_entries, excluded_repos, held_repos = load_repos_manifest(args.repos_manifest)
-    except ManifestError as exc:
-        print("ERROR: invalid repos manifest: %s" % exc, file=sys.stderr)
-        return 2
-    # Phase 1: all reads and planning across every active repo before any write.
-    planned = []
-    for entry in active_entries:
-        repo = entry["repo"]
-        try:
-            trunk = default_branch(repo, reject_archived=True)
-        except GhError as exc:
-            print("ERROR: read failed, acted on nothing: %s" % exc, file=sys.stderr)
-            return 3
-        try:
-            prs = list_open_prs(repo)
-        except GhError as exc:
-            print("ERROR: failed to list PRs for %s: %s" % (repo, exc), file=sys.stderr)
-            return 2
-        draft_count = sum(1 for p in prs if p.get("isDraft"))
-        open_prs = [p for p in prs if not p.get("isDraft")]
-        try:
-            actions = build_plan(open_prs, repo, now, queue_path, behind_cap=args.behind_cap,
-                                 review_ledger=ledger_resolver, held_matt_prs=entry["held_matt_prs"],
-                                 trunk=trunk)
-        except GhError as exc:
-            print("ERROR: read failed, acted on nothing: %s" % exc, file=sys.stderr)
-            return 3
-        planned.append((repo, trunk, entry["held_matt_prs"], open_prs, draft_count, actions))
-    # Phase 2: execute planned actions per repo.
-    all_lines, per_repo = [], {}
-    totals = {"armed": 0, "stacked_refused": 0, "behind_refused": 0, "signaled": 0,
-              "retriggered": 0, "disarmed": 0, "held": 0, "errors": []}
-    total_open, total_drafts = 0, 0
-    for ex in excluded_repos:
-        all_lines.append("SKIP-REPO %s (%s)" % (ex["repo"], ex["reason"]))
-    for hrepo in held_repos:
-        all_lines.append("HOLD-REPO %s (HELD_MATT)" % hrepo)
-    for repo, trunk, held_prs, open_prs, draft_count, actions in planned:
-        total_open += len(open_prs)
-        total_drafts += draft_count
-        arm_recheck = (None if args.dry_run or not any(a["kind"] == "arm" for a in actions)
-                       else make_arm_recheck(repo, trunk, ledger_resolver, held_matt_prs=held_prs))
-        try:
-            lines, res = execute_plan(actions, repo, args.dry_run, queue_path, log_path,
-                                      arm_recheck=arm_recheck)
-        except GhError as exc:
-            print("ERROR: write failed, sweep stopped: %s" % exc, file=sys.stderr)
-            return 1
-        all_lines.extend("[%s] %s" % (repo, ln) for ln in lines)
-        per_repo[repo] = {"open_prs": len(open_prs), "draft_skipped": draft_count, "results": res}
-        for k in ("armed", "stacked_refused", "behind_refused", "signaled", "retriggered", "disarmed", "held"):
-            totals[k] += res.get(k, 0)
-        totals["errors"].extend("[%s] %s" % (repo, e) for e in res["errors"])
-    prefix = "[DRY-RUN] " if args.dry_run else ""
-    for line in all_lines:
-        print(prefix + line)
-    if args.json:
-        print(json.dumps({
-            "dry_run": args.dry_run, "repos_swept": [r[0] for r in planned],
-            "excluded_repos": excluded_repos, "held_repos": held_repos,
-            "open_prs": total_open, "draft_skipped": total_drafts,
-            "plan": all_lines, "per_repo": per_repo, "results": totals,
-        }, indent=2))
-    if totals["errors"]:
-        print("ERROR: %d PR action(s) failed:" % len(totals["errors"]), file=sys.stderr)
-        for message in totals["errors"]:
-            print("ERROR: " + message, file=sys.stderr)
-        return 1
-    return 0
-
-
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--dry-run", action="store_true", help="print the plan, act on nothing")
     parser.add_argument("--json", action="store_true", help="also print a JSON summary")
     parser.add_argument("--repo", help="owner/name (default: resolved via `gh repo view`)")
-    parser.add_argument("--repos-manifest", help="JSON manifest of fleet repos (mutually exclusive with --repo)")
     parser.add_argument("--queue-path", help="override signal-hub queue path (testing)")
     parser.add_argument("--behind-cap", type=int, default=DEFAULT_BEHIND_CAP,
                          help="max BEHIND PRs reported per run (default 2; never server-updated)")
     parser.add_argument("--log-path", help="override sweep log path (testing)")
     args = parser.parse_args(argv)
-
-    if args.repo and args.repos_manifest:
-        print("ERROR: --repo and --repos-manifest are mutually exclusive", file=sys.stderr)
-        return 2
-
-    if args.repos_manifest:
-        try:
-            load_repos_manifest(args.repos_manifest)
-        except ManifestError as exc:
-            print("ERROR: invalid repos manifest: %s" % exc, file=sys.stderr)
-            return 2
 
     if not gh_auth_ok():
         print("ERROR: gh auth missing or invalid -- run `gh auth login` first", file=sys.stderr)
@@ -1393,6 +1329,7 @@ def main(argv=None):
     if not args.dry_run:
         _flush_receipts_if_possible()
 
+    repo = resolve_repo(args.repo)
     # Fail closed before any write: a default queue/log path needs the conductor root,
     # and an unresolved root must never be guessed (exit 2, nothing acted on).
     try:
@@ -1401,14 +1338,6 @@ def main(argv=None):
     except ConductorRootUnresolved as exc:
         print("ERROR: %s" % exc, file=sys.stderr)
         return 2
-    log_path = Path(args.log_path) if args.log_path else default_log
-    now = datetime.now(timezone.utc)
-    ledger_resolver = default_review_ledger_paths
-
-    if args.repos_manifest:
-        return _run_multi_repo_manifest(args, queue_path, log_path, now, ledger_resolver)
-
-    repo = resolve_repo(args.repo)
 
     try:
         prs = list_open_prs(repo)
@@ -1416,8 +1345,11 @@ def main(argv=None):
         print("ERROR: failed to list PRs: %s" % exc, file=sys.stderr)
         return 2
 
+    now = datetime.now(timezone.utc)
     draft_count = sum(1 for p in prs if p.get("isDraft"))
     open_prs = [p for p in prs if not p.get("isDraft")]
+
+    log_path = Path(args.log_path) if args.log_path else default_log
 
     # All gh reads happen inside build_plan; a failed read stops here, before
     # any write (fail closed: exit 3, nothing acted on).
