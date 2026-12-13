@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -1013,9 +1013,14 @@ test('Windows single clock allowance: precise registration applies zero extra sk
     { time: T0, precise: false },
   );
 
-  // Single-allowance rule: precise registration must NOT receive another WINDOWS_CLOCK_SKEW_MS on top.
+  // Single-allowance rule: precise registration must NOT receive another WINDOWS_CLOCK_SKEW_MS on top,
+  // even when an explicit clockSkewMs override is passed to confirm().
   assert.equal(
     jc.resolveConfirmClockSkewMs({ probeAll: jc.defaultProbeAll, platform: 'win32', registeredAtPrecise: true }),
+    0,
+  );
+  assert.equal(
+    jc.resolveConfirmClockSkewMs({ probeAll: jc.defaultProbeAll, platform: 'win32', registeredAtPrecise: true, clockSkewMs: 20 }),
     0,
   );
   assert.equal(
@@ -1023,7 +1028,39 @@ test('Windows single clock allowance: precise registration applies zero extra sk
     jc.WINDOWS_CLOCK_SKEW_MS,
   );
 
-  // Replacement process starting at T0+30 (after precise T0+15, inside old double window T0+35) MUST be rejected.
+  // Explicit clockSkewMs override on a precise registration must NOT double the allowance in confirm().
+  const explicitFile = join(tmp(), 'jobs-precise-explicit.jsonl');
+  const seededPrecise = {
+    type: 'job',
+    id: 'job-precise-explicit',
+    pid: 4246,
+    kind: 'agy',
+    logFile: 'x',
+    startedAt: T0,
+    title: 'explicit-skew-override',
+    registeredAt: T0 + 15,
+    registeredAtPrecise: true,
+    identity: 'pending',
+  };
+  appendFileSync(explicitFile, `${JSON.stringify(seededPrecise)}\n`);
+  const explicitOutcome = await jc.confirm(seededPrecise.id, {
+    file: explicitFile,
+    probeAll: batch(alive(isoAt(T0 + 30))),
+    now: NOW,
+    stillOwned: owned,
+    clockSkewMs: 20,
+  });
+  assert.deepEqual([explicitOutcome.identity, explicitOutcome.reason], ['unconfirmed', 'started-after-registration']);
+
+  // Backward wall-clock adjustment proof: stale performance.timeOrigin + performance.now()
+  // ahead of current wall time MUST be ignored; preciseWallSample uses live kernel wall time
+  // (sampleWindowsKernelWallMs) and leaves no probe files behind.
+  assert.equal(typeof jc.sampleWindowsKernelWallMs, 'function', 'sampleWindowsKernelWallMs helper must be exported');
+  const probeDir = tmp();
+  const kernelMs = jc.sampleWindowsKernelWallMs(probeDir);
+  assert.equal(Number.isFinite(kernelMs), true);
+  assert.equal(readdirSync(probeDir).filter((n) => n.startsWith('.aesop-clk-')).length, 0);
+
   const file = join(tmp(), 'jobs-precise.jsonl');
   const originalNow = globalThis.performance.now;
   const originalOrigin = globalThis.performance.timeOrigin;
@@ -1033,28 +1070,36 @@ test('Windows single clock allowance: precise registration applies zero extra sk
   };
   const realDateNow = Date.now;
   try {
+    // Simulate a 10ms backward wall-clock step: Date.now() moved to T0 while startup-anchored
+    // performance.timeOrigin + performance.now() stayed 14.2ms ahead (T0 + 14.2).
+    // Real kernel wall time does NOT agree with performance.now(), so registerPending must
+    // NOT adopt T0 + 15 from performance.timeOrigin + performance.now().
     Date.now = () => T0;
     Object.defineProperty(globalThis.performance, 'timeOrigin', { value: T0, configurable: true });
     Object.defineProperty(globalThis.performance, 'now', { value: () => 14.2, configurable: true });
     const job = jc.registerPending(
-      { pid: 4244, kind: 'agy', logFile: 'x', startedAt: T0, title: 'no-double-skew' },
+      { pid: 4244, kind: 'agy', logFile: 'x', startedAt: T0, title: 'no-perf-drift' },
       { file },
     );
-    assert.equal(job.registeredAt, process.platform === 'win32' ? T0 + 15 : T0);
-    assert.equal(job.registeredAtPrecise, true);
-    const replacementSkew = jc.resolveConfirmClockSkewMs({
-      probeAll: jc.defaultProbeAll,
-      platform: 'win32',
-      registeredAtPrecise: job.registeredAtPrecise === true,
-    });
-    assert.equal(replacementSkew, 0);
-    const win32Sample = jc.preciseWallSample({ coarseNow: () => T0, preciseNow: () => T0 + 14.2, platform: 'win32' });
-    const decision = jc.decideIdentity(alive(isoAt(T0 + 30))(), {
-      began: win32Sample.time,
+    assert.equal(job.registeredAt, T0);
+    if (process.platform === 'win32') {
+      assert.notEqual(job.registeredAtPrecise, true);
+    }
+
+    // With live synchronized kernel time (T0 + 0.2 after backward step), preciseWallSample returns T0 + 1
+    // and rejects a replacement process created 5ms later (T0 + 5).
+    const afterStep = jc.preciseWallSample({ coarseNow: () => T0, preciseNow: () => T0 + 0.2, platform: 'win32' });
+    assert.deepEqual(afterStep, { time: T0 + 1, precise: true });
+    const afterStepDecision = jc.decideIdentity(alive(isoAt(T0 + 5))(), {
+      began: afterStep.time,
       owned,
-      clockSkewMs: replacementSkew,
+      clockSkewMs: jc.resolveConfirmClockSkewMs({
+        probeAll: jc.defaultProbeAll,
+        platform: 'win32',
+        registeredAtPrecise: afterStep.precise,
+      }),
     });
-    assert.deepEqual([decision.identity, decision.reason], ['unconfirmed', 'started-after-registration']);
+    assert.deepEqual([afterStepDecision.identity, afterStepDecision.reason], ['unconfirmed', 'started-after-registration']);
 
     // Custom coarse now fallback gets one allowance (WINDOWS_CLOCK_SKEW_MS = 20), not double.
     const coarseFile = join(tmp(), 'jobs-coarse.jsonl');

@@ -28,7 +28,7 @@
 // unwired-ok: staged ahead of its caller (chat/peer_bus.mjs and chat/cli.mjs wire it in a later lane, after PR 1496).
 
 import { execFile, execFileSync } from 'node:child_process';
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, statSync, unlinkSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
@@ -68,28 +68,51 @@ export const REGISTER_PROBE_TOTAL_MS = 15000;
 export const WINDOWS_CLOCK_SKEW_MS = 20;
 
 /**
+ * Samples live Windows kernel wall time (`KeQuerySystemTimePrecise`) via an ephemeral local file stamp.
+ * Unlike `performance.timeOrigin + performance.now()`, this tracks OS wall-clock adjustments immediately and
+ * shares the same kernel clock domain as `GetProcessTimes`.
+ */
+export function sampleWindowsKernelWallMs(dir = tmpdir()) {
+  const probe = join(dir, `.aesop-clk-${process.pid}-${randomBytes(4).toString('hex')}`);
+  let fd;
+  try {
+    fd = openSync(probe, 'wx');
+    return fstatSync(fd).mtimeMs;
+  } catch {
+    return Number.NaN;
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* best effort */ }
+      try { unlinkSync(probe); } catch { /* best effort */ }
+    }
+  }
+}
+
+/**
  * Samples wall-clock ms aligned with high-resolution kernel process creation times on Windows
- * when QPC wall clock agrees with coarse Date.now() within one interrupt tick; falls back to coarse Date.now()
- * with `precise: false` on unavailable/divergent QPC readings or to coarse Date.now() on non-Windows.
+ * when live kernel wall time agrees with coarse Date.now() within one interrupt tick; falls back to coarse Date.now()
+ * with `precise: false` on unavailable/divergent readings or to coarse Date.now() on non-Windows.
  */
 export function preciseWallSample({
   coarseNow = Date.now,
-  preciseNow = () => (globalThis.performance ? globalThis.performance.timeOrigin + globalThis.performance.now() : Number.NaN),
+  preciseNow = sampleWindowsKernelWallMs,
   platform = process.platform,
 } = {}) {
   const coarse = coarseNow();
   if (platform !== 'win32') return { time: coarse, precise: true };
   const rawPrecise = preciseNow();
   if (!Number.isFinite(rawPrecise)) return { time: coarse, precise: false };
-  const precise = Math.ceil(rawPrecise);
+  const precise = Math.max(coarse, Math.ceil(rawPrecise));
   const ahead = precise - coarse;
-  return ahead >= 0 && ahead <= WINDOWS_CLOCK_SKEW_MS ? { time: precise, precise: true } : { time: coarse, precise: false };
+  return rawPrecise >= coarse - 1 && ahead <= WINDOWS_CLOCK_SKEW_MS
+    ? { time: precise, precise: true }
+    : { time: coarse, precise: false };
 }
 
 /**
  * Returns a wall-clock ms timestamp aligned with high-resolution kernel process creation times on Windows
- * when QPC wall clock agrees with coarse Date.now() within one interrupt tick; falls back to coarse Date.now()
- * on non-Windows or if NTP jumps diverge them.
+ * when live kernel wall time agrees with coarse Date.now() within one interrupt tick; falls back to coarse Date.now()
+ * on non-Windows or when the precise sample is unavailable or divergent.
  */
 export function preciseWallNow(opts = {}) {
   return preciseWallSample(opts).time;
@@ -102,8 +125,8 @@ export function resolveConfirmClockSkewMs({
   clockSkewMs,
   registeredAtPrecise = false,
 } = {}) {
-  if (typeof clockSkewMs === 'number' && Number.isFinite(clockSkewMs) && clockSkewMs >= 0) return clockSkewMs;
   if (registeredAtPrecise === true) return 0;
+  if (typeof clockSkewMs === 'number' && Number.isFinite(clockSkewMs) && clockSkewMs >= 0) return clockSkewMs;
   if (probeAll === defaultProbeAll && platform === 'win32') return WINDOWS_CLOCK_SKEW_MS;
   return 0;
 }
