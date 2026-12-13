@@ -1655,6 +1655,50 @@ class TestNoChecksIsolationAndRepoDedup(PrSweepTestCase):
             ("acme/repo-b", 42, head, "pr.dirty"), ("acme/repo-b", 42, head, "pr.red"),
         })
 
+    def test_held_behind_prs_excluded_before_behind_cap(self):
+        prs = [
+            make_pr(201, auto_merge=False, merge_state="BEHIND", created_min_ago=400, updated_min_ago=60, now=self.now),
+            make_pr(202, auto_merge=False, merge_state="BEHIND", labels=["hold"], created_min_ago=300, updated_min_ago=60, now=self.now),
+            make_pr(203, merge_state="BEHIND", created_min_ago=200, updated_min_ago=60, now=self.now),
+            make_pr(204, merge_state="BEHIND", created_min_ago=100, updated_min_ago=60, now=self.now),
+        ]
+        fake = FakeGh(prs, checks_by_pr={
+            201: {"error": "no checks reported on the 'f' branch", "rc": 1},
+            202: [{"name": "ci", "bucket": "pass"}],
+            203: [{"name": "ci", "bucket": "pass"}],
+            204: [{"name": "ci", "bucket": "pass"}],
+        })
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = self.run_sweep(fake, behind_cap=2, extra_argv=["--json"])
+        self.assertEqual(rc, 0, out.getvalue())
+        summary = json.loads(out.getvalue()[out.getvalue().index("{"):])
+        behind_lines = [l for l in summary["plan"] if l.startswith("BEHIND #")]
+        self.assertEqual([l.split()[1] for l in behind_lines], ["#203", "#204"], summary["plan"])
+        self.assertEqual(summary["results"]["behind_refused"], 2, summary)
+        self.assertTrue(any(l.startswith("HOLD #201") and "no checks reported" in l for l in summary["plan"]))
+        self.assertTrue(any(l.startswith("HOLD #202") for l in summary["plan"]))
+
+    def test_malformed_queue_repo_warns_with_line_number_and_does_not_abort(self):
+        head = "d" * 40
+        self.queue_path.write_text(
+            json.dumps({"type": "pr.dirty", "repo": 12345, "pr": 42, "head": head}) + "\n"
+            + json.dumps({"type": "pr.red", "repo": ["bad"], "pr": 42, "head": head}) + "\n",
+            encoding="utf-8",
+        )
+        pr = make_pr(42, auto_merge=True, merge_state="DIRTY", head=head, now=self.now)
+        fake = FakeGh([pr], repo="acme/repo-a",
+                      checks_by_pr={42: [{"name": "ci", "bucket": "fail", "startedAt": iso(60, self.now)}]})
+        err = io.StringIO()
+        with redirect_stderr(err):
+            rc = self.run_sweep(fake)
+        self.assertEqual(rc, 0, err.getvalue())
+        self.assertIn("line 1", err.getvalue())
+        self.assertIn("line 2", err.getvalue())
+        events = [json.loads(l) for l in self.queue_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+        a_events = [(e["repo"], e["pr"], e["type"]) for e in events if e.get("repo") == "acme/repo-a"]
+        self.assertEqual(set(a_events), {("acme/repo-a", 42, "pr.dirty"), ("acme/repo-a", 42, "pr.red")})
+
 
 class MultiRepoFakeGh:
     def __init__(self, repos, *, auth_ok=True):

@@ -3,7 +3,7 @@ r"""Drain UI inbox submissions, tracking which have been processed.
 INDEX: Drain UI inbox submissions
 
 Usage:
-    python inbox_drain.py pending         # List unprocessed inbox items
+    python inbox_drain.py pending [--full | --count]  # List or count unprocessed items
     python inbox_drain.py mark <ISO-ts>   # Mark one timestamp as processed
     python inbox_drain.py mark-all        # Mark all pending items as processed
 
@@ -31,7 +31,7 @@ Subcommands:
 Robustness:
     - Missing inbox or seen files treated as empty (no crash).
     - Timestamps are exact match (whitespace-preserved).
-    - Exit 0 always (never fails on missing files).
+    - An unreadable inbox or invalid timestamp passed to mark/mark-all exits nonzero.
 
 Output:
     pending: Each unprocessed item as "[TS] text" (one per line).
@@ -41,7 +41,9 @@ Output:
 import argparse
 import json
 import os
+import re
 import sys
+from datetime import date
 from pathlib import Path
 
 
@@ -90,36 +92,47 @@ config = load_config()
 INBOX_PATH, SEEN_PATH = resolve_paths(config)
 
 
+# Cursor grammar shared with the fleet's ui-inbox-unread hook.
+ISO_STAMP = re.compile(
+    r"(?P<date>[0-9]{4}-[0-9]{2}-[0-9]{2})"
+    r"(?:[T ](?:[01][0-9]|2[0-3]):[0-5][0-9]"
+    r"(?::[0-5][0-9](?:\.[0-9]{1,9})?)?"
+    r"(?:Z|[+-](?:[01][0-9]|2[0-3]):?[0-5][0-9])?)?"
+)
+
+
+def is_iso_stamp(value):
+    match = ISO_STAMP.fullmatch(value)
+    if match is None:
+        return False
+    try:
+        date.fromisoformat(match["date"])
+    except ValueError:
+        return False
+    return True
+
+
 def read_inbox():
     """Read inbox.md and return list of (timestamp, text) tuples.
 
     Returns:
         List of (ts, text) tuples; empty list if file missing/empty.
     """
-    if not INBOX_PATH.exists():
-        return []
+    try:
+        try:
+            content = INBOX_PATH.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return []
+        except UnicodeDecodeError:
+            content = INBOX_PATH.read_text(encoding="latin-1")
+    except OSError as exc:
+        raise SystemExit(f"Cannot read {INBOX_PATH.absolute()}: {exc}") from exc
 
     items = []
-    try:
-        # Try UTF-8 first, fall back to latin-1 for extended-ASCII files
-        try:
-            with open(INBOX_PATH, "r", encoding="utf-8") as f:
-                content = f.read()
-        except UnicodeDecodeError:
-            with open(INBOX_PATH, "r", encoding="latin-1") as f:
-                content = f.read()
-
-        for line in content.splitlines():
-            line = line.rstrip("\r\n")
-            if line.startswith("- [") and "]" in line:
-                # Parse "- [ISO-TS] text"
-                end_bracket = line.index("]")
-                ts = line[3:end_bracket]  # Extract ISO-TS from - [ISO-TS]
-                text = line[end_bracket + 2 :] if end_bracket + 2 < len(line) else ""
-                items.append((ts, text))
-    except Exception:
-        pass
-
+    for line in content.splitlines():
+        if line.startswith("- [") and "]" in line:
+            end_bracket = line.index("]")
+            items.append((line[3:end_bracket], line[end_bracket + 2:]))
     return items
 
 
@@ -162,9 +175,12 @@ def get_pending():
     return [(ts, text) for ts, text in inbox if ts not in seen]
 
 
-def cmd_pending():
+def cmd_pending(count=False):
     """List unprocessed inbox items. Exit 0."""
     pending = get_pending()
+    if count:
+        print(len(pending))
+        return
     if not pending:
         print("NO PENDING")
         return
@@ -179,6 +195,8 @@ def cmd_mark(timestamp):
     Args:
         timestamp: ISO timestamp string.
     """
+    if not is_iso_stamp(timestamp):
+        sys.exit(f"mark refused: {timestamp!r} is not an ISO timestamp. Nothing written.")
     seen = read_seen()
     if timestamp in seen:
         print(f"[1/1] already marked", file=sys.stderr)
@@ -197,6 +215,9 @@ def cmd_mark_all():
     Prints [i/total] summary to stderr.
     """
     pending = get_pending()
+    for stamp, _ in pending:
+        if not is_iso_stamp(stamp):
+            sys.exit(f"mark-all refused: {stamp!r} is not an ISO timestamp. Nothing written.")
     if not pending:
         print(f"[0/0] no pending items", file=sys.stderr)
         return
@@ -224,7 +245,10 @@ def main():
     subparsers = parser.add_subparsers(dest="command", help="Subcommand")
 
     # pending subcommand
-    subparsers.add_parser("pending", help="List unprocessed inbox items")
+    pending_parser = subparsers.add_parser("pending", help="List unprocessed inbox items")
+    mode = pending_parser.add_mutually_exclusive_group()
+    mode.add_argument("--full", action="store_true", help="Print complete messages (default)")
+    mode.add_argument("--count", action="store_true", help="Print the pending count")
 
     # mark subcommand
     mark_parser = subparsers.add_parser("mark", help="Mark one item as processed")
@@ -236,7 +260,7 @@ def main():
     args = parser.parse_args()
 
     if args.command == "pending":
-        cmd_pending()
+        cmd_pending(count=args.count)
     elif args.command == "mark":
         cmd_mark(args.timestamp)
     elif args.command == "mark-all":
@@ -246,4 +270,6 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
     main()
