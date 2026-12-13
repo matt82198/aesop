@@ -1203,13 +1203,8 @@ class TestFleetPrBoardApi(FleetWaveApiCase):
         self.serve.config.reload()
         bad = wave_prs.get_wave_prs(force=True)
         self.assertEqual((bad["available"], bad["prs"]), (False, []))
-        rel_parent = Path(tempfile.mkdtemp(prefix="aesop-relpath-"))
-        self.addCleanup(_rmtree_strict, rel_parent); (rel_parent / "tools").mkdir()
-        (rel_parent / "tools" / "rel_gh.py").write_text(FAKE_GH, encoding="utf-8"); (rel_parent / "tools" / "rel_gh.py").chmod(0o755)
-        old_cwd, old_path = os.getcwd(), os.environ.get("PATH", "")
-        os.chdir(rel_parent)
-        try: os.environ["PATH"] = "tools" + os.pathsep + old_path; resolved = wave_prs._resolve_gh_script("rel_gh.py")
-        finally: os.chdir(old_cwd); os.environ["PATH"] = old_path
+        with mock.patch.object(wave_prs.shutil, "which", return_value=os.path.join("tools", "rel_gh.py")):
+            resolved = wave_prs._resolve_gh_script("rel_gh.py")
         self.assertTrue(os.path.isabs(resolved) and hasattr(wave_failure, "_cache_lock"), resolved)
 
 
