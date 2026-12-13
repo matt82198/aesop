@@ -54,6 +54,7 @@ V2_KEYS = ("v", "ts", "seq", "kind", "actor", "session", "text", "refs", "prev")
 # granularity bounds each handoff), so a shorter limit times out healthy waiters.
 LOCK_NAME = ".append.lock"
 UNCERTAIN_MARKER = ".append-uncertain"
+RECOVERY_MARKER = ".recovery-sync-pending"
 LOCK_TIMEOUT_SECONDS = 60.0
 LOCK_POLL_SECONDS = 0.01
 
@@ -387,15 +388,16 @@ class Store:
                 obj = self._parse_record(raw, f.name, lno, "; append refused, nothing written")
                 expected_seq += 1
                 seq, want_prev = obj.get("seq"), ("" if last_raw is None else line_sha(last_raw))
-                if (obj.get("v") != 2 or isinstance(obj.get("v"), bool) or not isinstance(seq, int)
-                        or isinstance(seq, bool) or seq != expected_seq or obj.get("prev") != want_prev):
+                if (not isinstance(obj.get("v"), int) or isinstance(obj.get("v"), bool) or obj.get("v") != 2
+                        or not isinstance(seq, int) or isinstance(seq, bool) or seq != expected_seq
+                        or obj.get("prev") != want_prev):
                     raise StoreError("broken chain at %s:%d; append refused, nothing written" % (f.name, lno))
                 prev_raw, last_raw, last_ev = last_raw, raw, obj
             if unterminated and idx != len(files) - 1:
                 raise StoreError("missing trailing newline in %s; append refused, nothing written" % f.name)
             if lines:
                 tail_file, tail_unterminated = f, unterminated
-        pending_marker = self.path / ".recovery-sync-pending"
+        pending_marker = self.path / RECOVERY_MARKER
         if last_raw is None:
             if head is not None:
                 raise StoreError("store.json head does not match empty store; append refused, nothing written")
@@ -480,8 +482,6 @@ class Store:
             encoded = encode_event(event)
             # A crash after this line and before _write_head leaves store.json head stale:
             # verify reports it, and the next locked append rewrites head, so it self-repairs.
-            uncertain = self.path / UNCERTAIN_MARKER
-            uncertain.write_text("%s:%d\n" % (target.name, event["seq"]), encoding="utf-8")
             wrote = False
             try:
                 with open(target, "ab") as fh:
@@ -491,14 +491,13 @@ class Store:
                     os.fsync(fh.fileno())
             except OSError as exc:
                 if not wrote:
-                    with contextlib.suppress(OSError):
-                        uncertain.unlink()
                     raise
+                with contextlib.suppress(OSError):
+                    (self.path / UNCERTAIN_MARKER).write_text("%s:%d\n" % (target.name, event["seq"]), encoding="utf-8")
                 raise AppendSyncError(
                     "event write/fsync failed after writing seq %d to %s "
                     "(commit uncertain; do not retry): %s" % (event["seq"], target.name, exc)
                 ) from exc
-            uncertain.unlink()
             self._locked_meta = meta
             try:
                 self._write_head(line_sha(encoded))
@@ -587,7 +586,7 @@ class Store:
                                     % where)
                 seq = ev.get("seq")
                 if v2:
-                    if ev.get("v") != 2 or isinstance(ev.get("v"), bool):
+                    if not isinstance(ev.get("v"), int) or isinstance(ev.get("v"), bool) or ev.get("v") != 2:
                         problems.append("%s: v is not 2" % where)
                     if not isinstance(seq, int) or isinstance(seq, bool) or seq != last_seq + 1:
                         problems.append("%s: seq %r, expected %d" % (where, seq, last_seq + 1))

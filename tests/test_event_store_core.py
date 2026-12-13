@@ -693,8 +693,16 @@ class StoreFramingAndRecoveryTests(unittest.TestCase):
             with self.assertRaises(HeadWriteError): Store(r2).append("note", "o", "two", ts="2026-10-01T11:00:00Z")
             with self.assertRaises(StoreError): Store(r2).append("note", "o", "three", ts="2026-10-01T12:00:00Z")
         self.assertEqual((count_events(r2), Store(r2).append("note", "o", "three", ts="2026-10-01T12:00:00Z")["seq"], Store(r2).verify()), (2, 3, []))
-        # (b) Event fsync failure after write/flush (:487): raises AppendSyncError and blocks blind retry duplicate
+        # (b) Event fsync failure after write/flush (:487): raises AppendSyncError, happy path never creates marker
         r3 = self._seed("f8-fsync-uncertain", [("one", "2026-10-01T10:00:00Z")])
+        seen_during = []
+        real_fsync = os.fsync
+        def check_no_marker(fd):
+            seen_during.append(((r3 / ".append-uncertain").exists(), any(".append-uncertain" in p for p in Store(r3).verify())))
+            return real_fsync(fd)
+        with mock.patch("event_store.store.os.fsync", side_effect=check_no_marker):
+            Store(r3).append("note", "o", "ok", ts="2026-10-01T10:30:00Z")
+        self.assertTrue(seen_during and all(not ex and not u_err for ex, u_err in seen_during))
         with mock.patch("event_store.store.os.fsync", side_effect=OSError(5, "disk io")):
             with self.assertRaises(AppendSyncError) as cm: Store(r3).append("note", "o", "two", ts="2026-10-01T11:00:00Z")
         self.assertNotIsInstance(cm.exception, HeadWriteError)
@@ -705,13 +713,18 @@ class StoreFramingAndRecoveryTests(unittest.TestCase):
         with mock.patch("builtins.open", side_effect=lambda p, m="r", *a, **kw: (_ for _ in ()).throw(PermissionError(13, "denied")) if m == "ab" and str(p).endswith("2026-10-01.jsonl") else real_open(p, m, *a, **kw)):
             with self.assertRaises(PermissionError): Store(r4).append("note", "o", "two", ts="2026-10-01T11:00:00Z")
         self.assertEqual(((r4 / ".append-uncertain").exists(), Store(r4).append("note", "o", "two", ts="2026-10-01T11:00:00Z")["seq"], Store(r4).verify()), (False, 2, []))
-        # (c) Floating-point seq 1.0 rejected by both verify() and append() (:576)
-        r5 = make_store(self.tmp / "f8-float-seq", "keyrun")
-        bad_line = json.dumps({"v": 2, "ts": "2026-10-01T10:00:00Z", "seq": 1.0, "kind": "note", "actor": "o", "session": "", "text": "one", "refs": {}, "prev": ""}, separators=(",", ":")).encode("utf-8")
-        (r5 / "events" / "2026-10-01.jsonl").write_bytes(bad_line + b"\n")
-        (r5 / "store.json").write_text(json.dumps({"project": "keyrun", "schema": 2, "head": sha(bad_line)}), encoding="utf-8")
-        self.assertTrue(any("seq 1.0, expected 1" in p for p in Store(r5).verify()))
-        with self.assertRaises(StoreError): Store(r5).append("note", "o", "two", ts="2026-10-01T11:00:00Z")
+        # (c) Float seq 1.0 and float v 2.0 rejected by both verify() and append() (:390, :590); sidecars excluded
+        for label, bad_fields, needle in (("float-seq", {"v": 2, "seq": 1.0}, "seq 1.0, expected 1"), ("float-v", {"v": 2.0, "seq": 1}, "v is not 2")):
+            r5 = make_store(self.tmp / f"f8-{label}", "keyrun")
+            bad_line = json.dumps({**bad_fields, "ts": "2026-10-01T10:00:00Z", "kind": "note", "actor": "o", "session": "", "text": "one", "refs": {}, "prev": ""}, separators=(",", ":")).encode("utf-8")
+            (r5 / "events" / "2026-10-01.jsonl").write_bytes(bad_line + b"\n")
+            (r5 / "store.json").write_text(json.dumps({"project": "keyrun", "schema": 2, "head": sha(bad_line)}), encoding="utf-8")
+            self.assertTrue(any(needle in p for p in Store(r5).verify()), label)
+            with self.assertRaises(StoreError): Store(r5).append("note", "o", "two", ts="2026-10-01T11:00:00Z")
+        from event_store import init as es_init
+        wt_ign = self.tmp / "f8-init-ign"; wt_ign.mkdir(); es_init._write_store_files(wt_ign, "keyrun")
+        ign_lines = set((wt_ign / ".gitignore").read_text(encoding="utf-8").splitlines())
+        self.assertTrue({".append.lock", ".append-uncertain", ".recovery-sync-pending"} <= ign_lines)
 
 
 if __name__ == "__main__":
