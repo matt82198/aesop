@@ -48,15 +48,18 @@ if a[:2] == ["pr", "view"]:
         d = {k: v for k, v in d.items() if k in fields}
     sys.stdout.write(json.dumps(d)); sys.exit(0)
 if a[:2] == ["run", "list"]:
-    fields = None
-    if "--json" in a:
-        fields = [f.strip() for f in a[a.index("--json") + 1].split(",") if f.strip()]
+    if "--json" not in a:
+        fields = []
+    else:
+        idx = a.index("--json")
+        if idx + 1 >= len(a): sys.stderr.write("missing --json fields\\n"); sys.exit(1)
+        fields = [f.strip() for f in a[idx + 1].split(",") if f.strip()]
         valid = {"databaseId", "name", "status", "conclusion", "url", "headBranch", "headSha", "event", "displayTitle"}
         bad = [f for f in fields if f not in valid]
         if bad: sys.stderr.write(f'Unknown JSON field: "{bad[0]}"\\n'); sys.exit(1)
     e = s.get("run_list", {}).get(f"{r}:{a[a.index('--branch') + 1]}", [])
     if isinstance(e, dict) and e.get("error"): sys.stderr.write(e["error"] + "\\n"); sys.exit(1)
-    if fields is not None and isinstance(e, list):
+    if isinstance(e, list):
         e = [{k: v for k, v in item.items() if k in fields} if isinstance(item, dict) else item for item in e]
     sys.stdout.write(json.dumps(e)); sys.exit(0)
 if a[:2] == ["run", "view"]:
@@ -330,7 +333,8 @@ class TestFleetPrBoardApi(FleetWaveApiCase):
         self.assertEqual((st, body["available"]), (200, True))
         by_num = {p["number"]: p for p in body["prs"]}
         self.assertEqual(by_num[601]["ci"], "none")
-        self.assertEqual(by_num[602]["ci"], "none")
+        self.assertEqual(by_num[602]["ci"], "unknown")
+        self.assertNotEqual(by_num[602]["ci"], by_num[601]["ci"])
         self.assertEqual(by_num[603]["ci"], "none")
         self.assertEqual(by_num[604]["ci"], "passing")
         self.assertEqual(by_num[605]["ci"], "passing")
@@ -360,6 +364,12 @@ class TestFleetPrBoardApi(FleetWaveApiCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         rows = json.loads(proc.stdout)
         self.assertEqual(rows, [{"name": "CI", "status": "completed"}])
+        proc_no_json = subprocess.run(
+            [sys.executable, str(self.fake_gh_py), "run", "list", "--branch", "feat/proj", "--limit", "1", "--repo", "matt82198/aesop"],
+            cwd=str(self.fixture_root), capture_output=True, encoding="utf-8", errors="replace", timeout=15,
+        )
+        self.assertEqual(proc_no_json.returncode, 0, proc_no_json.stderr)
+        self.assertEqual(json.loads(proc_no_json.stdout), [{}])
 
     def test_repo_filtered_request_keeps_healthy_repo_rows_when_other_repo_fails(self):
         (self.fixture_root / "aesop.config.json").write_text(json.dumps({"repos": ["matt82198/aesop", "matt82198/claude-scripts"]}), encoding="utf-8")
@@ -400,7 +410,10 @@ class TestFleetPrBoardApi(FleetWaveApiCase):
             first = wave_prs.get_wave_prs(force=True)
             clock[0] += 2.0
             second = wave_prs.get_wave_prs()
-        self.assertEqual((first["available"], second["available"], calls[0]), (True, True, 1))
+            self.assertEqual((first["available"], second["available"], calls[0]), (True, True, 1))
+            clock[0] += wave_prs._CACHE_TTL_SECONDS
+            third = wave_prs.get_wave_prs()
+        self.assertEqual((third["available"], calls[0]), (True, 2))
 
     def _collect_single_approved_pr(self, merge_state_status, *, include_field=True, number=900):
         (self.fixture_root / "aesop.config.json").write_text(json.dumps({"repos": ["acme/widgets"]}), encoding="utf-8")
@@ -548,6 +561,32 @@ class TestFleetPrBoardApi(FleetWaveApiCase):
         self.assertEqual((st, body["available"], body["prs"]), (200, False, []), repr(rollup_value))
         self.assertIn("pr-board.json", body["error"] or "", repr(rollup_value))
 
+        # Also verify the GitHub collector path rejects the same malformed rollup.
+        bp.unlink()
+        (self.fixture_root / "aesop.config.json").write_text(json.dumps({"repos": ["acme/widgets"]}), encoding="utf-8")
+        gh_item = {
+            "number": 950,
+            "title": "malformed rollup",
+            "headRefName": "feat/malformed-rollup",
+            "headRefOid": "d" * 40,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "isDraft": False,
+            "url": "https://github.com/acme/widgets/pull/950",
+            "createdAt": "2026-12-12T20:00:00Z",
+            "reviewDecision": "APPROVED",
+            "statusCheckRollup": rollup_value,
+        }
+        self.fake_gh_spec.write_text(json.dumps({"pr_list": {"acme/widgets": [gh_item]}}), encoding="utf-8")
+        os.environ["AESOP_GH_BIN"] = str(self.fake_gh_py)
+        self._reload_server()
+        gh_direct = wave_prs.get_wave_prs(force=True)
+        self.assertEqual((gh_direct["available"], gh_direct["source"], gh_direct["prs"]), (False, "gh-repos", []), repr(rollup_value))
+        self.assertIn("Could not parse gh output", gh_direct["error"] or "", repr(rollup_value))
+        st_gh, body_gh = self._get_json("/api/wave/prs?force=1")
+        self.assertEqual((st_gh, body_gh["available"], body_gh["source"], body_gh["prs"]), (200, False, "gh-repos", []), repr(rollup_value))
+        self.assertIn("Could not parse gh output", body_gh["error"] or "", repr(rollup_value))
+
     def test_malformed_status_check_rollup_null_entry_returns_unavailable(self):
         self._assert_malformed_rollup_unavailable([None])
 
@@ -555,48 +594,98 @@ class TestFleetPrBoardApi(FleetWaveApiCase):
         self._assert_malformed_rollup_unavailable(["SUCCESS"])
 
     def test_malformed_status_check_rollup_non_list_returns_unavailable(self):
-        for bad_rollup in ("passing", 123, {}, {"status": "COMPLETED"}):
+        for bad_rollup in ("passing", 123, {}, {"status": "COMPLETED"}, None):
             self._assert_malformed_rollup_unavailable(bad_rollup)
 
     def test_pr_board_merge_state_blocker_matches_github_collector(self):
-        gh_row = self._collect_single_approved_pr("BLOCKED", number=960)
-        self.assertEqual(gh_row["blocker"], "Blocked by branch protection")
         bp = self.fixture_root / "state" / "pr-board.json"
-        rows = [
-            {
-                "repo": "acme/widgets",
-                "pr": 960,
-                "head_sha": "a" * 40,
-                "lifecycle_state": "READY_TO_LAND",
-                "owner": "orchestrator",
-                "next_action": "land",
-                "mergeable": "MERGEABLE",
-                "mergeStateStatus": "BLOCKED",
-                "isDraft": False,
-                "reviewDecision": "APPROVED",
-                "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}],
-            },
-            {
-                "repo": "acme/widgets",
-                "pr": 961,
-                "head_sha": "b" * 40,
-                "lifecycle_state": "READY_TO_LAND",
-                "owner": "orchestrator",
-                "next_action": "land",
-                "mergeable": "MERGEABLE",
-                "merge_state_status": "BLOCKED",
-                "is_draft": False,
-                "review_decision": "APPROVED",
-                "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}],
-            },
-        ]
-        bp.write_text(json.dumps(rows), encoding="utf-8")
-        self.serve.config.reload()
-        st, body = self._get_json("/api/wave/prs?force=1")
-        self.assertEqual((st, body["available"], body.get("source")), (200, True, "pr-board"))
-        by_num = {p["number"]: p for p in body["prs"]}
-        self.assertEqual(by_num[960]["blocker"], gh_row["blocker"])
-        self.assertEqual(by_num[961]["blocker"], gh_row["blocker"])
+        cases = (
+            ("BLOCKED", "Blocked by branch protection", 960, 961),
+            ("BEHIND", "Behind base branch", 963, 964),
+            ("DIRTY", "Merge conflict", 965, 966),
+        )
+        for merge_state, expected_blocker, camel_num, snake_num in cases:
+            if bp.exists():
+                bp.unlink()
+            gh_row = self._collect_single_approved_pr(merge_state, number=camel_num)
+            self.assertEqual(gh_row["blocker"], expected_blocker, merge_state)
+            rows = [
+                {
+                    "repo": "acme/widgets",
+                    "pr": camel_num,
+                    "head_sha": "a" * 40,
+                    "lifecycle_state": "READY_TO_LAND",
+                    "owner": "orchestrator",
+                    "next_action": "land",
+                    "mergeable": "MERGEABLE",
+                    "mergeStateStatus": merge_state,
+                    "isDraft": False,
+                    "reviewDecision": "APPROVED",
+                    "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}],
+                },
+                {
+                    "repo": "acme/widgets",
+                    "pr": snake_num,
+                    "head_sha": "b" * 40,
+                    "lifecycle_state": "READY_TO_LAND",
+                    "owner": "orchestrator",
+                    "next_action": "land",
+                    "mergeable": "MERGEABLE",
+                    "merge_state_status": merge_state,
+                    "is_draft": False,
+                    "review_decision": "APPROVED",
+                    "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}],
+                },
+            ]
+            bp.write_text(json.dumps(rows), encoding="utf-8")
+            self.serve.config.reload()
+            st, body = self._get_json("/api/wave/prs?force=1")
+            self.assertEqual((st, body["available"], body.get("source")), (200, True, "pr-board"), merge_state)
+            by_num = {p["number"]: p for p in body["prs"]}
+            for num in (camel_num, snake_num):
+                self.assertEqual(by_num[num]["blocker"], gh_row["blocker"], (merge_state, num))
+                self.assertEqual(by_num[num]["lifecycle_state"], gh_row["lifecycle_state"], (merge_state, num))
+                self.assertEqual(by_num[num]["next_action"], gh_row["next_action"], (merge_state, num))
+
+    def test_no_review_blocker_matches_between_pr_board_and_github_collector(self):
+        (self.fixture_root / "aesop.config.json").write_text(json.dumps({"repos": ["acme/widgets"]}), encoding="utf-8")
+        pr_item = {
+            "number": 962,
+            "title": "clean passing unreviewed",
+            "headRefName": "feat/pr-962",
+            "headRefOid": "a" * 40,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "isDraft": False,
+            "url": "https://github.com/acme/widgets/pull/962",
+            "createdAt": "2026-12-12T20:00:00Z",
+            "reviewDecision": "",
+            "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}],
+        }
+        self.fake_gh_spec.write_text(json.dumps({"pr_list": {"acme/widgets": [pr_item]}}), encoding="utf-8")
+        os.environ["AESOP_GH_BIN"] = str(self.fake_gh_py)
+        self._reload_server()
+        st_gh, body_gh = self._get_json("/api/wave/prs")
+        self.assertEqual((st_gh, body_gh["available"], body_gh.get("source"), len(body_gh["prs"])), (200, True, "gh-repos", 1))
+        gh_row = body_gh["prs"][0]
+
+        board_row = {
+            "repo": "acme/widgets",
+            "pr": 962,
+            "head_sha": "a" * 40,
+            "lifecycle_state": "READY_TO_LAND",
+            "owner": "orchestrator",
+            "next_action": "land",
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "isDraft": False,
+            "reviewDecision": "",
+            "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}],
+        }
+        board_out = self._read_single_pr_board_rows([board_row])[962]
+        self.assertEqual(board_out["blocker"], "Awaiting review seat")
+        self.assertEqual(gh_row["blocker"], board_out["blocker"])
+        self.assertEqual((gh_row["lifecycle_state"], gh_row["next_action"]), (board_out["lifecycle_state"], board_out["next_action"]))
 
     def test_demo_mode_invalid_repo_matches_live_mode_error(self):
         import wave_prs
@@ -726,17 +815,19 @@ class TestFleetPrBoardApi(FleetWaveApiCase):
             {**base, "pr": 978, "head_sha": "5" * 40, "review_decision": "CHANGES_REQUESTED"},
             {**base, "pr": 979, "head_sha": "6" * 40, "ci": "none"},
             {**{k: v for k, v in base.items() if k != "ci"}, "pr": 980, "head_sha": "7" * 40, "statusCheckRollup": [{}]},
+            {**base, "pr": 994, "head_sha": "8" * 40, "blocker": "Manual hold pending release"},
         ]
         bp.write_text(json.dumps(rows), encoding="utf-8")
         self.serve.config.reload()
         st, body = self._get_json("/api/wave/prs?force=1")
         self.assertEqual((st, body["available"], body.get("source")), (200, True, "pr-board"))
         by_num = {p["number"]: p for p in body["prs"]}
-        self.assertEqual(set(by_num.keys()), {974, 975, 976, 977, 978, 979, 980})
+        self.assertEqual(set(by_num.keys()), {974, 975, 976, 977, 978, 979, 980, 994})
         for num, out in by_num.items():
             self.assertNotEqual(out["lifecycle_state"], "READY_TO_LAND", num)
             self.assertNotEqual(out["next_action"], "land", num)
             self.assertIsNotNone(out["blocker"], num)
+        self.assertEqual(by_num[994]["blocker"], "Manual hold pending release")
 
     def _read_single_pr_board_rows(self, rows):
         bp = self.fixture_root / "state" / "pr-board.json"
@@ -1044,6 +1135,28 @@ class TestFleetWaveApiCaseCleanup(unittest.TestCase):
         self.assertEqual((result.errors, result.failures), ([], []))
         self.assertIsNotNone(leaked_root)
         self.assertFalse(leaked_root.exists(), "fixture_root with read-only file was left behind after cleanup")
+
+        class _LockedFileCase(FleetWaveApiCase):
+            def runTest(self):
+                locked = self.fixture_root / "locked_obj"
+                locked.write_bytes(b"locked")
+
+        locked_case = _LockedFileCase()
+        locked_result = unittest.TestResult()
+        real_unlink = os.unlink
+
+        def _fail_unlink(target, *args, **kwargs):
+            if Path(target).name == "locked_obj":
+                raise PermissionError("unrecoverable delete failure")
+            return real_unlink(target, *args, **kwargs)
+
+        with mock.patch("os.unlink", side_effect=_fail_unlink):
+            locked_case.run(locked_result)
+        locked_root = getattr(locked_case, "fixture_root", None)
+        if locked_root and locked_root.exists():
+            self.addCleanup(_rmtree_strict, locked_root)
+        self.assertEqual(len(locked_result.errors), 1, "unrecoverable deletion error was swallowed during cleanup")
+        self.assertIn("unrecoverable delete failure", locked_result.errors[0][1])
 
     def test_cleanup_restores_shared_config_computed_paths(self):
         if str(UI_PATH) not in sys.path:

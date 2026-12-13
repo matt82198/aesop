@@ -258,7 +258,7 @@ def _collect_prs(repo_slug=""):
         if not isinstance(item, dict):
             return False, (f"{repo_slug}: Could not parse gh output." if repo_slug else "Could not parse gh output."), []
         rollup = item.get("statusCheckRollup")
-        if rollup is not None and not _is_valid_status_check_rollup(rollup):
+        if "statusCheckRollup" in item and not _is_valid_status_check_rollup(rollup):
             return False, (f"{repo_slug}: Could not parse gh output." if repo_slug else "Could not parse gh output."), []
         ci = _rollup_ci(rollup)
         mergeable = item.get("mergeable") or "UNKNOWN"
@@ -270,6 +270,9 @@ def _collect_prs(repo_slug=""):
         pr_url = item.get("url") or ""
         pr_repo = repo_slug or _parse_github_repo_slug(pr_url)
         state, owner, next_action = _classify_gh_pr(ci, mergeable, merge_state, is_draft, review)
+        blocker = _blocker(ci, mergeable, is_draft, review, merge_state=merge_state)
+        if blocker is None and state == "INTAKE":
+            blocker = "Awaiting review seat"
         prs.append({
             "repo": pr_repo, "number": item.get("number"), "title": item.get("title") or "(untitled)",
             "branch": item.get("headRefName") or "", "head_sha": head_sha, "url": pr_url,
@@ -278,7 +281,7 @@ def _collect_prs(repo_slug=""):
             "owner": owner,
             "next_action": next_action,
             "acr_verdict": None,
-            "blocker": _blocker(ci, mergeable, is_draft, review, merge_state=merge_state), "has_pr": True,
+            "blocker": blocker, "has_pr": True,
         })
     return True, None, prs
 
@@ -345,7 +348,7 @@ def _read_pr_board(board_path):
             return False, f"Invalid lifecycle fields in pr-board.json for {repo}#{pr}", []
         raw_ci = str(row.get("ci") or row.get("ci_state") or "").strip().lower()
         rollup = row.get("statusCheckRollup")
-        if rollup is not None:
+        if "statusCheckRollup" in row:
             if not _is_valid_status_check_rollup(rollup):
                 return False, f"Invalid statusCheckRollup in pr-board.json for {repo}#{pr}", []
             ci = _rollup_ci(rollup)
@@ -355,6 +358,8 @@ def _read_pr_board(board_path):
             ci = "failing"
         elif raw_ci in _PENDING_CI_STRINGS:
             ci = "pending"
+        elif raw_ci == "unknown":
+            ci = "unknown"
         else:
             ci = "none"
         ci_failing = ci == "failing"
