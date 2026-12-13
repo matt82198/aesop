@@ -981,6 +981,80 @@ class TestRecordAcrVerdict(unittest.TestCase):
             self.assertEqual(list(hijack_objs.iterdir()), [])
             self.assertEqual(list(hijack_alt.iterdir()), [])
 
+    def test_finding5_versioned_trust_head_verdict_fields_and_legacy_migration(self):
+        mod = _load_tool()
+        pr_sweep = _load_pr_sweep()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            vf = _write_verdict(tmp_path / "r1" / "verdict.json", pr_number=1565, head_sha=HEAD_A, diff_sha256=DIFF_1)
+            vdata = json.loads(vf.read_text(encoding="utf-8"))
+            vdata["producer_family"] = "agy"
+            vf.write_text(json.dumps(vdata, indent=2) + "\n", encoding="utf-8")
+            (_FIXTURE_STATE_DIR / "verdict-attestations" / vdata["review_run_id"]).write_text(
+                hashlib.sha256(json.dumps(vdata, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest(),
+                encoding="ascii",
+            )
+            ledger = tmp_path / "recorded.jsonl"
+            self.assertEqual(mod.main(["--verdict-file", str(vf), "--ledger", str(ledger)]), 0)
+            rows, err = pr_sweep.load_review_rows(ledger)
+            self.assertIsNone(err)
+            pl = rows[0]["payload"]
+            self.assertEqual((pl.get("schema_version"), pl.get("trusted"), pl.get("layer1_passed")), (1, True, True))
+            self.assertEqual((pl.get("seat_ids"), pl.get("producer_family")), (["review-codex"], "agy"))
+            self.assertEqual(pl.get("review_run_ids"), [vdata["review_run_id"]])
+            self.assertTrue(pr_sweep.head_has_approving_verdict(rows, "MATT82198/AESOP", 1565, HEAD_A.upper()))
+
+            for bad_row in (
+                {"kind": "review_run", "actor": "aesop-review", "payload": {**pl, "trusted": False}},
+                {"kind": "review_run", "actor": "aesop-review", "payload": {k: v for k, v in pl.items() if k != "trusted"}},
+                {"kind": "review_run", "actor": "aesop-review", "payload": {**pl, "trusted": "true"}},
+                {"kind": "review_run", "actor": "aesop-review", "payload": {**pl, "schema_version": 2}},
+                {"kind": "review_run", "actor": "aesop-review", "payload": {**pl, "trust_level": "untrusted"}},
+                {"kind": "review_run", "actor": "aesop-review", "payload": {**pl, "provenance": {"trusted": False}}},
+                {"kind": "review_run", "actor": "reconcile-pr", "payload": {**pl}},
+            ):
+                self.assertEqual(mod.evaluate_review_run_verdict(bad_row)[1], "UNTRUSTED")
+
+            mig = tmp_path / "legacy.jsonl"
+            prev = "0" * 64
+            seeded = [
+                ("aesop-review", {"verdict": "APPROVED", "stage": "pr_review", "repo_slug": "matt82198/aesop",
+                 "pr_number": 1565, "base_sha": BASE_A1, "head_sha": HEAD_A, "diff_sha256": DIFF_1,
+                 "layer1_passed": True, "p0_count": 0, "p1_count": 0,
+                 "seat_ids": ["heuristic-v1", "review-codex"], "producer_family": "agy"}),
+                ("aesop-review", {"verdict": "APPROVED", "stage": "pr_review", "repo_slug": "matt82198/aesop",
+                 "pr_number": 1565, "base_sha": BASE_1, "head_sha": HEAD_B, "diff_sha256": "f" * 64,
+                 "layer1_passed": True, "p0_count": 0, "p1_count": 0, "seat_ids": ["review-codex"]}),
+                ("aesop-review", {"verdict": "APPROVED", "stage": "pr_review", "repo_slug": "matt82198/aesop",
+                 "pr_number": 1566, "base_sha": BASE_A1, "head_sha": HEAD_A, "diff_sha256": DIFF_1,
+                 "layer1_passed": True, "p0_count": 0, "p1_count": 0, "seat_ids": ["heuristic-v1"]}),
+                ("aesop-review", {"verdict": "APPROVED", "stage": "pr_review", "repo_slug": "matt82198/aesop",
+                 "pr_number": 1567, "base_sha": BASE_A1, "head_sha": HEAD_A, "diff_sha256": DIFF_1,
+                 "layer1_passed": True, "p0_count": 0, "p1_count": 0, "seat_ids": ["review-codex"]}),
+                ("aesop-review", {"verdict": "CHANGES_REQUESTED", "trusted": True, "stage": "pr_review",
+                 "repo_slug": "matt82198/aesop", "pr_number": 1567, "base_sha": BASE_A1, "head_sha": HEAD_A,
+                 "diff_sha256": DIFF_1}),
+            ]
+            out_lines = []
+            for seq, (act, pay) in enumerate(seeded, 1):
+                ts = "2026-12-12T00:00:0%dZ" % seq
+                rh = mod._compute_ledger_row_sha256(seq=seq, timestamp=ts, kind="review_run", actor=act, payload=pay, prev_sha256=prev)
+                out_lines.append(json.dumps({"seq": seq, "timestamp": ts, "kind": "review_run", "actor": act, "payload": pay, "prev_sha256": prev, "sha256": rh}))
+                prev = rh
+            mig.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+
+            pre_rows, _ = pr_sweep.load_review_rows(mig)
+            self.assertFalse(pr_sweep.head_has_approving_verdict(pre_rows, "matt82198/aesop", 1565, HEAD_A))
+            self.assertEqual(mod.main(["--migrate-legacy", "--ledger", str(mig), "--repo-root", str(_FIXTURE_REPO)]), 0)
+            post_rows, _ = pr_sweep.load_review_rows(mig)
+            self.assertEqual(len(post_rows), 6)
+            self.assertTrue(pr_sweep.head_has_approving_verdict(post_rows, "matt82198/aesop", 1565, HEAD_A))
+            self.assertFalse(pr_sweep.head_has_approving_verdict(post_rows, "matt82198/aesop", 1565, HEAD_B))
+            self.assertFalse(pr_sweep.head_has_approving_verdict(post_rows, "matt82198/aesop", 1566, HEAD_A))
+            self.assertFalse(pr_sweep.head_has_approving_verdict(post_rows, "matt82198/aesop", 1567, HEAD_A))
+            self.assertEqual(mod.main(["--migrate-legacy", "--ledger", str(mig), "--repo-root", str(_FIXTURE_REPO)]), 0)
+            self.assertEqual(len(pr_sweep.load_review_rows(mig)[0]), 6)
+
 
 if __name__ == "__main__":
     unittest.main()

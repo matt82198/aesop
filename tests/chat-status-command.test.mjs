@@ -312,3 +312,39 @@ test('/status prs handles missing ledger, 40-row cap, /status prs all, /status p
   await emptyPrSession.submit('/status bogus');
   assert.equal(emptyPrSession.state.transcript[1].text, 'usage: /status [all | prs [all]]');
 });
+
+test('/status prs enforces versioned schema_version and provenance parity with pr_sweep and record_acr_verdict', async (t) => {
+  const env = await reviewBoard(t);
+  env.AESOP_REVIEW_LEDGER = join(env.HOME, 'ledger.jsonl');
+  const cases = [
+    [{ schema_version: 1, trusted: true }, 'APPROVED'],
+    [{ schema_version: 2, trusted: true }, 'UNTRUSTED'],
+    [{ schema_version: '1', trusted: true }, 'UNTRUSTED'],
+    [{ schema_version: 0, trusted: true }, 'UNTRUSTED'],
+    [{ trusted: true, trust_level: 'untrusted' }, 'UNTRUSTED'],
+    [{ trusted: true, provenance: { trusted: false } }, 'UNTRUSTED'],
+  ];
+  const got = [];
+  for (const [extra] of cases) {
+    await writeFile(env.AESOP_REVIEW_LEDGER, reviewRow('acme/widget', 21, reviewHead, 'APPROVED', extra));
+    got.push(await displayedVerdict(env));
+  }
+  assert.deepEqual(got, cases.map(([, exp]) => exp));
+
+  await writeFile(env.AESOP_REVIEW_LEDGER, JSON.stringify({
+    kind: 'review_run',
+    actor: 'reconcile-pr',
+    payload: { schema_version: 1, trusted: true, repo_slug: 'acme/widget', pr_number: 21, head_sha: reviewHead, verdict: 'APPROVED' },
+  }));
+  assert.equal(await displayedVerdict(env), 'UNTRUSTED');
+
+  await writeFile(env.AESOP_REVIEW_LEDGER, JSON.stringify({
+    kind: 'review_run',
+    actor: 'reconcile-pr',
+    payload: {
+      schema_version: 1, trusted: true, repo_slug: 'acme/widget', pr_number: 21,
+      head_sha: reviewHead, verdict: 'APPROVED', provenance: { trusted: true },
+    },
+  }));
+  assert.equal(await displayedVerdict(env), 'APPROVED');
+});

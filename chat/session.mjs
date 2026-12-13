@@ -122,6 +122,21 @@ function resolveReviewLedgerPaths(env, home) {
   ];
 }
 
+const ACR_VERDICT_SCHEMA_VERSION = 1;
+
+function evaluateReviewRunVerdict(obj) {
+  const p = obj.payload;
+  if (p.schema_version !== undefined && (!Number.isInteger(p.schema_version) || p.schema_version !== ACR_VERDICT_SCHEMA_VERSION)) return 'UNTRUSTED';
+  if (p.trusted !== true) return 'UNTRUSTED';
+  if (String(p.trust_level ?? '').trim().toLowerCase() === 'untrusted') return 'UNTRUSTED';
+  if ('provenance' in p && (!p.provenance || typeof p.provenance !== 'object' || Array.isArray(p.provenance) || p.provenance.trusted === false)) return 'UNTRUSTED';
+  const isExt = String(obj.actor ?? '').trim() === 'reconcile-pr'
+    || String(p.grade_source ?? '').trim() === 'external_s5'
+    || String(p.defect_id ?? '').trim().startsWith('s5:');
+  if (isExt && (!p.provenance || typeof p.provenance !== 'object' || Array.isArray(p.provenance) || p.provenance.trusted !== true)) return 'UNTRUSTED';
+  return typeof p.verdict === 'string' && p.verdict.trim() ? cleanField(p.verdict) : 'NO_VERDICT';
+}
+
 async function loadOneReviewFile(path) {
   let text;
   try {
@@ -140,9 +155,8 @@ async function loadOneReviewFile(path) {
     if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return { missing: false, records: [], error: path };
     if (obj.kind === 'review_run' && obj.payload && typeof obj.payload === 'object' && !Array.isArray(obj.payload)) {
       const p = obj.payload;
-      if (typeof p.repo_slug === 'string' && Number.isInteger(p.pr_number) && typeof p.head_sha === 'string' && HEX_SHA_RE.test(p.head_sha)) {
-        const verdict = p.trusted !== true ? 'UNTRUSTED' : (typeof p.verdict === 'string' && p.verdict.trim() ? cleanField(p.verdict) : 'NO_VERDICT');
-        records.push({ repo: p.repo_slug.toLowerCase(), pr: p.pr_number, head: p.head_sha.toLowerCase(), verdict });
+      if (typeof p.repo_slug === 'string' && p.repo_slug.includes('/') && Number.isInteger(p.pr_number) && p.pr_number > 0 && typeof p.head_sha === 'string' && HEX_SHA_RE.test(p.head_sha)) {
+        records.push({ repo: p.repo_slug.trim().toLowerCase(), pr: p.pr_number, head: p.head_sha.toLowerCase(), verdict: evaluateReviewRunVerdict(obj) });
       }
     } else if (typeof obj.repo === 'string' && Number.isInteger(obj.pr) && typeof obj.head === 'string' && HEX_SHA_RE.test(obj.head)) {
       const s3 = obj.stage3Run && typeof obj.stage3Run === 'object' ? obj.stage3Run.verdict : null;

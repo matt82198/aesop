@@ -76,7 +76,7 @@ def ledger_row(number, head, verdict, *, repo="acme/repo", seq=1):
     """One ACR `review_run` row, shaped like the aesop-review outcome ledger
     (<repo>/.aesop-review/ledger.jsonl): verdict and head live under `payload`."""
     return {"seq": seq, "kind": "review_run", "actor": "aesop-review",
-            "payload": {"verdict": verdict, "stage": "pr_review", "pr_number": number,
+            "payload": {"trusted": True, "verdict": verdict, "stage": "pr_review", "pr_number": number,
                         "repo_slug": repo, "head_sha": head},
             "prev_sha256": "0" * 64, "sha256": "0" * 64}
 
@@ -2107,6 +2107,37 @@ class TestReposManifestMultiRepo(PrSweepTestCase):
             rc, out, _ = self._run_manifest(fake_race, live_m, verdicts)
             self.assertEqual((rc, fake_race.calls_matching("pr", "merge")), (0, []), label)
             self.assertIn("HOLD #1 (re-check before arm:", out, label)
+
+
+class TestVerdictTrustParity(unittest.TestCase):
+    def test_finding5_only_explicit_boolean_trusted_versioned_rows_approve_or_keep_arm(self):
+        mod = load_module()
+        head = "a" * 40
+        good = {"seq": 1, "kind": "review_run", "actor": "aesop-review",
+                "payload": {"schema_version": 1, "trusted": True, "verdict": "APPROVED",
+                            "stage": "pr_review", "repo_slug": "Acme/Repo", "pr_number": 42, "head_sha": head.upper()}}
+        self.assertTrue(mod.head_has_approving_verdict([good], "acme/repo", 42, head))
+        for bad in (
+            {"trusted": False},
+            {"trusted": None},
+            {"trusted": "true"},
+            {"trusted": 1},
+            {"schema_version": 2, "trusted": True},
+            {"trusted": True, "trust_level": "untrusted"},
+            {"trusted": True, "provenance": {"trusted": False}},
+        ):
+            row = {"seq": 2, "kind": "review_run", "actor": "aesop-review",
+                   "payload": {**good["payload"], **bad}}
+            self.assertFalse(mod.head_has_approving_verdict([row], "acme/repo", 42, head), str(bad))
+            self.assertFalse(mod.head_has_approving_verdict_in_ledgers([[good], [row]], "acme/repo", 42, head), str(bad))
+        unflagged = {"seq": 2, "kind": "review_run", "actor": "aesop-review",
+                     "payload": {k: v for k, v in good["payload"].items() if k != "trusted"}}
+        self.assertFalse(mod.head_has_approving_verdict([unflagged], "acme/repo", 42, head))
+        ext_unverified = {"seq": 2, "kind": "review_run", "actor": "reconcile-pr", "payload": dict(good["payload"])}
+        self.assertFalse(mod.head_has_approving_verdict([ext_unverified], "acme/repo", 42, head))
+        ext_verified = {"seq": 2, "kind": "review_run", "actor": "reconcile-pr",
+                        "payload": {**good["payload"], "provenance": {"trusted": True}}}
+        self.assertTrue(mod.head_has_approving_verdict([ext_verified], "acme/repo", 42, head))
 
 
 if __name__ == "__main__":
