@@ -1,0 +1,17 @@
+{
+  "task_id": "ht06",
+  "band": "long",
+  "split": "held",
+  "difficulty": "hard",
+  "statement": "An in-memory full-text search index supports keyword queries (which ignore stopwords) and exact contiguous phrase queries (which must match exact word sequences, including stopwords like 'out of memory', while rejecting non-contiguous sequences like 'state art' against 'state of the art'). Two bugs occur in production: (1) phrase queries containing stopwords always return no results, and (2) deleting a document or overwriting an existing document ID with new text leaves stale terms searchable in both keyword and phrase queries. Fix the postings table and search index so exact phrases match faithfully and document updates or deletions leave no stale postings.",
+  "context_files": [
+    "conftest.py",
+    "lexer.py",
+    "postings.py",
+    "index.py",
+    "query.py",
+    "test_repro.py"
+  ],
+  "oracle_cmd": "python -m pytest oracle -q",
+  "visible_test_cmd": "python -m pytest test_repro.py -q"
+}

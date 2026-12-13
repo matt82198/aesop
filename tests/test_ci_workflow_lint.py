@@ -1250,15 +1250,18 @@ class WindowsAggregatorBehaviourTest(unittest.TestCase):
             self.assertIsNone(self._working_bash())
 
     def _run(self, event, windows_touched, shard_result, docs_result, is_docs_only,
-             detector_result="success"):
+             detector_result="success", node_result=None):
         bash = self._working_bash()
         if bash is None:
             self.skipTest("no working bash interpreter on this host")
+        if node_result is None:
+            node_result = shard_result
         values = {
             "github.event_name": event,
             "needs.windows-sensitive-paths.result": detector_result,
             "needs.windows-sensitive-paths.outputs.windows_touched": windows_touched,
             "needs.windows-shard.result": shard_result,
+            "needs.windows-node.result": node_result,
             "needs.docs-only-gate.result": docs_result,
             "needs.docs-only-gate.outputs.is_docs_only": is_docs_only,
         }
@@ -1328,6 +1331,29 @@ class WindowsAggregatorBehaviourTest(unittest.TestCase):
         # Control: the Windows-sensitive change ran Windows and it passed.
         rc, out = self._run("pull_request", "true", "success", "success", "true")
         self.assertEqual(rc, 0, out)
+
+    def test_pull_request_windows_node_failure_is_red(self):
+        # Split Windows Node job failing must fail the required windows aggregator check.
+        rc, out = self._run("pull_request", "true", "success", "success", "false",
+                            node_result="failure")
+        self.assertEqual(rc, 1, out)
+
+    def test_schedule_windows_node_failure_is_red(self):
+        rc, out = self._run("schedule", "true", "success", "success", "false",
+                            node_result="failure")
+        self.assertEqual(rc, 1, out)
+
+    def test_pull_request_windows_touched_node_skipped_is_red(self):
+        # If windows-shard ran green but windows-node skipped when Windows was required, fail closed.
+        rc, out = self._run("pull_request", "true", "success", "success", "false",
+                            node_result="skipped")
+        self.assertEqual(rc, 1, out)
+
+    def test_pull_request_untouched_node_not_skipped_is_red(self):
+        # On untouched PR skip path, a cancelled/failed windows-node must not pass as skipped.
+        rc, out = self._run("pull_request", "false", "skipped", "success", "true",
+                            node_result="cancelled")
+        self.assertEqual(rc, 1, out)
 
 
 class DocsOnlyClassifierBehaviourTest(unittest.TestCase):

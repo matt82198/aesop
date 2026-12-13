@@ -1,0 +1,17 @@
+{
+  "task_id": "ht10",
+  "band": "long",
+  "split": "held",
+  "difficulty": "hard",
+  "statement": "A deployment rollout gate blocks releases during scheduled maintenance blackout windows specified in local UTC offsets (for example 'Fri 22:00-02:00 UTC-03:30'). An overnight blackout listed for a weekday (such as Fri 22:00-02:00) starts at 22:00 on Friday and ends at 02:00 on Saturday morning in the window's local offset (it does not block early Friday morning 00:00-02:00, which belongs to Thursday night). Currently, overnight windows never block deployments, and negative half-hour UTC offsets like UTC-03:30 are shifted by one hour. Fix timezone offset parsing and overnight blackout window evaluation.",
+  "context_files": [
+    "conftest.py",
+    "clock_utils.py",
+    "schedule_parser.py",
+    "blackout.py",
+    "rollout_gate.py",
+    "test_repro.py"
+  ],
+  "oracle_cmd": "python -m pytest oracle -q",
+  "visible_test_cmd": "python -m pytest test_repro.py -q"
+}

@@ -34,7 +34,7 @@ These ship, run on this tree, and check evidence rather than prose:
 
 | Need | Shipped mechanism | Where |
 |---|---|---|
-| A number written in a markdown file must have a source | `metrics_gate`, run on every push | `tools/metrics_gate.py:4`; chain position in [Gate reference](../reference/gates.md) |
+| Source hard numeric claims in Markdown diffs | `metrics_gate` checks percentages, multipliers and dollar amounts. It excludes versions, dates, line numbers and numbers in code or JSON contexts. | [Gate implementation](../../tools/metrics_gate.py) and [gate reference](../reference/gates.md) |
 | "The tests pass" must be a checkable object | A signed receipt over the test matrix, recomputed against the tree | [Receipt gate](../archive/RECEIPT-GATE.md) |
 | "A reviewer looked" must be checkable | Branch protection on the server | [Install the pre-push hook](../guides/install-hook.md) |
 

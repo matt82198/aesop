@@ -7,7 +7,7 @@
 
 ## Tier 1: Quick Try (2 min, no API keys)
 
-Explore Aesop without any API keys, Python, or configuration. You only need **Node.js >= 18** and **git**.
+To try the CLI, tests and dashboard, install Git, Node.js (use the version in [`.nvmrc`](../.nvmrc) for the tests) and Python 3.11+ on PATH. The test command invokes `python`. No model API key is required.
 
 ```bash
 # Clone and install
@@ -21,7 +21,7 @@ npx . --help
 # Run the preflight readiness check (pure Node.js, no keys needed)
 npx . doctor
 
-# Run the full offline test suite
+# Run the Node tests in tests/*.test.mjs
 npm test
 
 # Launch the web dashboard (requires Python 3 on PATH)
@@ -29,7 +29,7 @@ npx . dash
 # Opens http://localhost:8770 — five views: Overview, Work, Activity, Cost
 ```
 
-Everything above runs locally with zero network calls and no API keys. The `doctor` command checks your environment, the test suite validates the codebase, and the dashboard gives you a feel for the fleet-monitoring UI.
+The clone downloads the repository, and npm may download dependencies. Once installed, `doctor` checks your environment, `npm test` runs the Node tests and `dash` serves the dashboard locally.
 
 When you are ready to run the actual multi-agent orchestration, continue to Tier 2.
 
@@ -45,7 +45,7 @@ To run the orchestration loop (dispatching agents, running waves, shipping code)
 - **Git** (v2.40+) — version control and worktree support
 - **Bash** (v4+) or Git Bash on Windows — shell scripting support
 - **Node.js** (v18+) — for dashboard and monitor signals
-- **Python** (v3.10+) — for secret-scan, guardrails, and log rotation
+- **Python** 3.11+ — the [project requirement](../pyproject.toml) for the Python tools. `doctor` checks a lower floor of 3.10.
 - **jq** (optional) — for TUI dashboard parsing
 
 ### Install Claude Code CLI
@@ -96,31 +96,18 @@ This creates a `my-fleet/` directory with:
 - `monitor/` — signal collectors
 - `ui/` — web dashboard
 - `aesop.config.json` — your configuration
-- `state/` — runtime checkpoints (git-ignored)
+- `state/` — directory for runtime state
 - Pre-installed pre-push hook in `.git/hooks/`
 
-### Step 2: Install orchestrator skills
+### Step 2: Verify the orchestrator skills
 
-Copy the skill definitions to your Claude Code home directory:
+The positional scaffolder installs `/power` and `/buildsystem` under `~/.claude/skills` by default. `--no-skills` skips this step, and `AESOP_SKILLS_HOME` selects a different destination. Check the installed files before opening Claude Code.
 
 ```bash
 cd my-fleet
-
-# Copy /power skill (orchestrator brain)
-cp -r skills/power/ ~/.claude/skills/power/
-
-# Copy /buildsystem skill (wave cycle automation)
-cp -r skills/buildsystem/ ~/.claude/skills/buildsystem/
+skills_dir="${AESOP_SKILLS_HOME:-$HOME/.claude/skills}"
+ls "$skills_dir/power/SKILL.md" "$skills_dir/buildsystem/SKILL.md"
 ```
-
-**Verify the skills were copied**:
-```bash
-# Check both skills exist
-ls -la ~/.claude/skills/power/SKILL.md
-ls -la ~/.claude/skills/buildsystem/SKILL.md
-```
-
-Expected output: Two SKILL.md files should exist.
 
 ### Step 3: Verify the installation
 
@@ -156,9 +143,10 @@ The doctor's final section, **CI capability**, is report-only: it tells you whic
 npx @matt82198/aesop reproduce
 ```
 
-This runs one of two offline verification suites depending on context:
+`reproduce` selects its suite by inspecting the package that supplies the CLI.
 
-**Repo mode** (if running inside the aesop repository):
+**Repo mode** runs when that package is the Aesop checkout with Git metadata, tests and test scripts.
+
 - Node syntax check (*.mjs files)
 - Shell syntax check (*.sh files)
 - Node.js test suites (`npm run test:node`)
@@ -178,13 +166,13 @@ This runs one of two offline verification suites depending on context:
 **Output**:
 - ASCII table with per-check timing and status (PASS/SKIP/FAIL)
 - Summary with pass count and total time
-- Exit code 0 if all checks pass, 1 if any fail
+- Exit code 0 when no check reports failure, including runs with skipped steps, and 1 on failure
 
 **Examples**:
 
 ```bash
-# Repo: full offline test suite
-cd ~/my-aesop && npx . reproduce
+# Repo: run the checkout's CLI from its root
+cd ~/my-aesop && node bin/cli.js reproduce
 
 # Installed: quick health verification
 npx @matt82198/aesop reproduce
@@ -192,7 +180,7 @@ npx @matt82198/aesop reproduce
 
 ### Three-command offline sequence (if reproduce fails)
 
-If you want to troubleshoot the reproduce command step-by-step:
+From a scaffold with `tools/scanner_selftest.py`, run these installed-mode diagnostics individually.
 
 ```bash
 # Step 1: Preflight check (Node, Python, git, config, directories, hooks)
@@ -205,7 +193,7 @@ npx @matt82198/aesop health-score
 python tools/scanner_selftest.py
 ```
 
-Each command prints diagnostic output and exits non-zero if anything fails. This sequence is equivalent to the full `reproduce` suite but allows you to inspect failures individually.
+The installed-mode `reproduce` command also checks packaging. Repo mode runs the language suites and offline benchmark listed above.
 
 ---
 
@@ -275,7 +263,7 @@ After setup, you'll have:
   - `backup-fleet.sh` — backs up work to a safe branch
   - `secret-scan.py` — blocks pushes with detected credentials
 
-- **state/** — Runtime checkpoints (git-ignored)
+- **state/** — Runtime state directory. The positional scaffolder creates it without adding a project ignore rule.
   - `STATE.md` — current phase and NEXT STEPS
   - `BUILDLOG.md` — append-only progress log
   - `.watchdog-heartbeat` — daemon liveness marker
@@ -298,7 +286,7 @@ After setup, you'll have:
 
 ### Configuration files
 
-- **aesop.config.json** — Main configuration (git-ignored, never commit credentials)
+- **aesop.config.json** — The positional scaffold writes this file for `--name` and includes it in the initial commit under default Git settings. Keep credentials in environment variables. The scaffold does not copy the source checkout’s `.gitignore`.
   - `aesop_root` — path to this harness directory
   - `brain_root` — path to Claude Code home (`~/.claude`)
   - `repos` — list of monitored repositories
@@ -343,11 +331,7 @@ If you've already scaffolded Aesop and just need to get running:
    bash daemons/run-watchdog.sh --once
    ```
 
-3. **Copy skills** (if not done yet):
-   ```bash
-   cp -r skills/power/ ~/.claude/skills/power/
-   cp -r skills/buildsystem/ ~/.claude/skills/buildsystem/
-   ```
+3. **Verify the installed skills** using the checks in [Step 2](#step-2-verify-the-orchestrator-skills).
 
 4. **Run your first wave**:
    - Open Claude Code
@@ -429,7 +413,7 @@ from older scaffolds was write-only and is retired; the orchestrator seat's
 model now lives in `seats.orchestrator.model`.)
 
 Consumers: `driver/wave_scheduler.py` builds its worker driver from this
-config (CLI `--driver claude|codex` remains an override), and
+config (an explicit `--driver` overrides the worker seat), and
 `tools/shadow_adjudication.py` / `tools/seated_shadow_adjudication.py` build
 their live orchestrator backend from `seats.orchestrator` (CLI `--model`
 remains an override).
@@ -457,10 +441,13 @@ block... }}}`).
 Set `"is_local": true` for local/small models (Ollama etc.) — it raises the
 verification tier honestly (tier 3 instead of hosted tier 2).
 
-Supported backends:
-- `"claude"` (default) — Claude Code CLI harness
-- `"openai-compatible"` — OpenAI Chat Completions API (Ollama, OpenRouter, etc.)
-- `"codex"` — CodeX OpenAI backend (legacy)
+The worker configuration accepts these `backend` values:
+
+- `claude` (default) — Claude Code CLI harness
+- `openai-compatible` — OpenAI Chat Completions API, including Ollama and OpenRouter
+- `codex` — legacy OpenAI driver
+- `anthropic` — Anthropic API driver
+- `codex-exec` and `agy-headless` — headless CLI workers
 
 ### Example: Local Ollama
 
@@ -472,9 +459,11 @@ ollama serve
 
 # 2. In another terminal, pull a model
 ollama pull mistral
+```
 
-# 3. Configure Aesop to use it (seats.worker is the opt-in surface)
-cat > aesop.config.json <<EOF
+In your existing fleet's `aesop.config.json`, add or update `seats.worker`. Preserve any other seats and project settings.
+
+```json
 {
   "seats": {
     "worker": {
@@ -486,20 +475,23 @@ cat > aesop.config.json <<EOF
     }
   }
 }
-EOF
+```
 
-# 4. Start Aesop (components that dispatch through the AgentDriver seam will use Mistral)
-npx @matt82198/aesop my-fleet --name "my-api"
+To dispatch eligible work, run the scheduler from the fleet root with the configuration you edited and your tracker path.
+
+```bash
+python driver/wave_scheduler.py --config aesop.config.json --tracker /path/to/tracker.json --execute
 ```
 
 ### Verification tiers: weaker backends get more checking
 
 The AgentDriver framework applies **honest verification tiers** — weaker backends (lower accuracy, no structured output) trigger stronger verification in the orchestrator:
 
-| Backend | Accuracy | Verification Tier | What it means |
+| Backend | Reported tool-use accuracy | Verification Tier | What it means |
 |---------|----------|-------------------|---------------|
 | Claude Code | ~0.99 | 1 (minimal) | Orchestrator trusts output; spot-check tests |
-| Hosted OpenAI-compatible (codex / OpenRouter) | ~0.92 | 2 | Validate all JSON, ~50% spot-check, adversarial review |
+| Hosted OpenAI-compatible (e.g. OpenRouter) | 0.92 | 2 | Validate all JSON, spot-check and run adversarial review |
+| Legacy `codex` | 1.0 on the [32-task fixture](../bench/results/openai-tooluse-gpt4omini-32tasks.json) | 2 | Validate all JSON and spot-check |
 | Local small model (`"is_local": true`, e.g. Ollama) | ~0.80 | 3 | Validate all JSON, heavy spot-check, adversarial review |
 
 Higher tiers mean MORE orchestrator verification work: weaker backends raise, never lower, the orchestrator's burden. See [driver/README.md](../driver/README.md) for full verification-policy details.
@@ -526,7 +518,7 @@ chmod +x .git/hooks/pre-push
 
 The hook enforces:
 - Feature branches only (never direct pushes to `main`/`master`)
-- Secret scanning (blocks commits with detected credentials)
+- Secret scanning rejects a push if the outgoing commit range contains detected credentials
 - Machine-generated paths stay machine-written (`python tools/generated_paths.py --list` shows the registry; regeneration pushes set `AESOP_ALLOW_GENERATED=1`)
 
 To bypass during testing: `git push --no-verify` (not recommended for production).

@@ -96,7 +96,7 @@ class ContextEvidenceTests(unittest.TestCase):
         (self.root / "BUILDLOG.md").write_bytes(raw)
         (self.root / "state").mkdir()
         (self.root / "state/tracker.json").write_text(json.dumps({"items": [
-            {"id": "closed-private", "status": "closed"}, {"id": "open", "description": "x" * 700}]}))
+            {"id": "closed-private", "status": "closed"}, {"id": "open", "description": "x" * 700}]}), encoding="utf-8")
         pack = context_pack.build_context_pack("test", {"buildlog_tail:3": None, "tracker_open": None},
                                                repo_root=str(self.root), size_cap=180)
         self.assertEqual(recover(pack.manifest[0]["original"]["sha256"]), raw)
@@ -122,3 +122,66 @@ class ContextEvidenceTests(unittest.TestCase):
             context_pack.add_evidence_to_pack(pack, {"another": b"more"}, evidence_cap=40)
         self.assertEqual(pack.evidence, original_view)
         self.assertEqual(pack.evidence_size_cap, 150)
+
+    def test_lossless_round_trip_recovers_all_sources_and_fields(self):
+        from driver.context_evidence import recover
+        state_raw = b"# STATE\r\n" + b"body line\r\n" * 40 + b"## NEXT STEPS\r\n- keep me\r\n"
+        buildlog_raw = b"entry-1\r\n" * 40 + b"entry-last\r\n"
+        brief_raw = b"Brief header\r\n" + b"detail-byte\r\n" * 40
+        open_item = {
+            "id": "item-1",
+            "title": "Preserve every field",
+            "owner": "pid-31188",
+            "priority": "P0",
+            "status": "open",
+            "notes": "x" * 400,
+        }
+        (self.root / "STATE.md").write_bytes(state_raw)
+        (self.root / "BUILDLOG.md").write_bytes(buildlog_raw)
+        brief_path = self.root / "brief.md"
+        brief_path.write_bytes(brief_raw)
+        (self.root / "state").mkdir(exist_ok=True)
+        (self.root / "state/tracker.json").write_text(
+            json.dumps({"items": [{"id": "closed-1", "status": "closed"}, open_item]}),
+            encoding="utf-8",
+        )
+        sources = {
+            "state": None,
+            "buildlog_tail:2": None,
+            "tracker_open": None,
+            f"brief:{brief_path}": None,
+        }
+        pack = context_pack.build_context_pack(
+            "roundtrip",
+            sources,
+            repo_root=str(self.root),
+            size_cap=220,
+            evidence={"run": self.raw},
+            evidence_cap=160,
+        )
+        by_source = {entry["source"]: entry for entry in pack.manifest}
+        self.assertEqual(set(by_source), set(sources))
+        self.assertEqual(recover(by_source["state"]["original"]["sha256"]), state_raw)
+        self.assertEqual(recover(by_source["buildlog_tail:2"]["original"]["sha256"]), buildlog_raw)
+        self.assertEqual(recover(by_source[f"brief:{brief_path}"]["original"]["sha256"]), brief_raw)
+        recovered_open = json.loads(recover(by_source["tracker_open"]["original"]["sha256"]))
+        self.assertEqual(recovered_open, [open_item])
+        self.assertEqual(recover(pack.evidence_manifest[0]["original"]["sha256"]), self.raw)
+
+    def test_script_entrypoint_pack_runs_directly(self):
+        from driver.context_evidence import recover
+        script = Path(__file__).resolve().parents[1] / "driver" / "context_evidence.py"
+        env = dict(os.environ, AESOP_CAS_ROOT=str(self.root), AESOP_CONTEXT_EXCERPT="source")
+        proc = subprocess.run(
+            [sys.executable, str(script), "pack", "--cap", "128"],
+            input=self.raw,
+            capture_output=True,
+            env=env,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace"))
+        payload = json.loads(proc.stdout.decode("utf-8"))
+        self.assertIn("evidence", payload)
+        self.assertIn("evidence_manifest", payload)
+        digest = payload["evidence_manifest"][0]["original"]["sha256"]
+        self.assertEqual(recover(digest), self.raw)

@@ -89,12 +89,12 @@ jobs:
           fi
           echo "TMPDIR=$SHARD_TMP" >> "$GITHUB_ENV"
 
-      - name: Run Node.js tests (shard 0 only, both platforms)
-        if: matrix.python-shard == 0
+      - name: Run Node.js tests (ubuntu, shard 0 only; Windows runs in main-full-windows-node)
+        if: runner.os == 'Linux' && matrix.python-shard == 0
         env:
           AESOP_TEST_CHILD_TIMEOUT_MS: '120000'
         # Must match ci.yml's wired form exactly (ubuntu "Run Node.js tests" step +
-        # windows-shard's step) -- GAP fixed 2026-10-06: PR #864 wired
+        # windows-node's step) -- GAP fixed 2026-10-06: PR #864 wired
         # tests/helpers/isolated-env.mjs's --import into ci.yml's two Node-test
         # invocations but missed this third invocation site in main-full.yml, so
         # tests/isolated-home-tripwire.test.mjs (and HOME isolation generally) ran
@@ -111,7 +111,7 @@ jobs:
         # `shell:` accepts NO expression contexts (GitHub: "Unrecognized named-value:
         # 'runner'"); bash exists on both runners and matches ci.yml's shard step.
         shell: bash
-        run: python tools/remote_refs_tripwire.py --attributed -- python tools/ci_shard_runner.py ${{ matrix.python-shard }} 4 --timing-file .github/shard-timing.json
+        run: python tools/remote_refs_tripwire.py --attributed -- python tools/ci_shard_runner.py ${{ matrix.python-shard }} 4 --timing-file ${{ matrix.os == 'windows-latest' && '.github/shard-timing-windows.json' || '.github/shard-timing.json' }}
 
       - name: Run shell test suites (ubuntu, shard 0 only)
         if: runner.os == 'Linux' && matrix.python-shard == 0
@@ -120,6 +120,46 @@ jobs:
       - name: README stats freshness gate (drift guard, shard 0 only)
         if: matrix.python-shard == 0
         run: python tools/self_stats.py --check
+
+  main-full-windows-node:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - name: Point origin/HEAD at the default branch (gate-runability base resolution)
+        run: git remote set-head origin "${{ github.event.repository.default_branch }}"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version-file: .nvmrc
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.12'
+
+      - name: Install Python test dependencies
+        # Scaffold Node tests invoke tools/pyflakes_gate.py --update-baseline.
+        run: pip install -r requirements-ci.txt
+
+      - name: Set temporary directory
+        shell: bash
+        run: |
+          NODE_TMP="${RUNNER_TEMP:-/tmp}/windows-node"
+          mkdir -p "$NODE_TMP"
+          if command -v cygpath >/dev/null 2>&1; then
+            NODE_TMP="$(cygpath -w "$NODE_TMP")"
+          fi
+          echo "TMPDIR=$NODE_TMP" >> "$GITHUB_ENV"
+
+      - name: Run Node.js tests
+        env:
+          AESOP_TEST_CHILD_TIMEOUT_MS: '120000'
+        run: python tools/test_isolation_tripwire.py -- node --import ./tests/helpers/isolated-env.mjs --test --test-force-exit --test-timeout=180000 tests/*.test.mjs
 
   main-full-browser-proofs:
     runs-on: ubuntu-latest

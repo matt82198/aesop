@@ -30,7 +30,7 @@ is the project's brand). Default mode (no flag) is byte-identical to before.
 **config.py** (call-time config, load-bearing rule):
 - Path/env/`aesop.config.json` resolution; `reload()` recomputes all paths from current environment. A `state_root` starting with `~` is expanded to the home dir before the absolute/relative check (SEM-1; test `tests/test_state_root_expanduser.py`).
 - **RULE: Every other module reads `config.X` at call time (`import config`), NEVER `from config import <path>`.** Frozen imports go stale after `reload()` (breaks test fixture isolation).
-- Exports: `PORT`, `AESOP_ROOT`, `CONFIG_FILE`, `STATE_DIR`, `TRANSCRIPTS_ROOT`, `WEB_DIST`, `WATCHDOG_HEARTBEAT`, `MONITOR_HEARTBEAT`, `REPOS_JSON`, `ALERTS_LOG`, `INBOX_FILE`, `AUDIT_BACKLOG_FILE`, `UI_SESSION_TOKEN_FILE`, `TRACKER_FILE`, `ORCH_STATUS_FILE`, `LEDGER_FILE`, `QUEUE_STATE_DIR` (env `AESOP_QUEUE_STATE`, default `state/merge-queue`), `COLLECTOR_INTERVAL`, `SSE_KEEPALIVE_SECONDS`, `SSE_MAX_CLIENTS`.
+- Exports: `PORT`, `AESOP_ROOT`, `CONFIG_FILE`, `STATE_DIR`, `TRANSCRIPTS_ROOT`, `WEB_DIST`, `WATCHDOG_HEARTBEAT`, `MONITOR_HEARTBEAT`, `REPOS_JSON`, `ALERTS_LOG`, `INBOX_FILE`, `AUDIT_BACKLOG_FILE`, `UI_SESSION_TOKEN_FILE`, `TRACKER_FILE`, `ORCH_STATUS_FILE`, `LEDGER_FILE`, `QUEUE_STATE_DIR` (env `AESOP_QUEUE_STATE`, default `state/merge-queue`), `PR_BOARD_FILE` (env `AESOP_PR_BOARD_FILE` > `pr_board_file` > `state/pr-board.json` / `~/.claude/state/pr-board.json`), `FLEET_REPOS` (env `AESOP_FLEET_REPOS` > `aesop.config.json` `repos`), `is_valid_repo_slug()`, `COLLECTOR_INTERVAL`, `SSE_KEEPALIVE_SECONDS`, `SSE_MAX_CLIENTS`.
 
 **csrf.py**: Session-token generation (atomic O_EXCL 0600 mode) + `validate_csrf_request()` (Origin/Referer check + X-Aesop-Token header). `init()` sets `SESSION_TOKEN` (43-char URL-safe base64). Token persisted to `state/.ui-session-token` (readable only by owner).
 
@@ -52,13 +52,13 @@ is the project's brand). Default mode (no flag) is byte-identical to before.
 
 **state_query_panel.py** â€” Time-travel state query API: `GET /api/state/events` (temporal/stream/type filters) and `GET /api/state/streams` (aggregate view). Wraps `state_store.StateAPI`; gracefully degrades if DB missing.
 
-**wave_prs.py** â€” Wave PR board: `get_wave_prs()` gathers open PRs + PR-less `feat/*` branches, rolls CI checks into passing/failing/pending/none, derives top blocker, caches ~5s. Degrades to `{available:false, error}` when gh missing/un-authed. Subprocess reads use `encoding='utf-8', errors='replace'`. Override gh binary: `AESOP_GH_BIN` env var.
+**wave_prs.py** -- Fleet PR board: `get_wave_prs(force=False, repo=None)` consumes `config.PR_BOARD_FILE` (`fleet_pr_board.py` schema, fail-closed `{available:false, error}` on corrupt/invalid JSON), falls back to multi-repo `gh pr list --repo <slug>` across `config.FLEET_REPOS` (`aesop.config.json` `repos`), then single-repo `gh pr list` + PR-less `feat/*` branches. Optional `?repo=OWNER/REPO` filters rows (`400` on invalid slug); `?force=1` bypasses 5s signature-gated cache. Override gh binary: `AESOP_GH_BIN`.
 
 **wave_telemetry.py** â€” Wave telemetry: `get_wave_telemetry()` extracts current phase (from `orchestrator-status` when fresh, `STATE.md` `## Phase:` fallback), top blocker (from `AUDIT-BACKLOG.md`), cost metrics (from ledger). Reads state at call time (no cache); degrades gracefully on missing files. `get_wave_telemetry(now=)` and `_read_orchestrator_status(now=)` take an injectable freshness clock (tests pin it; default is the wall clock).
 
 **wave_dispatch.py** â€” Wave dispatch (per-agent visibility): reads agent transcripts, infers phase (dispatch/thinking/tool-use/stall/done, else unknown) from structured tail fields only (record type, message.stop_reason, content block types, API-error marker; free text never inspected), estimates tokens from file size, computes activity age from mtime. Returns per-agent rows with phase badge, age, warnings (inactive >5min, stalled >10min). Degrades `{available:false}`. Polled 2-3s.
 
-**wave_failure.py** â€” Wave PR failure drill-down: `get_wave_failure(pr_number)` shells `gh run view --json jobs` for jobs on PR branch, then `gh api .../jobs/{id}/logs` for failing jobs; extracts ~100-line log tails. Caches ~5s per PR; degrades to `{available:false, error}` when gh missing/un-authed. Override gh binary: `AESOP_GH_BIN` env var.
+**wave_failure.py** -- Wave PR failure drill-down: `get_wave_failure(pr_number, force=False, repo=None)` (`GET /api/wave/failure?pr=N&repo=OWNER/REPO`) shells `gh pr view`/`gh run list`/`gh run view` (passing `--repo` when given) and `gh api repos/{owner}/{repo}/actions/jobs/{id}/logs` for ~100-line failing log tails. Validates `repo` (`400` on invalid slug), caches ~5s per `(repo, pr)`, degrades `{available:false, error}`. Override gh binary: `AESOP_GH_BIN`.
 
 **demo.py** â€” Zero-key demo mode (`--demo` or `AESOP_DEMO=1`). Seeds throwaway state root with fabricated data, redirects all env vars to it; shell-out collectors use `get_demo_agents()`/`get_demo_wave_prs()`. Daemon refresher (~45s) keeps timestamps fresh. `AESOP_ROOT` stays real (dist must resolve). Honesty: BANNER_HTML + `"demo": true` in /api/state. No-op in default mode. Optional `AESOP_DEMO_ROOT` (tests). **`_write_ledger()`'s most-recent row uses `hours_ago=0.0` (not a small positive offset)** â€” it must equal `now` exactly, otherwise a run within minutes of UTC midnight lands every row on the prior UTC date and `test_seeded_ledger_uses_current_dates` fails (observed on PR #878, proved via a mocked `datetime.now` at 00:01Z).
 
@@ -190,7 +190,7 @@ Bar segments include `<title>` elements for tooltips. Tests verify presence and 
 
 `DashboardHandler` now dispatches requests via two route tables per method:
 - `_GET_EXACT_ROUTES` (dict): 19 exact-match GET paths (checked first).
-- `_GET_PREFIX_ROUTES` (list): 9 prefix-match patterns, order-dependent for precedence preservation.
+- `_GET_PREFIX_ROUTES` (list): 10 prefix-match patterns, order-dependent for precedence preservation.
 - `_POST_EXACT_ROUTES` (dict): 2 exact-match POST paths.
 - `_POST_PREFIX_ROUTES` (list): 1 prefix-match pattern.
 

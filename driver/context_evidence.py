@@ -132,9 +132,12 @@ def main():
         else:
             sys.stdout.buffer.write(raw)
         return
-    from .context_pack import build_context_pack
+    if __package__:
+        from .context_pack import build_context_pack
+    else:
+        from context_pack import build_context_pack
     result = build_context_pack("log", {}, evidence={"log": sys.stdin.buffer.read()}, evidence_cap=args.cap,
-                                excerpt_mode="qwen-haiku" if args.haiku_fallback else "qwen")
+                                excerpt_mode="qwen-haiku" if args.haiku_fallback else None)
     print(json.dumps({"evidence": result.evidence, "evidence_manifest": result.evidence_manifest}))
 
 

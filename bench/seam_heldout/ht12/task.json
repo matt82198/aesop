@@ -1,0 +1,17 @@
+{
+  "task_id": "ht12",
+  "band": "long",
+  "split": "held",
+  "difficulty": "hard",
+  "statement": "An event-sourced aggregate store assigns 1-based sequence numbers to events, projects nested dict/list aggregate state (balance, items, tags), saves periodic checkpoints in a SnapshotStore, and supports historical materialization up to any sequence number (up_to_seq). After taking a checkpoint and appending more events, materialize() returns inflated item counts that grow larger on every subsequent call, caller mutations to a returned state leak back into stored checkpoints, and historical queries materialize(agg_id, up_to_seq=k) return future state whenever a newer checkpoint exists. Fix snapshot isolation/selection and event replay bounds.",
+  "context_files": [
+    "conftest.py",
+    "events.py",
+    "projector.py",
+    "snapshots.py",
+    "store.py",
+    "test_repro.py"
+  ],
+  "oracle_cmd": "python -m pytest oracle -q",
+  "visible_test_cmd": "python -m pytest test_repro.py -q"
+}

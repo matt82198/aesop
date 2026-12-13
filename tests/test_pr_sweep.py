@@ -24,6 +24,7 @@ import importlib.util
 import io
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -907,6 +908,21 @@ class TestArmRecheckBeforeEachArm(PrSweepTestCase):
         self.assertIn("HOLD #965 (re-check before arm: ", out)
         self.assertIn("gh read failed", out)
 
+    def test_blank_checks_after_passing_plan_hold_the_pr(self):
+        def blank_checks(fake):
+            fake.checks_by_pr[967] = ""
+
+        pr = make_pr(967, auto_merge=False, now=self.now)
+        fake = RacingFakeGh([pr], 967, blank_checks,
+                            checks_by_pr={967: [{"name": "ci", "bucket": "pass"}]})
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = self.run_sweep(fake)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(fake.calls_matching("pr", "checks", "967")), 2)
+        self.assertEqual(fake.calls_matching("pr", "merge"), [])
+        self.assertIn("HOLD #967 (re-check before arm: gh read failed", out.getvalue())
+
     def test_unchanged_state_arms_pinned_to_the_reread_head(self):
         fake, rc, out, _ = self.racing_run(966, lambda f: None)
         self.assertEqual(rc, 0)
@@ -1021,6 +1037,864 @@ class TestStackedPrFreshReadBeforeEveryDecision(PrSweepTestCase):
         rc, out, _ = self.run_quiet(fake)
         self.assertEqual(fake.calls_matching("pr", "merge"), [], fake.calls)
         self.assertIn("STACKED #983", out)
+
+
+class TestWorktreeReviewLedgerFallback(unittest.TestCase):
+    """When invoked from a linked worktree without its own .aesop-review/ledger.jsonl,
+    default_review_ledger_path() falls back to the primary checkout's ledger."""
+
+    def _init_repo_with_worktree(self, tmp_root, name="main-repo", wt_name="wt-repo"):
+        main_repo = Path(tmp_root) / name
+        wt_repo = Path(tmp_root) / wt_name
+        main_repo.mkdir()
+        env = dict(os.environ)
+        for var in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"):
+            env.pop(var, None)
+        env.update({
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        })
+        subprocess.run(["git", "-C", str(main_repo), "init", "-b", "main"],
+                       check=True, capture_output=True, encoding="utf-8", errors="replace",
+                       stdin=subprocess.DEVNULL, env=env)
+        (main_repo / "README.md").write_text("hi\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(main_repo), "add", "README.md"],
+                       check=True, capture_output=True, encoding="utf-8", errors="replace",
+                       stdin=subprocess.DEVNULL, env=env)
+        subprocess.run(["git", "-C", str(main_repo), "-c", "commit.gpgSign=false", "commit", "-m", "init"],
+                       check=True, capture_output=True, encoding="utf-8", errors="replace",
+                       stdin=subprocess.DEVNULL, env=env)
+        subprocess.run(["git", "-C", str(main_repo), "worktree", "add", "-b", "feat/wt", str(wt_repo)],
+                       check=True, capture_output=True, encoding="utf-8", errors="replace",
+                       stdin=subprocess.DEVNULL, env=env)
+        return main_repo.resolve(), wt_repo.resolve()
+
+    def test_linked_worktree_falls_back_to_primary_checkout_ledger(self):
+        mod = load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            main_repo, wt_repo = self._init_repo_with_worktree(tmp)
+            primary_ledger = main_repo / ".aesop-review" / "ledger.jsonl"
+            primary_ledger.parent.mkdir(parents=True, exist_ok=True)
+            write_ledger(primary_ledger, [ledger_row(1562, HEAD_A, "APPROVED", repo="acme/repo")])
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("AESOP_REVIEW_LEDGER", None)
+                resolved = mod.default_review_ledger_path(checkout_root=wt_repo)
+            self.assertEqual(resolved.resolve(), primary_ledger.resolve())
+            rows, err = mod.load_review_rows(resolved)
+            self.assertIsNone(err)
+            self.assertTrue(mod.head_has_approving_verdict(rows, "acme/repo", 1562, HEAD_A))
+
+    def test_worktree_local_ledger_wins_over_primary_checkout(self):
+        mod = load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            main_repo, wt_repo = self._init_repo_with_worktree(tmp)
+            main_ledger = main_repo / ".aesop-review" / "ledger.jsonl"
+            main_ledger.parent.mkdir(parents=True, exist_ok=True)
+            write_ledger(main_ledger, [])
+            wt_ledger = wt_repo / ".aesop-review" / "ledger.jsonl"
+            wt_ledger.parent.mkdir(parents=True, exist_ok=True)
+            write_ledger(wt_ledger, [ledger_row(1562, HEAD_A, "APPROVED", repo="acme/repo")])
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("AESOP_REVIEW_LEDGER", None)
+                resolved = mod.default_review_ledger_path(checkout_root=wt_repo)
+            self.assertEqual(resolved.resolve(), wt_ledger.resolve())
+
+    def test_env_var_wins_even_when_missing_on_disk(self):
+        mod = load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            main_repo, wt_repo = self._init_repo_with_worktree(tmp)
+            main_ledger = main_repo / ".aesop-review" / "ledger.jsonl"
+            main_ledger.parent.mkdir(parents=True, exist_ok=True)
+            write_ledger(main_ledger,
+                         [ledger_row(1562, HEAD_A, "APPROVED", repo="acme/repo")])
+            absent_env = Path(tmp) / "explicit-missing.jsonl"
+            with patch.dict(os.environ, {"AESOP_REVIEW_LEDGER": str(absent_env)}):
+                resolved = mod.default_review_ledger_path(checkout_root=wt_repo)
+            self.assertEqual(resolved, absent_env)
+            rows, err = mod.load_review_rows(resolved)
+            self.assertEqual(rows, [])
+            self.assertIsNotNone(err)
+
+    def test_missing_in_both_worktree_and_primary_stays_fail_closed(self):
+        mod = load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            _main_repo, wt_repo = self._init_repo_with_worktree(tmp)
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("AESOP_REVIEW_LEDGER", None)
+                resolved = mod.default_review_ledger_path(checkout_root=wt_repo)
+            self.assertFalse(resolved.exists())
+            rows, err = mod.load_review_rows(resolved)
+            self.assertEqual(rows, [])
+            self.assertIsNotNone(err)
+
+    def test_non_git_dir_stays_fail_closed_without_raising(self):
+        mod = load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            plain = Path(tmp) / "plain-dir"
+            plain.mkdir()
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("AESOP_REVIEW_LEDGER", None)
+                resolved = mod.default_review_ledger_path(checkout_root=plain)
+            self.assertEqual(resolved, plain.resolve() / ".aesop-review" / "ledger.jsonl")
+            self.assertFalse(resolved.exists())
+
+    def test_inherited_git_env_vars_cannot_hijack_worktree_ledger(self):
+        mod = load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            main_repo, wt_repo = self._init_repo_with_worktree(tmp, name="main-repo", wt_name="wt-repo")
+            other_repo, _ = self._init_repo_with_worktree(tmp, name="other-repo", wt_name="other-wt")
+            primary_ledger = main_repo / ".aesop-review" / "ledger.jsonl"
+            primary_ledger.parent.mkdir(parents=True, exist_ok=True)
+            write_ledger(primary_ledger, [ledger_row(1565, HEAD_A, "APPROVED", repo="acme/repo")])
+            other_ledger = other_repo / ".aesop-review" / "ledger.jsonl"
+            other_ledger.parent.mkdir(parents=True, exist_ok=True)
+            write_ledger(other_ledger, [ledger_row(9999, HEAD_B, "APPROVED", repo="other/repo")])
+            hijack = {
+                "GIT_DIR": str(other_repo / ".git"),
+                "GIT_WORK_TREE": str(other_repo),
+                "GIT_COMMON_DIR": str(other_repo / ".git"),
+                "GIT_INDEX_FILE": str(other_repo / ".git" / "index"),
+            }
+            with patch.dict(os.environ, hijack, clear=False):
+                os.environ.pop("AESOP_REVIEW_LEDGER", None)
+                resolved = mod.default_review_ledger_path(checkout_root=wt_repo)
+            self.assertEqual(resolved.resolve(), primary_ledger.resolve())
+
+
+class TestDualReviewLedgerFallback(PrSweepTestCase):
+    """Dual-ledger resolution: primary/worktree checkout ledger(s) plus
+    ~/.aesop-review/ledger.jsonl fallback. Missing ledgers do not block reading
+    another ledger, but any unreadable ledger, git-lookup failure, or ledger
+    disagreement (any latest non-approving row for exact (repo, pr, head)) fails
+    closed. Explicit AESOP_REVIEW_LEDGER stays isolated."""
+
+    def _clean_git_env(self):
+        env = dict(os.environ)
+        for var in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"):
+            env.pop(var, None)
+        env.update({
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        })
+        return env
+
+    def _init_git_repo(self, name="checkout", wt_name=None):
+        main_repo = Path(self._tmp.name) / name
+        main_repo.mkdir(parents=True, exist_ok=True)
+        env = self._clean_git_env()
+        subprocess.run(["git", "-C", str(main_repo), "init", "-b", "main"],
+                       check=True, capture_output=True, encoding="utf-8", errors="replace",
+                       stdin=subprocess.DEVNULL, env=env)
+        (main_repo / "README.md").write_text("hi\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(main_repo), "add", "README.md"],
+                       check=True, capture_output=True, encoding="utf-8", errors="replace",
+                       stdin=subprocess.DEVNULL, env=env)
+        subprocess.run(["git", "-C", str(main_repo), "-c", "commit.gpgSign=false", "commit", "-m", "init"],
+                       check=True, capture_output=True, encoding="utf-8", errors="replace",
+                       stdin=subprocess.DEVNULL, env=env)
+        if wt_name:
+            wt_repo = Path(self._tmp.name) / wt_name
+            subprocess.run(["git", "-C", str(main_repo), "worktree", "add", "-b", "feat/wt", str(wt_repo)],
+                           check=True, capture_output=True, encoding="utf-8", errors="replace",
+                           stdin=subprocess.DEVNULL, env=env)
+            return main_repo.resolve(), wt_repo.resolve()
+        return main_repo.resolve()
+
+    def _resolve_paths(self, checkout_root, home_dir):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("AESOP_REVIEW_LEDGER", None)
+            return self.module.default_review_ledger_paths(checkout_root=checkout_root, home_dir=home_dir)
+
+    def _run_with_ledger(self, fake, ledger_or_resolver):
+        queue_path = Path(self._tmp.name) / "signal-hub-queue.jsonl"
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err), \
+                patch.object(self.module, "gh", fake):
+            actions = self.module.build_plan(fake.prs, fake.repo, self.now, queue_path,
+                                             review_ledger=ledger_or_resolver)
+            arm_recheck = self.module.make_arm_recheck(fake.repo, fake.default_branch, ledger_or_resolver)
+            lines, results = self.module.execute_plan(actions, fake.repo, False, queue_path,
+                                                      arm_recheck=arm_recheck)
+        return actions, lines, results, out.getvalue(), err.getvalue()
+
+    def test_home_ledger_fallback_when_primary_lacks_row(self):
+        wt_repo = self._init_git_repo("checkout")
+        fake_home = Path(self._tmp.name) / "home"
+        primary_ledger = wt_repo / ".aesop-review" / "ledger.jsonl"
+        home_ledger = fake_home / ".aesop-review" / "ledger.jsonl"
+        primary_ledger.parent.mkdir(parents=True, exist_ok=True)
+        home_ledger.parent.mkdir(parents=True, exist_ok=True)
+        write_ledger(primary_ledger, [ledger_row(999, HEAD_B, "APPROVED", repo="acme/repo")])
+        write_ledger(home_ledger, [ledger_row(1569, HEAD_A, "APPROVED", repo="acme/repo")])
+        pr = make_pr(1569, auto_merge=False, head=HEAD_A, now=self.now)
+        other_pr = make_pr(999, auto_merge=False, head=HEAD_A, now=self.now)
+        fake = FakeGh([pr, other_pr])
+        paths = self._resolve_paths(wt_repo, fake_home)
+        self.assertEqual([p.resolve() for p in paths],
+                         [primary_ledger.resolve(), home_ledger.resolve()])
+        _, lines, results, _, err = self._run_with_ledger(fake, paths)
+        self.assertEqual(err, "")
+        self.assertEqual(results["armed"], 1)
+        merges = fake.calls_matching("pr", "merge")
+        self.assertEqual(len(merges), 1, fake.calls)
+        self.assertIn("1569", merges[0])
+        self.assertNotIn("999", merges[0])
+        self.assertEqual(merges[0][merges[0].index("--match-head-commit") + 1], HEAD_A)
+        self.assertTrue(any("HOLD #999" in ln for ln in lines), lines)
+
+    def test_home_ledger_fallback_when_primary_absent(self):
+        main_repo, wt_repo = self._init_git_repo("main-absent", wt_name="wt-absent")
+        fake_home = Path(self._tmp.name) / "home"
+        home_ledger = fake_home / ".aesop-review" / "ledger.jsonl"
+        home_ledger.parent.mkdir(parents=True, exist_ok=True)
+        write_ledger(home_ledger, [ledger_row(1569, HEAD_A, "APPROVED", repo="acme/repo")])
+        pr = make_pr(1569, auto_merge=False, head=HEAD_A, now=self.now)
+        fake = FakeGh([pr])
+        argv = ["--repo", fake.repo, "--queue-path", str(self.queue_path)]
+        out, err = io.StringIO(), io.StringIO()
+        orig_paths = self.module.default_review_ledger_paths
+        resolver = lambda **_kw: orig_paths(checkout_root=wt_repo, home_dir=fake_home)
+        with patch.dict(os.environ, {}, clear=False), \
+                patch.object(self.module, "default_review_ledger_paths", side_effect=resolver), \
+                patch.object(self.module, "gh", fake), \
+                redirect_stdout(out), redirect_stderr(err):
+            os.environ.pop("AESOP_REVIEW_LEDGER", None)
+            rc = self.module.main(argv)
+        self.assertEqual(rc, 0)
+        self.assertEqual([ln for ln in err.getvalue().splitlines() if "AESOP_REVIEW_LEDGER" in ln], [])
+        merges = fake.calls_matching("pr", "merge")
+        self.assertEqual(len(merges), 1, fake.calls)
+        self.assertIn("--auto", merges[0])
+        self.assertFalse((main_repo / ".aesop-review" / "ledger.jsonl").exists())
+
+    def test_ledger_disagreement_fails_closed_in_both_directions(self):
+        main_repo, wt_repo = self._init_git_repo("main-disagree", wt_name="wt-disagree")
+        fake_home = Path(self._tmp.name) / "home"
+        wt_ledger = wt_repo / ".aesop-review" / "ledger.jsonl"
+        primary_ledger = main_repo / ".aesop-review" / "ledger.jsonl"
+        home_ledger = fake_home / ".aesop-review" / "ledger.jsonl"
+        for lp in (wt_ledger, primary_ledger, home_ledger):
+            lp.parent.mkdir(parents=True, exist_ok=True)
+        paths = self._resolve_paths(wt_repo, fake_home)
+        self.assertEqual([p.resolve() for p in paths],
+                         [wt_ledger.resolve(), primary_ledger.resolve(), home_ledger.resolve()])
+
+        disagreement_cases = [
+            ("primary CHANGES_REQUESTED, home APPROVED",
+             [], [ledger_row(1569, HEAD_A, "CHANGES_REQUESTED"), ledger_row(1570, HEAD_A, "CHANGES_REQUESTED")],
+             [ledger_row(1569, HEAD_A, "APPROVED"), ledger_row(1570, HEAD_A, "APPROVED")]),
+            ("primary APPROVED, home CHANGES_REQUESTED",
+             [], [ledger_row(1569, HEAD_A, "APPROVED"), ledger_row(1570, HEAD_A, "APPROVED")],
+             [ledger_row(1569, HEAD_A, "CHANGES_REQUESTED"), ledger_row(1570, HEAD_A, "CHANGES_REQUESTED")]),
+            ("worktree APPROVED, primary CHANGES_REQUESTED, home absent",
+             [ledger_row(1569, HEAD_A, "APPROVED"), ledger_row(1570, HEAD_A, "APPROVED")],
+             [ledger_row(1569, HEAD_A, "CHANGES_REQUESTED"), ledger_row(1570, HEAD_A, "CHANGES_REQUESTED")],
+             None),
+        ]
+        for label, wt_rows, pri_rows, home_rows in disagreement_cases:
+            with self.subTest(case=label):
+                write_ledger(wt_ledger, wt_rows)
+                write_ledger(primary_ledger, pri_rows)
+                if home_rows is None and home_ledger.exists():
+                    home_ledger.unlink()
+                elif home_rows is not None:
+                    write_ledger(home_ledger, home_rows)
+                fake = FakeGh([
+                    make_pr(1569, auto_merge=False, head=HEAD_A, now=self.now),
+                    make_pr(1570, auto_merge=True, head=HEAD_A, now=self.now),
+                ])
+                _, lines, results, _, _ = self._run_with_ledger(fake, paths)
+                self.assertEqual(results["armed"], 0, lines)
+                self.assertEqual(results["disarmed"], 1, lines)
+                self.assertEqual([c for c in fake.calls_matching("pr", "merge") if "--auto" in c], [])
+                self.assertTrue(any("HOLD #1569" in ln for ln in lines), lines)
+
+    def test_git_lookup_failure_fails_closed(self):
+        wt_repo = self._init_git_repo("checkout-gitfail")
+        plain_dir = Path(self._tmp.name) / "not-a-git-repo"
+        plain_dir.mkdir()
+        fake_home = Path(self._tmp.name) / "home"
+        home_ledger = fake_home / ".aesop-review" / "ledger.jsonl"
+        home_ledger.parent.mkdir(parents=True, exist_ok=True)
+        write_ledger(home_ledger, [ledger_row(1569, HEAD_A, "APPROVED", repo="acme/repo")])
+
+        def check_fail_closed(resolver_fn):
+            fake = FakeGh([
+                make_pr(1569, auto_merge=False, head=HEAD_A, now=self.now),
+                make_pr(1570, auto_merge=True, head=HEAD_B, now=self.now),
+            ])
+            _, lines, results, _, err = self._run_with_ledger(fake, resolver_fn)
+            self.assertEqual(results["armed"], 0)
+            self.assertEqual(results["disarmed"], 1)
+            self.assertEqual([c for c in fake.calls_matching("pr", "merge") if "--auto" in c], [])
+            self.assertTrue(any("HOLD #1569" in ln for ln in lines), lines)
+            self.assertIn("AESOP_REVIEW_LEDGER", err)
+
+        with self.subTest(failure="non-git directory"):
+            check_fail_closed(lambda: self._resolve_paths(plain_dir, fake_home))
+
+        with self.subTest(failure="git OSError"):
+            with patch.object(self.module.subprocess, "run", side_effect=OSError("git gone")):
+                check_fail_closed(lambda: self._resolve_paths(wt_repo, fake_home))
+
+        with self.subTest(failure="git TimeoutExpired"):
+            with patch.object(self.module.subprocess, "run",
+                              side_effect=subprocess.TimeoutExpired(["git"], 10)):
+                check_fail_closed(lambda: self._resolve_paths(wt_repo, fake_home))
+
+    def test_recheck_before_arm_reresolves_ledger_paths(self):
+        wt_repo = self._init_git_repo("checkout-reresolve")
+        fake_home = Path(self._tmp.name) / "home"
+        home_ledger = fake_home / ".aesop-review" / "ledger.jsonl"
+        revoking_ledger = Path(self._tmp.name) / "late-primary" / ".aesop-review" / "ledger.jsonl"
+        home_ledger.parent.mkdir(parents=True, exist_ok=True)
+        revoking_ledger.parent.mkdir(parents=True, exist_ok=True)
+        write_ledger(home_ledger, [ledger_row(1569, HEAD_A, "APPROVED", repo="acme/repo")])
+        write_ledger(revoking_ledger, [ledger_row(1569, HEAD_A, "CHANGES_REQUESTED", repo="acme/repo")])
+
+        pr = make_pr(1569, auto_merge=False, head=HEAD_A, now=self.now)
+        fake = FakeGh([pr])
+        orig_paths = self.module.default_review_ledger_paths
+        state = {"calls": 0}
+
+        def dynamic_resolver(**_kw):
+            state["calls"] += 1
+            base = orig_paths(checkout_root=wt_repo, home_dir=fake_home)
+            if state["calls"] >= 2:
+                return [revoking_ledger] + base
+            return base
+
+        argv = ["--repo", fake.repo, "--queue-path", str(self.queue_path)]
+        out, err = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, {}, clear=False), \
+                patch.object(self.module, "default_review_ledger_paths", side_effect=dynamic_resolver), \
+                patch.object(self.module, "gh", fake), \
+                redirect_stdout(out), redirect_stderr(err):
+            os.environ.pop("AESOP_REVIEW_LEDGER", None)
+            rc = self.module.main(argv)
+        self.assertEqual(rc, 0)
+        self.assertGreaterEqual(state["calls"], 2)
+        self.assertEqual([c for c in fake.calls_matching("pr", "merge") if "--auto" in c], [], out.getvalue())
+        self.assertIn("HOLD #1569 (re-check before arm:", out.getvalue())
+
+    def test_corrupt_or_unreadable_existing_ledger_fails_closed(self):
+        wt_repo = self._init_git_repo("checkout-unreadable")
+        fake_home = Path(self._tmp.name) / "home"
+        primary_ledger = wt_repo / ".aesop-review" / "ledger.jsonl"
+        home_ledger = fake_home / ".aesop-review" / "ledger.jsonl"
+        primary_ledger.parent.mkdir(parents=True, exist_ok=True)
+        home_ledger.parent.mkdir(parents=True, exist_ok=True)
+        paths = self._resolve_paths(wt_repo, fake_home)
+
+        cases = [
+            ("corrupt primary with valid home APPROVED", "{not json\n",
+             json.dumps(ledger_row(1569, HEAD_A, "APPROVED", repo="acme/repo")) + "\n"),
+            ("valid primary APPROVED with corrupt home",
+             json.dumps(ledger_row(1569, HEAD_A, "APPROVED", repo="acme/repo")) + "\n", "{not json\n"),
+        ]
+        for label, primary_txt, home_txt in cases:
+            with self.subTest(case=label):
+                primary_ledger.write_text(primary_txt, encoding="utf-8")
+                home_ledger.write_text(home_txt, encoding="utf-8")
+                fake = FakeGh([
+                    make_pr(1569, auto_merge=False, head=HEAD_A, now=self.now),
+                    make_pr(1570, auto_merge=True, head=HEAD_B, now=self.now),
+                ])
+                _, lines, results, _, err = self._run_with_ledger(fake, paths)
+                self.assertEqual(results["armed"], 0)
+                self.assertEqual(results["disarmed"], 1)
+                self.assertEqual([c for c in fake.calls_matching("pr", "merge") if "--auto" in c], [])
+                self.assertTrue(any("HOLD #1569" in ln for ln in lines), lines)
+                self.assertIn("AESOP_REVIEW_LEDGER", err)
+
+        with self.subTest(case="IsADirectoryError / directory at primary ledger path with valid home APPROVED"):
+            write_ledger(home_ledger, [ledger_row(1569, HEAD_A, "APPROVED", repo="acme/repo")])
+            if primary_ledger.exists():
+                primary_ledger.unlink()
+            primary_ledger.mkdir()
+            try:
+                fake = FakeGh([
+                    make_pr(1569, auto_merge=False, head=HEAD_A, now=self.now),
+                    make_pr(1570, auto_merge=True, head=HEAD_B, now=self.now),
+                ])
+                _, lines, results, _, err = self._run_with_ledger(fake, paths)
+                self.assertEqual(results["armed"], 0)
+                self.assertEqual(results["disarmed"], 1)
+                self.assertTrue(any("HOLD #1569" in ln for ln in lines), lines)
+                self.assertIn("AESOP_REVIEW_LEDGER", err)
+            finally:
+                primary_ledger.rmdir()
+
+        with self.subTest(case="PermissionError reading existing regular primary ledger with valid home APPROVED"):
+            write_ledger(primary_ledger, [ledger_row(1569, HEAD_A, "APPROVED", repo="acme/repo")])
+            write_ledger(home_ledger, [ledger_row(1569, HEAD_A, "APPROVED", repo="acme/repo")])
+            orig_read_text = Path.read_text
+
+            def read_text_eacces(self_p, *args, **kwargs):
+                if self_p == primary_ledger:
+                    raise PermissionError("EACCES: cannot read primary ledger")
+                return orig_read_text(self_p, *args, **kwargs)
+
+            fake = FakeGh([
+                make_pr(1569, auto_merge=False, head=HEAD_A, now=self.now),
+                make_pr(1570, auto_merge=True, head=HEAD_B, now=self.now),
+            ])
+            with patch.object(Path, "read_text", read_text_eacces):
+                _, lines, results, _, err = self._run_with_ledger(fake, paths)
+            self.assertEqual(results["armed"], 0)
+            self.assertEqual(results["disarmed"], 1)
+            self.assertTrue(any("HOLD #1569" in ln for ln in lines), lines)
+            self.assertIn("AESOP_REVIEW_LEDGER", err)
+
+        with self.subTest(case="OSError in default_review_ledger_path exists() fails closed without aborting"):
+            with patch.dict(os.environ, {}, clear=False), \
+                    patch("pathlib.Path.exists", side_effect=PermissionError("stat denied")):
+                os.environ.pop("AESOP_REVIEW_LEDGER", None)
+                path = self.module.default_review_ledger_path(checkout_root=wt_repo)
+            self.assertEqual(path, wt_repo / ".aesop-review" / "ledger.jsonl")
+            orig_read_text = Path.read_text
+
+            def read_text_denied(self_p, *args, **kwargs):
+                if self_p == path:
+                    raise PermissionError("read denied")
+                return orig_read_text(self_p, *args, **kwargs)
+
+            fake = FakeGh([
+                make_pr(1569, auto_merge=False, head=HEAD_A, now=self.now),
+                make_pr(1570, auto_merge=True, head=HEAD_B, now=self.now),
+            ])
+            with patch.object(Path, "read_text", read_text_denied):
+                _, lines, results, _, err = self._run_with_ledger(fake, path)
+            self.assertEqual(results["armed"], 0)
+            self.assertEqual(results["disarmed"], 1)
+            self.assertTrue(any("HOLD #1569" in ln for ln in lines), lines)
+            self.assertIn("AESOP_REVIEW_LEDGER", err)
+
+    def test_explicit_env_ledger_stays_isolated(self):
+        wt_repo = self._init_git_repo("checkout-env")
+        fake_home = Path(self._tmp.name) / "home"
+        primary_ledger = wt_repo / ".aesop-review" / "ledger.jsonl"
+        home_ledger = fake_home / ".aesop-review" / "ledger.jsonl"
+        primary_ledger.parent.mkdir(parents=True, exist_ok=True)
+        home_ledger.parent.mkdir(parents=True, exist_ok=True)
+        write_ledger(primary_ledger, [ledger_row(1569, HEAD_A, "APPROVED", repo="acme/repo")])
+        write_ledger(home_ledger, [ledger_row(1569, HEAD_A, "APPROVED", repo="acme/repo")])
+        explicit_empty = Path(self._tmp.name) / "explicit-empty.jsonl"
+        write_ledger(explicit_empty, [])
+        with patch.dict(os.environ, {"AESOP_REVIEW_LEDGER": str(explicit_empty)}):
+            paths = self.module.default_review_ledger_paths(checkout_root=wt_repo, home_dir=fake_home)
+        self.assertEqual(paths, [explicit_empty])
+        fake = FakeGh([make_pr(1569, auto_merge=False, head=HEAD_A, now=self.now)])
+        _, _, results, _, _ = self._run_with_ledger(fake, paths)
+        self.assertEqual(results["armed"], 0)
+
+    def test_missing_both_ledgers_fails_closed(self):
+        wt_repo = self._init_git_repo("checkout-missingboth")
+        fake_home = Path(self._tmp.name) / "home"
+        fake_home.mkdir()
+        paths = self._resolve_paths(wt_repo, fake_home)
+        self.assertEqual(len(paths), 2)
+        fake = FakeGh([
+            make_pr(1569, auto_merge=False, head=HEAD_A, now=self.now),
+            make_pr(1570, auto_merge=True, head=HEAD_B, now=self.now),
+        ])
+        _, _, results, _, err = self._run_with_ledger(fake, paths)
+        self.assertEqual(results["armed"], 0)
+        self.assertEqual(results["disarmed"], 1)
+        self.assertIn("AESOP_REVIEW_LEDGER", err)
+
+    def test_dangling_home_symlink_to_absent_primary_fails_closed(self):
+        main_repo, wt_repo = self._init_git_repo("main-dangling", wt_name="wt-dangling")
+        fake_home = Path(self._tmp.name) / "home"
+        wt_ledger = wt_repo / ".aesop-review" / "ledger.jsonl"
+        primary_ledger = main_repo / ".aesop-review" / "ledger.jsonl"
+        home_ledger = fake_home / ".aesop-review" / "ledger.jsonl"
+        wt_ledger.parent.mkdir(parents=True, exist_ok=True)
+        home_ledger.parent.mkdir(parents=True, exist_ok=True)
+        write_ledger(wt_ledger, [ledger_row(1569, HEAD_A, "APPROVED", repo="acme/repo")])
+        # Keep primary_ledger absent; make home_ledger a dangling symlink targeting primary_ledger.
+        used_real_symlink = False
+        try:
+            os.symlink(str(primary_ledger), str(home_ledger))
+            used_real_symlink = True
+        except OSError:
+            pass
+
+        orig_resolve = Path.resolve
+        orig_lstat = os.lstat
+
+        def sim_resolve(self_p, strict=False):
+            if self_p == home_ledger:
+                return orig_resolve(primary_ledger, strict=strict)
+            return orig_resolve(self_p, strict=strict)
+
+        def sim_lstat(target, *args, **kwargs):
+            if Path(target) == home_ledger:
+                return orig_lstat(wt_repo)
+            return orig_lstat(target, *args, **kwargs)
+
+        def run_case():
+            paths = self._resolve_paths(wt_repo, fake_home)
+            self.assertIn(home_ledger, paths)
+            fake = FakeGh([
+                make_pr(1569, auto_merge=False, head=HEAD_A, now=self.now),
+                make_pr(1570, auto_merge=True, head=HEAD_B, now=self.now),
+            ])
+            _, lines, results, _, err = self._run_with_ledger(fake, paths)
+            self.assertEqual(results["armed"], 0, lines)
+            self.assertEqual(results["disarmed"], 1, lines)
+            self.assertTrue(any("HOLD #1569" in ln for ln in lines), lines)
+            self.assertIn("AESOP_REVIEW_LEDGER", err)
+
+        if used_real_symlink:
+            run_case()
+        else:
+            with patch.object(Path, "resolve", sim_resolve), \
+                    patch("os.lstat", sim_lstat):
+                run_case()
+
+    def test_file_not_found_race_confirmed_with_lstat_fails_closed(self):
+        wt_repo = self._init_git_repo("checkout-fnfrace")
+        fake_home = Path(self._tmp.name) / "home"
+        primary_ledger = wt_repo / ".aesop-review" / "ledger.jsonl"
+        home_ledger = fake_home / ".aesop-review" / "ledger.jsonl"
+        home_ledger.parent.mkdir(parents=True, exist_ok=True)
+        write_ledger(home_ledger, [ledger_row(1569, HEAD_A, "APPROVED", repo="acme/repo")])
+        paths = self._resolve_paths(wt_repo, fake_home)
+        orig_read_text = Path.read_text
+        orig_lstat = os.lstat
+
+        def read_text_race(self_p, *args, **kwargs):
+            if self_p == primary_ledger:
+                raise FileNotFoundError(2, "No such file or directory", str(primary_ledger))
+            return orig_read_text(self_p, *args, **kwargs)
+
+        race_cases = [
+            ("lstat succeeds after read_text FileNotFoundError (symlink/file race)",
+             lambda p: orig_lstat(wt_repo) if Path(p) == primary_ledger else orig_lstat(p)),
+            ("lstat raises PermissionError after read_text FileNotFoundError",
+             lambda p: (_ for _ in ()).throw(PermissionError("lstat denied"))
+             if Path(p) == primary_ledger else orig_lstat(p)),
+        ]
+        for label, lstat_fn in race_cases:
+            with self.subTest(case=label):
+                fake = FakeGh([
+                    make_pr(1569, auto_merge=False, head=HEAD_A, now=self.now),
+                    make_pr(1570, auto_merge=True, head=HEAD_B, now=self.now),
+                ])
+                with patch.object(Path, "is_symlink", return_value=False), \
+                        patch.object(Path, "read_text", read_text_race), \
+                        patch("os.lstat", lstat_fn):
+                    _, lines, results, _, err = self._run_with_ledger(fake, paths)
+                self.assertEqual(results["armed"], 0, lines)
+                self.assertEqual(results["disarmed"], 1, lines)
+                self.assertTrue(any("HOLD #1569" in ln for ln in lines), lines)
+                self.assertIn("AESOP_REVIEW_LEDGER", err)
+
+    def test_warn_formatter_does_not_reinvoke_resolver(self):
+        wt_repo = self._init_git_repo("checkout-once")
+        fake_home = Path(self._tmp.name) / "home"
+        fake_home.mkdir()
+        orig_paths = self.module.default_review_ledger_paths
+        calls = {"n": 0}
+
+        def counting_resolver():
+            calls["n"] += 1
+            return orig_paths(checkout_root=wt_repo, home_dir=fake_home)
+
+        fake = FakeGh([make_pr(1569, auto_merge=False, head=HEAD_A, now=self.now)])
+        _, _, results, _, err = self._run_with_ledger(fake, counting_resolver)
+        self.assertEqual(calls["n"], 1)
+        self.assertEqual(results["armed"], 0)
+        self.assertIn("AESOP_REVIEW_LEDGER", err)
+        self.assertIn(str((wt_repo / ".aesop-review" / "ledger.jsonl").name), err)
+
+
+class TestNoChecksIsolationAndRepoDedup(PrSweepTestCase):
+    def test_no_checks_holds_only_affected_pr_retains_conflict_and_keeps_others_moving(self):
+        pr1 = make_pr(1572, auto_merge=True, merge_state="DIRTY", head="1" * 40, now=self.now)
+        pr2 = make_pr(1599, auto_merge=False, merge_state="DIRTY", head="2" * 40, now=self.now)
+        pr3 = make_pr(1605, auto_merge=False, merge_state="CLEAN", head="3" * 40, now=self.now)
+        fake = FakeGh([pr1, pr2, pr3], checks_by_pr={
+            1572: [{"name": "ci", "bucket": "pass"}],
+            1599: {"error": "no checks reported on the 'fix/receipt-actor-identity' branch", "rc": 1},
+            1605: [{"name": "ci", "bucket": "pass"}],
+        })
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = self.run_sweep(fake)
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertIn("HOLD #1599", out.getvalue())
+        self.assertIn("no checks reported", out.getvalue().lower())
+        armed = [c[2] for c in fake.calls_matching("pr", "merge") if "--auto" in c]
+        self.assertEqual(armed, ["1605"])
+        events = [json.loads(l) for l in self.queue_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+        self.assertEqual({(e["pr"], e["type"]) for e in events}, {(1572, "pr.dirty"), (1599, "pr.dirty")})
+
+    def test_no_checks_distinct_from_exempt_systemic_error_aborts_and_recheck_blocks(self):
+        pr_ok = make_pr(10, auto_merge=False, head="a" * 40, now=self.now)
+        fake_ex = FakeGh([pr_ok], fail_on={("pr", "checks"): "no required checks reported on the 'f' branch"})
+        self.assertEqual(self.run_sweep(fake_ex), 0)
+        self.assertEqual(len(fake_ex.calls_matching("pr", "merge")), 1)
+        pr_bad = make_pr(12, auto_merge=False, head="b" * 40, now=self.now)
+        fake_err = FakeGh([pr_ok, pr_bad], checks_by_pr={
+            10: [{"name": "ci", "bucket": "pass"}],
+            12: {"error": "HTTP 502: bad gateway", "rc": 1},
+        })
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(self.run_sweep(fake_err), 3)
+        self.assertEqual(fake_err.calls_matching("pr", "merge"), [])
+        write_ledger(self.ledger_path, [ledger_row(10, "a" * 40, "APPROVED", repo="acme/repo")])
+        fake_nc = FakeGh([pr_ok], checks_by_pr={10: {"error": "no checks reported on the 'f' branch", "rc": 1}})
+        with patch.object(self.module, "gh", fake_nc):
+            ok, _head, reason = self.module.recheck_before_arm(
+                10, "a" * 40, repo="acme/repo", trunk="main", ledger_path=self.ledger_path)
+        self.assertFalse(ok)
+        self.assertIn("no checks", reason.lower())
+
+    def test_signal_dedup_keys_by_repo_pr_head_and_event_type(self):
+        head = "c" * 40
+        red_check = [{"name": "ci", "bucket": "fail", "startedAt": iso(60, self.now)}]
+        for repo in ("acme/repo-a", "acme/repo-b", "ACME/REPO-A"):
+            pr = make_pr(42, auto_merge=True, merge_state="DIRTY", head=head, now=self.now)
+            fake = FakeGh([pr], repo=repo, checks_by_pr={42: red_check})
+            self.assertEqual(self.run_sweep(fake), 0)
+        events = [json.loads(l) for l in self.queue_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+        self.assertEqual(len(events), 4, events)
+        self.assertEqual({(e["repo"].lower(), e["pr"], e["head"], e["type"]) for e in events}, {
+            ("acme/repo-a", 42, head, "pr.dirty"), ("acme/repo-a", 42, head, "pr.red"),
+            ("acme/repo-b", 42, head, "pr.dirty"), ("acme/repo-b", 42, head, "pr.red"),
+        })
+
+    def test_held_behind_prs_excluded_before_behind_cap(self):
+        prs = [
+            make_pr(201, auto_merge=False, merge_state="BEHIND", created_min_ago=400, updated_min_ago=60, now=self.now),
+            make_pr(202, auto_merge=False, merge_state="BEHIND", labels=["hold"], created_min_ago=300, updated_min_ago=60, now=self.now),
+            make_pr(203, merge_state="BEHIND", created_min_ago=200, updated_min_ago=60, now=self.now),
+            make_pr(204, merge_state="BEHIND", created_min_ago=100, updated_min_ago=60, now=self.now),
+        ]
+        fake = FakeGh(prs, checks_by_pr={
+            201: {"error": "no checks reported on the 'f' branch", "rc": 1},
+            202: [{"name": "ci", "bucket": "pass"}],
+            203: [{"name": "ci", "bucket": "pass"}],
+            204: [{"name": "ci", "bucket": "pass"}],
+        })
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = self.run_sweep(fake, behind_cap=2, extra_argv=["--json"])
+        self.assertEqual(rc, 0, out.getvalue())
+        summary = json.loads(out.getvalue()[out.getvalue().index("{"):])
+        behind_lines = [l for l in summary["plan"] if l.startswith("BEHIND #")]
+        self.assertEqual([l.split()[1] for l in behind_lines], ["#203", "#204"], summary["plan"])
+        self.assertEqual(summary["results"]["behind_refused"], 2, summary)
+        self.assertTrue(any(l.startswith("HOLD #201") and "no checks reported" in l for l in summary["plan"]))
+        self.assertTrue(any(l.startswith("HOLD #202") for l in summary["plan"]))
+
+    def test_no_checks_on_stacked_and_disarm_prs_leaves_behind_slot_for_checked_pr(self):
+        prs = [
+            make_pr(201, merge_state="BEHIND", created_min_ago=300, now=self.now,
+                    auto_merge=False, base="feature-203"),
+            make_pr(202, merge_state="BEHIND", created_min_ago=200, now=self.now),
+            make_pr(203, merge_state="BEHIND", created_min_ago=100, now=self.now),
+        ]
+        no_checks = {"error": "no checks reported", "rc": 1}
+        fake = FakeGh(prs, checks_by_pr={201: no_checks, 202: no_checks,
+                                         203: [{"name": "ci", "bucket": "pass"}]})
+        write_ledger(self.ledger_path, [ledger_row(203, prs[2]["headRefOid"], "APPROVED")])
+        with patch.object(self.module, "gh", fake):
+            actions = self.module.build_plan(prs, fake.repo, self.now, self.queue_path,
+                                             behind_cap=1, review_ledger=self.ledger_path)
+        self.assertCountEqual([(a["pr"], a["kind"]) for a in actions],
+                              [(201, "stacked"), (202, "disarm"), (203, "behind")])
+
+    def test_malformed_queue_repo_warns_with_line_number_and_does_not_abort(self):
+        head = "d" * 40
+        self.queue_path.write_text(
+            json.dumps({"type": "pr.dirty", "repo": 12345, "pr": 42, "head": head}) + "\n"
+            + json.dumps({"type": "pr.red", "repo": ["bad"], "pr": 42, "head": head}) + "\n",
+            encoding="utf-8",
+        )
+        pr = make_pr(42, auto_merge=True, merge_state="DIRTY", head=head, now=self.now)
+        fake = FakeGh([pr], repo="acme/repo-a",
+                      checks_by_pr={42: [{"name": "ci", "bucket": "fail", "startedAt": iso(60, self.now)}]})
+        err = io.StringIO()
+        with redirect_stderr(err):
+            rc = self.run_sweep(fake)
+        self.assertEqual(rc, 0, err.getvalue())
+        self.assertIn("line 1", err.getvalue())
+        self.assertIn("line 2", err.getvalue())
+        events = [json.loads(l) for l in self.queue_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+        a_events = [(e["repo"], e["pr"], e["type"]) for e in events if e.get("repo") == "acme/repo-a"]
+        self.assertEqual(set(a_events), {("acme/repo-a", 42, "pr.dirty"), ("acme/repo-a", 42, "pr.red")})
+
+
+class TestReposManifestLoaderAndGuards(PrSweepTestCase):
+    def test_manifest_rejects_explicit_null_hold_lists(self):
+        path = Path(self._tmp.name) / "repos.json"
+        for field in ("held_matt_prs", "held_prs", "prs"):
+            with self.subTest(field=field):
+                path.write_text(json.dumps([{"repo": "acme/a", field: None}]), encoding="utf-8")
+                with self.assertRaisesRegex(self.module.ManifestError, field):
+                    self.module.load_repos_manifest(path)
+
+    def test_list_open_prs_requires_merge_state_and_nullable_auto_merge_request(self):
+        row = make_pr(11, auto_merge=False)
+        with patch.object(self.module, "gh", return_value=[row]):
+            self.assertEqual(self.module.list_open_prs("acme/a"), [row])
+        for field, invalid_values in (("mergeStateStatus", [None, "", 1]), ("autoMergeRequest", [False, []])):
+            missing = row.copy()
+            del missing[field]
+            for bad in [missing] + [dict(row, **{field: v}) for v in invalid_values]:
+                with self.subTest(row=bad), patch.object(self.module, "gh", return_value=[row, bad]):
+                    with self.assertRaisesRegex(self.module.GhError, field):
+                        self.module.list_open_prs("acme/a")
+
+    def test_manifest_rejects_null_held_matt_flag(self):
+        path = Path(self._tmp.name) / "repos.json"
+        path.write_text(json.dumps([{"repo": "acme/a", "held_matt": None}]), encoding="utf-8")
+        with self.assertRaisesRegex(self.module.ManifestError, "held_matt must be a boolean"):
+            self.module.load_repos_manifest(path)
+
+    def test_list_open_prs_rejects_malformed_labels(self):
+        for labels in ({"name": "held-matt"}, 1, None, ["held-matt"], [{}], [{"name": 1}]):
+            row = {"number": 11, "labels": labels}
+            with self.subTest(labels=labels), patch.object(self.module, "gh", return_value=[row]):
+                with self.assertRaises(self.module.GhError):
+                    self.module.list_open_prs("acme/a")
+
+    def test_empty_repo_lists_rejected_but_all_excluded_manifest_is_valid(self):
+        path = Path(self._tmp.name) / "repos.json"
+        path.write_text(json.dumps([{"repo": "acme/old", "archived": True}]), encoding="utf-8")
+        self.assertEqual(self.module.load_repos_manifest(path),
+                         ([], [{"repo": "acme/old", "reason": "archived"}], []))
+        for doc in ([], {"repos": []}):
+            with self.subTest(doc=doc):
+                path.write_text(json.dumps(doc), encoding="utf-8")
+                with self.assertRaises(self.module.ManifestError):
+                    self.module.load_repos_manifest(path)
+
+    def test_unknown_pr_lifecycle_status_rejects_manifest(self):
+        path = Path(self._tmp.name) / "repos.json"
+        for field in ("status", "lifecycle_state", "state"):
+            with self.subTest(field=field):
+                repos = [{"repo": "acme/a", "prs": [{"pr": 10, field: "HELD_MAT"}]}]
+                path.write_text(json.dumps(repos), encoding="utf-8")
+                with self.assertRaises(self.module.ManifestError):
+                    self.module.load_repos_manifest(path)
+
+    def test_held_matt_disarms_unapproved_fresh_head_for_either_label_source(self):
+        listed = make_pr(11, auto_merge=False, labels=["held-matt"], head=HEAD_A)
+        fresh = make_pr(12, auto_merge=True, head=HEAD_B)
+        fake = FakeGh([listed, fresh], view_by_pr={
+            11: {"headRefOid": HEAD_B, "autoMergeRequest": fresh["autoMergeRequest"], "labels": []},
+            12: {"labels": [{"name": "held-matt"}]},
+        })
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = self.run_sweep(fake, verdicts=[ledger_row(11, HEAD_A, "APPROVED")])
+        self.assertEqual(rc, 0)
+        self.assertCountEqual([call[2:4] for call in fake.calls_matching("pr", "merge")],
+                              [("11", "--disable-auto"), ("12", "--disable-auto")])
+        for num in (11, 12):
+            self.assertIn("HOLD #%d (HELD_MATT" % num, out.getvalue())
+
+    def test_held_matt_disarms_approved_fresh_head_for_either_label_source(self):
+        listed_hold = make_pr(13, auto_merge=False, labels=["held-matt"])
+        fresh_hold = make_pr(14, auto_merge=True)
+        fake = FakeGh([listed_hold, fresh_hold], view_by_pr={
+            13: {"labels": [], "autoMergeRequest": fresh_hold["autoMergeRequest"]},
+            14: {"labels": [{"name": "held-matt"}]},
+        })
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(self.run_sweep(fake), 0)
+        self.assertCountEqual([call[2:4] for call in fake.calls_matching("pr", "merge")],
+                              [("13", "--disable-auto"), ("14", "--disable-auto")])
+        for num in (13, 14):
+            self.assertIn("HOLD #%d (HELD_MATT" % num, out.getvalue())
+            self.assertIn("DISARM #%d (HELD_MATT" % num, out.getvalue())
+
+    def test_load_repos_manifest_valid_schema_and_fail_closed_rejections(self):
+        good = Path(self._tmp.name) / "repos.json"
+        good.write_text(json.dumps({"default_owner": "acme", "repos": [
+            {"name": "active-a", "held_matt_prs": [10],
+             "prs": [{"pr": 11, "number": 11, "lifecycle_state": "HELD_MATT"}]},
+            {"repo": "acme/active-b"},
+            {"repo": "acme/old-arch", "archived": True},
+            {"repo": "acme/old-rem", "status": "REMOVED"},
+            {"repo": "acme/repo-held", "status": "HELD_MATT"},
+        ]}), encoding="utf-8")
+        active, excluded, held_repos = self.module.load_repos_manifest(good)
+        self.assertEqual(active, [
+            {"repo": "acme/active-a", "held_matt_prs": frozenset({10, 11})},
+            {"repo": "acme/active-b", "held_matt_prs": frozenset()},
+        ])
+        self.assertEqual({e["repo"] for e in excluded}, {"acme/old-arch", "acme/old-rem"})
+        self.assertEqual(held_repos, ["acme/repo-held"])
+        for blank in ("", "   "):
+            with self.assertRaises(self.module.ManifestError):
+                self.module.load_repos_manifest(blank)
+        bad_payloads = [
+            None, "{bad", '{"repos":[],"repos":[]}', '{"repos":[{"repo":"acme/a","x":NaN}]}',
+            '[{"name":"no-owner"}]', json.dumps([{"repo": "acme/a"}, {"repo": "ACME/A"}]),
+            json.dumps([{"repo": "acme/a", "archived": "yes"}]),
+            json.dumps([{"repo": "acme/a", "status": "BOGUS"}]),
+            json.dumps([{"repo": "acme/a", "archived": True, "status": "ACTIVE"}]),
+            json.dumps([{"repo": "acme/a", "held_matt_prs": [True]}]),
+            json.dumps([{"repo": "acme/a", "name": "acme/b"}]),
+            json.dumps([{"repo": "acme/a", "name": "b"}]),
+            json.dumps([{"repo": "acme/a", "owner": "beta"}]),
+            json.dumps([{"repo": "acme/a", "status": "ACTIVE", "lifecycle_state": "HELD_MATT"}]),
+            json.dumps([{"repo": "acme/a", "archived": False, "isArchived": True}]),
+            json.dumps([{"repo": "acme/a", "prs": [{"pr": 10, "number": 11, "held_matt": True}]}]),
+        ]
+        for idx, raw in enumerate(bad_payloads):
+            p = Path(self._tmp.name) / ("bad_%d.json" % idx)
+            if raw is not None:
+                p.write_text(raw, encoding="utf-8")
+            with self.assertRaises(self.module.ManifestError, msg=f"case {idx} must fail closed"):
+                self.module.load_repos_manifest(p)
+
+    def test_default_branch_reject_archived_and_list_open_prs_shape_guards(self):
+        with patch.object(self.module, "gh", return_value={"defaultBranchRef": {"name": "main"}, "isArchived": False}):
+            self.assertEqual(self.module.default_branch("acme/a", reject_archived=True), "main")
+        for bad_view in (
+            {"defaultBranchRef": {"name": "main"}, "isArchived": True},
+            {"defaultBranchRef": {"name": "main"}, "isArchived": None},
+            {"defaultBranchRef": {"name": "main"}, "isArchived": "false"},
+            {"defaultBranchRef": {"name": "main"}},
+            "not-a-dict",
+        ):
+            with patch.object(self.module, "gh", return_value=bad_view):
+                with self.assertRaises(self.module.GhError, msg=repr(bad_view)):
+                    self.module.default_branch("acme/a", reject_archived=True)
+        for bad_list in ({}, "[]", [{"title": "missing-number"}], [{"number": True}]):
+            with patch.object(self.module, "gh", return_value=bad_list):
+                with self.assertRaises(self.module.GhError, msg=repr(bad_list)):
+                    self.module.list_open_prs("acme/a")
+
+    def test_held_matt_label_holds_pr_without_arming_or_signaling(self):
+        pr_held = make_pr(11, auto_merge=False, merge_state="DIRTY", head="2" * 40,
+                          labels=["held-matt"], now=self.now)
+        pr_ok = make_pr(12, auto_merge=False, head="3" * 40, now=self.now)
+        fake = FakeGh([pr_held, pr_ok])
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = self.run_sweep(fake)
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertIn("HOLD #11 (HELD_MATT", out.getvalue())
+        self.assertEqual([c[2] for c in fake.calls_matching("pr", "merge")], ["12"])
+        self.assertFalse(self.queue_path.exists())
+        write_ledger(self.ledger_path, [ledger_row(11, "2" * 40, "APPROVED", repo="acme/repo")])
+        with patch.object(self.module, "gh", fake):
+            ok, _head, reason = self.module.recheck_before_arm(
+                11, "2" * 40, repo="acme/repo", trunk="main", ledger_path=self.ledger_path)
+        self.assertFalse(ok)
+        self.assertIn("HELD_MATT", reason)
 
 
 if __name__ == "__main__":
