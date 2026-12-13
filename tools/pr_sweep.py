@@ -213,6 +213,11 @@ PR_LIST_LIMIT = 1000
 # gh's answer when a branch has no required checks configured. It is an
 # empty set, not a read failure.
 NO_REQUIRED_CHECKS_MARK = "no required checks"
+NO_CHECKS_MARK = "no checks reported"
+
+
+def _norm_repo_key(repo):
+    return repo.strip().lower() if isinstance(repo, str) else ""
 
 
 def list_open_prs(repo=None):
@@ -248,30 +253,39 @@ def default_branch(repo=None):
     return name
 
 
-def get_required_checks(pr_number, repo=None):
-    """Return the REQUIRED checks for pr_number. A branch with no required
-    checks configured yields []. Any other gh error (timeout, auth, 5xx,
-    unparseable output) raises GhError: an unreadable check state must never
-    be read as "no failing check", because the caller would then skip the
-    stuck-red signal on a guess. The caller turns GhError into exit 3 with
-    nothing acted on.
-    """
+def classify_required_checks(pr_number, repo=None):
+    """Return (checks_list, status) where status is 'ok', 'exempt' (verified no
+    required checks), or 'no_checks' (branch has zero checks reported). Any
+    systemic gh error (timeout, auth, 5xx, unexpected output) raises GhError."""
     args = ["pr", "checks", str(pr_number), "--required", "--json",
             "name,bucket,completedAt,startedAt"]
     if repo:
         args += ["--repo", repo]
     result = gh(*args)
     if isinstance(result, list):
-        return result
+        return result, ("ok" if result else "exempt")
     if isinstance(result, dict) and "error" in result:
-        if NO_REQUIRED_CHECKS_MARK in str(result["error"]).lower():
-            return []
+        low = str(result["error"]).lower()
+        if NO_REQUIRED_CHECKS_MARK in low:
+            return [], "exempt"
+        if NO_CHECKS_MARK in low:
+            return [], "no_checks"
         raise GhError("pr checks #%s failed: %s" % (pr_number, result["error"]))
-    if result == "":
-        return []
-    if isinstance(result, str) and NO_REQUIRED_CHECKS_MARK in result.lower():
-        return []
+    if isinstance(result, str):
+        low = result.lower()
+        if NO_REQUIRED_CHECKS_MARK in low:
+            return [], "exempt"
+        if NO_CHECKS_MARK in low:
+            return [], "no_checks"
     raise GhError("pr checks #%s returned unexpected output: %r" % (pr_number, result))
+
+
+def get_required_checks(pr_number, repo=None):
+    """Return the REQUIRED checks for pr_number (verified exemption yields [])."""
+    checks, status = classify_required_checks(pr_number, repo=repo)
+    if status == "no_checks":
+        raise GhError("pr checks #%s failed: no checks reported" % pr_number)
+    return checks
 
 
 _GIT_SCRUB_ENV_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE")
@@ -599,6 +613,12 @@ def recheck_before_arm(pr_number, planned_head, *, repo, trunk, ledger_path):
         changes.append("base is %r, not %r" % (state["baseRefName"], trunk))
     if state.get("autoMergeRequest"):
         changes.append("auto-merge already armed")
+    try:
+        _checks, check_state = classify_required_checks(pr_number, repo)
+    except GhError as exc:
+        return False, head, "gh read failed: %s" % exc
+    if check_state == "no_checks":
+        changes.append("no checks reported")
     ledger_row_lists, ledger_error = load_review_ledgers(ledger_path)
     if ledger_error:
         changes.append("review ledger unreadable: %s" % ledger_error)
@@ -748,24 +768,32 @@ def minutes_since(iso_ts, now):
     return (now - ts).total_seconds() / 60.0
 
 
-def read_existing_keys(queue_path, event_type):
-    """(pr, head) pairs already recorded for event_type -- the dedupe key."""
+def read_existing_keys(queue_path, event_type, repo=None):
+    """(pr, head) pairs already recorded for (repo, event_type) -- the dedupe key."""
     keys = set()
     if not queue_path.exists():
         return keys
     try:
-        text = queue_path.read_text(encoding="utf-8", errors="replace")
+        text = queue_path.read_text(encoding="utf-8", errors="replace").lstrip("\ufeff")
     except OSError:
         return keys
-    for line in text.splitlines():
-        line = line.strip()
+    target_repo = _norm_repo_key(repo)
+    for lineno, raw_line in enumerate(text.splitlines(), 1):
+        line = raw_line.strip()
         if not line:
             continue
         try:
             obj = json.loads(line)
         except (json.JSONDecodeError, ValueError):
             continue
-        if obj.get("type") == event_type:
+        if not isinstance(obj, dict) or obj.get("type") != event_type:
+            continue
+        row_repo = obj.get("repo")
+        if row_repo is not None and not isinstance(row_repo, str):
+            print("WARN: ignoring malformed repo field in %s line %d: %r"
+                  % (queue_path, lineno, row_repo), file=sys.stderr)
+            continue
+        if _norm_repo_key(row_repo) == target_repo:
             keys.add((obj.get("pr"), obj.get("head")))
     return keys
 
@@ -858,31 +886,44 @@ def build_plan(open_prs, repo, now, queue_path, behind_cap=DEFAULT_BEHIND_CAP,
             actions.append({"kind": "hold", "pr": num, "url": p.get("url", ""), "head": head,
                             "reason": "no review verdict for head %s" % head[:12]})
 
-    # (b) BEHIND, cap behind_cap, oldest (by createdAt) first, 20-min throttle
-    behind_eligible = []
-    for p in open_prs:
-        if p.get("mergeStateStatus") != "BEHIND":
-            continue
-        age = minutes_since(p.get("updatedAt"), now)
-        if age is not None and age < BEHIND_THROTTLE_MIN:
-            continue
-        behind_eligible.append(p)
-    behind_eligible.sort(key=lambda p: p.get("createdAt") or "")
-    for p in behind_eligible[:behind_cap]:
-        actions.append({"kind": "behind", "pr": p["number"], "url": p.get("url", "")})
-
-    # (c) stuck red, (d) DIRTY
-    red_keys = read_existing_keys(queue_path, "pr.red")
-    dirty_keys = read_existing_keys(queue_path, "pr.dirty")
+    # (c) stuck red, (d) DIRTY -- classified before (b) BEHIND so held PRs
+    # (including no-checks holds) never consume behind_cap slots.
+    red_keys = read_existing_keys(queue_path, "pr.red", repo=repo)
+    dirty_keys = read_existing_keys(queue_path, "pr.dirty", repo=repo)
+    signal_actions = []
+    no_checks_nums = set()
     for p in open_prs:
         num = p["number"]
         head = p.get("headRefOid", "") or ""
 
         if p.get("mergeStateStatus") == "DIRTY" and (num, head) not in dirty_keys:
-            actions.append({"kind": "signal", "type": "pr.dirty", "pr": num,
-                             "head": head, "url": p.get("url", ""), "checks": []})
+            signal_actions.append({"kind": "signal", "type": "pr.dirty", "pr": num,
+                                   "head": head, "url": p.get("url", ""), "checks": []})
 
-        checks = get_required_checks(num, repo)
+        checks, check_state = classify_required_checks(num, repo)
+        if check_state == "no_checks":
+            no_checks_nums.add(num)
+            handled = False
+            for idx, act in enumerate(actions):
+                if act.get("pr") != num:
+                    continue
+                if act["kind"] == "arm":
+                    actions[idx] = {"kind": "hold", "pr": num, "url": p.get("url", ""),
+                                    "head": head, "reason": "no checks reported"}
+                    handled = True
+                    break
+                if act["kind"] == "hold":
+                    if "no checks reported" not in act.get("reason", ""):
+                        act["reason"] = act["reason"] + "; no checks reported"
+                    handled = True
+                    break
+                if act["kind"] in ("disarm", "stacked"):
+                    handled = True
+                    break
+            if not handled:
+                actions.append({"kind": "hold", "pr": num, "url": p.get("url", ""),
+                                "head": head, "reason": "no checks reported"})
+            continue
         failing = [c for c in checks if c.get("bucket") == "fail"]
         if not failing:
             continue
@@ -892,8 +933,23 @@ def build_plan(open_prs, repo, now, queue_path, behind_cap=DEFAULT_BEHIND_CAP,
             continue
         if (num, head) in red_keys:
             continue
-        actions.append({"kind": "signal", "type": "pr.red", "pr": num, "head": head,
-                         "url": p.get("url", ""), "checks": [c.get("name", "") for c in failing]})
+        signal_actions.append({"kind": "signal", "type": "pr.red", "pr": num, "head": head,
+                               "url": p.get("url", ""), "checks": [c.get("name", "") for c in failing]})
+
+    # (b) BEHIND, cap behind_cap, oldest (by createdAt) first, 20-min throttle
+    held_nums = no_checks_nums | {a["pr"] for a in actions if a["kind"] == "hold"}
+    behind_eligible = []
+    for p in open_prs:
+        if p["number"] in held_nums or p.get("mergeStateStatus") != "BEHIND":
+            continue
+        age = minutes_since(p.get("updatedAt"), now)
+        if age is not None and age < BEHIND_THROTTLE_MIN:
+            continue
+        behind_eligible.append(p)
+    behind_eligible.sort(key=lambda p: p.get("createdAt") or "")
+    for p in behind_eligible[:behind_cap]:
+        actions.append({"kind": "behind", "pr": p["number"], "url": p.get("url", "")})
+    actions.extend(signal_actions)
 
     # (e) zero-check armed PRs: reads only here, writes happen in execute_plan.
     # A PR being disarmed by the review gate is not also zero-check handled.
