@@ -1052,6 +1052,7 @@ class TestWaveSchedulerOutcomeReconciliation(unittest.TestCase):
         rows = [
             ("cross_repo", lambda td: {"preflight_ok": True, "aborted": False, "built": [{"slug": "feat/ok", "verified": True, "testExit": 0}], "shipped": ["feat/ok"], "shipped_repos": [{"repo": str(Path(td) / "other_repo"), "committed": True, "sha": "bad"}]}, False, ("FAILED", "git_ship", "missing_shipped_repo_result", False, "todo", "FAILED", "todo", 0)),
             ("cwd_outside_repo", lambda td: {"preflight_ok": True, "aborted": False, "built": [{"slug": "feat/ok", "verified": True, "testExit": 0}], "shipped": ["feat/ok"], "shipped_repos": [{"repo": str(Path(td) / "other_repo"), "committed": True, "sha": "wrong"}, {"repo": str(REPO), "committed": True, "error": "git_push_failed"}]}, False, ("FAILED", "git_ship", "git_push_failed", False, "todo", "FAILED", "todo", 0)),
+            ("contradictory_verify", lambda td: {"preflight_ok": True, "aborted": False, "built": [{"slug": "feat/ok", "verified": True, "testExit": 1}], "shipped": ["feat/ok"], "shipped_repos": [{"repo": str(REPO), "committed": True, "sha": "bad1"}]}, False, ("FAILED", "verify", "test_exit_1", False, "todo", "FAILED", "todo", 0)),
             ("abort_after_ship", lambda td: {"preflight_ok": True, "aborted": True, "abort_reason": "late_halt", "built": [{"slug": "feat/ok", "verified": True, "testExit": 0}], "shipped": ["feat/ok"], "shipped_repos": [{"repo": str(REPO), "committed": True, "sha": "s1"}]}, False, ("SUCCESS", "shipped", None, True, "in_progress", "PARTIAL", "in_progress", 1)),
             ("abort_before_ship", lambda td: {"preflight_ok": True, "aborted": True, "abort_reason": "halt_pre_ship", "built": [{"slug": "feat/ok", "verified": True, "testExit": 0}], "shipped": [], "shipped_repos": []}, False, ("FAILED", "wave_abort", "halt_pre_ship", False, "todo", "FAILED", "todo", 0)),
             ("unmapped", lambda td: {"preflight_ok": True, "aborted": False, "built": [{"slug": "feat/ok", "verified": True, "testExit": 0}], "shipped": ["feat/ok", "ghost"], "shipped_repos": [{"repo": str(REPO), "committed": True, "sha": "s2"}]}, False, ("SUCCESS", "shipped", None, True, "in_progress", "PARTIAL", "in_progress", 1)),
@@ -1074,6 +1075,7 @@ class TestWaveSchedulerOutcomeReconciliation(unittest.TestCase):
                 rec = rep["item_outcomes"][0]
                 self.assertEqual((rec["outcome"], rec["stage"], rec["reason"], rec["shipped"], rec["tracker_status"], rep["outcome"], json.loads(tr.read_text(encoding="utf-8"))["items"][0]["status"], len(rep["items_shipped"])), exp, msg=f"{name}: {rep}")
                 self.assertFalse(rep["success"])
+                if not exp[3]: self.assertIsNone(rep.get("sha"))
                 if name == "unmapped": self.assertEqual((rep.get("tracker_update_error"), rep.get("tracker_unmapped_slugs")), ("unmapped_slugs", ["ghost"]))
                 if fail_emit: self.assertEqual(rep.get("error"), "emit_boom")
 

@@ -736,6 +736,8 @@ def _match_item_repo_ship(
     return (False, err) if err else ((True, None) if all(rec.get("committed") or rec.get("no_changes") for rec in matches) else (False, "repo_not_committed"))
 
 
+def _is_verified_build(b: Any) -> bool: return isinstance(b, dict) and b.get("verified") is True and type(b.get("testExit")) is int and b.get("testExit") == 0
+
 def _build_items_shipped(
     wave_result: Dict[str, Any],
     backend_name: str,
@@ -758,7 +760,7 @@ def _build_items_shipped(
         if isinstance(slug, dict):  # tolerate dict-shaped fakes
             slug = slug.get("slug", "unknown")
         b = built_by_slug.get(slug, {})
-        if slug in blocked_set or not b or not b.get("verified", False) or not _match_item_repo_ship(item_by_slug.get(slug), b, wave_result)[0]:
+        if slug in blocked_set or not _is_verified_build(b) or not _match_item_repo_ship(item_by_slug.get(slug), b, wave_result)[0]:
             continue
         shipped_slugs.append(slug)
         items_shipped.append({
@@ -975,7 +977,7 @@ def _reconcile_selected_items(
         else:
             b = built_map.get(slug)
             te = b.get("testExit") if isinstance(b, dict) else None
-            ver = bool(b.get("verified", False)) if isinstance(b, dict) else False
+            ver = _is_verified_build(b)
             if slug in blocked_map:
                 rec = (OUTCOME_FAILED, "tracker", "unmapped_slug" if is_unmapped else tracker_write_error, ver, te, False, "unmapped" if is_unmapped else "update_failed") if (is_unmapped or tracker_write_error is not None) else (OUTCOME_BLOCKED, "orchestrator_gate", blocked_map[slug], ver, te, False, "blocked")
             elif not ver:
@@ -1068,16 +1070,12 @@ def _phase_run_wave_and_process(
             wave_result,
         )
 
-        # Ship sha comes from the per-repo ship results (no top-level sha key).
-        repo_results = wave_result.get("shipped_repos") or []
-        sha = next((r.get("sha") for r in repo_results if isinstance(r, dict) and r.get("sha") and not r.get("error")), None)
-        branch = None  # run_wave ships on the current branch; scheduler does not switch branches
-
-        item_outcomes = _reconcile_selected_items(
-            selected_items, fail_reasons, wave_result, shipped_slugs,
-            blocked_lane, tracker_write_error, tracker_unmapped, wave_ok,
-        )
+        item_outcomes = _reconcile_selected_items(selected_items, fail_reasons, wave_result, shipped_slugs, blocked_lane, tracker_write_error, tracker_unmapped, wave_ok)
         wave_outcome = _derive_wave_outcome(item_outcomes, wave_ok, tracker_update_error, tracker_unmapped)
+        ok_slugs = {o["slug"] for o in item_outcomes if o["outcome"] == OUTCOME_SUCCESS}
+        ok_keys: Set[str] = set().union(*[(_norm_repo_keys(it.get("repo"))[0] or set()) if it.get("repo") not in (None, "", ".") else {".", str(REPO), str(REPO.resolve())} for it in selected_items if it.get("slug") in ok_slugs])
+        sha = next((r.get("sha") for r in (wave_result.get("shipped_repos") or []) if isinstance(r, dict) and r.get("sha") and not r.get("error") and ((_norm_repo_keys(r.get("repo"))[0] or set()) & ok_keys)), None)
+        branch = None  # run_wave ships on the current branch; scheduler does not switch branches
 
         return emit_report(
             phase="dispatch",
