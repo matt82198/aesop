@@ -159,10 +159,9 @@ class ShipCapableFakeDriver(AgentDriver):
             )
         if command.strip() == "git rev-parse HEAD":
             return CommandResult(exit_code=0, stdout="f" * 40)
-        if command.strip() == "git symbolic-ref --quiet HEAD":
-            return CommandResult(exit_code=0, stdout="refs/heads/main\n")
-        if command.strip().startswith("git ls-remote "):
-            return CommandResult(exit_code=0, stdout=f"{'f' * 40}\trefs/heads/main\n")
+        if command.strip() == "git symbolic-ref --quiet HEAD": return CommandResult(exit_code=0, stdout="refs/heads/main\n")
+        if command.strip() == "git config --list -z": return CommandResult(exit_code=0, stdout="branch.main.remote\norigin\0branch.main.merge\nrefs/heads/main\0")
+        if command.strip().startswith("git ls-remote "): return CommandResult(exit_code=0, stdout=f"{'f' * 40}\trefs/heads/main\n")
         if command.startswith("git"):
             return CommandResult(exit_code=0, stdout="OK")
         # The item's test command.
