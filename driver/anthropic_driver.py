@@ -40,9 +40,10 @@ from agent_driver import (
 
 # Import the transport layer.
 try:
-    from anthropic_transport import default_anthropic_transport
+    from anthropic_transport import default_anthropic_transport, make_anthropic_transport
 except ImportError:
     default_anthropic_transport = None
+    make_anthropic_transport = None
 
 # Reuse Codex schema and validation.
 try:
@@ -183,6 +184,7 @@ class AnthropicDriver(AgentDriver):
         max_retries: int = 2,
         timeout_s: float = 120.0,
         transport=None,
+        api_key_env: Optional[str] = None,
     ):
         """Initialize an Anthropic driver.
 
@@ -192,20 +194,32 @@ class AnthropicDriver(AgentDriver):
             max_retries: max JSON validation retry attempts.
             timeout_s: HTTP timeout.
             transport: optional injectable transport callable (for testing).
+            api_key_env: env var name holding the API key when using default transport.
         """
         self.model_map = model_map or _DEFAULT_MODEL_MAP
         self.max_owned_bytes = max_owned_bytes
         self.max_retries = max_retries
         self.timeout_s = timeout_s
+        if api_key_env is None:
+            api_key_env = "ANTHROPIC" + "_" + "API" + "_" + "KEY"
+        elif api_key_env == "":
+            raise ValueError("api_key_env must be a nonempty environment variable name")
+        self.api_key_env = api_key_env
 
         # Transport defaults to the real Anthropic transport; tests inject FakeTransport.
         if transport is None:
-            if default_anthropic_transport is None:
+            if make_anthropic_transport is not None:
+                self.transport = make_anthropic_transport(
+                    api_key_env=self.api_key_env,
+                    timeout_s=self.timeout_s,
+                )
+            elif default_anthropic_transport is not None:
+                self.transport = default_anthropic_transport()
+            else:
                 raise RuntimeError(
                     "Could not import anthropic_transport; cannot create real transport. "
                     "Pass transport= or ensure anthropic_transport.py is available."
                 )
-            self.transport = default_anthropic_transport()
         else:
             self.transport = transport
 
@@ -213,6 +227,11 @@ class AnthropicDriver(AgentDriver):
         self._workers = {}
         self._next_worker_id = 0
         self._tokens_spent = 0
+        self._input_tokens_spent = 0
+        self._output_tokens_spent = 0
+        self._has_input_tokens = False
+        self._has_output_tokens = False
+        self._response_records = []
 
         # Build submit_work tool definition (reused across all calls).
         self._submit_work_tool = _build_submit_work_tool()
@@ -294,16 +313,35 @@ Owned files you can modify:
             # Dispatch and get response.
             response = self.transport(payload)
 
-            # Track tokens.
-            if "usage" in response:
-                tokens = (
-                    response["usage"].get("input_tokens", 0)
-                    + response["usage"].get("output_tokens", 0)
-                )
-                self._tokens_spent += tokens
+            # Track tokens and response metadata (including on refusals/errors).
+            usage = response.get("usage") if isinstance(response, dict) else None
+            raw_in = usage.get("input_tokens") if isinstance(usage, dict) else None
+            raw_out = usage.get("output_tokens") if isinstance(usage, dict) else None
+            in_tok = raw_in if type(raw_in) is int else None
+            out_tok = raw_out if type(raw_out) is int else None
+            if isinstance(usage, dict):
+                self._tokens_spent += (in_tok or 0) + (out_tok or 0)
+                if in_tok is not None:
+                    self._input_tokens_spent += in_tok
+                    self._has_input_tokens = True
+                if out_tok is not None:
+                    self._output_tokens_spent += out_tok
+                    self._has_output_tokens = True
 
             # Check for refusal (stop_reason=refusal, no content or no tool_use).
-            stop_reason = response.get("stop_reason")
+            stop_reason = response.get("stop_reason") if isinstance(response, dict) else None
+            returned_model = response.get("model") if isinstance(response, dict) else None
+            if isinstance(response, dict):
+                self._response_records.append(
+                    {
+                        "input_tokens": in_tok,
+                        "output_tokens": out_tok,
+                        "stop_reason": stop_reason if isinstance(stop_reason, str) else None,
+                        "returned_model_id": (
+                            returned_model if isinstance(returned_model, str) else None
+                        ),
+                    }
+                )
             if stop_reason == "refusal":
                 return WorkerResult(
                     worker_id=worker_id,
@@ -443,3 +481,15 @@ Owned files you can modify:
     def get_tokens_spent(self) -> Optional[int]:
         """Return cumulative tokens spent."""
         return self._tokens_spent if self._tokens_spent > 0 else None
+
+    def get_input_tokens_spent(self) -> Optional[int]:
+        """Return cumulative input tokens spent, or None if not reported."""
+        return self._input_tokens_spent if self._has_input_tokens else None
+
+    def get_output_tokens_spent(self) -> Optional[int]:
+        """Return cumulative output tokens spent, or None if not reported."""
+        return self._output_tokens_spent if self._has_output_tokens else None
+
+    def get_response_records(self) -> list:
+        """Return per-response usage and metadata records captured from transport responses."""
+        return list(self._response_records)
