@@ -714,14 +714,60 @@ class StoreFramingAndRecoveryTests(unittest.TestCase):
         observed = []
 
         def spy_fsync(fd):
-            observed.append((day1.read_bytes().endswith(b"\n"), day2.exists()))
+            observed.append((
+                os.path.samestat(os.fstat(fd), day1.stat()),
+                day1.read_bytes().endswith(b"\n"),
+                day2.exists(),
+            ))
             return real_fsync(fd)
 
         with mock.patch("event_store.store.os.fsync", side_effect=spy_fsync):
             ev2 = Store(root).append("note", "o", "two", ts="2026-10-02T09:00:00Z")
         self.assertEqual(ev2["seq"], 2)
-        self.assertEqual(observed, [(True, False)])
+        self.assertEqual(observed, [(True, True, False)])
         self.assertEqual(Store(root).verify(), [])
+
+    def test_f7_joined_records_and_non_object_lines_refused_by_verify_load_and_append(self):
+        same_day = [
+            ("one", "2026-10-01T10:00:00Z"),
+            ("two", "2026-10-01T11:00:00Z"),
+            ("three", "2026-10-01T12:00:00Z"),
+        ]
+        two_day = [
+            ("one", "2026-10-01T10:00:00Z"),
+            ("two", "2026-10-01T11:00:00Z"),
+            ("three", "2026-10-02T09:00:00Z"),
+        ]
+        cases = [
+            ("same-day-joined-1-2-before-valid-3", same_day,
+             lambda ls: ls[0] + ls[1] + b"\n" + ls[2] + b"\n"),
+            ("same-day-space-joined-1-2-before-valid-3", same_day,
+             lambda ls: ls[0] + b" " + ls[1] + b"\n" + ls[2] + b"\n"),
+            ("same-day-cr-joined-1-2-before-valid-3", same_day,
+             lambda ls: ls[0] + b"\r" + ls[1] + b"\n" + ls[2] + b"\n"),
+            ("earlier-day-joined-1-2-later-day-valid-3", two_day,
+             lambda ls: ls[0] + ls[1] + b"\n"),
+            ("tail-joined-2-3", same_day,
+             lambda ls: ls[0] + b"\n" + ls[1] + ls[2] + b"\n"),
+            ("non-object-json-line-before-valid-tail", same_day[:2],
+             lambda ls: b"[1,2]\n" + ls[1] + b"\n"),
+        ]
+        for label, events, mutate in cases:
+            with self.subTest(case=label):
+                root = self._seed("f7-" + label, events)
+                day = root / "events" / "2026-10-01.jsonl"
+                lines = day.read_bytes().split(b"\n")[:-1]
+                day.write_bytes(mutate(lines))
+                before_day = day.read_bytes()
+                before_meta = (root / "store.json").read_bytes()
+                problems = Store(root).verify()
+                self.assertTrue(any("2026-10-01.jsonl:" in p for p in problems), problems)
+                with self.assertRaises(StoreError):
+                    Store(root).load()
+                with self.assertRaises(StoreError):
+                    Store(root).append("note", "o", "four", ts="2026-10-02T10:00:00Z")
+                self.assertEqual(day.read_bytes(), before_day)
+                self.assertEqual((root / "store.json").read_bytes(), before_meta)
 
 
 if __name__ == "__main__":

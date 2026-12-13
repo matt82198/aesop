@@ -346,23 +346,39 @@ class Store:
             if unterminated:
                 raise StoreError("missing trailing newline in %s" % f.name)
             for n, raw in enumerate(lines, 1):
-                if not raw.strip() or raw.endswith(b"\r"):
+                if not raw.strip() or b"\r" in raw:
                     raise StoreError("invalid record framing in %s:%d" % (f.name, n))
-                out.append(json.loads(raw.decode("utf-8")))
+                try:
+                    ev = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError) as exc:
+                    raise StoreError("unparseable record in %s:%d (%s)" % (f.name, n, exc))
+                if not isinstance(ev, dict):
+                    raise StoreError("non-object JSON record in %s:%d" % (f.name, n))
+                out.append(ev)
         return out
 
     def _prepare_tail_under_lock(self, files):
         """Verify framing under _append_lock, recover a head-proven trailing LF, return (last, seq)."""
         prev_raw = None
         last_raw = None
+        last_ev = None
         tail_file = None
         tail_unterminated = False
         for idx, f in enumerate(files):
             lines, unterminated = self._framed_lines(f)
             for lno, raw in enumerate(lines, 1):
-                if not raw.strip() or raw.endswith(b"\r"):
+                if not raw.strip() or b"\r" in raw:
                     raise StoreError("invalid record framing in %s:%d; append refused, nothing written"
                                      % (f.name, lno))
+                try:
+                    obj = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError) as exc:
+                    raise StoreError("torn or unparseable line in %s:%d (%s); append "
+                                     "refused, nothing written" % (f.name, lno, exc))
+                if not isinstance(obj, dict):
+                    raise StoreError("non-object JSON record in %s:%d; append refused, nothing written"
+                                     % (f.name, lno))
+                last_ev = obj
             if unterminated and idx != len(files) - 1:
                 raise StoreError("missing trailing newline in %s; append refused, nothing written" % f.name)
             if not lines:
@@ -373,12 +389,8 @@ class Store:
             tail_unterminated = unterminated
         if last_raw is None:
             return None, 0
-        try:
-            ev = json.loads(last_raw.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError) as exc:
-            raise StoreError("torn or unparseable last line in %s (%s); append "
-                             "refused, nothing written" % (tail_file.name, exc))
-        seq = ev.get("seq") if isinstance(ev, dict) else None
+        ev = last_ev
+        seq = ev.get("seq")
         if not isinstance(seq, int) or isinstance(seq, bool) or seq < 1:
             raise StoreError("malformed last line in %s; append refused, nothing written" % tail_file.name)
         if tail_unterminated:
@@ -501,7 +513,7 @@ class Store:
                     problems.append("%s: empty line (unparseable line)" % where)
                     prev_line = raw
                     continue
-                if raw.endswith(b"\r"):
+                if b"\r" in raw:
                     problems.append("%s: CRLF line ending (expected LF only)" % where)
                 try:
                     ev = json.loads(raw.decode("utf-8"))
