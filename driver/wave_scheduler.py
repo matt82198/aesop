@@ -640,12 +640,14 @@ def _phase_intake_and_validate(
     selected_items, skipped_ids = select_disjoint_items(valid_items, max_items)
 
     if not selected_items:
+        skip_out = (items_skipped or []) + [{"id": s, "reason": "disjoint_selection_excluded"} for s in (skipped_ids or [])]
         return False, {
             "phase": "intake",
             "items_selected": [],
-            "items_skipped": items_skipped if items_skipped else None,
-            "outcome": OUTCOME_NO_WORK,
-            "success": True,
+            "items_skipped": skip_out if skip_out else None,
+            "outcome": OUTCOME_BLOCKED,
+            "error": "empty_disjoint_selection",
+            "success": False,
         }
 
     selected_ids = [item.get("id", "unknown") for item in selected_items]
@@ -662,16 +664,7 @@ def _early_outcomes(
     reason: Optional[str], failed_reasons: Optional[Dict[str, str]] = None,
 ) -> List[Dict[str, Any]]:
     fmap = failed_reasons or {}
-    return [
-        {
-            "id": it.get("id", "unknown"), "slug": it.get("slug", "unknown"),
-            "outcome": OUTCOME_FAILED if it.get("id", "unknown") in fmap else outcome,
-            "stage": "manifest_build" if it.get("id", "unknown") in fmap else stage,
-            "reason": fmap.get(it.get("id", "unknown"), reason),
-            "verified": False, "testExit": None, "shipped": False, "tracker_status": "todo",
-        }
-        for it in selected_items
-    ]
+    return [{"id": it.get("id", "unknown"), "slug": it.get("slug", "unknown"), "outcome": OUTCOME_FAILED if it.get("id", "unknown") in fmap else outcome, "stage": "manifest_build" if it.get("id", "unknown") in fmap else stage, "reason": fmap.get(it.get("id", "unknown"), reason), "verified": False, "testExit": None, "shipped": False, "tracker_status": "todo"} for it in selected_items]
 
 
 def _phase_build_manifest(
@@ -706,43 +699,43 @@ def _phase_build_manifest(
     }
 
 
-def _repo_errors_from_wave(wave_result: Dict[str, Any]) -> Tuple[Dict[str, str], Optional[str]]:
-    repos = [r for r in (wave_result.get("shipped_repos") or []) if isinstance(r, dict)]
-    errs: Dict[str, str] = {}
-    for rec in repos:
-        if rec.get("error") and rec.get("repo"):
-            errs[str(rec["repo"])] = str(rec["error"])
-            try:
-                errs[str(Path(rec["repo"]).resolve())] = str(rec["error"])
-            except (OSError, ValueError):
-                pass
-    single = str(repos[0]["error"]) if len(repos) == 1 and repos[0].get("error") else None
-    return errs, single
+def _norm_repo_keys(raw_repo: Any) -> Tuple[Optional[Set[str]], Optional[str]]:
+    raw = str(raw_repo or "").strip()
+    if not raw or "\0" in raw:
+        return None, "invalid_repo_path"
+    try:
+        return {raw, str(Path(raw).resolve())}, None
+    except (OSError, ValueError, RuntimeError) as exc:
+        return None, f"invalid_repo_path:{exc}"
 
 
-def _item_git_error(
+def _match_item_repo_ship(
     item: Optional[Dict[str, Any]], built: Dict[str, Any],
-    errors_by_repo: Dict[str, str], single_err: Optional[str],
-) -> Optional[str]:
+    wave_result: Dict[str, Any], has_explicit_repos: bool = False,
+) -> Tuple[bool, Optional[str]]:
     if built.get("ship_error") or built.get("ship_warning"):
-        return str(built.get("ship_error") or built.get("ship_warning"))
-    repo_val = item.get("repo") if isinstance(item, dict) else None
-    if repo_val:
-        if str(repo_val) in errors_by_repo:
-            return errors_by_repo[str(repo_val)]
-        try:
-            res = str(Path(repo_val).resolve())
-            if res in errors_by_repo:
-                return errors_by_repo[res]
-        except (OSError, ValueError):
-            pass
-    return errors_by_repo.get(str(REPO.resolve()), single_err)
+        return False, str(built.get("ship_error") or built.get("ship_warning"))
+    repos = [r for r in (wave_result.get("shipped_repos") or []) if isinstance(r, dict) and r.get("repo")]
+    if not repos:
+        return False, "missing_shipped_repo_result"
+    raw_repo = item.get("repo") if isinstance(item, dict) else None
+    explicit = raw_repo not in (None, "", ".")
+    target_keys, kerr = _norm_repo_keys(raw_repo) if explicit else ({".", str(REPO), str(REPO.resolve()), str(Path(".").resolve())}, None)
+    if kerr or not target_keys:
+        return False, kerr or "invalid_repo_path"
+    matched = next((rec for rec in repos if (rkeys := _norm_repo_keys(rec.get("repo"))[0]) and (rkeys & target_keys)), None)
+    if matched is None and not explicit and not has_explicit_repos and len(repos) == 1:
+        matched = repos[0]
+    if matched is None:
+        return False, "missing_shipped_repo_result"
+    return (False, str(matched["error"])) if matched.get("error") else ((True, None) if (matched.get("committed") or matched.get("no_changes")) else (False, "repo_not_committed"))
 
 
 def _build_items_shipped(
     wave_result: Dict[str, Any],
     backend_name: str,
     selected_items: Optional[List[Dict[str, Any]]] = None,
+    blocked_slugs: Optional[List[str]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[str]]:
     """Build items_shipped list and shipped_slugs from wave_result.
 
@@ -753,14 +746,15 @@ def _build_items_shipped(
         b.get("slug"): b for b in (wave_result.get("built") or []) if isinstance(b, dict)
     }
     item_by_slug = {it.get("slug"): it for it in (selected_items or []) if isinstance(it, dict) and it.get("slug")}
-    errors_by_repo, single_err = _repo_errors_from_wave(wave_result)
+    has_explicit = any(isinstance(it, dict) and it.get("repo") not in (None, "", ".") for it in (selected_items or []))
+    blocked_set = set(blocked_slugs or [])
     items_shipped = []
     shipped_slugs = []
     for slug in wave_result.get("shipped", []) or []:
         if isinstance(slug, dict):  # tolerate dict-shaped fakes
             slug = slug.get("slug", "unknown")
         b = built_by_slug.get(slug, {})
-        if _item_git_error(item_by_slug.get(slug), b, errors_by_repo, single_err):
+        if slug in blocked_set or not b or not b.get("verified", False) or not _match_item_repo_ship(item_by_slug.get(slug), b, wave_result, has_explicit)[0]:
             continue
         shipped_slugs.append(slug)
         items_shipped.append({
@@ -882,7 +876,6 @@ def _phase_process_wave_result(
         (items_shipped, shipped_slugs, blocked_lane, orchestrator_gate)
     """
     backend_name = driver.probe_capabilities().name
-    items_shipped, shipped_slugs = _build_items_shipped(wave_result, backend_name, selected_items)
 
     # HS-2 BLOCK GATE: extract the orchestrator seat's review
     review = wave_result.get("orchestrator_review")
@@ -891,6 +884,7 @@ def _phase_process_wave_result(
     if isinstance(review, dict):
         blocked_slugs, blocked_lane = _build_blocked_lane(review, wave_result)
 
+    items_shipped, shipped_slugs = _build_items_shipped(wave_result, backend_name, selected_items, blocked_slugs)
     orchestrator_gate = _build_orchestrator_gate(review, blocked_slugs)
 
     return items_shipped, shipped_slugs, blocked_lane, orchestrator_gate
@@ -915,23 +909,28 @@ def _phase_update_tracker_and_derive_success(
     tracker_update_error = None
     tracker_unmapped = []
 
-    if shipped_slugs or blocked_slugs:
+    slug_to_id = {it.get("slug"): it.get("id") for it in selected_items}
+    tracker_unmapped = [
+        (s.get("slug", "unknown") if isinstance(s, dict) else s)
+        for s in (wave_result.get("shipped") or [])
+        if (s.get("slug", "unknown") if isinstance(s, dict) else s) not in slug_to_id
+    ]
+    if shipped_slugs or blocked_slugs or tracker_unmapped:
         tracker_update_attempted = True
         try:
-            slug_to_id = {it.get("slug"): it.get("id") for it in selected_items}
             shipped_item_ids = []
             for s_ in shipped_slugs:
                 id_ = slug_to_id.get(s_)
                 if id_:
                     shipped_item_ids.append(id_)
-                else:
+                elif s_ not in tracker_unmapped:
                     tracker_unmapped.append(s_)
             blocked_status_by_id = {}
             for s_ in blocked_slugs:
                 id_ = slug_to_id.get(s_)
                 if id_:
                     blocked_status_by_id[id_] = "blocked"
-                else:
+                elif s_ not in tracker_unmapped:
                     tracker_unmapped.append(s_)
             if shipped_item_ids or blocked_status_by_id:
                 success_update, update_error = _write_tracker_status_atomic(
@@ -964,7 +963,7 @@ def _reconcile_selected_items(
     raw_shipped = {(s.get("slug", "unknown") if isinstance(s, dict) else s) for s in (wave_result.get("shipped") or [])}
     shipped_set, unmapped_set = set(shipped_slugs), set(tracker_unmapped or [])
     blocked_map = {e["slug"]: e.get("reason") or "orchestrator final_catch verdict: block" for e in blocked_lane if isinstance(e, dict) and e.get("slug")}
-    repo_errs, single_err = _repo_errors_from_wave(wave_result)
+    has_explicit = any(isinstance(it, dict) and it.get("repo") not in (None, "", ".") for it in selected_items)
     out = []
     for it in selected_items:
         item_id, slug = it.get("id", "unknown"), it.get("slug", "unknown")
@@ -973,16 +972,17 @@ def _reconcile_selected_items(
         else:
             b = built_map.get(slug)
             te = b.get("testExit") if isinstance(b, dict) else None
+            ver = bool(b.get("verified", False)) if isinstance(b, dict) else False
             if slug in blocked_map:
-                rec = (OUTCOME_FAILED, "tracker", "unmapped_slug" if slug in unmapped_set else tracker_update_error, False, te, False, "unmapped" if slug in unmapped_set else "update_failed") if (slug in unmapped_set or tracker_update_error is not None) else (OUTCOME_BLOCKED, "orchestrator_gate", blocked_map[slug], False, te, False, "blocked")
-            elif not isinstance(b, dict) or not b.get("verified", False):
+                rec = (OUTCOME_FAILED, "tracker", "unmapped_slug" if slug in unmapped_set else tracker_update_error, ver, te, False, "unmapped" if slug in unmapped_set else "update_failed") if (slug in unmapped_set or tracker_update_error is not None) else (OUTCOME_BLOCKED, "orchestrator_gate", blocked_map[slug], ver, te, False, "blocked")
+            elif not ver:
                 stg = ("wave_abort" if wave_result.get("aborted") else "preflight") if (not wave_ok and not b) else "verify"
                 rsn = (b.get("error") if isinstance(b, dict) else None) or (f"test_exit_{te}" if te is not None else None) or (wave_result.get("abort_reason") if not wave_ok else None) or ("unbuilt_shipped_slug" if slug in raw_shipped else "missing_build_record")
                 rec = (OUTCOME_FAILED, stg, rsn, False, te, False, "todo")
             else:
-                gerr = _item_git_error(it, b, repo_errs, single_err)
-                if gerr or slug not in shipped_set or not wave_ok:
-                    rec = (OUTCOME_FAILED, "git_ship" if (gerr or wave_ok) else "wave_abort", gerr or wave_result.get("abort_reason") or "verified_item_not_shipped", True, te, False, "todo")
+                ok_ship, gerr = _match_item_repo_ship(it, b, wave_result, has_explicit)
+                if not ok_ship or slug not in shipped_set or not wave_ok:
+                    rec = (OUTCOME_FAILED, "git_ship" if (not ok_ship or wave_ok) else "wave_abort", gerr or wave_result.get("abort_reason") or "verified_item_not_shipped", True, te, False, "todo")
                 elif slug in unmapped_set or tracker_update_error is not None:
                     rec = (OUTCOME_FAILED, "tracker", "unmapped_slug" if slug in unmapped_set else tracker_update_error, True, te, True, "unmapped" if slug in unmapped_set else "update_failed")
                 else:
@@ -1001,11 +1001,9 @@ def _derive_wave_outcome(
         return OUTCOME_FAILED if fault else OUTCOME_NO_WORK
     n_ok = sum(1 for r in item_outcomes if r["outcome"] == OUTCOME_SUCCESS)
     n_blk = sum(1 for r in item_outcomes if r["outcome"] == OUTCOME_BLOCKED)
-    if n_ok == n and not fault:
+    if not fault and n_ok == n:
         return OUTCOME_SUCCESS
-    if n_blk == n and not fault:
-        return OUTCOME_BLOCKED
-    return OUTCOME_PARTIAL if n_ok > 0 else OUTCOME_FAILED
+    return OUTCOME_BLOCKED if (not fault and n_blk == n) else (OUTCOME_PARTIAL if n_ok > 0 else OUTCOME_FAILED)
 
 
 def _phase_run_wave_and_process(
@@ -1196,6 +1194,7 @@ def run_wave_scheduler(
             wave_id=wave_id,
             items_selected=intake_result.get("items_selected", []),
             items_skipped=intake_result.get("items_skipped"),
+            error=intake_result.get("error"),
             success=intake_result.get("success", False),
             outcome=intake_result.get("outcome"),
         )
