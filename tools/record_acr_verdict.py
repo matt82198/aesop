@@ -53,6 +53,14 @@ class VerdictRecordError(ValueError):
     """Raised when verdict inputs or target ledger fail fail-closed validation."""
 
 
+def _json_safe_int(val):
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, int) and abs(val) <= 9007199254740991:
+        return val
+    return int(val) if isinstance(val, float) and abs(val) <= 9007199254740991 and val.is_integer() else None
+
+
 def evaluate_review_run_verdict(row, *, allow_sha_prefix=False):
     """Versioned, head-bound ACR review_run trust and verdict evaluator (schema v1)."""
     if not isinstance(row, dict) or row.get("kind") != "review_run":
@@ -60,24 +68,15 @@ def evaluate_review_run_verdict(row, *, allow_sha_prefix=False):
     payload = row.get("payload")
     if not isinstance(payload, dict):
         return None, None
-    repo_slug = payload.get("repo_slug")
-    pr_number = payload.get("pr_number")
-    head_sha = payload.get("head_sha")
-    if (
-        not isinstance(repo_slug, str) or "/" not in repo_slug or not repo_slug.strip()
-        or isinstance(pr_number, bool) or not isinstance(pr_number, int) or pr_number <= 0
-        or not isinstance(head_sha, str)
-    ):
+    repo_slug, pr_norm, head_sha = payload.get("repo_slug"), _json_safe_int(payload.get("pr_number")), payload.get("head_sha")
+    if not isinstance(repo_slug, str) or "/" not in repo_slug or not repo_slug.strip() or pr_norm is None or pr_norm <= 0 or not isinstance(head_sha, str):
         return None, None
     head_norm = head_sha.strip().lower()
-    sha_re = re.compile(r"^[0-9a-f]{7,40}$") if allow_sha_prefix else _HEX40_RE
-    if not sha_re.fullmatch(head_norm):
+    if not (re.compile(r"^[0-9a-f]{7,40}$") if allow_sha_prefix else _HEX40_RE).fullmatch(head_norm):
         return None, None
-    key = (repo_slug.strip().lower(), pr_number, head_norm)
-    if "schema_version" in payload:
-        ver = payload["schema_version"]
-        if isinstance(ver, bool) or not isinstance(ver, int) or ver != ACR_VERDICT_SCHEMA_VERSION:
-            return key, "UNTRUSTED"
+    key = (repo_slug.strip().lower(), pr_norm, head_norm)
+    if "schema_version" in payload and _json_safe_int(payload["schema_version"]) != ACR_VERDICT_SCHEMA_VERSION:
+        return key, "UNTRUSTED"
     if payload.get("trusted") is not True:
         return key, "UNTRUSTED"
     if str(payload.get("trust_level") or "").strip().lower() == "untrusted":
@@ -1180,18 +1179,14 @@ def main(argv=None):
     try:
         if bool(args.migrate_legacy) == bool(args.verdict_file):
             raise VerdictRecordError("specify exactly one of --verdict-file or --migrate-legacy")
+        if args.migrate_legacy and args.chunk_diff:
+            raise VerdictRecordError("--chunk-diff cannot be combined with --migrate-legacy")
         ledger_path = resolve_ledger_path(ledger_arg=args.ledger, checkout_root=args.repo_root)
         if args.migrate_legacy:
             migrated, skipped = migrate_legacy_verdict_rows(ledger_path, actor=args.actor, repo_root=args.repo_root)
             print("MIGRATED count=%d skipped=%d ledger=%s" % (len(migrated), len(skipped), ledger_path))
             return 0
-        row = append_review_run(
-            args.verdict_file,
-            ledger_path,
-            actor=args.actor,
-            repo_root=args.repo_root,
-            chunk_diffs=args.chunk_diff,
-        )
+        row = append_review_run(args.verdict_file, ledger_path, actor=args.actor, repo_root=args.repo_root, chunk_diffs=args.chunk_diff)
     except (VerdictRecordError, OSError) as exc:
         msg = " ".join(str(exc).splitlines()).strip()
         print("ERROR: %s" % msg, file=sys.stderr)

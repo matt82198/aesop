@@ -126,7 +126,7 @@ const ACR_VERDICT_SCHEMA_VERSION = 1;
 
 function evaluateReviewRunVerdict(obj) {
   const p = obj.payload;
-  if (p.schema_version !== undefined && (!Number.isInteger(p.schema_version) || p.schema_version !== ACR_VERDICT_SCHEMA_VERSION)) return 'UNTRUSTED';
+  if (p.schema_version !== undefined && (!Number.isSafeInteger(p.schema_version) || p.schema_version !== ACR_VERDICT_SCHEMA_VERSION)) return 'UNTRUSTED';
   if (p.trusted !== true) return 'UNTRUSTED';
   if (String(p.trust_level ?? '').trim().toLowerCase() === 'untrusted') return 'UNTRUSTED';
   if ('provenance' in p && (!p.provenance || typeof p.provenance !== 'object' || Array.isArray(p.provenance) || p.provenance.trusted === false)) return 'UNTRUSTED';
@@ -155,7 +155,7 @@ async function loadOneReviewFile(path) {
     if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return { missing: false, records: [], error: path };
     if (obj.kind === 'review_run' && obj.payload && typeof obj.payload === 'object' && !Array.isArray(obj.payload)) {
       const p = obj.payload;
-      if (typeof p.repo_slug === 'string' && p.repo_slug.includes('/') && Number.isInteger(p.pr_number) && p.pr_number > 0 && typeof p.head_sha === 'string' && HEX_SHA_RE.test(p.head_sha)) {
+      if (typeof p.repo_slug === 'string' && p.repo_slug.includes('/') && Number.isSafeInteger(p.pr_number) && p.pr_number > 0 && typeof p.head_sha === 'string' && HEX_SHA_RE.test(p.head_sha)) {
         records.push({ repo: p.repo_slug.trim().toLowerCase(), pr: p.pr_number, head: p.head_sha.toLowerCase(), verdict: evaluateReviewRunVerdict(obj) });
       }
     } else if (typeof obj.repo === 'string' && Number.isInteger(obj.pr) && typeof obj.head === 'string' && HEX_SHA_RE.test(obj.head)) {
