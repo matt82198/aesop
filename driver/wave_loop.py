@@ -2879,33 +2879,31 @@ def _persist_delivery_state(state_dir, repo_path, repo_items, state, commit_sha=
     """Persist per-item delivery_state without clobbering recorded SHA/destination with None."""
     all_ok = True
     for _, item, ir in repo_items:
-        eff_sha = ir.get("commit_sha") if commit_sha is None else commit_sha
-        eff_remote = ir.get("push_remote") if push_remote is None else push_remote
-        eff_ref = ir.get("remote_ref") if remote_ref is None else remote_ref
+        eff_sha, eff_remote, eff_ref = (ir.get("commit_sha") if commit_sha is None else commit_sha), (ir.get("push_remote") if push_remote is None else push_remote), (ir.get("remote_ref") if remote_ref is None else remote_ref)
         ir.update({k: v for k, v in (("commit_sha", eff_sha), ("push_remote", eff_remote), ("remote_ref", eff_ref)) if v is not None})
         ok = not state_dir or bool(_write_journal_entry(state_dir, ir["slug"], state.lower(), {
-            "verified": bool(ir.get("verified", True)), "testExit": ir.get("testExit", 0),
-            "fingerprint": _item_fingerprint(item), "filesWritten": list(ir.get("filesWritten") or []),
-            "delivery_state": state, "commit_sha": eff_sha, "push_remote": eff_remote,
-            "remote_ref": eff_ref, "ship_error": ship_error,
+            "verified": bool(ir.get("verified", True)), "testExit": ir.get("testExit", 0), "fingerprint": _item_fingerprint(item),
+            "filesWritten": list(ir.get("filesWritten") or []), "delivery_state": state, "commit_sha": eff_sha, "push_remote": eff_remote, "remote_ref": eff_ref, "ship_error": ship_error,
         }, repo=repo_path))
         if not ok:
             all_ok, ir["ship_error"] = False, "journal_write_failed"
-            if state != "PUSHED":
-                ir["delivery_state"] = state
+            if state != "PUSHED": ir["delivery_state"] = state
             continue
         ir["delivery_state"] = state
-        if ship_error:
-            ir["ship_error"] = ship_error
-        else:
-            ir.pop("ship_error", None)
+        if ship_error: ir["ship_error"] = ship_error
+        else: ir.pop("ship_error", None)
     return all_ok
 
 
+def _qualify_branch_ref(raw: str, allow_glob: bool = False) -> str:
+    if not raw or raw.startswith(("-", "/")) or raw.endswith("/") or ".." in raw or "//" in raw or "@{" in raw or any(ch.isspace() or ord(ch) < 32 for ch in raw) or (not allow_glob and "*" in raw):
+        return ""
+    return raw if raw.startswith("refs/") else f"refs/heads/{raw}"
+
 def _resolve_configured_push_ref(head_ref: str, push_specs: List[str]) -> Optional[str]:
     def _match(pat: str) -> Optional[str]:
-        norm = head_ref if pat == "HEAD" else (f"refs/heads/{pat}" if "/" not in pat and "*" not in pat else pat)
-        if "*" not in norm:
+        norm = head_ref if pat == "HEAD" else _qualify_branch_ref(pat, allow_glob=True)
+        if not norm or "*" not in norm:
             return "" if norm == head_ref else None
         pre, suf = norm.split("*", 1) if norm.count("*") == 1 else (None, None)
         return head_ref[len(pre):len(head_ref) - len(suf) if suf else len(head_ref)] if pre is not None and head_ref.startswith(pre) and head_ref.endswith(suf) and len(head_ref) >= len(pre) + len(suf) else None
@@ -2913,30 +2911,22 @@ def _resolve_configured_push_ref(head_ref: str, push_specs: List[str]) -> Option
     matched: List[str] = []
     for spec in (raw.strip() for raw in push_specs if raw.strip()):
         if spec.startswith("^"):
-            if _match(spec[1:]) is not None:
-                return None
+            if _match(spec[1:]) is not None: return None
             continue
         body = spec[1:] if spec.startswith("+") else spec
-        if not body or body.startswith(":"):
-            return None
+        if not body or body.startswith(":"): return None
         src, dst = body.split(":", 1) if ":" in body else (body, "")
         mid = _match(src)
-        if mid is None:
-            continue
+        if mid is None: continue
         raw_dst = head_ref if not dst else (dst.replace("*", mid, 1) if "*" in src and dst.count("*") == 1 else ("" if "*" in src else dst))
-        target = raw_dst if raw_dst.startswith("refs/") else (f"refs/heads/{raw_dst}" if raw_dst and "/" not in raw_dst else "")
-        if not target or target.startswith("-"):
-            return None
-        if target not in matched:
-            matched.append(target)
+        target = _qualify_branch_ref(raw_dst)
+        if not target: return None
+        if target not in matched: matched.append(target)
     return matched[0] if len(matched) == 1 else None
 
-
 def _resolve_remote_push_urls(repo_path: str, remote_name: Optional[str], driver: AgentDriver) -> Tuple[str, ...]:
-    if not remote_name or remote_name.startswith("-"):
-        return ()
-    res = driver.run_command(f"git remote get-url --push --all {_quote_arg(remote_name)}", cwd=repo_path)
-    urls = tuple(u.strip() for u in (res.stdout or "").splitlines() if u.strip()) if res.exit_code == 0 else ()
+    res = driver.run_command(f"git remote get-url --push --all {_quote_arg(remote_name)}", cwd=repo_path) if remote_name and not remote_name.startswith("-") else None
+    urls = tuple(u.strip() for u in (res.stdout or "").splitlines() if u.strip()) if res and res.exit_code == 0 else ()
     return urls if urls and not any(u.startswith("-") for u in urls) else ()
 
 def _resolve_push_destination(repo_path: str, driver: AgentDriver) -> Tuple[Optional[str], Optional[str], Tuple[str, ...], Optional[str]]:
@@ -2947,15 +2937,13 @@ def _resolve_push_destination(repo_path: str, driver: AgentDriver) -> Tuple[Opti
     sym_res = driver.run_command("git symbolic-ref --quiet HEAD", cwd=repo_path)
     head_ref = (sym_res.stdout or "").strip() if sym_res.exit_code == 0 else ""
     cfg_res = driver.run_command("git config --list -z", cwd=repo_path) if head_ref.startswith("refs/heads/") and head_ref[11:] else None
-    if not cfg_res or cfg_res.exit_code != 0:
-        return commit_sha, None, (), None
+    if not cfg_res or cfg_res.exit_code != 0: return commit_sha, None, (), None
     cfg: Dict[str, str] = {}
     cfg_multi: Dict[str, List[str]] = {}
     for entry in (cfg_res.stdout or "").split("\0"):
         if "\n" in entry:
             k, v = (p.strip() for p in entry.split("\n", 1))
-            cfg[k] = v
-            cfg_multi.setdefault(k, []).append(v)
+            cfg[k] = v; cfg_multi.setdefault(k, []).append(v)
     branch = head_ref[11:]
     push_remote, branch_remote = cfg.get(f"branch.{branch}.pushremote") or cfg.get("remote.pushdefault"), cfg.get(f"branch.{branch}.remote")
     remote_name = push_remote or branch_remote or "origin"
@@ -2964,22 +2952,16 @@ def _resolve_push_destination(repo_path: str, driver: AgentDriver) -> Tuple[Opti
         remote_ref = _resolve_configured_push_ref(head_ref, push_specs)
     else:
         mode, merge_ref, same = (cfg.get("push.default") or "simple").lower(), cfg.get(f"branch.{branch}.merge") or "", (not push_remote or push_remote == branch_remote)
-        if mode in ("upstream", "tracking"):
-            remote_ref = merge_ref if same and branch_remote == remote_name and merge_ref.startswith("refs/heads/") else None
-        elif mode == "simple":
-            remote_ref = None if same and merge_ref and merge_ref != head_ref else head_ref
-        else:
-            remote_ref = head_ref if mode in ("current", "matching") else None
-    push_urls = _resolve_remote_push_urls(repo_path, remote_name, driver) if remote_ref and not remote_ref.startswith("-") else ()
-    return (commit_sha, remote_name, push_urls, remote_ref) if push_urls else (commit_sha, None, (), None)
+        remote_ref = (merge_ref if same and branch_remote == remote_name and merge_ref.startswith("refs/heads/") else None) if mode in ("upstream", "tracking") else ((None if same and merge_ref and merge_ref != head_ref else head_ref) if mode == "simple" else (head_ref if mode in ("current", "matching") else None))
+    valid_dest = bool(remote_name and not remote_name.startswith("-") and remote_ref and not remote_ref.startswith("-"))
+    push_urls = _resolve_remote_push_urls(repo_path, remote_name, driver) if valid_dest else ()
+    return (commit_sha, remote_name, push_urls, remote_ref) if valid_dest else (commit_sha, None, (), None)
 
 def _verify_push_urls(repo_path: str, push_urls: Tuple[str, ...], remote_ref: Optional[str], commit_sha: Optional[str], driver: AgentDriver) -> bool:
-    if not (push_urls and remote_ref and commit_sha) or remote_ref.startswith("-") or any(not u or u.startswith("-") for u in push_urls):
-        return False
+    if not (push_urls and remote_ref and commit_sha) or remote_ref.startswith("-") or any(not u or u.startswith("-") for u in push_urls): return False
     for url in push_urls:
         ls_res = driver.run_command(f"git ls-remote {_quote_arg(url)} {_quote_arg(remote_ref)}", cwd=repo_path)
-        if ls_res.exit_code != 0 or not any(len(p) >= 2 and p[0] == commit_sha and p[1] == remote_ref for p in (ln.strip().split() for ln in (ls_res.stdout or "").splitlines())):
-            return False
+        if ls_res.exit_code != 0 or not any(len(p) >= 2 and p[0] == commit_sha and p[1] == remote_ref for p in (ln.strip().split() for ln in (ls_res.stdout or "").splitlines())): return False
     return True
 
 def _ship_fail(repo_path: str, count: int, sha: Optional[str], error: str, committed: bool = True, pushed: bool = False):
@@ -2991,21 +2973,28 @@ def _mark_pushed_record(state_dir, repo_path, repo_items, sha, remote, ref, *, n
     rec: Dict[str, Any] = {"repo": repo_path, "committed": not no_changes, "pushed": True, "delivery_state": "PUSHED", "sha": sha, "files_count": total_count or len(repo_items)}
     if no_changes:
         rec["no_changes"] = True
-        for _, _, ir in repo_items:
-            ir["ship_no_changes"] = True
-    if retried:
-        rec["retried_from_committed"] = True
+        for _, _, ir in repo_items: ir["ship_no_changes"] = True
+    if retried: rec["retried_from_committed"] = True
     return rec, [ir["slug"] for _, _, ir in repo_items]
 
 def _push_and_verify_remote(repo_path, repo_items, commit_sha, remote_name, push_urls, remote_ref, driver, state_dir=None, *, no_changes=False, retried=False):
     if not (commit_sha and remote_name and push_urls and remote_ref):
-        _persist_delivery_state(state_dir, repo_path, repo_items, "COMMITTED", commit_sha, "push_destination_unresolved")
+        _persist_delivery_state(state_dir, repo_path, repo_items, "COMMITTED", commit_sha, "push_destination_unresolved", remote_name, remote_ref)
         return _ship_fail(repo_path, len(repo_items), commit_sha, "push_destination_unresolved")
-    err = "git_push_failed" if driver.run_command("git push", cwd=repo_path).exit_code != 0 else (None if _verify_push_urls(repo_path, push_urls, remote_ref, commit_sha, driver) else "git_remote_verify_failed")
+    push_cmd = f"git push {_quote_arg(remote_name)} {_quote_arg(f'{commit_sha}:{remote_ref}')}"
+    err = "git_push_failed" if driver.run_command(push_cmd, cwd=repo_path).exit_code != 0 else (None if _verify_push_urls(repo_path, push_urls, remote_ref, commit_sha, driver) else "git_remote_verify_failed")
     if err:
         _persist_delivery_state(state_dir, repo_path, repo_items, "COMMITTED", commit_sha, err, remote_name, remote_ref)
         return _ship_fail(repo_path, len(repo_items), commit_sha, err)
     return _mark_pushed_record(state_dir, repo_path, repo_items, commit_sha, remote_name, remote_ref, no_changes=no_changes, retried=retried)
+
+def _head_owned_by_items(repo_path: str, repo_items: List[Tuple[int, Dict[str, Any], Dict[str, Any]]], driver: AgentDriver) -> bool:
+    owned = {os.path.normpath(str(p)).replace("\\", "/").lstrip("./") for _, it, ir in repo_items for p in (ir.get("filesWritten") or it.get("ownsFiles") or ()) if p}
+    subj = driver.run_command("git show -s --format=%s HEAD", cwd=repo_path) if owned else None
+    if not subj or subj.exit_code != 0 or not re.fullmatch(r"Wave: [1-9]\d* items verified", (subj.stdout or "").strip()): return False
+    tree = driver.run_command("git diff-tree --no-commit-id --name-only -r --root HEAD", cwd=repo_path)
+    changed = {os.path.normpath(ln.strip()).replace("\\", "/").lstrip("./") for ln in (tree.stdout or "").splitlines() if ln.strip()} if tree.exit_code == 0 else set()
+    return bool(changed) and changed <= owned
 
 def _recover_committed_items(repo_path, committed_items, driver, state_dir=None):
     groups: Dict[Tuple[Any, ...], List[Tuple[int, Dict[str, Any], Dict[str, Any]]]] = {}
@@ -3018,10 +3007,8 @@ def _recover_committed_items(repo_path, committed_items, driver, state_dir=None)
         urls = _resolve_remote_push_urls(repo_path, rec_remote, driver)
         if urls and rec_ref and _verify_push_urls(repo_path, urls, rec_ref, rec_sha, driver):
             rec, slugs = _mark_pushed_record(state_dir, repo_path, grp, rec_sha, rec_remote, rec_ref, no_changes=True, total_count=len(committed_items))
-            if not slugs:
-                return rec, []
-            recovered.extend(slugs)
-            last_sha = rec_sha
+            if not slugs: return rec, []
+            recovered.extend(slugs); last_sha = rec_sha
         else:
             remaining.append(((rec_sha, rec_remote, rec_ref), grp))
     if not invalid and not remaining:
@@ -3062,6 +3049,9 @@ def _ship_commit_and_push(
         head_sha, remote_name, push_urls, remote_ref = _resolve_push_destination(repo_path, driver)
         if head_sha and remote_name and push_urls and remote_ref and _verify_push_urls(repo_path, push_urls, remote_ref, head_sha, driver):
             return _mark_pushed_record(state_dir, repo_path, repo_items, head_sha, remote_name, remote_ref, no_changes=True)
+        if not head_sha or not _head_owned_by_items(repo_path, repo_items, driver):
+            for _, _, ir in repo_items: ir["ship_error"] = "unverified_local_head"
+            return _ship_fail(repo_path, len(repo_items), None, "unverified_local_head", committed=False)
         if not _persist_delivery_state(state_dir, repo_path, repo_items, "COMMITTED", head_sha, None, remote_name, remote_ref):
             return _ship_fail(repo_path, len(repo_items), head_sha, "journal_write_failed")
         return _push_and_verify_remote(repo_path, repo_items, head_sha, remote_name, push_urls, remote_ref, driver, state_dir, no_changes=True, retried=True)
@@ -3085,6 +3075,9 @@ def _ship_commit_and_push(
         }, shipped_slugs
 
     commit_sha, remote_name, push_urls, remote_ref = _resolve_push_destination(repo_path, driver)
+    if not commit_sha:
+        for _, _, ir in repo_items: ir["ship_error"] = "head_sha_unresolved"
+        return _ship_fail(repo_path, len(repo_items), None, "head_sha_unresolved")
     if not _persist_delivery_state(state_dir, repo_path, repo_items, "COMMITTED", commit_sha, None, remote_name, remote_ref):
         return _ship_fail(repo_path, len(repo_items), commit_sha, "journal_write_failed")
     return _push_and_verify_remote(repo_path, repo_items, commit_sha, remote_name, push_urls, remote_ref, driver, state_dir)
