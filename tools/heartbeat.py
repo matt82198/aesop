@@ -12,6 +12,8 @@ Modes:
     --state-dir: Heartbeats directory (default: AESOP_STATE_ROOT/heartbeats or ./state/heartbeats)
     --brain: Write to ~/.claude/.heartbeats/ (overrides --state-dir)
   check: List all .heartbeats/* files and report "<name> ALIVE|STALE age:<n>s"
+    Without --state-dir, include registry and legacy beats from the resolved conductor root.
+    Timestamps over five seconds ahead of the clock are stale at any max-age.
     Exit 0 if all alive, 1 if any stale. Always prints output.
 """
 
@@ -21,9 +23,14 @@ from pathlib import Path
 import argparse
 
 try:
-    from common import get_state_dir
+    from common import get_state_dir, try_resolve_conductor_root
+    from toolchain_health import HEARTBEAT_FILENAMES
 except ImportError:
-    from tools.common import get_state_dir
+    from tools.common import get_state_dir, try_resolve_conductor_root
+    from tools.toolchain_health import HEARTBEAT_FILENAMES
+
+
+FUTURE_SKEW_TOLERANCE_S = 5
 
 
 def beat(name, status=None, state_dir=None, brain=False):
@@ -47,40 +54,41 @@ def beat(name, status=None, state_dir=None, brain=False):
     print(f"beat: {name} written to {location}")
 
 
+def _heartbeat_files(state_dir):
+    """Yield named registry entries and, for a fleet check, legacy heartbeats."""
+    conductor = None
+    if state_dir is None:
+        state_dir = get_state_dir()
+        conductor = try_resolve_conductor_root()
+
+    registries = [("state", state_dir / "heartbeats"),
+                  ("brain", Path.home() / ".claude" / ".heartbeats")]
+    if conductor is not None:
+        registries.append((conductor.name, conductor / "state" / ".heartbeats"))
+    for label, directory in registries:
+        if directory.is_dir():
+            for path in sorted(directory.iterdir()):
+                if path.is_file():
+                    yield f"{label}/{path.name}", path
+
+    if conductor is not None:
+        for folder, worker in [("state", "watchdog"), ("monitor", "monitor")]:
+            path = conductor / folder / HEARTBEAT_FILENAMES[worker]
+            if path.is_file():
+                yield f"legacy/{path.name}", path
+
+
 def check(max_age=300, state_dir=None):
     """Check all heartbeat files and report ALIVE/STALE."""
     now = time.time()
     all_alive = True
-    results = []
-
-    if state_dir is None:
-        state_dir = get_state_dir()
-
-    # Collect state dir registry files
-    state_hb_dir = state_dir / "heartbeats"
-    if state_hb_dir.exists():
-        for hb_file in sorted(state_hb_dir.iterdir()):
-            if hb_file.is_file():
-                age = _get_age(hb_file, now)
-                status = "ALIVE" if age <= max_age else "STALE"
-                if status == "STALE":
-                    all_alive = False
-                results.append((f"state/{hb_file.name}", status, age))
-
-    # Collect brain registry files
-    brain_hb_dir = Path.home() / ".claude" / ".heartbeats"
-    if brain_hb_dir.exists():
-        for hb_file in sorted(brain_hb_dir.iterdir()):
-            if hb_file.is_file():
-                age = _get_age(hb_file, now)
-                status = "ALIVE" if age <= max_age else "STALE"
-                if status == "STALE":
-                    all_alive = False
-                results.append((f"brain/{hb_file.name}", status, age))
-
-    # Print results
-    for name, status, age in results:
-        print(f"{name} {status} age:{age}s")
+    for name, path in _heartbeat_files(state_dir):
+        age = _get_age(path, now)
+        status = "ALIVE" if age <= max_age else "STALE"
+        if status == "STALE":
+            all_alive = False
+        display_age = "future (timestamp in future)" if age == float("inf") else f"{age}s"
+        print(f"{name} {status} age:{display_age}")
 
     sys.exit(0 if all_alive else 1)
 
@@ -91,6 +99,8 @@ def _get_age(hb_file, now):
         content = hb_file.read_text().strip().split('\n')
         epoch_str = content[0].strip()
         epoch = int(epoch_str)
+        if epoch - now > FUTURE_SKEW_TOLERANCE_S:
+            return float("inf")
         age = int(now - epoch)
         return max(0, age)
     except (ValueError, IndexError):

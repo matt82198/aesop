@@ -1,0 +1,6 @@
+{
+  "repository": "matt82198/aesop",
+  "signer_workflow": ".github/workflows/attest-receipt.yml",
+  "signer_ref": "refs/heads/main",
+  "predicate_type": "https://github.com/matt82198/aesop/attestations/ci-receipt/v1"
+}
