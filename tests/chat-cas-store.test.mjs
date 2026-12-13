@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CasIntegrityError, inspectPtr, pinEnvelope, rawBytes, resolveCasRoot, resolveShortPtr, slicePtr } from '../chat/cas_store.mjs';
+import { CasIntegrityError, inspectPtr, isQualifiedAbs, pinEnvelope, rawBytes, resolveCasRoot, resolveShortPtr, slicePtr } from '../chat/cas_store.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const FIXTURES = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'tests/fixtures/cas-envelope-cases.json'), 'utf8'));
@@ -18,6 +18,12 @@ test('resolveCasRoot, fixture vectors, resolveShortPtr, and ACR P1/P2 edge cases
   }
   assert.equal(resolveCasRoot({ AESOP_CAS_ROOT: casRoot }), casRoot);
   assert.equal(resolveCasRoot({ HOME: casRoot }), path.join(casRoot, '.aesop', 'state', 'cas'));
+  // ACR P1 (:18): forward-slash UNC paths on Windows must be recognized as qualified absolute roots
+  assert.equal(isQualifiedAbs('//server/share/state', 'win32'), true);
+  assert.equal(isQualifiedAbs('//server', 'win32'), false);
+  assert.equal(isQualifiedAbs('/cas', 'win32'), false);
+  assert.equal(resolveCasRoot({ AESOP_STATE_ROOT: '//server/share/state', HOME: casRoot, USERPROFILE: casRoot }, 'win32'), path.win32.join('//server/share/state', 'cas'));
+  assert.equal(resolveCasRoot({ AESOP_CAS_ROOT: '//server/share/cas/' }, 'win32'), '//server/share/cas');
   for (const c of FIXTURES) {
     const res = pinEnvelope(c.input, { casRoot });
     assert.deepEqual([res.payload_sha256, res.ptr_id, inspectPtr(c.ptr_id.slice(0, 10), { casRoot }).ptr_id], [c.payload_sha256, c.ptr_id, c.ptr_id]);
@@ -60,8 +66,18 @@ test('utf8 mid-codepoint base64, >256KB chunk paging, tamper, and symlink refusa
   const envFile = path.join(casRoot, 'envelopes', u.ptr_id.slice(0, 2), `${u.ptr_id}.json`), realLstat = fs.lstatSync.bind(fs);
   for (const sym of [casRoot, path.dirname(envFile), envFile]) {
     const m = t.mock.method(fs, 'lstatSync', (p, ...r) => (path.resolve(String(p)) === path.resolve(sym) ? { ...realLstat(p, ...r), isSymbolicLink: () => true } : realLstat(p, ...r)));
-    assert.throws(() => inspectPtr(u.ptr_id, { casRoot }), CasIntegrityError); m.mock.restore();
+    assert.throws(() => inspectPtr(u.ptr_id, { casRoot }), CasIntegrityError);
+    if (sym === casRoot) assert.throws(() => inspectPtr(u.ptr_id, { casRoot: `${casRoot}/` }), CasIntegrityError);
+    m.mock.restore();
   }
+  // ACR P1 (:31): trailing separator on a symlinked casRoot must not bypass symlink refusal
+  const symBase = path.dirname(casRoot), realTarget = path.join(symBase, 'real-cas-target'), symLink = path.join(symBase, 'sym-cas-root');
+  fs.mkdirSync(realTarget, { recursive: true });
+  fs.symlinkSync(realTarget, symLink, process.platform === 'win32' ? 'junction' : 'dir');
+  for (const rawRoot of [`${symLink}/`, `${symLink}///`, `${symLink}${path.sep}`]) {
+    assert.throws(() => pinEnvelope({ body: 'must-not-write' }, { casRoot: rawRoot }), CasIntegrityError);
+  }
+  assert.deepEqual(fs.readdirSync(realTarget), []);
 }));
 
 test('putCas EXDEV fallback writes via shard-local temp + rename instead of direct target copy', (t) => withCas((casRoot) => {
