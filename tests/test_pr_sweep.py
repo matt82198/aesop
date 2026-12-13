@@ -1701,6 +1701,26 @@ class TestNoChecksIsolationAndRepoDedup(PrSweepTestCase):
 
 
 class TestReposManifestLoaderAndGuards(PrSweepTestCase):
+    def test_manifest_rejects_explicit_null_hold_lists(self):
+        path = Path(self._tmp.name) / "repos.json"
+        for field in ("held_matt_prs", "held_prs", "prs"):
+            with self.subTest(field=field):
+                path.write_text(json.dumps([{"repo": "acme/a", field: None}]), encoding="utf-8")
+                with self.assertRaisesRegex(self.module.ManifestError, field):
+                    self.module.load_repos_manifest(path)
+
+    def test_list_open_prs_requires_merge_state_and_nullable_auto_merge_request(self):
+        row = make_pr(11, auto_merge=False)
+        with patch.object(self.module, "gh", return_value=[row]):
+            self.assertEqual(self.module.list_open_prs("acme/a"), [row])
+        for field, invalid_values in (("mergeStateStatus", [None, "", 1]), ("autoMergeRequest", [False, []])):
+            missing = row.copy()
+            del missing[field]
+            for bad in [missing] + [dict(row, **{field: v}) for v in invalid_values]:
+                with self.subTest(row=bad), patch.object(self.module, "gh", return_value=[row, bad]):
+                    with self.assertRaisesRegex(self.module.GhError, field):
+                        self.module.list_open_prs("acme/a")
+
     def test_manifest_rejects_null_held_matt_flag(self):
         path = Path(self._tmp.name) / "repos.json"
         path.write_text(json.dumps([{"repo": "acme/a", "held_matt": None}]), encoding="utf-8")
@@ -1737,20 +1757,34 @@ class TestReposManifestLoaderAndGuards(PrSweepTestCase):
     def test_held_matt_disarms_unapproved_fresh_head_for_either_label_source(self):
         listed = make_pr(11, auto_merge=False, labels=["held-matt"], head=HEAD_A)
         fresh = make_pr(12, auto_merge=True, head=HEAD_B)
-        approved = make_pr(13, auto_merge=True, labels=["held-matt"], head=HEAD_A)
-        fake = FakeGh([listed, fresh, approved], view_by_pr={
+        fake = FakeGh([listed, fresh], view_by_pr={
             11: {"headRefOid": HEAD_B, "autoMergeRequest": fresh["autoMergeRequest"], "labels": []},
             12: {"labels": [{"name": "held-matt"}]},
         })
         out = io.StringIO()
         with redirect_stdout(out):
-            rc = self.run_sweep(fake, verdicts=[ledger_row(11, HEAD_A, "APPROVED"),
-                                                ledger_row(13, HEAD_A, "APPROVED")])
+            rc = self.run_sweep(fake, verdicts=[ledger_row(11, HEAD_A, "APPROVED")])
         self.assertEqual(rc, 0)
         self.assertCountEqual([call[2:4] for call in fake.calls_matching("pr", "merge")],
                               [("11", "--disable-auto"), ("12", "--disable-auto")])
-        for num in (11, 12, 13):
+        for num in (11, 12):
             self.assertIn("HOLD #%d (HELD_MATT" % num, out.getvalue())
+
+    def test_held_matt_disarms_approved_fresh_head_for_either_label_source(self):
+        listed_hold = make_pr(13, auto_merge=False, labels=["held-matt"])
+        fresh_hold = make_pr(14, auto_merge=True)
+        fake = FakeGh([listed_hold, fresh_hold], view_by_pr={
+            13: {"labels": [], "autoMergeRequest": fresh_hold["autoMergeRequest"]},
+            14: {"labels": [{"name": "held-matt"}]},
+        })
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(self.run_sweep(fake), 0)
+        self.assertCountEqual([call[2:4] for call in fake.calls_matching("pr", "merge")],
+                              [("13", "--disable-auto"), ("14", "--disable-auto")])
+        for num in (13, 14):
+            self.assertIn("HOLD #%d (HELD_MATT" % num, out.getvalue())
+            self.assertIn("DISARM #%d (HELD_MATT" % num, out.getvalue())
 
     def test_load_repos_manifest_valid_schema_and_fail_closed_rejections(self):
         good = Path(self._tmp.name) / "repos.json"

@@ -23,6 +23,8 @@ What it does, per open non-draft PR of the target repo:
       - auto-merge armed and the current head is NOT approved -> disarm:
         `gh pr merge <N> --disable-auto`, logged `DISARM #N (armed on a head with no
         review verdict)`. An unreadable or missing ledger counts as no verdict.
+      - A held-matt label in the listing or fresh state holds the PR and disarms
+        any current auto-merge request, even on an approved head.
       Arms use the literal PR number and never an admin-override merge.
       A stacked base (not the default branch) is refused on the list AND on the
       fresh read, so a PR armed in the list cannot be armed as a stack after its
@@ -334,20 +336,14 @@ def load_repos_manifest(path):
         if len(modes) > 1 or (arch_b is False and st_norm == "ARCHIVED") or (rem_b is False and st_norm == "REMOVED") or (held_b is False and st_norm == "HELD_MATT"):
             raise ManifestError("manifest entry %s has contradictory lifecycle state" % slug)
         mode = next(iter(modes), "ACTIVE")
-        if mode in ("ARCHIVED", "REMOVED"):
-            excluded.append({"repo": slug, "reason": mode.lower()})
-            continue
-        if mode == "HELD_MATT":
-            held_repos.append(slug)
-            continue
         held_prs = set()
         for fld in ("held_matt_prs", "held_prs"):
-            if entry.get(fld) is not None:
+            if fld in entry:
                 if not isinstance(entry[fld], list):
                     raise ManifestError("manifest entry %s %s must be a list" % (slug, fld))
                 for n in entry[fld]:
                     held_prs.add(_parse_pos_int(n, fld))
-        if entry.get("prs") is not None:
+        if "prs" in entry:
             if not isinstance(entry["prs"], list):
                 raise ManifestError("manifest entry %s prs must be a list" % slug)
             for row in entry["prs"]:
@@ -367,7 +363,12 @@ def load_repos_manifest(path):
                     raise ManifestError("manifest entry %s pr #%d conflicting hold state" % (slug, ids[0]))
                 if p_held is True or "HELD_MATT" in p_sts:
                     held_prs.add(ids[0])
-        active.append({"repo": slug, "held_matt_prs": frozenset(held_prs)})
+        if mode in ("ARCHIVED", "REMOVED"):
+            excluded.append({"repo": slug, "reason": mode.lower()})
+        elif mode == "HELD_MATT":
+            held_repos.append(slug)
+        else:
+            active.append({"repo": slug, "held_matt_prs": frozenset(held_prs)})
     return active, excluded, held_repos
 
 
@@ -392,6 +393,11 @@ def list_open_prs(repo=None):
                 isinstance(label, dict) and isinstance(label.get("name"), str)
                 for label in labels):
             raise GhError("pr list #%s has malformed labels" % row["number"])
+        merge_state = row.get("mergeStateStatus")
+        if not isinstance(merge_state, str) or not merge_state.strip():
+            raise GhError("pr list #%s has missing or malformed mergeStateStatus" % row["number"])
+        if "autoMergeRequest" not in row or not isinstance(row["autoMergeRequest"], (dict, type(None))):
+            raise GhError("pr list #%s has missing or malformed autoMergeRequest" % row["number"])
     return result
 
 
@@ -788,7 +794,7 @@ def recheck_before_arm(pr_number, planned_head, *, repo, trunk, ledger_path):
         changes.append("label %s added" % HOLD_LABEL)
     if state["baseRefName"] != trunk:
         changes.append("base is %r, not %r" % (state["baseRefName"], trunk))
-    if state.get("autoMergeRequest"):
+    if state["autoMergeRequest"] is not None:
         changes.append("auto-merge already armed")
     try:
         _checks, check_state = classify_required_checks(pr_number, repo)
@@ -1050,11 +1056,13 @@ def build_plan(open_prs, repo, now, queue_path, behind_cap=DEFAULT_BEHIND_CAP,
             actions.append({"kind": "hold", "pr": num, "url": p.get("url", ""), "head": head,
                             "reason": "HELD_MATT: label held-matt"})
         approved = head_has_approving_verdict_in_ledgers(ledger_row_lists, repo, num, head)
-        if state.get("autoMergeRequest"):
-            if not approved:
+        if state["autoMergeRequest"] is not None:
+            if num in held_matt_nums or not approved:
+                reason = ("HELD_MATT: label held-matt" if num in held_matt_nums
+                          else "armed on a head with no review verdict")
                 disarm_nums.add(num)
                 actions.append({"kind": "disarm", "pr": num, "url": p.get("url", ""),
-                                "head": head})
+                                "head": head, "reason": reason})
             continue
         if num in held_matt_nums:
             continue
@@ -1140,7 +1148,7 @@ def build_plan(open_prs, repo, now, queue_path, behind_cap=DEFAULT_BEHIND_CAP,
     # (e) zero-check armed PRs: reads only here, writes happen in execute_plan.
     # A PR being disarmed by the review gate is not also zero-check handled.
     for p in open_prs:
-        if p["number"] in held_matt_nums or not p.get("autoMergeRequest") or p["number"] in disarm_nums:
+        if p["number"] in held_matt_nums or p["autoMergeRequest"] is None or p["number"] in disarm_nums:
             continue
         state = read_zero_check_state(p["number"], repo)
         decision = decide_zero_check(p, state, now)
@@ -1201,7 +1209,7 @@ def execute_plan(actions, repo, dry_run, queue_path, log_path=None, arm_recheck=
             lines.append("HOLD #%s (%s)" % (a["pr"], a["reason"]))
             results["held"] += 1
         elif a["kind"] == "disarm":
-            reason = "armed on a head with no review verdict"
+            reason = a["reason"]
             lines.append("DISARM #%s (%s)" % (a["pr"], reason))
             if not dry_run:
                 disarm_args = ["pr", "merge", str(a["pr"]), "--disable-auto"]
@@ -1214,8 +1222,7 @@ def execute_plan(actions, repo, dry_run, queue_path, log_path=None, arm_recheck=
                     continue
                 results["disarmed"] += 1
                 append_sweep_log(log_path, a["pr"], "disarm", reason,
-                                 "auto-merge disarmed; head %s had no review verdict"
-                                 % (a.get("head") or "")[:12])
+                                 "auto-merge disarmed; head %s" % (a.get("head") or "")[:12])
         elif a["kind"] == "stacked":
             lines.append("STACKED #%s (not armed: %s) %s" % (a["pr"], a["reason"], a.get("url", "")))
             if not dry_run:
