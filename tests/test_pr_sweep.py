@@ -908,6 +908,21 @@ class TestArmRecheckBeforeEachArm(PrSweepTestCase):
         self.assertIn("HOLD #965 (re-check before arm: ", out)
         self.assertIn("gh read failed", out)
 
+    def test_blank_checks_after_passing_plan_hold_the_pr(self):
+        def blank_checks(fake):
+            fake.checks_by_pr[967] = ""
+
+        pr = make_pr(967, auto_merge=False, now=self.now)
+        fake = RacingFakeGh([pr], 967, blank_checks,
+                            checks_by_pr={967: [{"name": "ci", "bucket": "pass"}]})
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = self.run_sweep(fake)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(fake.calls_matching("pr", "checks", "967")), 2)
+        self.assertEqual(fake.calls_matching("pr", "merge"), [])
+        self.assertIn("HOLD #967 (re-check before arm: gh read failed", out.getvalue())
+
     def test_unchanged_state_arms_pinned_to_the_reread_head(self):
         fake, rc, out, _ = self.racing_run(966, lambda f: None)
         self.assertEqual(rc, 0)
@@ -1678,6 +1693,23 @@ class TestNoChecksIsolationAndRepoDedup(PrSweepTestCase):
         self.assertEqual(summary["results"]["behind_refused"], 2, summary)
         self.assertTrue(any(l.startswith("HOLD #201") and "no checks reported" in l for l in summary["plan"]))
         self.assertTrue(any(l.startswith("HOLD #202") for l in summary["plan"]))
+
+    def test_no_checks_on_stacked_and_disarm_prs_leaves_behind_slot_for_checked_pr(self):
+        prs = [
+            make_pr(201, merge_state="BEHIND", created_min_ago=300, now=self.now,
+                    auto_merge=False, base="feature-203"),
+            make_pr(202, merge_state="BEHIND", created_min_ago=200, now=self.now),
+            make_pr(203, merge_state="BEHIND", created_min_ago=100, now=self.now),
+        ]
+        no_checks = {"error": "no checks reported", "rc": 1}
+        fake = FakeGh(prs, checks_by_pr={201: no_checks, 202: no_checks,
+                                         203: [{"name": "ci", "bucket": "pass"}]})
+        write_ledger(self.ledger_path, [ledger_row(203, prs[2]["headRefOid"], "APPROVED")])
+        with patch.object(self.module, "gh", fake):
+            actions = self.module.build_plan(prs, fake.repo, self.now, self.queue_path,
+                                             behind_cap=1, review_ledger=self.ledger_path)
+        self.assertCountEqual([(a["pr"], a["kind"]) for a in actions],
+                              [(201, "stacked"), (202, "disarm"), (203, "behind")])
 
     def test_malformed_queue_repo_warns_with_line_number_and_does_not_abort(self):
         head = "d" * 40

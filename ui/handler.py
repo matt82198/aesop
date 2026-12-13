@@ -223,6 +223,7 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
     # GET route table: startswith patterns (order matters — first match wins).
     # Each entry is (prefix, handler_name). Order matches original if/elif chain.
     _GET_PREFIX_ROUTES = [
+        ("/api/wave/prs?", "serve_api_wave_prs"),
         ("/api/wave/failure", "serve_api_wave_failure"),
         ("/api/agent?", "serve_api_agent"),
         ("/api/quality/spec-sharpness", "serve_api_spec_sharpness"),
@@ -633,7 +634,11 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
         payload when gh is missing or un-authenticated — never a 500 for those.
         """
         try:
-            payload = wave_prs.get_wave_prs()
+            params = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query, keep_blank_values=True)
+            force, repo = params.get("force", ["0"])[0] == "1", params.get("repo", [None])[0]
+            if repo is not None and not config.is_valid_repo_slug(repo):
+                self._send_early_reject(400, {"error": "repo parameter must be owner/repo"}); return
+            payload = wave_prs.get_wave_prs(force=force, repo=repo)
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
@@ -819,7 +824,7 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
         try:
             # Parse query string for pr parameter
             query = urllib.parse.urlparse(self.path).query
-            params = urllib.parse.parse_qs(query)
+            params = urllib.parse.parse_qs(query, keep_blank_values=True)
             pr_str = params.get('pr', [None])[0]
 
             if not pr_str or not pr_str.isdigit():
@@ -830,7 +835,10 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
                 return
 
             pr_number = int(pr_str)
-            payload = wave_failure.get_wave_failure(pr_number)
+            repo, force = params.get('repo', [None])[0], params.get('force', ['0'])[0] == '1'
+            if repo is not None and not config.is_valid_repo_slug(repo):
+                self._send_early_reject(400, {"error": "repo parameter must be owner/repo"}); return
+            payload = wave_failure.get_wave_failure(pr_number, force=force, repo=repo)
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
