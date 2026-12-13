@@ -24,6 +24,7 @@ Its multi-step fixture resolves GitHub pointers against the original step text a
 Source-backed report regression checks run with `node --test tests/chat-report.test.mjs`.
 
 **Python**: Discovered dynamically from `tests/test_*.py`.
+Run `python -m unittest tests.test_transcript_digest` for transcript error selection, strict `is_error is True` parity, and absent/corrupt CAS blob recovery.
 Native ticket qualification and offline receipt labels: `python -m unittest tests.test_native_qualification`.
 
 **Harness comparison (test_harness_compare_corpus, test_harness_compare_results)**: offline stdlib tests for the harness-neutral corpus and shared results home in `bench/harness-compare/`. Corpus tests prove every seed fails its hidden check and every reference passes it; results tests prove record_result measures pass itself and refuses bad or overwriting rows. Run: `python -m unittest discover -s tests -p "test_harness_compare_*.py"`.

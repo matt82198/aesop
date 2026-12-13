@@ -1,11 +1,17 @@
-// Internal bridge from driver/context_evidence.py. The input contains numeric window descriptors only.
+// Internal bridge for selecting structural descriptors. Raw evidence stays in the local store.
 import { selectOption } from './report.mjs';
 
+const prompts = {
+  'context-excerpt': 'Select the diagnostic window. Prefer a traceback row, then an actual failed test row. Mere mentions of errors or assertions in passing test names are weak evidence. The final counts are displayed separately.',
+  'transcript-error': 'Select the tool error to feature for diagnosis. Prefer a concrete failing assertion or exception over incidental missing files or generic errors. Each option identifies the latest occurrence of a category and its frequency.',
+};
+const [operation, mode] = process.argv.slice(2);
+if (!Object.hasOwn(prompts, operation)) throw new Error('unknown selection operation');
 const chunks = [];
 for await (const chunk of process.stdin) chunks.push(chunk);
 const choices = JSON.parse(Buffer.concat(chunks).toString('utf8'));
 const selected = await selectOption({
   choices, abstain: null,
-  prompt: 'Select the diagnostic window. Prefer a traceback row, then an actual failed test row. Mere mentions of errors or assertions in passing test names are weak evidence. The final counts are displayed separately.',
-}, { fallback: process.argv[2] === 'qwen-haiku' });
+  prompt: prompts[operation],
+}, { fallback: mode === 'qwen-haiku' });
 console.log(JSON.stringify({ backend: selected.backend, status: selected.status, index: choices.indexOf(selected.choice) }));
