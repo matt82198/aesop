@@ -502,6 +502,12 @@ class TaskEventIngestLeaseLivenessTests(unittest.TestCase):
         self.assertEqual((ite.ingest(self.jsonl, self.state)["exit_code"], ite.ingest(self.jsonl, self.state)["exit_code"]), (ite.EXIT_FAIL_CLOSED, ite.EXIT_FAIL_CLOSED))
         live = ite.consumer_liveness(self.jsonl, self.state, sla_s=30.0)
         self.assertEqual((live["alive"], live["status"], live["reason"]), (False, "STALE", "lag_sla_exceeded"))
+        # P2 (:615): malformed cursor offset type or non-numeric armed_at must return structured ERROR JSON, never traceback
+        bad_lease = ite.read_lease(self.state); bad_lease["armed_at"] = "not-a-num"
+        (self.state / ite.LEASE_FILENAME).write_text(json.dumps(bad_lease), encoding="utf-8")
+        self.assertEqual(ite.consumer_liveness(self.jsonl, self.state, sla_s=30.0)["status"], "ERROR")
+        cur_p.write_text(json.dumps({"offset": {"bad": 1}}), encoding="utf-8")
+        self.assertEqual(ite.consumer_liveness(self.jsonl, self.state, sla_s=30.0)["status"], "ERROR")
 
 
 if __name__ == "__main__":

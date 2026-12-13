@@ -470,7 +470,9 @@ def _file_id(p: Path):
     try: return _stat_file_id(Path(p).stat())
     except OSError: return None
 def _effective_offset_for_fid(cur: dict, cur_fid) -> int:
-    off, fid = int(cur.get("offset", 0) or 0), cur.get("file_id")
+    raw_off, fid = cur.get("offset", 0), cur.get("file_id")
+    if isinstance(raw_off, bool): raise ValueError("bool offset")
+    off = int(raw_off or 0)
     return 0 if (fid and cur_fid and fid != cur_fid) else off
 def _effective_offset(cur: dict, qp: Path) -> int:
     return _effective_offset_for_fid(cur, _file_id(qp))
@@ -584,7 +586,7 @@ def consumer_liveness(jsonl_path, state_dir, sla_s: float = 30.0) -> dict:
         cur, lease = _read_json_dict(cur_p), read_lease(sdir)
         tot, fsz = _queue_bounds(qp); off = _effective_offset(cur, qp)
         lag, torn = (tot if off > tot else max(0, tot - off)), max(0, fsz - tot)
-    except (OSError, ValueError) as exc: return _live(False, "ERROR", None, None, f"unhealthy_state:{type(exc).__name__}")
+    except (OSError, ValueError, TypeError) as exc: return _live(False, "ERROR", None, None, f"unhealthy_state:{type(exc).__name__}")
     hid = lease.get("holder_id")
     if not lease.get("pid") or not lease.get("birth"): return _live(False, "DEAD", None, lag, "no_lease")
     if lease.get("released"): return _live(False, "DEAD", lease["pid"], lag, "lease_released", hid)
@@ -602,8 +604,12 @@ def consumer_liveness(jsonl_path, state_dir, sla_s: float = 30.0) -> dict:
         b = _read_json_dict(bp)
         ps = float(b["pending_since"]) if (b.get("key") == key and isinstance(b.get("pending_since"), (int, float))) else (min(now, qp.stat().st_mtime) if qp.exists() else now)
         if b.get("key") != key: _atomic_json(bp, {"key": key, "pending_since": ps})
-    except (OSError, ValueError) as exc: return _live(False, "ERROR", lease["pid"], lag or torn, f"backlog_state:{type(exc).__name__}", hid)
-    upd = cur.get("updated_at"); ref = max(ps, float(upd) if isinstance(upd, (int, float)) else 0.0, float(lease.get("armed_at", 0) or 0))
+    except (OSError, ValueError, TypeError) as exc: return _live(False, "ERROR", lease["pid"], lag or torn, f"backlog_state:{type(exc).__name__}", hid)
+    try:
+        upd, arm = cur.get("updated_at"), lease.get("armed_at", 0)
+        if isinstance(upd, bool) or isinstance(arm, bool): raise TypeError("bool timestamp")
+        ref = max(ps, float(upd) if isinstance(upd, (int, float)) else 0.0, float(arm or 0))
+    except (ValueError, TypeError) as exc: return _live(False, "ERROR", lease["pid"], lag or torn, f"invalid_state:{type(exc).__name__}", hid)
     ok = now - ref <= sla_s
     if lag == 0: return _live(ok, "ALIVE" if ok else "ERROR", lease["pid"], 0 if ok else torn, "partial_tail_within_sla" if ok else "torn_tail_stalled", hid)
     return _live(ok, "ALIVE" if ok else "STALE", lease["pid"], lag, "draining_within_sla" if ok else "lag_sla_exceeded", hid)
