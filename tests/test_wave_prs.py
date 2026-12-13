@@ -149,7 +149,7 @@ class FleetWaveApiCase(unittest.TestCase):
 class TestFleetPrBoardApi(FleetWaveApiCase):
     def test_pr_board_json_consumed_filtered_and_cache_invalidated(self):
         bp = self.fixture_root / "state" / "pr-board.json"
-        rows = [{"repo": "matt82198/aesop", "pr": 1609, "head_sha": "5f4374b51504af3829399e6814b3a07d5be19719", "lifecycle_state": "ACR_SEAT", "owner": "reviewer", "next_action": "review"}, {"repo": "matt82198/claude-scripts", "pr": 591, "head_sha": "de7026bae1e08fd3097ba7fef9e36090434fd501", "lifecycle_state": "READY_TO_LAND", "owner": "orchestrator", "next_action": "land"}, {"repo": "matt82198/claude-config", "pr": 882, "head_sha": "1c64aab221a34f610c3a61d17d9114433bc54831", "lifecycle_state": "FIX_R1", "owner": "worker", "next_action": "fix r1"}]
+        rows = [{"repo": "matt82198/aesop", "pr": 1609, "head_sha": "5f4374b51504af3829399e6814b3a07d5be19719", "lifecycle_state": "ACR_SEAT", "owner": "reviewer", "next_action": "review"}, {"repo": "matt82198/claude-scripts", "pr": 591, "head_sha": "de7026bae1e08fd3097ba7fef9e36090434fd501", "lifecycle_state": "READY_TO_LAND", "owner": "orchestrator", "next_action": "land", "ci": "passing", "acr_verdict": "APPROVED"}, {"repo": "matt82198/claude-config", "pr": 882, "head_sha": "1c64aab221a34f610c3a61d17d9114433bc54831", "lifecycle_state": "FIX_R1", "owner": "worker", "next_action": "fix r1"}]
         bp.write_text(json.dumps(rows[:2]), encoding="utf-8"); self.serve.config.reload(); st, body = self._get_json("/api/wave/prs")
         self.assertEqual((st, body["available"], body.get("source"), len(body["prs"])), (200, True, "pr-board", 2))
         bp.write_text(json.dumps(rows), encoding="utf-8"); st2, body2 = self._get_json("/api/wave/prs")
@@ -737,6 +737,201 @@ class TestFleetPrBoardApi(FleetWaveApiCase):
             self.assertNotEqual(out["lifecycle_state"], "READY_TO_LAND", num)
             self.assertNotEqual(out["next_action"], "land", num)
             self.assertIsNotNone(out["blocker"], num)
+
+    def _read_single_pr_board_rows(self, rows):
+        bp = self.fixture_root / "state" / "pr-board.json"
+        bp.write_text(json.dumps(rows), encoding="utf-8")
+        self.serve.config.reload()
+        st, body = self._get_json("/api/wave/prs?force=1")
+        self.assertEqual((st, body["available"], body.get("source")), (200, True, "pr-board"))
+        return {p["number"]: p for p in body["prs"]}
+
+    def test_pr_board_p1_adverse_acr_verdict_without_review_decision_never_lands(self):
+        row = {
+            "repo": "acme/widgets",
+            "pr": 981,
+            "head_sha": "8" * 40,
+            "lifecycle_state": "READY_TO_LAND",
+            "owner": "orchestrator",
+            "next_action": "land",
+            "ci": "passing",
+            "acr_verdict": "CHANGES_REQUESTED",
+        }
+        out = self._read_single_pr_board_rows([row])[981]
+        self.assertNotEqual(out["lifecycle_state"], "READY_TO_LAND")
+        self.assertNotEqual(out["next_action"], "land")
+        self.assertEqual((out["lifecycle_state"], out["next_action"]), ("FIX_R1", "fix r1"))
+        self.assertEqual(out["acr_verdict"], "CHANGES_REQUESTED")
+        self.assertIsNotNone(out["blocker"])
+
+    def test_pr_board_adverse_acr_verdict_with_approved_review_decision_never_lands(self):
+        base = {
+            "repo": "acme/widgets",
+            "lifecycle_state": "READY_TO_LAND",
+            "owner": "orchestrator",
+            "next_action": "land",
+            "ci": "passing",
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "isDraft": False,
+            "review_decision": "APPROVED",
+        }
+        rows = [
+            {**base, "pr": 982, "head_sha": "9" * 40, "acr_verdict": "CHANGES_REQUESTED"},
+            {**base, "pr": 983, "head_sha": "a" * 40, "acr_verdict": "ESCALATE_HUMAN"},
+            {**base, "pr": 984, "head_sha": "b" * 40, "acr_verdict": "PENDING"},
+        ]
+        by_num = self._read_single_pr_board_rows(rows)
+        for num, expected_state in ((982, "FIX_R1"), (983, "HELD_MATT"), (984, "ACR_SEAT")):
+            out = by_num[num]
+            self.assertNotEqual(out["lifecycle_state"], "READY_TO_LAND", num)
+            self.assertNotEqual(out["next_action"], "land", num)
+            self.assertEqual(out["lifecycle_state"], expected_state, num)
+            self.assertIsNotNone(out["blocker"], num)
+
+    def test_pr_board_changes_requested_review_decision_with_approved_acr_verdict_never_lands(self):
+        row = {
+            "repo": "acme/widgets",
+            "pr": 985,
+            "head_sha": "c" * 40,
+            "lifecycle_state": "READY_TO_LAND",
+            "owner": "orchestrator",
+            "next_action": "land",
+            "ci": "passing",
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "isDraft": False,
+            "review_decision": "CHANGES_REQUESTED",
+            "acr_verdict": "APPROVED",
+        }
+        out = self._read_single_pr_board_rows([row])[985]
+        self.assertNotEqual(out["lifecycle_state"], "READY_TO_LAND")
+        self.assertNotEqual(out["next_action"], "land")
+        self.assertEqual((out["lifecycle_state"], out["next_action"]), ("FIX_R1", "fix r1"))
+        self.assertIsNotNone(out["blocker"])
+
+    def test_pr_board_both_review_fields_absent_never_lands(self):
+        row = {
+            "repo": "acme/widgets",
+            "pr": 986,
+            "head_sha": "d" * 40,
+            "lifecycle_state": "READY_TO_LAND",
+            "owner": "orchestrator",
+            "next_action": "land",
+            "ci": "passing",
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "isDraft": False,
+        }
+        out = self._read_single_pr_board_rows([row])[986]
+        self.assertNotEqual(out["lifecycle_state"], "READY_TO_LAND")
+        self.assertNotEqual(out["next_action"], "land")
+        self.assertEqual((out["lifecycle_state"], out["next_action"]), ("INTAKE", "seat"))
+        self.assertIsNone(out["acr_verdict"])
+        self.assertIsNotNone(out["blocker"])
+
+    def test_pr_board_unrecognized_acr_verdict_never_lands(self):
+        base = {
+            "repo": "acme/widgets",
+            "lifecycle_state": "READY_TO_LAND",
+            "owner": "orchestrator",
+            "next_action": "land",
+            "ci": "passing",
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "isDraft": False,
+        }
+        rows = [
+            {**base, "pr": 987, "head_sha": "e" * 40, "acr_verdict": "MAYBE_LATER"},
+            {**base, "pr": 988, "head_sha": "f" * 40, "review_decision": "APPROVED", "acr_verdict": "NEEDS_DISCUSSION"},
+        ]
+        by_num = self._read_single_pr_board_rows(rows)
+        for num in (987, 988):
+            out = by_num[num]
+            self.assertNotEqual(out["lifecycle_state"], "READY_TO_LAND", num)
+            self.assertNotEqual(out["next_action"], "land", num)
+            self.assertEqual((out["lifecycle_state"], out["next_action"]), ("UNKNOWN", "recheck"), num)
+            self.assertIsNotNone(out["blocker"], num)
+
+    def test_pr_board_missing_ci_or_unknown_mergeable_never_lands(self):
+        rows = [
+            {
+                "repo": "acme/widgets",
+                "pr": 989,
+                "head_sha": "1" * 40,
+                "lifecycle_state": "READY_TO_LAND",
+                "owner": "orchestrator",
+                "next_action": "land",
+                "review_decision": "APPROVED",
+                "acr_verdict": "APPROVED",
+            },
+            {
+                "repo": "acme/widgets",
+                "pr": 990,
+                "head_sha": "2" * 40,
+                "lifecycle_state": "READY_TO_LAND",
+                "owner": "orchestrator",
+                "next_action": "land",
+                "ci": "passing",
+                "mergeable": "UNKNOWN",
+                "review_decision": "APPROVED",
+                "acr_verdict": "APPROVED",
+            },
+        ]
+        by_num = self._read_single_pr_board_rows(rows)
+        for num in (989, 990):
+            out = by_num[num]
+            self.assertNotEqual(out["lifecycle_state"], "READY_TO_LAND", num)
+            self.assertNotEqual(out["next_action"], "land", num)
+            self.assertIsNotNone(out["blocker"], num)
+
+    def test_pr_board_fully_agreeing_row_remains_ready_to_land(self):
+        rows = [
+            {
+                "repo": "acme/widgets",
+                "pr": 991,
+                "head_sha": "3" * 40,
+                "lifecycle_state": "READY_TO_LAND",
+                "owner": "orchestrator",
+                "next_action": "land",
+                "ci": "passing",
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "CLEAN",
+                "isDraft": False,
+                "review_decision": "APPROVED",
+                "acr_verdict": "APPROVED",
+            },
+            {
+                "repo": "acme/widgets",
+                "pr": 992,
+                "head_sha": "4" * 40,
+                "lifecycle_state": "READY_TO_LAND",
+                "owner": "orchestrator",
+                "next_action": "land",
+                "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}],
+                "acr_verdict": "APPROVED",
+            },
+            {
+                "repo": "acme/widgets",
+                "pr": 993,
+                "head_sha": "5" * 40,
+                "lifecycle_state": "READY_TO_LAND",
+                "owner": "orchestrator",
+                "next_action": "land",
+                "ci": "passing",
+                "mergeable": "MERGEABLE",
+                "merge_state_status": "HAS_HOOKS",
+                "review_decision": "APPROVED",
+            },
+        ]
+        by_num = self._read_single_pr_board_rows(rows)
+        for num in (991, 992, 993):
+            out = by_num[num]
+            self.assertEqual(
+                (out["lifecycle_state"], out["owner"], out["next_action"], out["acr_verdict"], out["blocker"]),
+                ("READY_TO_LAND", "orchestrator", "land", "APPROVED", None),
+                num,
+            )
 
     def test_wave_failure_selects_run_matching_pr_head_sha_on_same_branch(self):
         fork_sha = "1" * 40

@@ -33,6 +33,20 @@ _GH_FIELDS = (
 _LIFECYCLE_STATES = ("INTAKE", "ACR_SEAT", "FIX_R1", "FIX_R2", "READY_TO_LAND", "HELD_MATT", "SUPERSEDED_CANDIDATE")
 _HEAD_BOUND_STATES = ("ACR_SEAT", "FIX_R1", "FIX_R2", "READY_TO_LAND")
 _READY_MERGE_STATES = frozenset({"CLEAN", "HAS_HOOKS"})
+_PASSING_CI_STRINGS = frozenset({"passing", "success", "pass", "green"})
+_FAILING_CI_STRINGS = frozenset({"failing", "failure", "error", "red"})
+_PENDING_CI_STRINGS = frozenset({"pending", "queued", "in_progress", "waiting"})
+_POSITIVE_REVIEW_VALUES = frozenset({"APPROVED"})
+_POSITIVE_REVIEW_KEYS = frozenset({"review_decision", "reviewDecision", "acr_verdict", "acrVerdict"})
+_HELD_VERDICT_VALUES = frozenset({"ESCALATE_HUMAN", "HELD_MATT", "HOLD"})
+_PENDING_VERDICT_VALUES = frozenset({"PENDING", "IN_PROGRESS", "RUNNING", "SEATED"})
+_REVIEW_VERDICT_KEYS = frozenset({
+    "review_decision", "reviewDecision",
+    "acr_verdict", "acrVerdict", "verdict",
+    "review_verdict", "reviewVerdict",
+    "review_state", "reviewState",
+    "review_status", "reviewStatus",
+})
 _FAILING_CHECK_STATES = frozenset({"FAILURE", "ERROR"})
 _FAILING_CHECK_CONCLUSIONS = frozenset({
     "FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE",
@@ -269,6 +283,51 @@ def _collect_prs(repo_slug=""):
     return True, None, prs
 
 
+def _is_review_verdict_key(key):
+    if not isinstance(key, str):
+        return False
+    low = key.lower()
+    return key in _REVIEW_VERDICT_KEYS or low.endswith("_verdict") or low.endswith("verdict")
+
+
+def _downgrade_unready_board_row(
+    ci, ci_failing, ci_pending, ci_ready,
+    mergeable_u, merge_state, merge_ready, merge_state_ok,
+    is_draft, has_positive_review, adverse_review_values, explicit_blocker,
+):
+    if is_draft or merge_state == "DRAFT":
+        return "DRAFT", "worker", "mark ready", "Draft \u2014 not ready for review"
+    if mergeable_u == "CONFLICTING" or merge_state == "DIRTY":
+        return "DIRTY", "worker", "resolve conflicts", "Merge conflict"
+    if "CHANGES_REQUESTED" in adverse_review_values:
+        return "FIX_R1", "worker", "fix r1", "Changes requested"
+    if any(v in _HELD_VERDICT_VALUES for v in adverse_review_values):
+        return "HELD_MATT", "orchestrator", "escalate", "Held for Matt"
+    if merge_state == "UNSTABLE" or ci == "failing" or ci_failing:
+        return "UNSTABLE", "worker", "fix checks", ("CI failing" if (ci == "failing" or ci_failing) else "Checks unstable")
+    if merge_state == "BEHIND":
+        return "BEHIND", "worker", "update branch", "Behind base branch"
+    if merge_state == "BLOCKED":
+        if "REVIEW_REQUIRED" in adverse_review_values:
+            return "INTAKE", "orchestrator", "seat", "Review required"
+        return "BLOCKED", "orchestrator", "unblock", "Blocked by branch protection"
+    if ci == "pending" or ci_pending:
+        return "UNKNOWN", "orchestrator", "recheck", "CI pending"
+    if not ci_ready:
+        return "UNKNOWN", "orchestrator", "recheck", "CI status unknown"
+    if any(v in _PENDING_VERDICT_VALUES for v in adverse_review_values):
+        return "ACR_SEAT", "reviewer", "review", "ACR review in progress"
+    if "REVIEW_REQUIRED" in adverse_review_values:
+        return "INTAKE", "orchestrator", "seat", "Review required"
+    if adverse_review_values:
+        return "UNKNOWN", "orchestrator", "recheck", "Review verdict unknown"
+    if not has_positive_review:
+        return "INTAKE", "orchestrator", "seat", "Awaiting review seat"
+    if not merge_ready:
+        return "UNKNOWN", "orchestrator", "recheck", ("Merge state unknown" if not merge_state_ok else "Mergeability unknown")
+    return "UNKNOWN", "orchestrator", "recheck", explicit_blocker or "Merge readiness unknown"
+
+
 def _read_pr_board(board_path):
     try: doc = json.loads(board_path.read_bytes().decode("utf-8-sig"))
     except (OSError, UnicodeDecodeError, ValueError) as exc: return False, f"Invalid fleet pr-board.json: {exc}", []
@@ -286,31 +345,99 @@ def _read_pr_board(board_path):
             return False, f"Invalid lifecycle fields in pr-board.json for {repo}#{pr}", []
         raw_ci = str(row.get("ci") or row.get("ci_state") or "").strip().lower()
         rollup = row.get("statusCheckRollup")
-        has_explicit_ci = rollup is not None or bool(raw_ci)
         if rollup is not None:
             if not _is_valid_status_check_rollup(rollup):
                 return False, f"Invalid statusCheckRollup in pr-board.json for {repo}#{pr}", []
             ci = _rollup_ci(rollup)
-        elif raw_ci in ("passing", "success", "pass", "green"):
+        elif raw_ci in _PASSING_CI_STRINGS:
             ci = "passing"
-        elif raw_ci in ("failing", "failure", "error", "red"):
+        elif raw_ci in _FAILING_CI_STRINGS:
             ci = "failing"
-        elif raw_ci in ("pending", "queued", "in_progress", "waiting"):
+        elif raw_ci in _PENDING_CI_STRINGS:
             ci = "pending"
         else:
             ci = "none"
-        mergeable, is_draft, review = str(row.get("mergeable") or "UNKNOWN"), bool(row.get("is_draft") or row.get("isDraft")), str(row.get("review_decision") or row.get("reviewDecision") or "")
-        raw_ms = row.get("merge_state_status")
-        if not (isinstance(raw_ms, str) and raw_ms.strip()):
-            raw_ms = row.get("mergeStateStatus")
-        merge_state = raw_ms.strip().upper() if isinstance(raw_ms, str) and raw_ms.strip() else ""
-        explicit_blocker = _blocker(ci, mergeable, is_draft, review, merge_state=merge_state)
+        ci_failing = ci == "failing"
+        ci_pending = ci == "pending"
+        ci_ready = ci == "passing"
+        for ci_key in ("ci", "ci_state"):
+            raw_val = row.get(ci_key)
+            if raw_val is None or (isinstance(raw_val, str) and not raw_val.strip()):
+                continue
+            if not isinstance(raw_val, str):
+                ci_ready = False
+                continue
+            norm_ci = raw_val.strip().lower()
+            if norm_ci in _FAILING_CI_STRINGS:
+                ci_failing = True
+                ci_ready = False
+            elif norm_ci in _PENDING_CI_STRINGS:
+                ci_pending = True
+                ci_ready = False
+            elif norm_ci not in _PASSING_CI_STRINGS:
+                ci_ready = False
+        is_draft = bool(row.get("is_draft") or row.get("isDraft"))
+        raw_mergeable = row.get("mergeable")
+        has_mergeable = raw_mergeable is not None and not (isinstance(raw_mergeable, str) and not raw_mergeable.strip())
+        mergeable = raw_mergeable.strip() if isinstance(raw_mergeable, str) and raw_mergeable.strip() else ("UNKNOWN" if not has_mergeable else str(raw_mergeable))
+        mergeable_u = raw_mergeable.strip().upper() if isinstance(raw_mergeable, str) and raw_mergeable.strip() else ("" if not has_mergeable else "__INVALID__")
+        mergeable_ok = (not has_mergeable) or (mergeable_u == "MERGEABLE")
+        merge_states_present = []
+        merge_state_invalid = False
+        for ms_key in ("merge_state_status", "mergeStateStatus"):
+            raw_ms = row.get(ms_key)
+            if raw_ms is None or (isinstance(raw_ms, str) and not raw_ms.strip()):
+                continue
+            if isinstance(raw_ms, str):
+                merge_states_present.append(raw_ms.strip().upper())
+            else:
+                merge_state_invalid = True
+        non_ready_ms = [ms for ms in merge_states_present if ms not in _READY_MERGE_STATES]
+        merge_state = non_ready_ms[0] if non_ready_ms else (merge_states_present[0] if merge_states_present else "")
+        merge_state_ok = (not merge_state_invalid) and (not non_ready_ms)
+        merge_ready = mergeable_ok and merge_state_ok
+        review_values = []
+        for r_key in ("review_decision", "reviewDecision"):
+            r_val = row.get(r_key)
+            if isinstance(r_val, str) and r_val.strip():
+                review_values.append(r_val.strip())
+        non_approved_reviews = [v for v in review_values if v.upper() not in _POSITIVE_REVIEW_VALUES]
+        review = non_approved_reviews[0] if non_approved_reviews else (review_values[0] if review_values else "")
+        has_positive_review = False
+        adverse_review_values = []
+        for key, val in row.items():
+            if not _is_review_verdict_key(key):
+                continue
+            if val is None or (isinstance(val, str) and not val.strip()):
+                continue
+            if isinstance(val, str):
+                norm = val.strip().upper()
+                if norm in _POSITIVE_REVIEW_VALUES:
+                    if key in _POSITIVE_REVIEW_KEYS:
+                        has_positive_review = True
+                else:
+                    adverse_review_values.append(norm)
+            else:
+                adverse_review_values.append("__INVALID__")
+        review_ready = has_positive_review and not adverse_review_values
+        raw_row_blocker = row.get("blocker")
+        if isinstance(raw_row_blocker, str):
+            row_blocker = raw_row_blocker.strip() or None
+        elif raw_row_blocker in (None, False):
+            row_blocker = None
+        else:
+            row_blocker = str(raw_row_blocker)
+        explicit_blocker = _blocker(ci, mergeable, is_draft, review, merge_state=merge_state) or row_blocker
+        ready_allowed = ci_ready and review_ready and explicit_blocker is None and merge_ready and not is_draft
         state_out, owner_out, action_out = state, owner.strip(), action.strip()
-        if state_out == "READY_TO_LAND" and (explicit_blocker is not None or (has_explicit_ci and ci != "passing")):
-            state_out, owner_out, action_out = _classify_gh_pr(ci, mergeable, merge_state, is_draft, review)
-            if state_out == "READY_TO_LAND" or action_out.lower() == "land":
-                state_out, owner_out, action_out = "UNKNOWN", "orchestrator", "recheck"
-        blocker = explicit_blocker or {
+        downgrade_blocker = None
+        if (state_out == "READY_TO_LAND" or action_out.lower() == "land") and not ready_allowed:
+            state_out, owner_out, action_out, downgrade_blocker = _downgrade_unready_board_row(
+                ci, ci_failing, ci_pending, ci_ready,
+                mergeable_u, merge_state, merge_ready, merge_state_ok,
+                is_draft, has_positive_review, adverse_review_values, explicit_blocker,
+            )
+        blocker = explicit_blocker or downgrade_blocker or {
             "READY_TO_LAND": None,
             "ACR_SEAT": "ACR review in progress",
             "FIX_R1": "Changes requested (fix r1)",
@@ -318,9 +445,10 @@ def _read_pr_board(board_path):
             "HELD_MATT": "Held for Matt",
             "SUPERSEDED_CANDIDATE": "Superseded candidate",
             "INTAKE": "Awaiting review seat",
-            "UNKNOWN": "CI status unknown" if has_explicit_ci and ci != "passing" else "Merge readiness unknown",
+            "UNKNOWN": "CI status unknown" if not ci_ready else "Merge readiness unknown",
         }.get(state_out)
-        verdict = row.get("acr_verdict") or ("APPROVED" if state_out == "READY_TO_LAND" else "CHANGES_REQUESTED" if state_out in ("FIX_R1", "FIX_R2") else "PENDING" if state_out == "ACR_SEAT" else None)
+        raw_verdict = row.get("acr_verdict")
+        verdict = raw_verdict if (isinstance(raw_verdict, str) and raw_verdict.strip()) else ("APPROVED" if state_out == "READY_TO_LAND" else "CHANGES_REQUESTED" if state_out in ("FIX_R1", "FIX_R2") else "PENDING" if state_out == "ACR_SEAT" else None)
         prs.append({"repo": repo, "number": pr, "title": str(row.get("title") or f"{repo}#{pr}"), "branch": str(row.get("branch") or row.get("headRefName") or (head_sha[:8] if head_sha else "")), "head_sha": head_sha, "url": str(row.get("url") or f"https://github.com/{repo}/pull/{pr}"), "ci": ci, "mergeable": mergeable, "merge_state_status": merge_state or None, "is_draft": is_draft, "review_decision": review, "created_at": str(row.get("created_at") or row.get("createdAt") or ""), "lifecycle_state": state_out, "owner": owner_out, "next_action": action_out, "acr_verdict": verdict, "blocker": blocker, "has_pr": True})
     prs.sort(key=lambda p: (p["repo"].lower(), -(p["number"] or 0)))
     return True, None, prs
