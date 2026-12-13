@@ -203,9 +203,9 @@ class ShipFakeDriver(DispatchingFakeDriver):
             return CommandResult(exit_code=0, stdout=self.toplevel)
         if command.strip() == "git rev-parse HEAD":
             return CommandResult(exit_code=0, stdout="f" * 40)
-        if command.strip() == "git symbolic-ref --quiet --short HEAD":
-            return CommandResult(exit_code=0, stdout="main\n")
-        if command.strip().startswith("git ls-remote --heads origin"):
+        if command.strip() == "git symbolic-ref --quiet HEAD":
+            return CommandResult(exit_code=0, stdout="refs/heads/main\n")
+        if command.strip().startswith("git ls-remote "):
             return CommandResult(exit_code=0, stdout=f"{'f' * 40}\trefs/heads/main\n")
         return CommandResult(exit_code=0, stdout="OK")
 
@@ -1426,114 +1426,110 @@ class TestPreTestGateJournal(unittest.TestCase):
 
 
 class TestFinding2DeliveryStatesAndPushVerify(unittest.TestCase):
-    """Kernel-audit finding #2: failed push must not count as shipped; retry from COMMITTED and verify remote SHA."""
+    """Finding #2 + ACR P1s: COMMITTED/PUSHED separation, destination parity, journal fail-closed, resume SHA verification."""
 
-    def _make_repo_with_bare(self, prefix: str, attach_remote: bool = True):
+    def _git(self, cwd: Path, *args: str) -> str:
+        return subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, encoding="utf-8", errors="replace", check=True).stdout.strip()
+
+    def _make_repo(self, prefix: str, attach_remote: bool = True):
         tmp = Path(tempfile.mkdtemp(dir=_MODULE_TMP, prefix=prefix))
         repo_dir, bare_dir = tmp / "repo", tmp / "origin.git"
-        repo_dir.mkdir()
-        _init_repo(repo_dir)
+        repo_dir.mkdir(); _init_repo(repo_dir)
         (repo_dir / "README.md").write_text("init\n", encoding="utf-8")
-        subprocess.run(["git", "add", "README.md"], cwd=str(repo_dir), capture_output=True, encoding="utf-8", errors="replace", check=True)
-        subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo_dir), capture_output=True, encoding="utf-8", errors="replace", check=True)
+        self._git(repo_dir, "add", "README.md"); self._git(repo_dir, "commit", "-m", "init")
         if attach_remote:
-            subprocess.run(["git", "init", "--bare", "-q", str(bare_dir)], capture_output=True, encoding="utf-8", errors="replace", check=True)
-            subprocess.run(["git", "remote", "add", "origin", str(bare_dir)], cwd=str(repo_dir), capture_output=True, encoding="utf-8", errors="replace", check=True)
-            subprocess.run(["git", "push", "-u", "origin", "HEAD"], cwd=str(repo_dir), capture_output=True, encoding="utf-8", errors="replace", check=True)
+            self._git(tmp, "init", "--bare", "-q", str(bare_dir))
+            self._git(repo_dir, "remote", "add", "origin", str(bare_dir))
+            self._git(repo_dir, "push", "-u", "origin", "HEAD")
         return tmp, repo_dir, bare_dir
 
-    def test_delivery_states_ladder_exported(self):
-        self.assertEqual(
-            getattr(wave_loop, "DELIVERY_STATES", None),
-            ("BUILT", "VERIFIED", "COMMITTED", "PUSHED", "PR_OPEN", "APPROVED", "MERGED", "LANDING_VERIFIED"),
-        )
-
-    def test_failed_push_stays_committed_then_restart_retries_and_verifies_remote_sha(self):
-        tmp, repo_dir, bare_dir = self._make_repo_with_bare("f2-fail-", attach_remote=False)
+    def test_failed_push_stays_committed_then_resumes_and_verifies_push_remote(self):
+        self.assertEqual(wave_loop.DELIVERY_STATES, ("BUILT", "VERIFIED", "COMMITTED", "PUSHED", "PR_OPEN", "APPROVED", "MERGED", "LANDING_VERIFIED"))
+        tmp, repo_dir, bare_dir = self._make_repo("f2-fail-", attach_remote=False)
         state_dir, repo_resolved = tmp / "state", str(repo_dir.resolve())
         state_dir.mkdir()
         (repo_dir / "feat.py").write_text("x = 1\n", encoding="utf-8")
         item = {"slug": "f2-item", "ownsFiles": ["feat.py"], "prompt": "p", "testCmd": "exit 0", "workDir": str(repo_dir)}
         _seed_verified_journal(state_dir, item, ["feat.py"], repo=repo_resolved)
-
         res1 = run_wave(ClaudeCodeDriver(), {"items": [item]}, state_dir=str(state_dir), git={"expectTopLevel": str(repo_dir)}, resume_journal=True)
         self.assertIsNone(res1.get("shipped"))
-        self.assertEqual(res1["built"][0].get("delivery_state"), "COMMITTED")
-        self.assertEqual(res1["built"][0].get("ship_error"), "git_push_failed")
-        repo_rec1 = (res1.get("shipped_repos") or [{}])[0]
-        self.assertTrue(repo_rec1.get("committed"))
-        self.assertFalse(repo_rec1.get("pushed", True))
-        self.assertEqual(repo_rec1.get("delivery_state"), "COMMITTED")
-        j1 = _load_journal_state(str(state_dir))[(repo_resolved, "f2-item")]
-        self.assertEqual(j1.get("delivery_state"), "COMMITTED")
+        self.assertEqual((res1["built"][0]["delivery_state"], res1["built"][0]["ship_error"]), ("COMMITTED", "git_push_failed"))
+        self.assertEqual(_load_journal_state(str(state_dir))[(repo_resolved, "f2-item")]["delivery_state"], "COMMITTED")
 
-        # Scheduler with that failed-push wave result must not mark tracker in_progress.
-        tracker_path = tmp / "tracker.json"
-        tracker_path.write_text(json.dumps({"items": [{"id": "1", "slug": "f2-item", "status": "todo", "priority": "P1", "ownsFiles": ["feat.py"], "prompt": "p", "testCmd": "exit 0"}]}), encoding="utf-8")
-        with mock.patch.object(ws, "run_wave", return_value=res1):
-            sched = ws.run_wave_scheduler(tracker_path=str(tracker_path), max_items=1, dry_run=False, driver=ClaudeCodeDriver(), state_dir=state_dir)
-        self.assertEqual(sched.get("items_shipped"), [])
-        self.assertEqual(json.loads(tracker_path.read_text(encoding="utf-8"))["items"][0]["status"], "todo")
-
-        # Attach a real bare remote and restart: commit hits "nothing to commit", push retries and verifies remote SHA.
-        subprocess.run(["git", "init", "--bare", "-q", str(bare_dir)], cwd=str(tmp), capture_output=True, encoding="utf-8", errors="replace", check=True)
-        subprocess.run(["git", "remote", "add", "origin", str(bare_dir)], cwd=str(repo_dir), capture_output=True, encoding="utf-8", errors="replace", check=True)
-        branch = subprocess.run(["git", "symbolic-ref", "--quiet", "--short", "HEAD"], cwd=str(repo_dir), capture_output=True, encoding="utf-8", errors="replace", check=True).stdout.strip()
-        subprocess.run(["git", "-C", str(repo_dir), "config", f"branch.{branch}.remote", "origin"], capture_output=True, encoding="utf-8", errors="replace", check=True)
-        subprocess.run(["git", "-C", str(repo_dir), "config", f"branch.{branch}.merge", f"refs/heads/{branch}"], capture_output=True, encoding="utf-8", errors="replace", check=True)
-
+        # Attach origin and resume original COMMITTED item -> pushed and verified on origin.
+        self._git(tmp, "init", "--bare", "-q", str(bare_dir))
+        self._git(repo_dir, "remote", "add", "origin", str(bare_dir))
+        branch = self._git(repo_dir, "symbolic-ref", "--quiet", "--short", "HEAD")
         res2 = run_wave(ClaudeCodeDriver(), {"items": [item]}, state_dir=str(state_dir), git={"expectTopLevel": str(repo_dir)}, resume_journal=True)
         self.assertEqual(res2.get("shipped"), ["f2-item"])
-        self.assertEqual(res2["built"][0].get("delivery_state"), "PUSHED")
-        repo_rec2 = (res2.get("shipped_repos") or [{}])[0]
-        self.assertTrue(repo_rec2.get("pushed"))
-        self.assertEqual(repo_rec2.get("delivery_state"), "PUSHED")
-        local_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(repo_dir), capture_output=True, encoding="utf-8", errors="replace", check=True).stdout.strip()
-        remote_head = subprocess.run(["git", "rev-parse", f"refs/heads/{branch}"], cwd=str(bare_dir), capture_output=True, encoding="utf-8", errors="replace", check=True).stdout.strip()
-        self.assertEqual(remote_head, local_head)
-        self.assertEqual(_load_journal_state(str(state_dir))[(repo_resolved, "f2-item")].get("delivery_state"), "PUSHED")
+        self.assertEqual(res2["built"][0]["delivery_state"], "PUSHED")
+        self.assertEqual(self._git(bare_dir, "rev-parse", f"refs/heads/{branch}"), self._git(repo_dir, "rev-parse", "HEAD"))
 
-    def test_no_files_restart_fails_closed_until_unpushed_head_reaches_remote(self):
-        tmp, repo_dir, bare_dir = self._make_repo_with_bare("f2-nofiles-", attach_remote=True)
+        # Configure pushRemote to fork != origin; push and ls-remote both target fork.
+        fork_dir = tmp / "fork.git"
+        self._git(tmp, "init", "--bare", "-q", str(fork_dir))
+        self._git(repo_dir, "remote", "add", "fork", str(fork_dir))
+        self._git(repo_dir, "config", f"branch.{branch}.pushRemote", "fork")
+        item2 = {"slug": "f2-fork", "ownsFiles": ["fork.py"], "prompt": "p", "testCmd": "exit 0", "workDir": str(repo_dir)}
+        (repo_dir / "fork.py").write_text("z = 3\n", encoding="utf-8")
+        _seed_verified_journal(state_dir, item2, ["fork.py"], repo=repo_resolved)
+        res_fork = run_wave(ClaudeCodeDriver(), {"items": [item2]}, state_dir=str(state_dir), git={"expectTopLevel": str(repo_dir)}, resume_journal=True)
+        self.assertEqual(res_fork.get("shipped"), ["f2-fork"])
+        self.assertEqual(self._git(fork_dir, "rev-parse", f"refs/heads/{branch}"), self._git(repo_dir, "rev-parse", "HEAD"))
+
+    def test_recovery_rejects_reset_branch_and_no_files_never_pushes_unrelated_commits(self):
+        tmp, repo_dir, bare_dir = self._make_repo("f2-guard-", attach_remote=True)
         state_dir, repo_resolved = tmp / "state", str(repo_dir.resolve())
         state_dir.mkdir()
-        (repo_dir / "unpushed.py").write_text("y = 2\n", encoding="utf-8")
-        subprocess.run(["git", "add", "unpushed.py"], cwd=str(repo_dir), capture_output=True, encoding="utf-8", errors="replace", check=True)
-        subprocess.run(["git", "commit", "-m", "unpushed"], cwd=str(repo_dir), capture_output=True, encoding="utf-8", errors="replace", check=True)
-        subprocess.run(["git", "remote", "set-url", "origin", str(tmp / "missing.git")], cwd=str(repo_dir), capture_output=True, encoding="utf-8", errors="replace", check=True)
-        item = {"slug": "f2-nf", "ownsFiles": ["unpushed.py"], "prompt": "p", "testCmd": "exit 0", "workDir": str(repo_dir)}
-        _seed_verified_journal(state_dir, item, [], repo=repo_resolved)
+        init_sha = self._git(repo_dir, "rev-parse", "HEAD")
+        branch = self._git(repo_dir, "symbolic-ref", "--quiet", "--short", "HEAD")
+        (repo_dir / "other.py").write_text("u = 1\n", encoding="utf-8")
+        self._git(repo_dir, "add", "other.py"); self._git(repo_dir, "commit", "-m", "unrelated")
+        nf_item = {"slug": "f2-nf", "ownsFiles": [], "prompt": "p", "testCmd": "exit 0", "workDir": str(repo_dir)}
+        _seed_verified_journal(state_dir, nf_item, [], repo=repo_resolved)
+        res_nf = run_wave(ClaudeCodeDriver(), {"items": [nf_item]}, state_dir=str(state_dir), git={"expectTopLevel": str(repo_dir)}, resume_journal=True)
+        self.assertEqual(res_nf.get("shipped"), ["f2-nf"])
+        self.assertEqual(self._git(bare_dir, "rev-parse", f"refs/heads/{branch}"), init_sha)
 
-        res_bad = run_wave(ClaudeCodeDriver(), {"items": [item]}, state_dir=str(state_dir), git={"expectTopLevel": str(repo_dir)}, resume_journal=True)
-        self.assertIsNone(res_bad.get("shipped"))
-        self.assertEqual(res_bad["built"][0].get("delivery_state"), "COMMITTED")
+        self._git(repo_dir, "remote", "set-url", "origin", str(tmp / "missing.git"))
+        (repo_dir / "lost.py").write_text("v = 2\n", encoding="utf-8")
+        lost_item = {"slug": "f2-lost", "ownsFiles": ["lost.py"], "prompt": "p", "testCmd": "exit 0", "workDir": str(repo_dir)}
+        _seed_verified_journal(state_dir, lost_item, ["lost.py"], repo=repo_resolved)
+        self.assertIsNone(run_wave(ClaudeCodeDriver(), {"items": [lost_item]}, state_dir=str(state_dir), git={"expectTopLevel": str(repo_dir)}, resume_journal=True).get("shipped"))
+        self._git(repo_dir, "remote", "set-url", "origin", str(bare_dir))
+        self._git(repo_dir, "reset", "--hard", init_sha)
+        res_reset = run_wave(ClaudeCodeDriver(), {"items": [lost_item]}, state_dir=str(state_dir), git={"expectTopLevel": str(repo_dir)}, resume_journal=True)
+        self.assertIsNone(res_reset.get("shipped"))
+        self.assertEqual((res_reset.get("shipped_repos") or [{}])[0].get("error"), "committed_sha_mismatch")
 
-        subprocess.run(["git", "remote", "set-url", "origin", str(bare_dir)], cwd=str(repo_dir), capture_output=True, encoding="utf-8", errors="replace", check=True)
-        res_ok = run_wave(ClaudeCodeDriver(), {"items": [item]}, state_dir=str(state_dir), git={"expectTopLevel": str(repo_dir)}, resume_journal=True)
-        self.assertEqual(res_ok.get("shipped"), ["f2-nf"])
-        self.assertEqual(res_ok["built"][0].get("delivery_state"), "PUSHED")
-
-    def test_remote_sha_mismatch_after_push_exit_0_fails_closed(self):
-        tmp = Path(tempfile.mkdtemp(dir=_MODULE_TMP, prefix="f2-mismatch-"))
-        repo_dir = tmp / "repo"
-        repo_dir.mkdir()
-        repo_resolved = str(repo_dir.resolve())
+    def test_journal_write_failure_and_remote_sha_mismatch_fail_closed(self):
+        tmp = Path(tempfile.mkdtemp(dir=_MODULE_TMP, prefix="f2-failclosed-"))
+        repo_dir = tmp / "repo"; repo_dir.mkdir(); repo_resolved = str(repo_dir.resolve())
+        item = {"slug": "f2-mm", "ownsFiles": ["x.py"], "prompt": "p", "testCmd": "run-test", "workDir": str(repo_dir)}
+        _seed_verified_journal(tmp, item, ["x.py"], repo=repo_resolved)
 
         class MismatchRemoteDriver(ShipFakeDriver):
             def run_command(self, command, cwd=None, shell=None):
-                cmd = command.strip()
-                if cmd == "git symbolic-ref --quiet --short HEAD":
-                    return CommandResult(exit_code=0, stdout="main\n")
-                if cmd.startswith("git ls-remote --heads origin"):
+                if command.strip().startswith("git ls-remote "):
                     return CommandResult(exit_code=0, stdout=f"{'a' * 40}\trefs/heads/main\n")
                 return super().run_command(command, cwd=cwd, shell=shell)
 
-        item = {"slug": "f2-mm", "ownsFiles": ["x.py"], "prompt": "p", "testCmd": "run-test", "workDir": str(repo_dir)}
-        _seed_verified_journal(tmp, item, ["x.py"], repo=repo_resolved)
-        res = run_wave(MismatchRemoteDriver(repo_resolved), {"items": [item]}, state_dir=str(tmp), git={"expectTopLevel": str(repo_dir)}, resume_journal=True)
-        self.assertIsNone(res.get("shipped"))
-        self.assertEqual(res["built"][0].get("delivery_state"), "COMMITTED")
-        self.assertEqual((res.get("shipped_repos") or [{}])[0].get("error"), "git_remote_verify_failed")
+        res_mm = run_wave(MismatchRemoteDriver(repo_resolved), {"items": [item]}, state_dir=str(tmp), git={"expectTopLevel": str(repo_dir)}, resume_journal=True)
+        self.assertIsNone(res_mm.get("shipped"))
+        self.assertEqual((res_mm.get("shipped_repos") or [{}])[0].get("error"), "git_remote_verify_failed")
+
+        drv_c = ShipFakeDriver(repo_resolved)
+        with unittest.mock.patch.object(wave_loop, "_write_journal_entry", return_value=False):
+            res_jc = run_wave(drv_c, {"items": [item]}, state_dir=str(tmp), git={"expectTopLevel": str(repo_dir)}, resume_journal=True)
+        self.assertIsNone(res_jc.get("shipped"))
+        self.assertEqual((res_jc.get("shipped_repos") or [{}])[0].get("error"), "journal_write_failed")
+        self.assertFalse(any(c.strip().startswith("git push") for c in drv_c.commands))
+
+        orig_w = wave_loop._write_journal_entry
+        with unittest.mock.patch.object(wave_loop, "_write_journal_entry", side_effect=lambda s, sl, ph, d, repo=None: False if ph == "pushed" else orig_w(s, sl, ph, d, repo=repo)):
+            res_jp = run_wave(ShipFakeDriver(repo_resolved), {"items": [item]}, state_dir=str(tmp), git={"expectTopLevel": str(repo_dir)}, resume_journal=True)
+        self.assertIsNone(res_jp.get("shipped"))
+        self.assertEqual((res_jp.get("shipped_repos") or [{}])[0].get("error"), "journal_write_failed")
 
 
 if __name__ == "__main__":

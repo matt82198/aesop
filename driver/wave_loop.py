@@ -66,17 +66,8 @@ from math import ceil
 from pathlib import Path
 from typing import Optional, Dict, Any, List, Tuple
 
-DELIVERY_STATES = (
-    "BUILT",
-    "VERIFIED",
-    "COMMITTED",
-    "PUSHED",
-    "PR_OPEN",
-    "APPROVED",
-    "MERGED",
-    "LANDING_VERIFIED",
-)
-_SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+DELIVERY_STATES = ("BUILT", "VERIFIED", "COMMITTED", "PUSHED", "PR_OPEN", "APPROVED", "MERGED", "LANDING_VERIFIED")
+_OID_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 
 # Add driver/ to path for imports.
 REPO = Path(__file__).resolve().parent.parent
@@ -1876,6 +1867,9 @@ def _try_resume_from_journal(
                     "dispatched": False,
                     "verified": True,
                     "delivery_state": resumed_state if resumed_state in DELIVERY_STATES else "VERIFIED",
+                    "commit_sha": journal_entry.get("commit_sha"),
+                    "push_remote": journal_entry.get("push_remote"),
+                    "remote_ref": journal_entry.get("remote_ref"),
                     "testExit": 0,
                     "repairs": 0,
                     "error": None,
@@ -2881,140 +2875,131 @@ def _ship_add_files(
     return files_to_add, None
 
 
-def _persist_delivery_state(
-    state_dir: Optional[str],
-    repo_path: str,
-    repo_items: List[Tuple[int, Dict[str, Any], Dict[str, Any]]],
-    state: str,
-    commit_sha: Optional[str] = None,
-    ship_error: Optional[str] = None,
-) -> None:
-    """Persist delivery_state (COMMITTED / PUSHED) on item results and journal."""
-    for _, item, item_result in repo_items:
-        item_result["delivery_state"] = state
-        if ship_error:
-            item_result["ship_error"] = ship_error
-        else:
-            item_result.pop("ship_error", None)
+def _persist_delivery_state(state_dir, repo_path, repo_items, state, commit_sha=None, ship_error=None, push_remote=None, remote_ref=None) -> bool:
+    """Persist delivery_state on item results and journal; fail closed when a journal write fails."""
+    all_ok = True
+    for _, item, ir in repo_items:
+        for k, v in (("commit_sha", commit_sha), ("push_remote", push_remote), ("remote_ref", remote_ref)):
+            if v is not None:
+                ir[k] = v
+        ok = True
         if state_dir:
-            _write_journal_entry(
-                state_dir,
-                item_result["slug"],
-                state.lower(),
-                {
-                    "verified": bool(item_result.get("verified", True)),
-                    "testExit": item_result.get("testExit", 0),
-                    "fingerprint": _item_fingerprint(item),
-                    "filesWritten": list(item_result.get("filesWritten") or []),
-                    "delivery_state": state,
-                    "commit_sha": commit_sha,
-                    "ship_error": ship_error,
-                },
-                repo=repo_path,
-            )
+            ok = bool(_write_journal_entry(state_dir, ir["slug"], state.lower(), {
+                "verified": bool(ir.get("verified", True)), "testExit": ir.get("testExit", 0),
+                "fingerprint": _item_fingerprint(item), "filesWritten": list(ir.get("filesWritten") or []),
+                "delivery_state": state, "commit_sha": commit_sha,
+                "push_remote": push_remote, "remote_ref": remote_ref, "ship_error": ship_error,
+            }, repo=repo_path))
+        if not ok:
+            all_ok = False
+            ir["ship_error"] = "journal_write_failed"
+            if state != "PUSHED":
+                ir["delivery_state"] = state
+            continue
+        ir["delivery_state"] = state
+        if ship_error:
+            ir["ship_error"] = ship_error
+        else:
+            ir.pop("ship_error", None)
+    return all_ok
 
 
-def _get_head_and_branch(repo_path: str, driver: AgentDriver) -> Tuple[Optional[str], Optional[str]]:
-    """Read local HEAD 40-hex SHA and symbolic short branch name."""
+def _resolve_push_target(repo_path: str, driver: AgentDriver) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """Resolve (HEAD OID, push remote, full target ref) once for both push and ls-remote."""
     sha_res = driver.run_command("git rev-parse HEAD", cwd=repo_path)
     sha = (sha_res.stdout or "").strip() if sha_res.exit_code == 0 else ""
-    commit_sha = sha if _SHA40_RE.match(sha) else None
-    sym_res = driver.run_command("git symbolic-ref --quiet --short HEAD", cwd=repo_path)
-    branch = (sym_res.stdout or "").strip() if sym_res.exit_code == 0 else ""
-    return commit_sha, (branch or None)
+    commit_sha = sha if _OID_RE.match(sha) else None
+    sym_res = driver.run_command("git symbolic-ref --quiet HEAD", cwd=repo_path)
+    head_ref = (sym_res.stdout or "").strip() if sym_res.exit_code == 0 else ""
+    if not head_ref.startswith("refs/heads/"):
+        return commit_sha, None, None
+    branch = head_ref[len("refs/heads/"):]
+    cfg: Dict[str, str] = {}
+    cfg_res = driver.run_command("git config --list", cwd=repo_path)
+    if cfg_res.exit_code == 0:
+        for line in (cfg_res.stdout or "").splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                cfg[k.strip()] = v.strip()
+    push_remote = cfg.get(f"branch.{branch}.pushremote") or cfg.get("remote.pushdefault")
+    branch_remote = cfg.get(f"branch.{branch}.remote")
+    remote = push_remote or branch_remote or "origin"
+    remote_ref = head_ref
+    if (not push_remote and branch_remote == remote
+            and cfg.get("push.default") in ("upstream", "tracking")
+            and (cfg.get(f"branch.{branch}.merge") or "").startswith("refs/heads/")):
+        remote_ref = cfg[f"branch.{branch}.merge"]
+    return commit_sha, remote, remote_ref
 
 
-def _remote_branch_matches_sha(
-    repo_path: str, branch: Optional[str], commit_sha: Optional[str], driver: AgentDriver
-) -> bool:
-    """Verify origin refs/heads/<branch> equals commit_sha via git ls-remote."""
-    if not branch or not commit_sha:
+def _remote_ref_matches_sha(repo_path: str, remote: Optional[str], remote_ref: Optional[str], commit_sha: Optional[str], driver: AgentDriver) -> bool:
+    """Verify exact (remote, remote_ref) points to commit_sha via git ls-remote."""
+    if not remote or not remote_ref or not commit_sha:
         return False
-    ls_res = driver.run_command(f"git ls-remote --heads origin {_quote_arg(branch)}", cwd=repo_path)
+    ls_res = driver.run_command(f"git ls-remote {_quote_arg(remote)} {_quote_arg(remote_ref)}", cwd=repo_path)
     if ls_res.exit_code != 0:
         return False
-    target_ref = f"refs/heads/{branch}"
     for line in (ls_res.stdout or "").splitlines():
         parts = line.strip().split()
-        if len(parts) >= 2 and parts[1] == target_ref and parts[0] == commit_sha:
+        if len(parts) >= 2 and parts[1] == remote_ref and parts[0] == commit_sha:
             return True
     return False
 
 
-def _push_and_verify_remote(
-    repo_path: str,
-    repo_items: List[Tuple[int, Dict[str, Any], Dict[str, Any]]],
-    commit_sha: Optional[str],
-    branch: Optional[str],
-    driver: AgentDriver,
-    state_dir: Optional[str] = None,
-    *,
-    no_changes: bool = False,
-    retried: bool = False,
-) -> Tuple[Dict[str, Any], List[str]]:
-    """Push committed HEAD and verify remote branch SHA before marking PUSHED."""
-    if not commit_sha or not branch:
-        _persist_delivery_state(state_dir, repo_path, repo_items, "COMMITTED", commit_sha, "git_remote_verify_failed")
-        return {
-            "repo": repo_path, "committed": True, "pushed": False,
-            "delivery_state": "COMMITTED", "sha": commit_sha,
-            "error": "git_remote_verify_failed", "files_count": len(repo_items),
-        }, []
+def _ship_fail(repo_path: str, count: int, sha: Optional[str], error: str, committed: bool = True, pushed: bool = False):
+    return {"repo": repo_path, "committed": committed, "pushed": pushed, "delivery_state": "COMMITTED", "sha": sha, "error": error, "files_count": count}, []
 
-    push_result = driver.run_command("git push", cwd=repo_path)
-    if push_result.exit_code != 0:
-        _persist_delivery_state(state_dir, repo_path, repo_items, "COMMITTED", commit_sha, "git_push_failed")
-        return {
-            "repo": repo_path, "committed": True, "pushed": False,
-            "delivery_state": "COMMITTED", "sha": commit_sha,
-            "error": "git_push_failed", "files_count": len(repo_items),
-        }, []
 
-    if not _remote_branch_matches_sha(repo_path, branch, commit_sha, driver):
-        _persist_delivery_state(state_dir, repo_path, repo_items, "COMMITTED", commit_sha, "git_remote_verify_failed")
-        return {
-            "repo": repo_path, "committed": True, "pushed": False,
-            "delivery_state": "COMMITTED", "sha": commit_sha,
-            "error": "git_remote_verify_failed", "files_count": len(repo_items),
-        }, []
-
-    _persist_delivery_state(state_dir, repo_path, repo_items, "PUSHED", commit_sha)
-    shipped_slugs = [item_result["slug"] for _, _, item_result in repo_items]
-    rec: Dict[str, Any] = {
-        "repo": repo_path, "committed": not no_changes, "pushed": True,
-        "delivery_state": "PUSHED", "sha": commit_sha, "files_count": len(repo_items),
-    }
+def _push_and_verify_remote(repo_path, repo_items, commit_sha, remote, remote_ref, driver, state_dir=None, *, no_changes=False, retried=False):
+    """Push committed SHA to resolved (remote, remote_ref) and verify via ls-remote before PUSHED."""
+    if not commit_sha or not remote or not remote_ref:
+        _persist_delivery_state(state_dir, repo_path, repo_items, "COMMITTED", commit_sha, "git_remote_verify_failed", remote, remote_ref)
+        return _ship_fail(repo_path, len(repo_items), commit_sha, "git_remote_verify_failed")
+    if driver.run_command(f"git push {_quote_arg(remote)} {commit_sha}:{_quote_arg(remote_ref)}", cwd=repo_path).exit_code != 0:
+        _persist_delivery_state(state_dir, repo_path, repo_items, "COMMITTED", commit_sha, "git_push_failed", remote, remote_ref)
+        return _ship_fail(repo_path, len(repo_items), commit_sha, "git_push_failed")
+    if not _remote_ref_matches_sha(repo_path, remote, remote_ref, commit_sha, driver):
+        _persist_delivery_state(state_dir, repo_path, repo_items, "COMMITTED", commit_sha, "git_remote_verify_failed", remote, remote_ref)
+        return _ship_fail(repo_path, len(repo_items), commit_sha, "git_remote_verify_failed")
+    if not _persist_delivery_state(state_dir, repo_path, repo_items, "PUSHED", commit_sha, None, remote, remote_ref):
+        return _ship_fail(repo_path, len(repo_items), commit_sha, "journal_write_failed", committed=not no_changes, pushed=True)
+    rec: Dict[str, Any] = {"repo": repo_path, "committed": not no_changes, "pushed": True, "delivery_state": "PUSHED", "sha": commit_sha, "files_count": len(repo_items)}
     if no_changes:
         rec["no_changes"] = True
-        for _, _, item_result in repo_items:
-            item_result["ship_no_changes"] = True
+        for _, _, ir in repo_items:
+            ir["ship_no_changes"] = True
     if retried:
         rec["retried_from_committed"] = True
-    return rec, shipped_slugs
+    return rec, [ir["slug"] for _, _, ir in repo_items]
 
 
-def _ensure_head_pushed(
-    repo_path: str,
-    repo_items: List[Tuple[int, Dict[str, Any], Dict[str, Any]]],
-    driver: AgentDriver,
-    state_dir: Optional[str] = None,
-) -> Tuple[Dict[str, Any], List[str]]:
-    """Verify remote branch matches HEAD on no-changes/restart; retry push if ahead."""
-    commit_sha, branch = _get_head_and_branch(repo_path, driver)
-    if _remote_branch_matches_sha(repo_path, branch, commit_sha, driver):
-        for _, _, item_result in repo_items:
-            item_result["ship_no_changes"] = True
-        _persist_delivery_state(state_dir, repo_path, repo_items, "PUSHED", commit_sha)
-        return {
-            "repo": repo_path, "committed": False, "pushed": True,
-            "no_changes": True, "delivery_state": "PUSHED",
-            "sha": commit_sha, "files_count": len(repo_items),
-        }, [item_result["slug"] for _, _, item_result in repo_items]
-    _persist_delivery_state(state_dir, repo_path, repo_items, "COMMITTED", commit_sha)
-    return _push_and_verify_remote(
-        repo_path, repo_items, commit_sha, branch, driver, state_dir,
-        no_changes=True, retried=True,
-    )
+def _ensure_head_pushed(repo_path, repo_items, driver, state_dir=None):
+    """No-changes ship: no-op if no item is COMMITTED; else verify/retry recorded SHA on resolved destination."""
+    committed = [ir for _, _, ir in repo_items if ir.get("delivery_state") == "COMMITTED"]
+    if not committed:
+        for _, _, ir in repo_items:
+            ir["ship_no_changes"] = True
+        return {"repo": repo_path, "committed": False, "no_changes": True, "files_count": len(repo_items)}, [ir["slug"] for _, _, ir in repo_items]
+    rec_shas = {ir.get("commit_sha") for ir in committed}
+    rec_sha = next(iter(rec_shas)) if len(rec_shas) == 1 else None
+    rec_remotes = {ir.get("push_remote") for ir in committed if ir.get("push_remote")}
+    rec_refs = {ir.get("remote_ref") for ir in committed if ir.get("remote_ref")}
+    if not isinstance(rec_sha, str) or not _OID_RE.match(rec_sha) or len(rec_remotes) > 1 or len(rec_refs) > 1:
+        _persist_delivery_state(state_dir, repo_path, repo_items, "COMMITTED", rec_sha, "committed_sha_mismatch")
+        return _ship_fail(repo_path, len(repo_items), rec_sha, "committed_sha_mismatch")
+    head_sha, cur_remote, cur_ref = _resolve_push_target(repo_path, driver)
+    target_remote = next(iter(rec_remotes)) if rec_remotes else cur_remote
+    target_ref = next(iter(rec_refs)) if rec_refs else cur_ref
+    if _remote_ref_matches_sha(repo_path, target_remote, target_ref, rec_sha, driver):
+        if not _persist_delivery_state(state_dir, repo_path, repo_items, "PUSHED", rec_sha, None, target_remote, target_ref):
+            return _ship_fail(repo_path, len(repo_items), rec_sha, "journal_write_failed", committed=False, pushed=True)
+        for _, _, ir in repo_items:
+            ir["ship_no_changes"] = True
+        return {"repo": repo_path, "committed": False, "pushed": True, "no_changes": True, "delivery_state": "PUSHED", "sha": rec_sha, "files_count": len(repo_items)}, [ir["slug"] for _, _, ir in repo_items]
+    if head_sha != rec_sha:
+        _persist_delivery_state(state_dir, repo_path, repo_items, "COMMITTED", rec_sha, "committed_sha_mismatch", target_remote, target_ref)
+        return _ship_fail(repo_path, len(repo_items), rec_sha, "committed_sha_mismatch")
+    return _push_and_verify_remote(repo_path, repo_items, rec_sha, target_remote, target_ref, driver, state_dir, no_changes=True, retried=True)
 
 
 def _ship_commit_and_push(
@@ -3054,9 +3039,10 @@ def _ship_commit_and_push(
             "unstage_error": None if unstage_ok else reset_result.stderr,
         }, []
 
-    commit_sha, branch = _get_head_and_branch(repo_path, driver)
-    _persist_delivery_state(state_dir, repo_path, repo_items, "COMMITTED", commit_sha)
-    return _push_and_verify_remote(repo_path, repo_items, commit_sha, branch, driver, state_dir)
+    commit_sha, remote, remote_ref = _resolve_push_target(repo_path, driver)
+    if not _persist_delivery_state(state_dir, repo_path, repo_items, "COMMITTED", commit_sha, None, remote, remote_ref):
+        return _ship_fail(repo_path, len(repo_items), commit_sha, "journal_write_failed")
+    return _push_and_verify_remote(repo_path, repo_items, commit_sha, remote, remote_ref, driver, state_dir)
 
 
 def _ship_one_repo(
@@ -3074,6 +3060,9 @@ def _ship_one_repo(
     toplevel_error = _ship_check_repo_toplevel(repo_path, repo_items, driver)
     if toplevel_error is not None:
         return toplevel_error, []
+
+    if all(ir.get("delivery_state") == "COMMITTED" for _, _, ir in repo_items):
+        return _ensure_head_pushed(repo_path, repo_items, driver, state_dir)
 
     files_to_add, add_error = _ship_add_files(repo_path, repo_items, driver)
     if add_error is not None:
