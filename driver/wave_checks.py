@@ -131,20 +131,25 @@ def self_check_passed(facts):
     return facts["exitCode"] == 0 and not facts["missingFiles"] and facts["error"] is None
 
 
+def _manifest_owners(manifest):
+    if not isinstance(manifest, dict):
+        raise ValueError("manifest must be a JSON object")
+    rows = manifest["owners"] if "owners" in manifest else manifest["items"]
+    if not isinstance(rows, list):
+        raise ValueError("owners must be an array")
+    return rows
+
+
 def grade_suite(process, command, manifest):
     """Grade one command independently of other commands in the batch."""
     if SHARD_COMMAND.fullmatch(command.strip()):
-        mode = "pytest" if "PYTEST_TIMEOUT" in os.environ else "unittest"
-        suite = shard_facts(process.stdout, process.exit_code, mode)
+        suite = shard_facts(process.stdout, process.exit_code, "pytest" if "PYTEST_TIMEOUT" in os.environ else "unittest")
     else:
-        suite = {"green": process.exit_code == 0, "exitCode": process.exit_code,
-                 "passed": None, "failed": None}
+        suite = {"green": process.exit_code == 0, "exitCode": process.exit_code, "passed": None, "failed": None}
     if suite["green"]:
         return {**suite, "failingItems": [], "detail": ""}
     output = "\n".join((process.stdout, process.stderr))
-    owners = manifest["owners"] if "owners" in manifest else manifest.get("items", [])
-    return {**suite, "failingItems": owner_paths(output, owners),
-            "detail": suite.get("reason") or output[-2000:]}
+    return {**suite, "failingItems": owner_paths(output, _manifest_owners(manifest)), "detail": suite.get("reason") or output[-2000:]}
 
 
 def batch_self_checks(manifest, bash=None):
@@ -160,39 +165,37 @@ def batch_self_checks(manifest, bash=None):
             raise ValueError("integrationCmds entries must be nonempty strings")
         if not isinstance(manifest.get("owners"), list):
             raise ValueError("integrationCmds requires an owners array")
+    if "integrationCmd" in manifest and (not isinstance(manifest["integrationCmd"], str) or not manifest["integrationCmd"].strip()):
+        raise ValueError("integrationCmd must be a nonempty string")
     root = Path(manifest["workDir"]).resolve(strict=True)
     items = manifest["items"]
     slugs = [item["slug"] for item in items]
     if (not all(isinstance(s, str) and s for s in slugs) or len(set(slugs)) != len(items)
             or not all(isinstance(i["selfCheckCmd"], str) and i["selfCheckCmd"].strip() for i in items)):
         raise ValueError("self-checks require unique manifest slugs and nonempty commands")
+    post = manifest.get("postBuild")
+    if "postBuild" in manifest and (not isinstance(post, dict) or not isinstance(post.get("cmd"), str) or not post["cmd"].strip()
+            or not isinstance(post.get("afterItems"), list) or not post["afterItems"]
+            or any(not isinstance(s, str) or s not in set(slugs) for s in post["afterItems"])):
+        raise ValueError("postBuild requires nonempty cmd and known afterItems slugs")
     def run(command, cwd, timeout_s=120):
         return run_shell_bounded([bash, "-c", command] if bash else command, cwd=cwd, timeout_s=timeout_s)
 
     with ThreadPoolExecutor() as pool:
         futures = {item["slug"]: pool.submit(item_self_check, item, root, run) for item in items}
         checks = {slug: {"slug": slug, **future.result()} for slug, future in futures.items()}
-    post = manifest.get("postBuild")
-    post_exit = None
-    if post and post.get("cmd") and post.get("afterItems"):
-        if all(slug in checks and self_check_passed(checks[slug]) for slug in post["afterItems"]):
-            post_exit = run(post["cmd"], cwd=str(root), timeout_s=900).exit_code
+    post_exit = run(post["cmd"], cwd=str(root), timeout_s=900).exit_code if (post and all(self_check_passed(checks[s]) for s in post["afterItems"])) else None
     result = {"checks": checks, "postBuildExit": post_exit}
 
     def run_suite(command):
-        process = run(command, cwd=str(root), timeout_s=900)
-        return grade_suite(process, command, manifest)
+        return grade_suite(run(command, cwd=str(root), timeout_s=900), command, manifest)
 
     if commands is not None:
-        # Checked waves allow later suites to consume outputs of the first suite.
         first = [run_suite(commands[0])] if items else []
         with ThreadPoolExecutor() as pool:
             suites = first + list(pool.map(run_suite, commands[len(first):]))
-        result["integrations"] = [
-            {"index": index, "command": commands[index], **suite}
-            for index, suite in enumerate(suites)
-        ]
-    elif manifest.get("integrationCmd"):
+        result["integrations"] = [{"index": i, "command": commands[i], **s} for i, s in enumerate(suites)]
+    elif "integrationCmd" in manifest:
         result["integration"] = run_suite(manifest["integrationCmd"])
     return result
 
@@ -229,10 +232,9 @@ def main():
             if args.command == "self":
                 value = batch_self_checks(manifest, args.bash)
             else:
-                value = {"failingItems": owner_paths(args.log.read_text(encoding="utf-8", errors="replace"), manifest["items"])}
+                value = {"failingItems": owner_paths(args.log.read_text(encoding="utf-8", errors="replace"), _manifest_owners(manifest))}
         else:
-            value = shard_facts(args.log.read_text(encoding="utf-8", errors="replace"),
-                                args.exit_code, args.mode, args.expected)
+            value = shard_facts(args.log.read_text(encoding="utf-8", errors="replace"), args.exit_code, args.mode, args.expected)
     except (ValueError, KeyError, OSError, subprocess.SubprocessError) as exc:
         print(f"wave check failed: {exc}", file=sys.stderr)
         return 2
@@ -240,6 +242,7 @@ def main():
     if args.command == "self":
         suites = [value.get("integration", {}), *value.get("integrations", [])]
         return int(not all(self_check_passed(row) for row in value["checks"].values())
+                   or value.get("postBuildExit") not in (None, 0)
                    or any(suite.get("green") is False for suite in suites))
     return 1 if value.get("green") is False else 0
 

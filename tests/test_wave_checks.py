@@ -120,6 +120,23 @@ class WaveChecksTests(unittest.TestCase):
         self.assertEqual(owner_paths(log.splitlines()[-1], items), [])
         self.assertEqual(owner_paths(log + "\nFAILED tests/other.py::test_two", items), [])
 
+    def test_postbuild_validation_exit_blank_integration_and_owners_cli(self):
+        base = {"workDir": str(self.repo), "items": [{"slug": "one", "selfCheckCmd": 'python -c "pass"', "filesWritten": []}]}
+        for bad in ({"integrationCmd": ""}, {"integrationCmd": "   "}, {"integrationCmd": None},
+                    {"postBuild": {"cmd": 'python -c "pass"', "afterItems": ["typo"]}},
+                    {"postBuild": {"cmd": "", "afterItems": ["one"]}}, {"postBuild": {"cmd": 'python -c "pass"', "afterItems": []}}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                batch_self_checks({**base, **bad})
+        mp = self.root / "pb.json"
+        mp.write_text(json.dumps({**base, "postBuild": {"cmd": 'python -c "import sys; sys.exit(3)"', "afterItems": ["one"]}}), encoding="utf-8")
+        proc = subprocess.run([sys.executable, WAVE_CHECKS_SCRIPT, "self", "--manifest", str(mp)], capture_output=True, encoding="utf-8", errors="replace", timeout=20)
+        self.assertEqual((proc.returncode, json.loads(proc.stdout)["postBuildExit"]), (1, 3), proc.stderr)
+        lp, omp = self.root / "f.log", self.root / "o.json"
+        lp.write_text("FAILED tests/x.py::test_a\n", encoding="utf-8")
+        omp.write_text(json.dumps({**base, "owners": [{"slug": "own1", "ownsFiles": ["tests/x.py"]}]}), encoding="utf-8")
+        op = subprocess.run([sys.executable, WAVE_CHECKS_SCRIPT, "owners", "--log", str(lp), "--manifest", str(omp)], capture_output=True, encoding="utf-8", errors="replace", timeout=20)
+        self.assertEqual((op.returncode, json.loads(op.stdout)["failingItems"]), (0, ["own1"]), op.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
