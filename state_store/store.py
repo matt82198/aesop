@@ -354,7 +354,6 @@ class EventStore:
                 current_version = row[0]
 
                 if expected_version is not None and current_version != expected_version:
-                    conn.rollback()
                     raise ConcurrencyConflict(expected_version, current_version)
 
                 now = time.time()
@@ -373,13 +372,9 @@ class EventStore:
 
                 conn.commit()
                 return versions
-            except ConcurrencyConflict:
-                raise
-            except Exception:
-                try:
+            except BaseException:
+                if conn.in_transaction:
                     conn.rollback()
-                except Exception:
-                    pass
                 raise
 
         return self._locked_write(_do_append_batch)

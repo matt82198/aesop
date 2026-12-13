@@ -66,19 +66,22 @@ def _validate_tracker_payload(data) -> list[dict]:
     return validated
 
 
-def _read_tracker_events(api) -> list | None:
-    if hasattr(api, "get") and callable(api.get):
-        return api.get("tracker")
-    store = getattr(api, "store", None)
-    if store is not None and hasattr(store, "read") and callable(store.read):
-        return store.read("tracker")
-    return None
+def _read_tracker_events(api) -> list:
+    for target, attr in (
+        (api, "get"),
+        (api, "read"),
+        (getattr(api, "store", None), "read"),
+    ):
+        fn = getattr(target, attr, None)
+        if callable(fn):
+            return fn("tracker")
+    raise TypeError(
+        "ingest_tracker_json requires tracker read support (api.get, api.read, or api.store.read)"
+    )
 
 
 def _assert_projection_matches(api, source_items: list[dict], had_prior_events: bool) -> None:
     events = _read_tracker_events(api)
-    if events is None:
-        return
     projected_items = project_tracker(events).get("items", [])
     if not had_prior_events:
         if projected_items != source_items:
@@ -115,13 +118,13 @@ def ingest_tracker_json(api, tracker_json_path: str, actor: str = "migration") -
     def _verify():
         _assert_projection_matches(api, items, had_prior_events)
 
-    if hasattr(api, "append_batch") and callable(api.append_batch):
-        api.append_batch("tracker", batch, actor=actor, post_verify=_verify)
-    elif hasattr(api, "store") and hasattr(api.store, "append_batch"):
-        api.store.append_batch("tracker", batch, actor=actor, post_verify=_verify)
-    else:
-        for event_type, item in batch:
-            api.append("tracker", event_type, item, actor)
-        _verify()
+    batch_fn = getattr(api, "append_batch", None)
+    if not callable(batch_fn):
+        batch_fn = getattr(getattr(api, "store", None), "append_batch", None)
+    if not callable(batch_fn):
+        raise TypeError(
+            "ingest_tracker_json requires transactional append_batch on api or api.store"
+        )
+    batch_fn("tracker", batch, actor=actor, post_verify=_verify)
 
     return len(items)

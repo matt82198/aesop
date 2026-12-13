@@ -18,6 +18,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from state_store import (  # noqa: E402
+    ConcurrencyConflict,
     EventStore,
     StateAPI,
     export_tracker,
@@ -317,14 +318,12 @@ class IngestTransactionalValidationTest(unittest.TestCase):
     """Wave 4 Finding #12: upfront validation, atomic batch ingest, projection check."""
 
     def setUp(self):
-        self.tmp = tempfile.mkdtemp()
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmpdir.cleanup)
+        self.tmp = self._tmpdir.name
         self.db = os.path.join(self.tmp, "events.db")
         self.api = StateAPI(self.db)
-
-    def tearDown(self):
-        import shutil
-        self.api.close()
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        self.addCleanup(self.api.close)
 
     def _write_tracker(self, name: str, payload) -> str:
         path = Path(self.tmp) / name
@@ -414,6 +413,62 @@ class IngestTransactionalValidationTest(unittest.TestCase):
             self.assertEqual(api2.project("tracker")["items"], list_items)
         finally:
             api2.close()
+
+    def test_setup_init_failure_cleans_temp_dir(self):
+        from unittest import mock
+
+        class _Probe(IngestTransactionalValidationTest):
+            def runTest(self):
+                pass
+
+        probe = _Probe("runTest")
+        res = unittest.TestResult()
+        with mock.patch.object(sys.modules[__name__], "StateAPI", side_effect=RuntimeError("init boom")):
+            probe.run(res)
+        self.assertEqual(len(res.errors), 1)
+        self.assertFalse(os.path.exists(probe.tmp))
+
+    def test_direct_event_store_projection_mismatch_rolls_back(self):
+        store = EventStore(os.path.join(self.tmp, "direct.db"))
+        self.addCleanup(store.close)
+        store.append("tracker", "item_created", {"id": "a", "lane": "proposed"}, "u")
+        store.append("tracker", "item_updated", {"id": "a", "lane": "done"}, "u")
+        path = self._write_tracker(
+            "direct_conflict.json",
+            {"items": [{"id": "b", "lane": "todo"}, {"id": "a", "lane": "proposed"}]},
+        )
+        with self.assertRaises(ValueError):
+            ingest_tracker_json(store, path)
+        self.assertEqual([e["version"] for e in store.read("tracker")], [1, 2])
+
+    def test_non_transactional_api_rejected_before_writing(self):
+        class _AppendOnlyAPI:
+            def __init__(self):
+                self.calls = []
+
+            def get(self, stream):
+                return []
+
+            def append(self, stream, event_type, payload, actor="migration"):
+                self.calls.append((stream, event_type, payload, actor))
+
+        stub = _AppendOnlyAPI()
+        path = self._write_tracker("stub.json", {"items": [{"id": "x", "title": "X"}]})
+        with self.assertRaises(TypeError):
+            ingest_tracker_json(stub, path)
+        self.assertEqual(stub.calls, [])
+
+    def test_append_batch_post_verify_concurrency_conflict_rolls_back(self):
+        def _boom():
+            raise ConcurrencyConflict(0, 1)
+
+        with self.assertRaises(ConcurrencyConflict):
+            self.api._store.append_batch(
+                "tracker", [("item_created", {"id": "x"})], actor="u", post_verify=_boom
+            )
+        self.assertFalse(self.api._store._get_conn().in_transaction)
+        self.assertEqual(self.api.get("tracker"), [])
+        self.assertEqual(self.api.append("tracker", "item_created", {"id": "y"}, "u"), 1)
 
 
 if __name__ == "__main__":
