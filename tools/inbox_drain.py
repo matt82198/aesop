@@ -47,7 +47,7 @@ from datetime import date
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "templates/transfer-v1"))
-from inbox_wire import parse_row, wire_body
+from inbox_wire import inbox_lock, parse_row, wire_body
 
 
 def load_config():
@@ -115,24 +115,30 @@ def is_iso_stamp(value):
     return True
 
 
-def read_inbox():
-    """Read inbox.md and return list of (timestamp, text) tuples.
-
-    Returns:
-        List of (ts, text) tuples; empty list if file missing/empty.
-    """
+def _read_raw_lines():
     try:
         with INBOX_PATH.open("rb") as source:
-            raw_lines = list(source)
+            return list(source)
     except FileNotFoundError:
         return []
     except OSError as exc:
         raise SystemExit(f"Cannot read {INBOX_PATH.absolute()}: {exc}") from exc
 
+
+def read_inbox():
+    """Read inbox.md and return list of (timestamp, text) tuples."""
+    raw_lines = _read_raw_lines()
+    if raw_lines and not raw_lines[-1].endswith(b"\n"):
+        try:
+            with inbox_lock(INBOX_PATH):
+                raw_lines = _read_raw_lines()
+        except (OSError, TimeoutError) as exc:
+            raise SystemExit(f"Cannot lock {INBOX_PATH.absolute()}: {exc}") from exc
+        if raw_lines and not raw_lines[-1].endswith(b"\n"):
+            raise SystemExit(f"Unterminated inbox tail row in {INBOX_PATH.absolute()}:{len(raw_lines)}")
+
     items = []
     for idx, raw in enumerate(raw_lines, 1):
-        if not raw.endswith(b"\n"):
-            continue
         raw = raw[:-1].removesuffix(b"\r")
         try:
             line = raw.decode("utf-8")
@@ -143,6 +149,10 @@ def read_inbox():
         except ValueError as exc:
             raise SystemExit(f"Corrupt inbox row in {INBOX_PATH.absolute()}:{idx}: {exc}") from exc
         if row is not None:
+            if line.startswith("+") and not is_iso_stamp(row[0]):
+                raise SystemExit(
+                    f"Corrupt inbox row in {INBOX_PATH.absolute()}:{idx}: invalid inbox timestamp {row[0]!r}"
+                )
             items.append(row)
     return items
 

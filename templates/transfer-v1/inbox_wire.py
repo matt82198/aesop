@@ -1,13 +1,10 @@
 """Lossless single-line representation and locked append for UI inbox entries."""
-import errno
-import json
-import os
-import time
+import errno, json, os, time
 from contextlib import contextmanager
 from pathlib import Path
 
 _LAYOUT = json.loads(Path(__file__).with_name("ui-inbox.template.json").read_bytes())
-_PREFIX = _LAYOUT["quoted_prefix"]
+_PREFIX, _TAG = _LAYOUT["quoted_prefix"], _LAYOUT["quoted_prefix"].strip()
 
 
 class InboxSymlinkError(ValueError):
@@ -26,29 +23,30 @@ def wire_body(text):
     if not isinstance(text, str) or not text.strip():
         raise ValueError("expected nonempty inbox text")
     text.encode("utf-8")
-    if text.startswith(_PREFIX) or not text.isprintable():
-        return _PREFIX + json.dumps(text, ensure_ascii=True)
-    return text
+    return _PREFIX + json.dumps(text, ensure_ascii=True) if (text.startswith(_PREFIX) or not text.isprintable()) else text
 
 
 def render_row(stamp, text):
     if not valid_stamp(stamp):
         raise ValueError("invalid inbox timestamp")
     body = wire_body(text)
-    key = "encoded_line" if body != text else "line"
-    return _LAYOUT[key].format(timestamp=stamp, body=body)
+    return _LAYOUT["encoded_line" if body != text else "line"].format(timestamp=stamp, body=body)
+
+
+def _is_wire_body(body):
+    return body == _TAG or body.startswith(_PREFIX) or (body.startswith(_TAG) and body[len(_TAG):len(_TAG) + 1].isspace())
 
 
 def parse_row(line):
     if line.startswith("- ["):
         stamp, sep, body = line[3:].partition("] ")
-        if not sep or not valid_stamp(stamp) or not body.strip():
+        return (stamp, body) if sep and valid_stamp(stamp) and body.strip() else None
+    if line.startswith("+ [") or line.startswith("+["):
+        stamp, sep, body = (line[3:] if line.startswith("+ [") else line[2:]).partition("] ")
+        if not sep or not _is_wire_body(body):
             return None
-        return stamp, body
-    if line.startswith("+ ["):
-        stamp, sep, body = line[3:].partition("] ")
-        if not sep or not valid_stamp(stamp):
-            return None
+        if not line.startswith("+ [") or not valid_stamp(stamp):
+            raise ValueError("invalid inbox timestamp")
         if not body.startswith(_PREFIX):
             raise ValueError(f"encoded inbox row missing {_PREFIX!r} prefix")
         text = json.loads(body[len(_PREFIX):])
@@ -66,50 +64,36 @@ def inbox_lock(path, timeout=10.0):
     lock_path = target.with_name(target.name + ".append.lock")
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0), 0o666)
     deadline = time.monotonic() + timeout
+    if os.name == "nt":
+        import msvcrt
+        def _lock(): os.lseek(fd, 0, os.SEEK_SET); msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        def _unlock(): os.lseek(fd, 0, os.SEEK_SET); msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+        def _lock(): fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        def _unlock(): fcntl.flock(fd, fcntl.LOCK_UN)
     try:
-        if os.name == "nt":
-            import msvcrt
-            while True:
-                try:
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                    break
-                except OSError:
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError(f"timed out locking {lock_path}")
-                    time.sleep(0.01)  # sleep-ok: bounded lock poll
+        while True:
             try:
-                yield
-            finally:
-                try:
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-                except OSError:
-                    pass
-        else:
-            import fcntl
-            while True:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError(f"timed out locking {lock_path}")
-                    time.sleep(0.01)  # sleep-ok: bounded lock poll
+                _lock()
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"timed out locking {lock_path}")
+                time.sleep(0.01)  # sleep-ok: bounded lock poll
+        try:
+            yield
+        finally:
             try:
-                yield
-            finally:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                except OSError:
-                    pass
+                _unlock()
+            except OSError:
+                pass
     finally:
         os.close(fd)
 
 
 def _write_all(fd, data):
-    view = memoryview(data)
-    total = 0
+    view, total = memoryview(data), 0
     while total < len(view):
         written = os.write(fd, view[total:])
         if written <= 0:
@@ -118,48 +102,45 @@ def _write_all(fd, data):
     os.fsync(fd)
 
 
+def _check_not_link(target, is_link):
+    if is_link is not None and is_link(target):
+        raise InboxSymlinkError("Inbox file is a symlink (rejected for security)")
+
+
+def _open_nofollow(target, flags):
+    try:
+        return os.open(str(target), flags | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0), 0o666)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise InboxSymlinkError("Inbox file is a symlink (rejected for security)") from exc
+        raise
+
+
 def append_inbox_row(path, row, *, header="", is_link=None):
     """Append an LF-terminated row under .append.lock, refusing symlinks or torn tails."""
     target = Path(path)
     if not isinstance(row, str) or not row.endswith("\n"):
         raise ValueError("inbox row must be LF-terminated")
-    if is_link is not None and is_link(target):
-        raise InboxSymlinkError("Inbox file is a symlink (rejected for security)")
-    o_bin = getattr(os, "O_BINARY", 0)
-    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    _check_not_link(target, is_link)
     with inbox_lock(target):
-        if is_link is not None and is_link(target):
-            raise InboxSymlinkError("Inbox file is a symlink (rejected for security)")
-        fd = None
+        _check_not_link(target, is_link)
         try:
-            fd = os.open(str(target), os.O_CREAT | os.O_EXCL | os.O_WRONLY | o_bin | o_nofollow, 0o666)
+            fd = _open_nofollow(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         except FileExistsError:
-            fd = None
-        except OSError as exc:
-            if exc.errno == errno.ELOOP:
-                raise InboxSymlinkError("Inbox file is a symlink (rejected for security)") from exc
-            raise
-        if fd is not None:
+            _check_not_link(target, is_link)
+            fd = _open_nofollow(target, os.O_RDWR)
             try:
-                _write_all(fd, (header + row).encode("utf-8"))
+                size = os.fstat(fd).st_size
+                if size > 0:
+                    os.lseek(fd, size - 1, os.SEEK_SET)
+                    if os.read(fd, 1) != b"\n":
+                        raise InboxTailError("Inbox has an unterminated tail row; append refused")
+                os.lseek(fd, 0, os.SEEK_END)
+                _write_all(fd, row.encode("utf-8"))
             finally:
                 os.close(fd)
             return
-        if is_link is not None and is_link(target):
-            raise InboxSymlinkError("Inbox file is a symlink (rejected for security)")
         try:
-            fd = os.open(str(target), os.O_RDWR | o_bin | o_nofollow, 0o666)
-        except OSError as exc:
-            if exc.errno == errno.ELOOP:
-                raise InboxSymlinkError("Inbox file is a symlink (rejected for security)") from exc
-            raise
-        try:
-            size = os.fstat(fd).st_size
-            if size > 0:
-                os.lseek(fd, size - 1, os.SEEK_SET)
-                if os.read(fd, 1) != b"\n":
-                    raise InboxTailError("Inbox has an unterminated tail row; append refused")
-            os.lseek(fd, 0, os.SEEK_END)
-            _write_all(fd, row.encode("utf-8"))
+            _write_all(fd, (header + row).encode("utf-8"))
         finally:
             os.close(fd)

@@ -362,110 +362,127 @@ class TestSubmitInboxWire(unittest.TestCase):
     def tearDown(self):
         self._td.cleanup()
 
-    def test_submit_append_to_inbox_encodes_multiline_and_rejects_empty(self):
-        import io
-        from contextlib import redirect_stdout
+    def _wire_env(self):
+        from contextlib import ExitStack
         import config
         from api import submit
         from tools import inbox_drain
         from unittest.mock import patch
 
-        inbox = self.tmp_path / "ui-inbox.md"
-        seen = self.tmp_path / ".ui-inbox-seen"
-        with (patch.object(config, "INBOX_FILE", inbox),
-              patch.object(inbox_drain, "INBOX_PATH", inbox),
-              patch.object(inbox_drain, "SEEN_PATH", seen)):
-            ok, err = submit.append_to_inbox("   \n  ")
-            self.assertFalse(ok)
-            self.assertEqual(err[0], 400)
-            self.assertFalse(inbox.exists())
+        inbox, seen = self.tmp_path / "ui-inbox.md", self.tmp_path / ".ui-inbox-seen"
+        stack = ExitStack()
+        for mod, attr, val in ((config, "INBOX_FILE", inbox), (inbox_drain, "INBOX_PATH", inbox), (inbox_drain, "SEEN_PATH", seen)):
+            stack.enter_context(patch.object(mod, attr, val))
+        return stack, inbox, seen, submit, inbox_drain
 
+    def test_submit_append_to_inbox_encodes_multiline_and_rejects_empty(self):
+        import io
+        from contextlib import redirect_stdout
+
+        stack, inbox, _, submit, inbox_drain = self._wire_env()
+        with stack:
+            ok, err = submit.append_to_inbox("   \n  ")
+            self.assertEqual((ok, err[0], inbox.exists()), (False, 400, False))
             msg = "line1\r\nline2\u2028TEXT-JSON literal"
-            ok, err = submit.append_to_inbox(msg)
-            self.assertTrue(ok)
-            self.assertIsNone(err)
+            self.assertEqual(submit.append_to_inbox(msg), (True, None))
             raw = inbox.read_bytes()
             self.assertNotIn(b"\r", raw)
             self.assertIn(b"TEXT-JSON ", raw)
-            self.assertEqual([text for _, text in inbox_drain.read_inbox()], [msg])
-
+            self.assertEqual([t for _, t in inbox_drain.read_inbox()], [msg])
             buf = io.StringIO()
             with redirect_stdout(buf):
                 inbox_drain.cmd_pending()
             self.assertIn("TEXT-JSON ", buf.getvalue())
             self.assertEqual(len(buf.getvalue().splitlines()), 1)
 
-            with inbox.open("ab") as fh:
-                fh.write(b"- [2026-12-13T12:00:00Z] partial without newline")
-            self.assertEqual([text for _, text in inbox_drain.read_inbox()], [msg])
-            with inbox.open("ab") as fh:
-                fh.write(b"\n")
-            self.assertEqual(
-                [text for _, text in inbox_drain.read_inbox()],
-                [msg, "partial without newline"],
-            )
-
     def test_legacy_literal_text_json_row_roundtrips_without_decoding(self):
-        import config
-        from api import submit
-        from tools import inbox_drain
-        from unittest.mock import patch
-
-        inbox = self.tmp_path / "ui-inbox.md"
+        stack, inbox, _, submit, inbox_drain = self._wire_env()
         literal = 'TEXT-JSON "a\\nb"'
         inbox.write_bytes(f"- [2026-12-13T10:00:00Z] {literal}\n".encode("utf-8"))
-        with (patch.object(config, "INBOX_FILE", inbox),
-              patch.object(inbox_drain, "INBOX_PATH", inbox)):
-            ok1, err1 = submit.append_to_inbox(literal)
-            ok2, err2 = submit.append_to_inbox("a\nb")
-            self.assertEqual((ok1, err1, ok2, err2), (True, None, True, None))
-            self.assertEqual(
-                [text for _, text in inbox_drain.read_inbox()],
-                [literal, literal, "a\nb"],
-            )
+        with stack:
+            self.assertEqual(submit.append_to_inbox(literal), (True, None))
+            self.assertEqual(submit.append_to_inbox("a\nb"), (True, None))
+            self.assertEqual([t for _, t in inbox_drain.read_inbox()], [literal, literal, "a\nb"])
 
     def test_unterminated_tail_rejects_next_submit_under_append_lock(self):
-        import config
-        from api import submit
-        from tools import inbox_drain
-        from unittest.mock import patch
-
-        inbox = self.tmp_path / "ui-inbox.md"
-        seen = self.tmp_path / ".ui-inbox-seen"
-        with (patch.object(config, "INBOX_FILE", inbox),
-              patch.object(inbox_drain, "INBOX_PATH", inbox),
-              patch.object(inbox_drain, "SEEN_PATH", seen)):
-            ok, err = submit.append_to_inbox("first row")
-            self.assertEqual((ok, err), (True, None))
+        stack, inbox, seen, submit, inbox_drain = self._wire_env()
+        with stack:
+            self.assertEqual(submit.append_to_inbox("first row"), (True, None))
             with inbox.open("ab") as fh:
                 fh.write(b"- [2026-12-13T12:00:00Z] partial without newline")
             seen.write_text("2026-12-13T12:00:00Z\n", encoding="utf-8")
-
             ok2, err2 = submit.append_to_inbox("second submission")
-            self.assertFalse(ok2)
-            self.assertEqual(err2[0], 409)
+            self.assertEqual((ok2, err2[0]), (False, 409))
             self.assertIn("unterminated", err2[1]["error"].lower())
             self.assertNotIn(b"second submission", inbox.read_bytes())
-            self.assertEqual([text for _, text in inbox_drain.read_inbox()], ["first row"])
+            with self.assertRaises(SystemExit) as ctx:
+                inbox_drain.read_inbox()
+            self.assertIn(f"{inbox.absolute()}:4", str(ctx.exception))
 
-    def test_new_inbox_creation_passes_0o666_mode_not_executable_0o777(self):
-        import config
-        from api import submit
+    def test_inbox_drain_tail_and_row_framing_table(self):
+        import io
+        from contextlib import contextmanager, redirect_stdout
         from unittest.mock import patch
 
-        inbox = self.tmp_path / "ui-inbox.md"
-        recorded_modes = []
-        real_open = os.open
+        stack, inbox, seen, _, inbox_drain = self._wire_env()
+        with stack:
+            for name, payload, seen_txt, want_line in (
+                ("partial-dash-after-seen", b"- [2026-12-13T10:00:00Z] done\n- [2026-12-13T12:00:00Z] torn", "2026-12-13T10:00:00Z\n", ":2"),
+                ("partial-encoded-line-1", b'+ [2026-12-13T12:00:00Z] TEXT-JSON "a\\nb"', "", ":1"),
+            ):
+                with self.subTest(case=name):
+                    inbox.write_bytes(payload)
+                    seen.write_text(seen_txt, encoding="utf-8")
+                    with self.assertRaises(SystemExit) as ctx:
+                        inbox_drain.cmd_pending(count=True)
+                    self.assertIn(f"{inbox.absolute()}{want_line}", str(ctx.exception))
+            with self.subTest(case="transient-tail-completed-under-lock"):
+                inbox.write_bytes(b"- [2026-12-13T10:00:00Z] done\n- [2026-12-13T12:00:00Z] inflight")
+                real_lock = inbox_drain.inbox_lock
+                @contextmanager
+                def completing_lock(path, *a, **kw):
+                    with real_lock(path, *a, **kw):
+                        with Path(path).open("ab") as fh:
+                            fh.write(b"\n")
+                        yield
+                with patch.object(inbox_drain, "inbox_lock", completing_lock):
+                    self.assertEqual([t for _, t in inbox_drain.read_inbox()], ["done", "inflight"])
+            with self.subTest(case="legacy-multiline-continuations-ignored"):
+                inbox.write_bytes(
+                    b"- [2026-12-13T10:00:00Z] header\n+ [review] pending\n+ [x] checked\n+ [] empty\n"
+                    b"+ [note] mentions TEXT-JSON inline\n+ plain continuation\n"
+                    b'+ [2026-12-13T10:05:00Z] TEXT-JSON "multi\\nline"\n'
+                )
+                seen.write_text("", encoding="utf-8")
+                self.assertEqual(inbox_drain.read_inbox(), [("2026-12-13T10:00:00Z", "header"), ("2026-12-13T10:05:00Z", "multi\nline")])
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    inbox_drain.cmd_pending(count=True)
+                self.assertEqual(buf.getvalue(), "2\n")
+            for name, payload in (
+                ("empty-stamp", b'+ [] TEXT-JSON "a\\nb"\n'), ("blank-stamp", b'+ [   ] TEXT-JSON "a\\nb"\n'),
+                ("missing-plus-space", b'+[] TEXT-JSON "a\\nb"\n'), ("non-iso-encoded-stamp", b'+ [corrupt-ts] TEXT-JSON "a\\nb"\n'),
+                ("bare-tag-no-json", b"+ [2026-12-13T10:00:00Z] TEXT-JSON\n"),
+                ("malformed-json", b"+ [2026-12-13T10:00:00Z] TEXT-JSON {bad\n"),
+                ("non-canonical-single-line", b'+ [2026-12-13T10:00:00Z] TEXT-JSON "plain"\n'),
+            ):
+                with self.subTest(case=name):
+                    inbox.write_bytes(payload)
+                    with self.assertRaises(SystemExit) as ctx:
+                        inbox_drain.read_inbox()
+                    self.assertIn("Corrupt inbox row", str(ctx.exception))
+                    self.assertIn(f"{inbox.absolute()}:1", str(ctx.exception))
 
+    def test_new_inbox_creation_passes_0o666_mode_not_executable_0o777(self):
+        from unittest.mock import patch
+        stack, inbox, _, submit, _ = self._wire_env()
+        recorded_modes, real_open = [], os.open
         def spy_open(path, flags, mode=0o777, *args, **kwargs):
             if Path(path) == inbox and (flags & os.O_CREAT):
                 recorded_modes.append(mode)
             return real_open(path, flags, mode, *args, **kwargs)
-
-        with (patch.object(config, "INBOX_FILE", inbox),
-              patch("os.open", side_effect=spy_open)):
-            ok, err = submit.append_to_inbox("bootstrap row")
-            self.assertEqual((ok, err), (True, None))
+        with stack, patch("os.open", side_effect=spy_open):
+            self.assertEqual(submit.append_to_inbox("bootstrap row"), (True, None))
             self.assertEqual(recorded_modes, [0o666])
             if os.name != "nt":
                 self.assertEqual(inbox.stat().st_mode & 0o111, 0)
