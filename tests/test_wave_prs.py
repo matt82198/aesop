@@ -13,9 +13,18 @@ GIT_REPO_ENV_VARS = frozenset({
 })
 
 
-def _handle_remove_readonly(func, path, _exc):
-    os.chmod(path, stat.S_IRWXU)
-    func(path)
+def _handle_remove_readonly(func, path, exc):
+    # onerror supplies exc_info, while onexc supplies the exception itself.
+    error = exc[1] if isinstance(exc, tuple) else exc
+    if isinstance(error, PermissionError) and func in (os.unlink, os.rmdir):
+        try:
+            os.chmod(path, stat.S_IRWXU)
+            func(path)
+            return
+        except OSError as retry_error:
+            error = retry_error
+    # fd-based rmtree catches OSError here and can mask it with a parent error.
+    raise RuntimeError(f"Failed to remove {path}: {error}") from error
 
 
 def _rmtree_strict(path):
