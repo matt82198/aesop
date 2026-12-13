@@ -373,7 +373,7 @@ class _LocalOTLPCollector:
         outer = self
         class Handler(BaseHTTPRequestHandler):
             def _reply(self, method, raw=b""):
-                outer.requests.append({"method": method, "path": self.path, "body": json.loads(raw.decode("utf-8")) if raw else {}})
+                outer.requests.append({"method": method, "path": self.path, "host": self.headers.get("Host"), "body": json.loads(raw.decode("utf-8")) if raw else {}})
                 code = outer.route_status.get(self.path, outer.status_code); self.send_response(code)
                 if outer.redirect_to and 300 <= code < 400: self.send_header("Location", outer.redirect_to)
                 self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(outer.response_body)
@@ -434,23 +434,25 @@ class TestOTLPRealDeliveryAndFailureModes(unittest.TestCase):
 
     def test_delivery_failure_modes_and_sdk_parity_table(self):
         import enum, types
+        from urllib import error as urllib_error, parse as urllib_parse, request as urllib_request
         from unittest.mock import patch
-        from tools.otel_sink import FakeExporter
+        from tools.otel_sink import FakeExporter, _PostRedirectHandler
         class Result(enum.Enum): SUCCESS = 0; FAILURE = 1
-        # 1. HTTP 200 partialSuccess, empty/malformed bodies, redirects (301/302/303/file:// vs 307), query URL, traceIds & empty probe
-        for body in (b"", b"   \n", b"not-json", b'{"partialSuccess":{"rejectedSpans":1}}', b'{"partialSuccess":{"rejectedDataPoints":"2"}}',
-                     b'{"partialSuccess":{"rejectedSpans":[]}}', b'{"partialSuccess":{"rejectedSpans":0.5}}', b'{"partialSuccess":{"rejectedSpans":true}}',
-                     b'{"partialSuccess":{"rejectedSpans":-1}}', b'{"partialSuccess":{"rejectedSpans":""}}', b'{"partialSuccess":{"rejectedSpans":"\xd9\xa2"}}',
-                     b'{"partialSuccess":{"errorMessage":"dropped"}}', b'{"partialSuccess":{"errorMessage":123}}'):
+        # 1. HTTP 200 partialSuccess (camel+snake+dup+unknown), empty/malformed bodies, redirects (Host + HTTPS downgrade), query URL, traceIds & empty probe
+        for body in (b"", b"   \n", b"not-json", b'{"error":"unauthorized"}', b'{"partialSuccess":{"unknown":1}}', b'{"partialSuccess":{"rejectedSpans":1,"rejectedSpans":0}}', b'{"partialSuccess":{"rejectedSpans":1}}', b'{"partial_success":{"rejected_spans":1}}', b'{"partialSuccess":{"rejected_data_points":"1"}}',
+                     b'{"partial_success":{"error_message":"bad"}}', b'{"partialSuccess":{"rejectedDataPoints":"2"}}', b'{"partialSuccess":{"rejectedSpans":[]}}', b'{"partialSuccess":{"rejectedSpans":0.5}}', b'{"partialSuccess":{"rejectedSpans":true}}',
+                     b'{"partialSuccess":{"rejectedSpans":-1}}', b'{"partialSuccess":{"rejectedSpans":""}}', b'{"partialSuccess":{"rejectedSpans":"\xd9\xa2"}}', b'{"partialSuccess":{"errorMessage":"dropped"}}', b'{"partialSuccess":{"errorMessage":123}}'):
             col = _LocalOTLPCollector(200, response_body=body); self.addCleanup(col.close)
             s = OTelSink(state_dir=self.state_dir, endpoint=col.url, dry_run=False); s.ingest_all()
             out = s.export(); self.assertTrue(not s.last_export_ok and out.startswith("ERROR:"), (body, out))
-        ok_dst = _LocalOTLPCollector(200, response_body=b'{"partialSuccess":{"rejectedSpans":0,"rejectedDataPoints":"0"}}'); self.addCleanup(ok_dst.close)
+        ok_dst = _LocalOTLPCollector(200, response_body=b'{"partial_success":{"rejected_spans":0,"rejected_data_points":"0"}}'); self.addCleanup(ok_dst.close)
         for code, target, want in ((301, ok_dst.url + "/v1/traces", False), (302, ok_dst.url + "/v1/traces", False), (303, ok_dst.url + "/v1/traces", False), (307, "file:///tmp/x", False), (307, ok_dst.url + "/v1/traces", True)):
             ok_dst.requests.clear(); red = _LocalOTLPCollector(code, redirect_to=target); self.addCleanup(red.close)
             s_r = OTelSink(state_dir=self.state_dir, endpoint=red.url, dry_run=False); s_r.add_span(SpanContext("r", 1.0, 2.0))
             out_r = s_r.export(); self.assertTrue(s_r.last_export_ok is want and out_r.startswith("VERIFIED:" if want else "ERROR:"), (code, target, out_r))
-            self.assertEqual([(r["method"], r["path"]) for r in ok_dst.requests], [("POST", "/v1/traces")] if want else [])
+            self.assertEqual([(r["method"], r["path"], r["host"]) for r in ok_dst.requests], [("POST", "/v1/traces", urllib_parse.urlparse(ok_dst.url).netloc)] if want else [])
+        with self.assertRaises(urllib_error.HTTPError):
+            _PostRedirectHandler().redirect_request(urllib_request.Request("https://a.example/v1/traces", data=b"{}", method="POST"), None, 307, "Temporary", {}, "http://b.example/v1/traces")
         col_m = _LocalOTLPCollector(200, route_status={"/v1/traces": 500}); self.addCleanup(col_m.close)
         s_m = OTelSink(state_dir=self.state_dir, endpoint=f"{col_m.url}?tenant=a", dry_run=False); s_m.add_metric(Metric("only.metric", 1, "gauge", 1700000000.0))
         self.assertTrue(s_m.export().startswith("VERIFIED:") and s_m.last_export_ok and [r["path"] for r in col_m.requests] == ["/v1/metrics?tenant=a"])
@@ -491,6 +493,9 @@ class TestOTLPRealDeliveryAndFailureModes(unittest.TestCase):
                 out = s.export()
                 if mode == "ok":
                     out2 = s.export(); self.assertTrue(s.last_export_ok and out2.startswith("VERIFIED:") and calls["shut_t"] == 2 and len(procs) == 2, (out2, calls))
+                if mode in ("ok", "span_fail"):
+                    s0 = OTelSink(state_dir=self.state_dir, endpoint="grpc://collector:4317", dry_run=False); o0 = s0.export()
+                    self.assertTrue(s0.last_export_ok is (mode == "ok") and o0.startswith("VERIFIED:" if mode == "ok" else "ERROR:"), (mode, o0))
             self.assertTrue(s.last_export_ok is ok and calls["shut_t"] >= 1 and calls["shut_m"] >= 1 and calls["starts"][:2] == [("root", None), ("child", "ctx:root")] and out.startswith("VERIFIED:" if ok else "ERROR:"), (mode, out, calls))
 
 

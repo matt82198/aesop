@@ -181,60 +181,64 @@ def _build_otlp_metrics_payload(metrics: List[Metric]) -> Dict[str, Any]:
     return {"resourceMetrics": [{"resource": {"attributes": _otlp_attrs({"service.name": "aesop"})}, "scopeMetrics": [{"scope": {"name": "aesop.otel_sink"}, "metrics": otlp_metrics}]}]}
 
 def _export_failed(result: Any) -> bool: return result is False or getattr(result, "name", None) == "FAILURE"
-
 def _batch_items(batch: Any, label: str) -> int:
     if label == "metrics" and hasattr(batch, "resource_metrics"):
         return sum(len(getattr(sm, "metrics", None) or ()) for rm in (batch.resource_metrics or ()) for sm in (getattr(rm, "scope_metrics", None) or ()))
     return len(batch) if hasattr(batch, "__len__") else int(batch is not None)
-
 class _ObservedExporter:
     """Proxy observing SDK exporter calls and outcomes even when force_flush returns True."""
-    def __init__(self, inner: Any, failures: List[str], counts: Dict[str, int], label: str):
-        self._inner, self._failures, self._counts, self._label = inner, failures, counts, label
+    def __init__(self, inner: Any, failures: List[str], counts: Dict[str, int], label: str, calls: Optional[Dict[str, int]] = None):
+        self._inner, self._failures, self._counts, self._label, self._calls = inner, failures, counts, label, ({} if calls is None else calls)
     def export(self, batch: Any, *args: Any, **kwargs: Any) -> Any:
         try: res = self._inner.export(batch, *args, **kwargs)
         except Exception as exc: self._failures.append(f"{self._label}: {exc}"); raise
         if _export_failed(res): self._failures.append(f"{self._label}: {res}")
-        else: self._counts[self._label] = self._counts.get(self._label, 0) + _batch_items(batch, self._label)
+        else: self._calls[self._label] = self._calls.get(self._label, 0) + 1; self._counts[self._label] = self._counts.get(self._label, 0) + _batch_items(batch, self._label)
         return res
     def __getattr__(self, name: str) -> Any: return getattr(self._inner, name)
-
 class _PostRedirectHandler(urllib_request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if code not in (307, 308) or req.get_method() != "POST" or urllib_parse.urlparse(newurl).scheme not in ("http", "https"):
+        src_s, dst_s = urllib_parse.urlparse(req.full_url).scheme.lower(), urllib_parse.urlparse(newurl).scheme.lower()
+        if code not in (307, 308) or req.get_method() != "POST" or dst_s not in ("http", "https") or (src_s == "https" and dst_s != "https"):
             raise urllib_error.HTTPError(req.full_url, code, f"OTLP POST redirect {code} refused", headers, fp)
-        return urllib_request.Request(newurl, data=req.data, headers=dict(req.header_items()), method="POST")
-
+        hdrs = {k: v for k, v in req.headers.items() if k.lower() not in ("host", "content-length", "authorization", "cookie")}
+        return urllib_request.Request(newurl, data=req.data, headers=hdrs, origin_req_host=req.origin_req_host, unverifiable=True, method="POST")
 _OTLP_OPENER = urllib_request.build_opener(_PostRedirectHandler())
-
+_PS_PAIRS = (("rejectedSpans", "rejected_spans"), ("rejectedDataPoints", "rejected_data_points"), ("errorMessage", "error_message"))
+_PS_KEYS = {k for pair in _PS_PAIRS for k in pair}
+def _no_dup_pairs(pairs: List[tuple]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out: raise RuntimeError(f"Duplicate JSON key in OTLP response: {k!r}")
+        out[k] = v
+    return out
 def _otlp_signal_url(endpoint: str, suffix: str) -> str:
     u = urllib_parse.urlsplit(endpoint); p = u.path.rstrip("/")
     for sfx in ("/v1/traces", "/v1/metrics"):
         if p.endswith(sfx): p = p[:-len(sfx)]
     return urllib_parse.urlunsplit((u.scheme, u.netloc, f"{p}{suffix}", u.query, u.fragment))
-
 def _nonneg_count(val: Any, key: str) -> int:
     if val is None: return 0
     if isinstance(val, int) and not isinstance(val, bool) and val >= 0: return val
     if isinstance(val, str) and val.isascii() and val.isdigit(): return int(val)
     raise RuntimeError(f"Invalid OTLP partialSuccess.{key}: {val!r}")
-
 def _post_otlp_json(url: str, payload: Dict[str, Any], timeout: float = 10.0) -> None:
     req = urllib_request.Request(url, data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
     with _OTLP_OPENER.open(req, timeout=timeout) as resp:
         raw, status = resp.read(), getattr(resp, "status", 200)
         if not (200 <= status < 300): raise RuntimeError(f"OTLP collector returned HTTP {status} for {url}")
         if not raw or not raw.strip(): raise RuntimeError(f"OTLP collector returned empty response body for {url}")
-        data = json.loads(raw.decode("utf-8"))
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_dup_pairs)
         if not isinstance(data, dict): raise RuntimeError(f"OTLP collector returned non-object JSON for {url}")
-        ps = data.get("partialSuccess")
+        if (set(data) - {"partialSuccess", "partial_success"}) or ("partialSuccess" in data and "partial_success" in data): raise RuntimeError(f"Unexpected OTLP response keys {sorted(data)} for {url}")
+        ps = data.get("partialSuccess") if "partialSuccess" in data else data.get("partial_success")
         if ps is not None:
             if not isinstance(ps, dict): raise RuntimeError(f"OTLP collector returned invalid partialSuccess for {url}")
-            counts = [_nonneg_count(ps.get(k), k) for k in ("rejectedSpans", "rejectedDataPoints")]
-            em = ps.get("errorMessage")
+            if (set(ps) - _PS_KEYS) or any(a in ps and b in ps for a, b in _PS_PAIRS): raise RuntimeError(f"Unexpected OTLP partialSuccess keys {sorted(ps)} for {url}")
+            counts = [_nonneg_count(ps.get(k), k) for k in ("rejectedSpans", "rejected_spans", "rejectedDataPoints", "rejected_data_points")]
+            em = ps.get("errorMessage") if "errorMessage" in ps else ps.get("error_message")
             if em is not None and not isinstance(em, str): raise RuntimeError(f"Invalid OTLP partialSuccess.errorMessage for {url}")
-            if any(c > 0 for c in counts) or (em or "").strip():
-                raise RuntimeError(f"OTLP collector partialSuccess rejected={sum(counts)} ({(em or '').strip() or 'rejected'}) for {url}")
+            if any(c > 0 for c in counts) or (em or "").strip(): raise RuntimeError(f"OTLP collector partialSuccess rejected={sum(counts)} ({(em or '').strip() or 'rejected'}) for {url}")
 
 
 class OTelSink:
@@ -265,9 +269,7 @@ class OTelSink:
         self.spans: List[SpanContext] = []
         self.metrics: List[Metric] = []
         self._sdk_available = False
-        self._sdk_export_failures: List[str] = []
-        self._sdk_export_counts: Dict[str, int] = {}
-        self._sdk_shut_down = False
+        self._sdk_export_failures: List[str] = []; self._sdk_export_counts: Dict[str, int] = {}; self._sdk_export_calls: Dict[str, int] = {}; self._span_exporter: Optional[Any] = None; self._sdk_shut_down = False
 
         self._check_sdk_availability()
         if not dry_run and not exporter and self.endpoint and not self._is_http_endpoint() and self._sdk_available:
@@ -308,11 +310,11 @@ class OTelSink:
 
             # Initialize tracing
             self._trace_provider = TracerProvider()
-            otlp_exporter = _ObservedExporter(OTLPSpanExporter(endpoint=self.endpoint), self._sdk_export_failures, self._sdk_export_counts, "spans")
-            self._trace_provider.add_span_processor(BatchSpanProcessor(otlp_exporter))
+            self._span_exporter = _ObservedExporter(OTLPSpanExporter(endpoint=self.endpoint), self._sdk_export_failures, self._sdk_export_counts, "spans", self._sdk_export_calls)
+            self._trace_provider.add_span_processor(BatchSpanProcessor(self._span_exporter))
 
             # Initialize metrics
-            metric_exporter = _ObservedExporter(OTLPMetricExporter(endpoint=self.endpoint), self._sdk_export_failures, self._sdk_export_counts, "metrics")
+            metric_exporter = _ObservedExporter(OTLPMetricExporter(endpoint=self.endpoint), self._sdk_export_failures, self._sdk_export_counts, "metrics", self._sdk_export_calls)
             self._metrics_reader = PeriodicExportingMetricReader(metric_exporter)
             self._meter_provider = MeterProvider(metric_readers=[self._metrics_reader])
 
@@ -605,7 +607,7 @@ class OTelSink:
 
             if self._sdk_shut_down: self._init_exporter()
             if not self._sdk_available or not hasattr(self, "_tracer"): return "ERROR: SDK not available for non-HTTP OTLP export"
-            self._sdk_export_failures.clear(); self._sdk_export_counts.clear()
+            self._sdk_export_failures.clear(); self._sdk_export_counts.clear(); self._sdk_export_calls.clear()
             try: from opentelemetry.trace import set_span_in_context
             except ImportError: set_span_in_context = None
             sdk_spans, flushed_t, flushed_m, shut_t, shut_m = {}, None, None, None, None
@@ -620,6 +622,7 @@ class OTelSink:
                     if m.metric_type == "counter": self._meter.create_counter(m.name).add(m.value, attributes=m.attributes)
                     elif m.metric_type == "histogram": self._meter.create_histogram(m.name).record(m.value, attributes=m.attributes)
                     else: self._meter.create_gauge(m.name).set(m.value, attributes=m.attributes)
+                if not self.spans and not self.metrics and getattr(self, "_span_exporter", None) is not None: self._span_exporter.export(())
                 flushed_t, flushed_m = self._trace_provider.force_flush(), self._meter_provider.force_flush()
             finally:
                 self._sdk_shut_down = True
@@ -627,7 +630,7 @@ class OTelSink:
                 finally: shut_m = self._meter_provider.shutdown()
             if any(_export_failed(r) for r in (flushed_t, flushed_m, shut_t, shut_m)): return "ERROR: OTLP SDK flush/shutdown failed"
             if self._sdk_export_failures: return f"ERROR: OTLP SDK export failed: {'; '.join(self._sdk_export_failures)}"
-            if (self.spans and self._sdk_export_counts.get("spans", 0) <= 0) or (self.metrics and self._sdk_export_counts.get("metrics", 0) <= 0):
+            if (self.spans and self._sdk_export_counts.get("spans", 0) <= 0) or (self.metrics and self._sdk_export_counts.get("metrics", 0) <= 0) or (not self.spans and not self.metrics and self._sdk_export_calls.get("spans", 0) <= 0):
                 return "ERROR: OTLP SDK completed without observed signal delivery"
             self.last_export_ok = True
             return f"VERIFIED: Exported {len(self.spans)} spans and {len(self.metrics)} metrics to {self.endpoint}"
