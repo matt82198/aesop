@@ -75,15 +75,13 @@ log_err() { echo "[$(ts)] $*" | tee -a "$LOG" >&2; }
 # Heartbeat = attestation that a cycle COMPLETED (exit 0 or the WARN exit 3).
 # Hard failure paths (exit 1/2) never call this, so their staleness stays visible.
 write_heartbeat() {
-  if [ -n "$HEARTBEAT" ]; then
-    date +%s > "$HEARTBEAT" 2>/dev/null
-  fi
+  [ -z "$HEARTBEAT" ] && return 0
+  mkdir -p "$(dirname "$HEARTBEAT")" 2>/dev/null && [ ! -d "$HEARTBEAT" ] && date +%s > "$HEARTBEAT" 2>/dev/null
 }
 
 write_blocked_marker() {
-  if [ -n "$BLOCKED_MARKER" ]; then
-    printf '%s' "$1" > "$BLOCKED_MARKER" 2>/dev/null
-  fi
+  [ -z "$BLOCKED_MARKER" ] && return 0
+  mkdir -p "$(dirname "$BLOCKED_MARKER")" 2>/dev/null && [ ! -d "$BLOCKED_MARKER" ] && printf '%s' "$1" > "$BLOCKED_MARKER" 2>/dev/null
 }
 
 clear_blocked_marker() {
@@ -170,7 +168,7 @@ get_untracked_files() {
 }
 
 scan_unpushed_commits() {
-  local repo="$1"
+  local repo="$1" tip="${2:-HEAD}"
   local unpushed_files
   local range_expr
 
@@ -183,12 +181,12 @@ scan_unpushed_commits() {
     # included, so the scan base is the empty tree (SEM-4). The old bounded base
     # (HEAD~19..HEAD, from rev-list | tail -1) never scanned the root commit.
     log_err "WARN: Repository has no upstream or detached HEAD; scanning full history from the empty tree for $repo"
-    range_expr="$EMPTY_TREE_SHA..HEAD"
+    range_expr="$EMPTY_TREE_SHA..$tip"
     unpushed_files=$(cd "$repo" && git diff --name-only "$range_expr" 2>/dev/null); list_rc=$?
   else
     # Normal case: scan commits not yet pushed to upstream
-    range_expr="@{u}..HEAD"
-    unpushed_files=$(cd "$repo" && git diff --name-only @{u}..HEAD 2>/dev/null); list_rc=$?
+    range_expr="@{u}..$tip"
+    unpushed_files=$(cd "$repo" && git diff --name-only "$range_expr" 2>/dev/null); list_rc=$?
   fi
 
   # Fail closed: a failed listing is a scanner error, never "nothing to scan".
@@ -298,13 +296,8 @@ discover_repos() {
   done >> "$discovery_file"
 }
 
-is_valid_repo_state() {
-  case "$1" in CLEAN|PUSHED|SNAPSHOTTED|BLOCKED|FAILED|TIMEOUT) return 0 ;; *) return 1 ;; esac
-}
-
-redact_diag() {
-  printf '%s' "$1" | tr '\r\n\t' '   ' | sed -E 's#([:][/][/][^/@[:space:]]+:)[^@[:space:]]+@#\1[REDACTED]@#g; s/(gh[pousr]_|github_pat_|sk-|xox[baprs]-|AKIA)[A-Za-z0-9_-]+/[REDACTED]/g; s/([Bb]earer[[:space:]]+)[^[:space:]"'\'']+/\1[REDACTED]/g; s/(([Tt][Oo][Kk]([Ee][Nn])?|[Ss][Ee][Cc][Rr][Ee][Tt]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd]|[Aa][Pp][Ii]_?[Kk][Ee][Yy]|[Aa][Uu][Tt][Hh])[[:space:]]*[:=][[:space:]]*)[^[:space:]"'\'',;&]+/\1[REDACTED]/g' | sed 's/  */ /g; s/^ //; s/ $//' | cut -c1-240
-}
+is_valid_repo_state() { case "$1" in CLEAN|PUSHED|SNAPSHOTTED|BLOCKED|FAILED|TIMEOUT) return 0 ;; *) return 1 ;; esac; }
+redact_diag() { printf '%s' "$1" | tr '\r\n\t' '   ' | sed -E 's#([:][/][/][^/@[:space:]]+:)[^@[:space:]]+@#\1[REDACTED]@#g; s/(gh[pousr]_|github_pat_|sk-|xox[baprs]-|AKIA)[A-Za-z0-9_-]+/[REDACTED]/g; s/([Bb]earer[[:space:]]+)("[^"]*"|'\''[^'\'']*'\''|[^[:space:]"'\'',;&]+)/\1[REDACTED]/g; s/(([Tt][Oo][Kk]([Ee][Nn])?|[Ss][Ee][Cc][Rr][Ee][Tt]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd]|[Aa][Pp][Ii]_?[Kk][Ee][Yy]|[Aa][Uu][Tt][Hh])[[:space:]]*[:=][[:space:]]*)("[^"]*"|'\''[^'\'']*'\''|[^[:space:]"'\'',;&]+)/\1[REDACTED]/g' | sed 's/  */ /g; s/^ //; s/ $//' | cut -c1-240; }
 trim_diag() { redact_diag "$1"; }
 
 process_repo() {
@@ -319,8 +312,9 @@ process_repo() {
   _push_ref() {
     local ok_state="$1" ref_id="$2" refspec="$3" push_out
     push_out=$(mktemp) || { _emit "FAILED" "" "mktemp failed"; return 0; }
-    if git push -q origin "$refspec" >"$push_out" 2>&1; then rm -f "$push_out"; _emit "$ok_state" "$ref_id" ""
-    else local dg=$(redact_diag "$(cat "$push_out" 2>/dev/null)"); rm -f "$push_out"; [ -n "$dg" ] && log_err "PUSH FAILED ($real_dir): $dg"; _emit "FAILED" "" "${dg:-git push failed}"; fi
+    if git push -q origin "$refspec" >"$push_out" 2>&1
+    then rm -f "$push_out"; _emit "$ok_state" "$ref_id" ""
+    else local dg=$(redact_diag "$(cat "$push_out" 2>/dev/null)"); rm -f "$push_out"; [ -n "$dg" ] && log_err "PUSH FAILED ($real_dir): $dg"; _emit "FAILED" "" "${dg:-push failed}"; fi
   }
 
   (
@@ -329,13 +323,14 @@ process_repo() {
     local uncommitted=$(git status --porcelain 2>/dev/null | wc -l | tr -d ' ')
 
     if [ "$uncommitted" -gt 0 ]; then
+      LOCAL=$(git rev-parse --verify -q HEAD 2>/dev/null)
+      if [ -z "$LOCAL" ]; then _emit "FAILED" "" "cannot resolve HEAD"; exit 0; fi
       TMPIDX=$(mktemp)
-      GIT_INDEX_FILE="$TMPIDX" git read-tree HEAD >/dev/null 2>&1
+      GIT_INDEX_FILE="$TMPIDX" git read-tree "$LOCAL" >/dev/null 2>&1
       GIT_INDEX_FILE="$TMPIDX" git add -A >/dev/null 2>&1
       TREE=$(GIT_INDEX_FILE="$TMPIDX" git write-tree 2>/dev/null)
       rm -f "$TMPIDX"
-      LOCAL=$(git rev-parse HEAD 2>/dev/null)
-      HEADTREE=$(git rev-parse 'HEAD^{tree}' 2>/dev/null)
+      HEADTREE=$(git rev-parse "${LOCAL}^{tree}" 2>/dev/null)
       # H (R-AUDIT-BKP-3): uncommitted work exists but its tree could not be built. Falling
       # through would report CLEAN with the work unsnapshotted, so this is FAILED.
       if [ -z "$TREE" ]; then
@@ -347,13 +342,13 @@ process_repo() {
         # SEM-3: the WIP commit's parent is local HEAD, so the push carries every
         # unpushed commit as well as the working tree. Scan BOTH before anything is
         # committed or pushed; either BLOCKED refuses the snapshot.
-        if ! scan_unpushed_commits "$repo" || ! scan_tracked_files "$repo"; then
+        if ! scan_unpushed_commits "$repo" "$LOCAL" || ! scan_tracked_files "$repo"; then
           _emit "BLOCKED" "" "blocked by secret-scan gate"
           exit 0
         fi
         WIPREF="backup/wip-$(date +%Y%m%d)"
-        git fetch -q origin "refs/heads/$WIPREF:refs/remotes/origin/$WIPREF" >/dev/null 2>&1 || true
-        local parents=(-p "$LOCAL") prev_wip=$(git rev-parse --verify -q "refs/remotes/origin/$WIPREF" 2>/dev/null || true)
+        local parents=(-p "$LOCAL") prev_wip=""
+        if git fetch -q origin "refs/heads/$WIPREF" >/dev/null 2>&1; then prev_wip=$(git rev-parse --verify -q FETCH_HEAD 2>/dev/null || true); fi
         [ -n "$prev_wip" ] && [ "$prev_wip" != "$LOCAL" ] && parents+=(-p "$prev_wip")
         COMMIT=$(git commit-tree "$TREE" "${parents[@]}" -m "wip $(ts) — $uncommitted files" 2>/dev/null)
         # SEM-7: refuse empty COMMIT so push never sends a delete refspec.
@@ -382,22 +377,23 @@ process_repo() {
     fi
 
     if [ "$unpushed" -gt 0 ]; then
+      local head_sha=$(git rev-parse --verify -q HEAD 2>/dev/null)
+      if [ -z "$head_sha" ]; then _emit "FAILED" "" "cannot resolve HEAD"; exit 0; fi
       local branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)
-      local head_sha=$(git rev-parse HEAD 2>/dev/null)
       [ "$branch" = "HEAD" ] && branch="$default"
 
       # Any push failure is FAILED, never CLEAN or SNAPSHOTTED/PUSHED (SEM-7).
       if [ "$branch" = "$default" ]; then
         WIPREF="backup/master-wip-$(date +%Y%m%d)"
-        git fetch -q origin "refs/heads/$WIPREF:refs/remotes/origin/$WIPREF" >/dev/null 2>&1 || true
-        local prev_mw=$(git rev-parse --verify -q "refs/remotes/origin/$WIPREF" 2>/dev/null || true)
+        local prev_mw=""
+        if git fetch -q origin "refs/heads/$WIPREF" >/dev/null 2>&1; then prev_mw=$(git rev-parse --verify -q FETCH_HEAD 2>/dev/null || true); fi
         [ -n "$prev_mw" ] && ! git merge-base --is-ancestor "$prev_mw" "$head_sha" 2>/dev/null && WIPREF="$WIPREF-${head_sha:0:8}"
-        if ! scan_unpushed_commits "$repo"; then _emit "BLOCKED" "" "blocked by secret-scan gate"; exit 0; fi
-        _push_ref "SNAPSHOTTED" "refs/heads/$WIPREF@$head_sha" "HEAD:refs/heads/$WIPREF"
+        if ! scan_unpushed_commits "$repo" "$head_sha"; then _emit "BLOCKED" "" "blocked by secret-scan gate"; exit 0; fi
+        _push_ref "SNAPSHOTTED" "refs/heads/$WIPREF@$head_sha" "$head_sha:refs/heads/$WIPREF"
         exit 0
       else
-        if ! scan_unpushed_commits "$repo"; then _emit "BLOCKED" "" "blocked by secret-scan gate"; exit 0; fi
-        _push_ref "PUSHED" "refs/heads/$branch@$head_sha" "$branch"
+        if ! scan_unpushed_commits "$repo" "$head_sha"; then _emit "BLOCKED" "" "blocked by secret-scan gate"; exit 0; fi
+        _push_ref "PUSHED" "refs/heads/$branch@$head_sha" "$head_sha:refs/heads/$branch"
         exit 0
       fi
     fi
@@ -448,41 +444,27 @@ main() {
 
   run_and_collect_repo() {
     local dir="$1" real_dir="$2"
-    temp_result=$(mktemp) && temp_diag=$(mktemp) || {
-      log "ERROR: cannot create per-repo scratch file; cycle aborted (exit 1, no end heartbeat)"
-      write_health_status "false" "FAILED" || true
-      exit 1
-    }
+    temp_result=$(mktemp) && temp_diag=$(mktemp) || { log "ERROR: cannot create per-repo scratch file; cycle aborted (exit 1, no end heartbeat)"; write_health_status "false" "FAILED" || true; exit 1; }
     timeout "$REPO_OPERATION_TIMEOUT" bash -c "$(declare -f process_repo redact_diag get_default_branch is_touched scan_unpushed_commits scan_tracked_files ts log_err resolve_scanner get_tracked_modifications get_untracked_files); process_repo \"\$1\" \"\$2\"" _ "$dir" "$temp_result" >"$temp_diag" 2>&1
-    local proc_exit=$?
-    local state="" name="" checkout="$real_dir" ref="" diag=""
+    local proc_exit=$? state="" name="" checkout="$real_dir" ref="" diag=""
     if [ "$proc_exit" -eq 124 ]; then
       log_err "TIMEOUT: $(basename "$dir") exceeded ${REPO_OPERATION_TIMEOUT}s timeout"
       state="TIMEOUT"; name=$(basename "$dir"); diag="exceeded ${REPO_OPERATION_TIMEOUT}s timeout"
     else
-      state=$(awk 'BEGIN{RS="\0"} NR==1 {print}' "$temp_result")
-      name=$(awk 'BEGIN{RS="\0"} NR==2 {print}' "$temp_result" | tr -d '\n')
-      checkout=$(awk 'BEGIN{RS="\0"} NR==3 {print}' "$temp_result" | tr -d '\n')
-      ref=$(awk 'BEGIN{RS="\0"} NR==4 {print}' "$temp_result" | tr -d '\n')
+      state=$(awk 'BEGIN{RS="\0"} NR==1 {print}' "$temp_result"); name=$(awk 'BEGIN{RS="\0"} NR==2 {print}' "$temp_result" | tr -d '\n')
+      checkout=$(awk 'BEGIN{RS="\0"} NR==3 {print}' "$temp_result" | tr -d '\n'); ref=$(awk 'BEGIN{RS="\0"} NR==4 {print}' "$temp_result" | tr -d '\n')
       diag=$(awk 'BEGIN{RS="\0"} NR==5 {print}' "$temp_result" | tr -d '\n')
-      [ -z "$name" ] && name=$(basename "$dir")
-      [ -z "$checkout" ] && checkout="$real_dir"
+      [ -z "$name" ] && name=$(basename "$dir"); [ -z "$checkout" ] && checkout="$real_dir"
       if ! is_valid_repo_state "$state"; then
         local extra=$(trim_diag "$(cat "$temp_diag" 2>/dev/null)")
-        log_err "ERROR: invalid state from $real_dir (exit $proc_exit); coercing to FAILED"
-        diag="${extra:-invalid machine state}"
-        state="FAILED"; ref=""
+        log_err "ERROR: invalid state from $real_dir (exit $proc_exit); coercing to FAILED"; diag="${extra:-invalid machine state}"; state="FAILED"; ref=""
       fi
     fi
-    rm -f "$temp_result" "$temp_diag"
-    temp_result=""; temp_diag=""
+    rm -f "$temp_result" "$temp_diag"; temp_result=""; temp_diag=""
     case "$state" in
-      CLEAN) cnt_clean=$((cnt_clean + 1)) ;;
-      PUSHED) cnt_pushed=$((cnt_pushed + 1)) ;;
-      SNAPSHOTTED) cnt_snapshotted=$((cnt_snapshotted + 1)) ;;
+      CLEAN) cnt_clean=$((cnt_clean + 1)) ;; PUSHED) cnt_pushed=$((cnt_pushed + 1)) ;; SNAPSHOTTED) cnt_snapshotted=$((cnt_snapshotted + 1)) ;;
       BLOCKED) cnt_blocked=$((cnt_blocked + 1)); any_blocked=1; blocked_names="$blocked_names$name"$'\n' ;;
-      FAILED) cnt_failed=$((cnt_failed + 1)) ;;
-      TIMEOUT) cnt_timeout=$((cnt_timeout + 1)) ;;
+      FAILED) cnt_failed=$((cnt_failed + 1)) ;; TIMEOUT) cnt_timeout=$((cnt_timeout + 1)) ;;
     esac
     row_states+=("$state"); row_names+=("$name"); row_checkouts+=("$checkout")
     row_refs+=("$ref"); row_diags+=("$diag"); row_ages+=("$(date -u +%Y-%m-%dT%H:%M:%SZ)")
@@ -494,19 +476,15 @@ main() {
     local now_iso=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     local unhealthy="" ufirst=1 idx
     for ((idx=0; idx<${#row_states[@]}; idx++)); do
-      case "${row_states[$idx]}" in
-        BLOCKED|FAILED|TIMEOUT)
-          [ "$ufirst" = 1 ] && ufirst=0 || unhealthy="$unhealthy,"
-          unhealthy="$unhealthy\"$(json_escape "${row_checkouts[$idx]}")\"" ;;
-      esac
+      case "${row_states[$idx]}" in BLOCKED|FAILED|TIMEOUT) [ "$ufirst" = 1 ] && ufirst=0 || unhealthy="$unhealthy,"; unhealthy="$unhealthy\"$(json_escape "${row_checkouts[$idx]}")\"" ;; esac
     done
     local hdir="$(dirname "$HEALTH_STATUS")"
     mkdir -p "$hdir" 2>/dev/null && [ ! -d "$HEALTH_STATUS" ] && temp_health=$(mktemp "$hdir/.watchdog-health.XXXXXX" 2>/dev/null) || return 1
     printf '{"cycle_completed":%s,"backup_health":"%s","total":%d,"clean":%d,"pushed":%d,"snapshotted":%d,"blocked":%d,"failed":%d,"timeout":%d,"unhealthy_checkouts":[%s],"completed_at":"%s"}\n' \
       "$completed_json" "$health_enum" "${#row_states[@]}" "$cnt_clean" "$cnt_pushed" "$cnt_snapshotted" "$cnt_blocked" "$cnt_failed" "$cnt_timeout" "$unhealthy" "$now_iso" > "$temp_health" || { rm -f "$temp_health"; temp_health=""; return 1; }
-    if [ -n "$CONDUCTOR_HEALTH" ] && [ -d "$(dirname "$CONDUCTOR_HEALTH")" ]; then
-      local ctmp=""
-      ctmp=$(mktemp "$(dirname "$CONDUCTOR_HEALTH")/.watchdog-health.XXXXXX" 2>/dev/null) && [ ! -d "$CONDUCTOR_HEALTH" ] && cp "$temp_health" "$ctmp" && mv -f "$ctmp" "$CONDUCTOR_HEALTH" || { rm -f "$ctmp" "$temp_health"; temp_health=""; return 1; }
+    if [ -n "$CONDUCTOR_HEALTH" ]; then
+      local cdir="$(dirname "$CONDUCTOR_HEALTH")" ctmp=""
+      mkdir -p "$cdir" 2>/dev/null && [ ! -d "$CONDUCTOR_HEALTH" ] && ctmp=$(mktemp "$cdir/.watchdog-health.XXXXXX" 2>/dev/null) && cp "$temp_health" "$ctmp" && mv -f "$ctmp" "$CONDUCTOR_HEALTH" || { rm -f "$ctmp" "$temp_health"; temp_health=""; return 1; }
     fi
     mv -f "$temp_health" "$HEALTH_STATUS" || { rm -f "$temp_health"; temp_health=""; return 1; }
     temp_health=""
@@ -602,23 +580,14 @@ $real_dir"
 
   local i j dup cand disp
   for ((i=0; i<${#row_names[@]}; i++)); do
-    dup=0
-    for ((j=0; j<${#row_names[@]}; j++)); do
-      [ "$i" -ne "$j" ] && [ "${row_names[$i]}" = "${row_names[$j]}" ] && { dup=1; break; }
-    done
-    if [ "$dup" -eq 0 ]; then
-      disp="${row_names[$i]}"
+    dup=0; for ((j=0; j<${#row_names[@]}; j++)); do [ "$i" -ne "$j" ] && [ "${row_names[$i]}" = "${row_names[$j]}" ] && { dup=1; break; }; done
+    if [ "$dup" -eq 0 ]; then disp="${row_names[$i]}"
     else
-      cand="$(basename "$(dirname "${row_checkouts[$i]}")")/${row_names[$i]}"
-      disp="$cand"
-      for ((j=0; j<${#row_names[@]}; j++)); do
-        [ "$i" -ne "$j" ] && [ "$(basename "$(dirname "${row_checkouts[$j]}")")/${row_names[$j]}" = "$cand" ] && { disp="${row_checkouts[$i]}"; break; }
-      done
+      cand="$(basename "$(dirname "${row_checkouts[$i]}")")/${row_names[$i]}"; disp="$cand"
+      for ((j=0; j<${#row_names[@]}; j++)); do [ "$i" -ne "$j" ] && [ "$(basename "$(dirname "${row_checkouts[$j]}")")/${row_names[$j]}" = "$cand" ] && { disp="${row_checkouts[$i]}"; break; }; done
     fi
     [ "$first" = 1 ] && first=0 || echo "," >> "$temp_json"
-    printf '{"repo":"%s","checkout":"%s","state":"%s","recovery_ref":"%s","diagnostic":"%s","age":"%s"}' \
-      "$(json_escape "$disp")" "$(json_escape "${row_checkouts[$i]}")" "$(json_escape "${row_states[$i]}")" \
-      "$(json_escape "${row_refs[$i]}")" "$(json_escape "${row_diags[$i]}")" "${row_ages[$i]}" >> "$temp_json"
+    printf '{"repo":"%s","checkout":"%s","state":"%s","recovery_ref":"%s","diagnostic":"%s","age":"%s"}' "$(json_escape "$disp")" "$(json_escape "${row_checkouts[$i]}")" "$(json_escape "${row_states[$i]}")" "$(json_escape "${row_refs[$i]}")" "$(json_escape "${row_diags[$i]}")" "${row_ages[$i]}" >> "$temp_json"
   done
 
   echo "" >> "$temp_json"
@@ -635,26 +604,18 @@ $real_dir"
   fi
 
   local cycle_health="HEALTHY"
-  if [ "$cnt_failed" -gt 0 ] || [ "$cnt_timeout" -gt 0 ]; then
-    cycle_health="DEGRADED"
-  elif [ "$cnt_blocked" -gt 0 ]; then
-    cycle_health="BLOCKED"
-  fi
-  if ! write_health_status "true" "$cycle_health"; then
-    log "ERROR: cannot persist $HEALTH_STATUS; cycle aborted (exit 1, no end heartbeat)"
-    exit 1
-  fi
+  if [ "$cnt_failed" -gt 0 ] || [ "$cnt_timeout" -gt 0 ]; then cycle_health="DEGRADED"; elif [ "$cnt_blocked" -gt 0 ]; then cycle_health="BLOCKED"; fi
+  if ! write_health_status "true" "$cycle_health"; then log "ERROR: cannot persist $HEALTH_STATUS; cycle aborted (exit 1, no end heartbeat)"; exit 1; fi
 
   if [ "$any_blocked" -eq 1 ]; then
     log "=== cycle end (BLOCKED: >=1 repo blocked by secret-scan gate; exit 3) ==="
-    write_blocked_marker "$blocked_names"
-    write_heartbeat
+    if ! write_blocked_marker "$blocked_names" || ! write_heartbeat; then log "ERROR: cannot persist conductor blocked/heartbeat"; exit 1; fi
     exit 3
   fi
 
   clear_blocked_marker
   log "=== cycle end (backup_health=$cycle_health) ==="
-  write_heartbeat
+  if ! write_heartbeat; then log "ERROR: cannot persist conductor heartbeat"; exit 1; fi
   exit 0
 }
 
