@@ -491,7 +491,7 @@ class TestSubmitInboxWire(unittest.TestCase):
                 self.assertEqual(submit.append_to_inbox("bootstrap row"), (True, None))
                 self.assertEqual(recorded_modes, [0o666])
                 if os.name != "nt": self.assertEqual(inbox.stat().st_mode & 0o111, 0)
-            import inbox_wire
+            inbox_wire = sys.modules["inbox_wire"]
             with patch.object(inbox_wire, "_default_is_link", side_effect=lambda p: Path(p).name.endswith(".append.lock")):
                 with self.assertRaises(inbox_wire.InboxSymlinkError):
                     with inbox_wire.inbox_lock(inbox): pass
