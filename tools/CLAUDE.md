@@ -7,6 +7,7 @@ Local-only Python (stdlib only, no external deps), bash (POSIX, CRLF-safe). Ship
 
 ## Core invariants
 - `tests/test_tool_parity.py` compares heartbeat and inbox decisions with the fleet CLIs and checks future-dated heartbeats in CI.
+- **Transcript error selection (`tools/transcript_digest.py`)**: `--select-error TRANSCRIPT [--haiku-fallback]` seals full JSONL bytes into `AESOP_CAS_ROOT` via `driver.context_evidence.seal`/`select_index` and aligns `extract_errors()` with `is_error is True`. Tests: `tests/test_transcript_digest.py`.
 - **Inbox wire framing (`templates/transfer-v1/inbox_wire.py`)**: `inbox_drain.py` and `ui/api/submit.py` share `render_row`/`parse_row`/`wire_body`/`append_inbox_row` (`+ [` encoded `TEXT-JSON ` rows outside legacy `- [` grammar, `.append.lock` tail check + `fsync`, `0o666` create mode, and fail-closed corrupt-row reads). Tests: `tests/test_ui_handler.py`, `tests/test_tool_parity.py`.
 - [Chained reads](chain/README.md) collect bounded GitHub, feed and worktree digests. Run `node --test tools/chain/chain.test.mjs` for the offline runner and failure cases.
 - **Never print secrets**: mask as pattern name + masked value only; NEVER output raw credentials/tokens. **AESOP_STATE_ROOT**: all heartbeat/ledger/logs use `AESOP_STATE_ROOT` env var (default `./state`) or CLI args; no hardcoded personal paths.
