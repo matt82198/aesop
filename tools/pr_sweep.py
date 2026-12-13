@@ -217,7 +217,7 @@ NO_CHECKS_MARK = "no checks reported"
 
 
 def _norm_repo_key(repo):
-    return (repo or "").strip().lower()
+    return repo.strip().lower() if isinstance(repo, str) else ""
 
 
 def list_open_prs(repo=None):
@@ -780,17 +780,22 @@ def read_existing_keys(queue_path, event_type, repo=None):
     except OSError:
         return keys
     target_repo = _norm_repo_key(repo)
-    for line in text.splitlines():
-        line = line.strip()
+    for lineno, raw_line in enumerate(text.splitlines(), 1):
+        line = raw_line.strip()
         if not line:
             continue
         try:
             obj = json.loads(line)
         except (json.JSONDecodeError, ValueError):
             continue
-        if not isinstance(obj, dict):
+        if not isinstance(obj, dict) or obj.get("type") != event_type:
             continue
-        if obj.get("type") == event_type and _norm_repo_key(obj.get("repo")) == target_repo:
+        row_repo = obj.get("repo")
+        if row_repo is not None and not isinstance(row_repo, str):
+            print("WARN: ignoring malformed repo field in %s line %d: %r"
+                  % (queue_path, lineno, row_repo), file=sys.stderr)
+            continue
+        if _norm_repo_key(row_repo) == target_repo:
             keys.add((obj.get("pr"), obj.get("head")))
     return keys
 
@@ -883,29 +888,18 @@ def build_plan(open_prs, repo, now, queue_path, behind_cap=DEFAULT_BEHIND_CAP,
             actions.append({"kind": "hold", "pr": num, "url": p.get("url", ""), "head": head,
                             "reason": "no review verdict for head %s" % head[:12]})
 
-    # (b) BEHIND, cap behind_cap, oldest (by createdAt) first, 20-min throttle
-    behind_eligible = []
-    for p in open_prs:
-        if p.get("mergeStateStatus") != "BEHIND":
-            continue
-        age = minutes_since(p.get("updatedAt"), now)
-        if age is not None and age < BEHIND_THROTTLE_MIN:
-            continue
-        behind_eligible.append(p)
-    behind_eligible.sort(key=lambda p: p.get("createdAt") or "")
-    for p in behind_eligible[:behind_cap]:
-        actions.append({"kind": "behind", "pr": p["number"], "url": p.get("url", "")})
-
-    # (c) stuck red, (d) DIRTY
+    # (c) stuck red, (d) DIRTY -- classified before (b) BEHIND so held PRs
+    # (including no-checks holds) never consume behind_cap slots.
     red_keys = read_existing_keys(queue_path, "pr.red", repo=repo)
     dirty_keys = read_existing_keys(queue_path, "pr.dirty", repo=repo)
+    signal_actions = []
     for p in open_prs:
         num = p["number"]
         head = p.get("headRefOid", "") or ""
 
         if p.get("mergeStateStatus") == "DIRTY" and (num, head) not in dirty_keys:
-            actions.append({"kind": "signal", "type": "pr.dirty", "pr": num,
-                             "head": head, "url": p.get("url", ""), "checks": []})
+            signal_actions.append({"kind": "signal", "type": "pr.dirty", "pr": num,
+                                   "head": head, "url": p.get("url", ""), "checks": []})
 
         checks, check_state = classify_required_checks(num, repo)
         if check_state == "no_checks":
@@ -939,8 +933,23 @@ def build_plan(open_prs, repo, now, queue_path, behind_cap=DEFAULT_BEHIND_CAP,
             continue
         if (num, head) in red_keys:
             continue
-        actions.append({"kind": "signal", "type": "pr.red", "pr": num, "head": head,
-                         "url": p.get("url", ""), "checks": [c.get("name", "") for c in failing]})
+        signal_actions.append({"kind": "signal", "type": "pr.red", "pr": num, "head": head,
+                               "url": p.get("url", ""), "checks": [c.get("name", "") for c in failing]})
+
+    # (b) BEHIND, cap behind_cap, oldest (by createdAt) first, 20-min throttle
+    held_nums = {a["pr"] for a in actions if a["kind"] == "hold"}
+    behind_eligible = []
+    for p in open_prs:
+        if p["number"] in held_nums or p.get("mergeStateStatus") != "BEHIND":
+            continue
+        age = minutes_since(p.get("updatedAt"), now)
+        if age is not None and age < BEHIND_THROTTLE_MIN:
+            continue
+        behind_eligible.append(p)
+    behind_eligible.sort(key=lambda p: p.get("createdAt") or "")
+    for p in behind_eligible[:behind_cap]:
+        actions.append({"kind": "behind", "pr": p["number"], "url": p.get("url", "")})
+    actions.extend(signal_actions)
 
     # (e) zero-check armed PRs: reads only here, writes happen in execute_plan.
     # A PR being disarmed by the review gate is not also zero-check handled.
