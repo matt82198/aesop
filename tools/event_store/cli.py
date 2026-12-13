@@ -20,7 +20,7 @@ from event_store.store import LOCK_NAME, Store, StoreError  # noqa: E402
 
 REPO_ENCODED_KEY = re.compile(r"^[A-Za-z0-9]+_(pr|issue|pull)_\d+$")
 
-# Allowlist of event kinds. v1 writer set: conductor3 tools/event_append.py:28-31; plan
+# Allowlist of event kinds. v1 writer set: legacy v1 tools/event_append.py:28-31; plan
 # docs/plans/PER-PROJECT-EVENT-STORES.md:154-155 adds playtest_*; migrate.py:189,192 writes
 # migrated_*; "merge" is written only by record-merge (gh facts), never by hand.
 KINDS = frozenset({
