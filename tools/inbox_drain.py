@@ -130,7 +130,7 @@ def read_inbox():
         raise SystemExit(f"Cannot read {INBOX_PATH.absolute()}: {exc}") from exc
 
     items = []
-    for raw in raw_lines:
+    for idx, raw in enumerate(raw_lines, 1):
         if not raw.endswith(b"\n"):
             continue
         raw = raw[:-1].removesuffix(b"\r")
@@ -138,7 +138,10 @@ def read_inbox():
             line = raw.decode("utf-8")
         except UnicodeDecodeError:
             line = raw.decode("latin-1")
-        row = parse_row(line)
+        try:
+            row = parse_row(line)
+        except ValueError as exc:
+            raise SystemExit(f"Corrupt inbox row in {INBOX_PATH.absolute()}:{idx}: {exc}") from exc
         if row is not None:
             items.append(row)
     return items

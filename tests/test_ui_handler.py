@@ -405,6 +405,71 @@ class TestSubmitInboxWire(unittest.TestCase):
                 [msg, "partial without newline"],
             )
 
+    def test_legacy_literal_text_json_row_roundtrips_without_decoding(self):
+        import config
+        from api import submit
+        from tools import inbox_drain
+        from unittest.mock import patch
+
+        inbox = self.tmp_path / "ui-inbox.md"
+        literal = 'TEXT-JSON "a\\nb"'
+        inbox.write_bytes(f"- [2026-12-13T10:00:00Z] {literal}\n".encode("utf-8"))
+        with (patch.object(config, "INBOX_FILE", inbox),
+              patch.object(inbox_drain, "INBOX_PATH", inbox)):
+            ok1, err1 = submit.append_to_inbox(literal)
+            ok2, err2 = submit.append_to_inbox("a\nb")
+            self.assertEqual((ok1, err1, ok2, err2), (True, None, True, None))
+            self.assertEqual(
+                [text for _, text in inbox_drain.read_inbox()],
+                [literal, literal, "a\nb"],
+            )
+
+    def test_unterminated_tail_rejects_next_submit_under_append_lock(self):
+        import config
+        from api import submit
+        from tools import inbox_drain
+        from unittest.mock import patch
+
+        inbox = self.tmp_path / "ui-inbox.md"
+        seen = self.tmp_path / ".ui-inbox-seen"
+        with (patch.object(config, "INBOX_FILE", inbox),
+              patch.object(inbox_drain, "INBOX_PATH", inbox),
+              patch.object(inbox_drain, "SEEN_PATH", seen)):
+            ok, err = submit.append_to_inbox("first row")
+            self.assertEqual((ok, err), (True, None))
+            with inbox.open("ab") as fh:
+                fh.write(b"- [2026-12-13T12:00:00Z] partial without newline")
+            seen.write_text("2026-12-13T12:00:00Z\n", encoding="utf-8")
+
+            ok2, err2 = submit.append_to_inbox("second submission")
+            self.assertFalse(ok2)
+            self.assertEqual(err2[0], 409)
+            self.assertIn("unterminated", err2[1]["error"].lower())
+            self.assertNotIn(b"second submission", inbox.read_bytes())
+            self.assertEqual([text for _, text in inbox_drain.read_inbox()], ["first row"])
+
+    def test_new_inbox_creation_passes_0o666_mode_not_executable_0o777(self):
+        import config
+        from api import submit
+        from unittest.mock import patch
+
+        inbox = self.tmp_path / "ui-inbox.md"
+        recorded_modes = []
+        real_open = os.open
+
+        def spy_open(path, flags, mode=0o777, *args, **kwargs):
+            if Path(path) == inbox and (flags & os.O_CREAT):
+                recorded_modes.append(mode)
+            return real_open(path, flags, mode, *args, **kwargs)
+
+        with (patch.object(config, "INBOX_FILE", inbox),
+              patch("os.open", side_effect=spy_open)):
+            ok, err = submit.append_to_inbox("bootstrap row")
+            self.assertEqual((ok, err), (True, None))
+            self.assertEqual(recorded_modes, [0o666])
+            if os.name != "nt":
+                self.assertEqual(inbox.stat().st_mode & 0o111, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

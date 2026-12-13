@@ -23,7 +23,7 @@ from datetime import datetime
 import config
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "templates/transfer-v1"))
-from inbox_wire import render_row
+from inbox_wire import InboxSymlinkError, InboxTailError, append_inbox_row, render_row
 
 
 def _is_link_or_reparse(path):
@@ -80,31 +80,18 @@ def append_to_inbox(text):
     except ValueError as exc:
         return False, (400, {"error": str(exc)})
 
-    # Security: reject symlinks and Windows junctions (TOCTOU defense) FIRST —
-    # check link/reparse INDEPENDENT of exists(). Path.exists() follows the link,
-    # so a DANGLING symlink (target not yet created) returns False and would
-    # otherwise skip this check, then open(...,'w') would follow the link and
-    # create the attacker's target. Windows junctions are not detected by
-    # os.path.islink(), so we use _is_link_or_reparse() instead.
-    if _is_link_or_reparse(config.INBOX_FILE):
-        return False, (400, {"error": "Inbox file is a symlink (rejected for security)"})
-
-    if not config.INBOX_FILE.exists():
-        config.INBOX_FILE.parent.mkdir(parents=True, exist_ok=True)
-        # Must match the encoding (utf-8) AND newline convention (LF) of the
-        # append below -- text-mode write_text() with no encoding= falls back
-        # to the locale-preferred encoding (cp1252 on Windows), which mangles
-        # non-ASCII bytes like the em-dash and leaves the file as a whole not
-        # valid UTF-8 for anything that reads it with encoding="utf-8".
-        try:
-            with open(config.INBOX_FILE, 'x', encoding='utf-8', newline='\n',
-                      opener=lambda path, flags: os.open(path, flags | os.O_APPEND)) as f:
-                f.write("# UI Inbox — orchestrator reads each turn / on /power\n\n" + inbox_content)
-            return True, None
-        except FileExistsError:
-            pass
-
-    with open(config.INBOX_FILE, 'a', encoding='utf-8', newline='\n') as f:
-        f.write(inbox_content)
+    # Security + durability: reject symlinks/junctions before and under .append.lock,
+    # create with 0o666 UTF-8/LF header, refuse unterminated tails (409), and fsync.
+    try:
+        append_inbox_row(
+            config.INBOX_FILE,
+            inbox_content,
+            header="# UI Inbox — orchestrator reads each turn / on /power\n\n",
+            is_link=_is_link_or_reparse,
+        )
+    except InboxSymlinkError as exc:
+        return False, (400, {"error": str(exc)})
+    except InboxTailError as exc:
+        return False, (409, {"error": str(exc)})
 
     return True, None

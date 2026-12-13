@@ -1,4 +1,5 @@
 {
   "line": "- [{timestamp}] {body}\n",
+  "encoded_line": "+ [{timestamp}] {body}\n",
   "quoted_prefix": "TEXT-JSON "
 }
