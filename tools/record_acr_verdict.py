@@ -54,18 +54,14 @@ class VerdictRecordError(ValueError):
 
 
 def _json_safe_int(val):
-    if isinstance(val, bool):
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not (abs(val) <= 9007199254740991):
         return None
-    if isinstance(val, int) and abs(val) <= 9007199254740991:
-        return val
-    return int(val) if isinstance(val, float) and abs(val) <= 9007199254740991 and val.is_integer() else None
+    return val if isinstance(val, int) else (int(val) if val.is_integer() else None)
 
 
 def evaluate_review_run_verdict(row, *, allow_sha_prefix=False):
     """Versioned, head-bound ACR review_run trust and verdict evaluator (schema v1)."""
-    if not isinstance(row, dict) or row.get("kind") != "review_run":
-        return None, None
-    payload = row.get("payload")
+    payload = row.get("payload") if isinstance(row, dict) and row.get("kind") == "review_run" else None
     if not isinstance(payload, dict):
         return None, None
     repo_slug, pr_norm, head_sha = payload.get("repo_slug"), _json_safe_int(payload.get("pr_number")), payload.get("head_sha")
@@ -74,22 +70,9 @@ def evaluate_review_run_verdict(row, *, allow_sha_prefix=False):
     head_norm = head_sha.strip().lower()
     if not (re.compile(r"^[0-9a-f]{7,40}$") if allow_sha_prefix else _HEX40_RE).fullmatch(head_norm):
         return None, None
-    key = (repo_slug.strip().lower(), pr_norm, head_norm)
-    if "schema_version" in payload and _json_safe_int(payload["schema_version"]) != ACR_VERDICT_SCHEMA_VERSION:
-        return key, "UNTRUSTED"
-    if payload.get("trusted") is not True:
-        return key, "UNTRUSTED"
-    if str(payload.get("trust_level") or "").strip().lower() == "untrusted":
-        return key, "UNTRUSTED"
-    prov = payload.get("provenance")
-    if "provenance" in payload and (not isinstance(prov, dict) or prov.get("trusted") is False):
-        return key, "UNTRUSTED"
-    is_ext = (
-        str(row.get("actor") or "").strip() == "reconcile-pr"
-        or str(payload.get("grade_source") or "").strip() == "external_s5"
-        or str(payload.get("defect_id") or "").strip().startswith("s5:")
-    )
-    if is_ext and (not isinstance(prov, dict) or prov.get("trusted") is not True):
+    key, prov = (repo_slug.strip().lower(), pr_norm, head_norm), payload.get("provenance")
+    is_ext = str(row.get("actor") or "").strip() == "reconcile-pr" or str(payload.get("grade_source") or "").strip() == "external_s5" or str(payload.get("defect_id") or "").strip().startswith("s5:")
+    if ("schema_version" in payload and _json_safe_int(payload["schema_version"]) != ACR_VERDICT_SCHEMA_VERSION) or payload.get("trusted") is not True or str(payload.get("trust_level") or "").strip().lower() == "untrusted" or ("provenance" in payload and (not isinstance(prov, dict) or prov.get("trusted") is False)) or (is_ext and (not isinstance(prov, dict) or prov.get("trusted") is not True)):
         return key, "UNTRUSTED"
     raw_v = payload.get("verdict")
     return key, (raw_v.strip() if isinstance(raw_v, str) and raw_v.strip() else "NO_VERDICT")
