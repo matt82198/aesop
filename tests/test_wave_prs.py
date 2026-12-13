@@ -1133,12 +1133,11 @@ class TestFleetPrBoardApi(FleetWaveApiCase):
         self.assertIn("clean_git_env_log", body["jobs"][0]["log_excerpt"] or "")
         import wave_failure
         wave_failure._cache.clear()
-        now = wave_failure.time.time()
+        exp = wave_failure.time.time() + 60.0
         for idx in range(140):
-            wave_failure._cache[("stale", f"acme/r{idx}", idx, "gh")] = (now - 10.0, {"available": True})
-        self._get_json("/api/wave/failure?pr=55&force=1")
-        self.assertLessEqual(len(wave_failure._cache), 128)
-        self.assertFalse(any(k[0] == "stale" for k in wave_failure._cache))
+            wave_failure._cache[("cap", f"acme/r{idx}", idx, "gh")] = (exp, {"available": True})
+        wave_failure.get_wave_failure(55, force=True, repo="acme/dotted.io")
+        self.assertEqual((len(wave_failure._cache), sum(1 for k in wave_failure._cache if k[0] == "cap")), (128, 127))
 
     def test_audit9_no_checks_all_skipped_and_stale_checks_never_report_ready(self):
         (self.fixture_root / "aesop.config.json").write_text(json.dumps({"repos": ["acme/widgets"]}), encoding="utf-8")
@@ -1192,20 +1191,33 @@ class TestFleetPrBoardApi(FleetWaveApiCase):
             {**base, "pr": 1301, "checks_exempt": "false"},
             {**base, "pr": 1302, "ci": "passing", "head_verdict": {"head_sha": sha, "overall": "MERGEABLE", "failing_parts": ["receipt"]}},
             {**base, "pr": 1303, "checks_exempt": True, "ci": "none", "statusCheckRollup": []},
+            {**base, "pr": 1305, "ci": "passing", "mergeStateStatus": "BLOCKED", "eligible_to_land": False},
         ])
         self.assertEqual((by_num[1301]["ci"], by_num[1301]["readiness_state"]), ("none", "no_checks"))
         self.assertNotEqual(by_num[1301]["lifecycle_state"], "READY_TO_LAND")
         self.assertNotEqual(by_num[1302]["lifecycle_state"], "READY_TO_LAND")
         self.assertIn("receipt", by_num[1302]["blocker"] or "")
         self.assertEqual((by_num[1303]["ci"], by_num[1303]["lifecycle_state"], by_num[1303]["blocker"]), ("exempt", "READY_TO_LAND", None))
+        self.assertEqual((by_num[1305]["lifecycle_state"], by_num[1305]["next_action"]), ("BLOCKED", "unblock"))
         bp = self.fixture_root / "state" / "pr-board.json"
-        bp.write_text(json.dumps([{**base, "pr": 1304, "ci": "passing", "head_verdict": {"head_sha": sha, "overall": "NOT_MERGEABLE", "failing_parts": 7}}]), encoding="utf-8")
-        self.serve.config.reload()
-        bad = wave_prs.get_wave_prs(force=True)
-        self.assertEqual((bad["available"], bad["prs"]), (False, []))
+        for bad_row in ({**base, "pr": 1304, "ci": "passing", "head_verdict": {"head_sha": sha, "overall": "NOT_MERGEABLE", "failing_parts": 7}}, {**base, "pr": 1306, "checks_exempt": True, "eligible_to_land": "false"}):
+            bp.write_text(json.dumps([bad_row]), encoding="utf-8"); self.serve.config.reload()
+            self.assertEqual([(wave_prs.get_wave_prs(force=True))["available"]], [False])
+        c_pass, c_fail = {"status": "COMPLETED", "conclusion": "SUCCESS", "completedAt": "2026-12-12T10:00:00Z"}, {"status": "COMPLETED", "conclusion": "FAILURE", "completedAt": "2026-12-12T11:00:00Z"}
+        for rollup in ([c_pass, c_fail], [c_fail, c_pass]):
+            with mock.patch.object(wave_prs, "_run", return_value=(True, json.dumps([{"number": 9, "headRefOid": sha, "statusCheckRollup": rollup}]), "")):
+                ok, _, rows = wave_prs._collect_prs("acme/widgets")
+            self.assertEqual((ok, rows[0]["ci"], rows[0]["evidence_at"]), (True, "failing", "2026-12-12T11:00:00Z"))
+        acquires, real_lock = [], wave_failure._cache_lock
+        class _SpyLock:
+            def __enter__(self): acquires.append(1); return real_lock.__enter__()
+            def __exit__(self, *a): return real_lock.__exit__(*a)
+        with mock.patch.object(wave_failure, "_cache_lock", _SpyLock()), mock.patch.object(wave_failure, "_get_failure_details", return_value=(True, None, None, [])):
+            wave_failure.get_wave_failure(9, force=True, repo="acme/widgets"); after_miss = len(acquires)
+            wave_failure.get_wave_failure(9, force=False, repo="acme/widgets")
         with mock.patch.object(wave_prs.shutil, "which", return_value=os.path.join("tools", "rel_gh.py")):
             resolved = wave_prs._resolve_gh_script("rel_gh.py")
-        self.assertTrue(os.path.isabs(resolved) and hasattr(wave_failure, "_cache_lock"), resolved)
+        self.assertEqual((os.path.isabs(resolved), after_miss, len(acquires)), (True, 2, 3))
 
 
 class TestFleetWaveApiCaseCleanup(unittest.TestCase):

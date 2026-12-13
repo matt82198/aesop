@@ -205,6 +205,13 @@ def _rollup_ci(status_check_rollup, head_sha=None):
     return "passing" if saw_positive else "none"
 
 
+def _rollup_evidence_ts(status_check_rollup, ci, head_sha=None):
+    stamped = [((_parse_iso_epoch(ts) or float("-inf"), str(ts)), _rollup_ci([c], head_sha=head_sha), ts)
+               for c in (status_check_rollup or []) if isinstance(c, dict) for ts in (c.get("completedAt") or c.get("startedAt"),) if ts]
+    matching = [item for item in stamped if item[1] == ci] or stamped
+    return max(matching, key=lambda x: x[0])[2] if matching else None
+
+
 def _blocker(ci, mergeable, is_draft, review_decision, merge_state="", *, has_mergeable=True):
     """Top single blocker for a PR, or None only when positive readiness evidence holds."""
     ms = (merge_state or "").strip().upper()
@@ -329,7 +336,7 @@ def _collect_prs(repo_slug=""):
         if blocker is None and state == "INTAKE":
             blocker = "Awaiting review seat"
         now_ep = time.time()
-        chk_ts = next((c.get("completedAt") or c.get("startedAt") for c in (rollup or []) if isinstance(c, dict) and (c.get("completedAt") or c.get("startedAt"))), None)
+        chk_ts = _rollup_evidence_ts(rollup, ci, head_sha=head_sha)
         ev_at, ev_age = _evidence_stamp(chk_ts, now_ep, now_ep)
         prs.append({
             "repo": pr_repo, "number": item.get("number"), "title": item.get("title") or "(untitled)",
@@ -533,9 +540,11 @@ def _read_pr_board(board_path):
                 hv_blocker = f"Head verdict not mergeable ({', '.join(parts_fail)})" if parts_fail else "Head verdict not mergeable"
         elif isinstance(hv, str) and hv.strip() and hv.strip().upper() != "MERGEABLE":
             hv_blocker = "Head verdict not mergeable"
-        if row.get("eligible_to_land") is False and not hv_blocker:
-            hv_blocker = "Not eligible to land"
-        explicit_blocker = hv_blocker or _blocker(ci, mergeable, is_draft, review, merge_state=merge_state, has_mergeable=has_mergeable) or row_blocker
+        if "eligible_to_land" in row and not isinstance(row.get("eligible_to_land"), bool):
+            return False, f"Invalid eligible_to_land in pr-board.json for {repo}#{pr}", []
+        elig_veto = row.get("eligible_to_land") is False
+        specific_blocker = hv_blocker or _blocker(ci, mergeable, is_draft, review, merge_state=merge_state, has_mergeable=has_mergeable) or row_blocker
+        explicit_blocker = specific_blocker or ("Not eligible to land" if elig_veto else None)
         ready_allowed = ci_ready and review_ready and explicit_blocker is None and merge_ready and not is_draft and not is_stale
         state_out, owner_out, action_out = state, owner.strip(), action.strip()
         downgrade_blocker = None
