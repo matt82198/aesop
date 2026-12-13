@@ -14,58 +14,50 @@ class InboxTailError(ValueError):
     """Raised when an inbox file ends with an unterminated tail row."""
 
 def valid_stamp(stamp):
-    return isinstance(stamp, str) and bool(stamp.strip()) and stamp.isprintable() and "]" not in stamp
-
+    return isinstance(stamp, str) and bool(stamp.strip()) and stamp.isprintable() and "[" not in stamp and "]" not in stamp
 def wire_body(text):
-    if not isinstance(text, str) or not text.strip():
-        raise ValueError("expected nonempty inbox text")
+    if not isinstance(text, str) or not text.strip(): raise ValueError("expected nonempty inbox text")
     text.encode("utf-8")
     return _PREFIX + json.dumps(text, ensure_ascii=True) if (text.startswith(_PREFIX) or not text.isprintable()) else text
-
 def render_row(stamp, text):
-    if not valid_stamp(stamp):
-        raise ValueError("invalid inbox timestamp")
+    if not valid_stamp(stamp): raise ValueError("invalid inbox timestamp")
     body = wire_body(text)
     return _LAYOUT["encoded_line" if body != text else "line"].format(timestamp=stamp, body=body)
-
+def _is_id_ch(ch): return bool(ch) and (ch.isalnum() or ch in "_-")
 def _is_wire_body(body):
     s = body.lstrip(" \t")
-    nxt = s[len(_TAG):len(_TAG) + 1]
-    return s == _TAG or (s.startswith(_TAG) and not (nxt.isalnum() or nxt in "_-"))
-
+    return s.startswith(_TAG) and not _is_id_ch(s[len(_TAG):len(_TAG) + 1])
+def _has_wire_tag(s):
+    i = s.find(_TAG)
+    while i != -1:
+        if not _is_id_ch(s[max(0, i - 1):i]) and not _is_id_ch(s[i + len(_TAG):i + len(_TAG) + 1]): return True
+        i = s.find(_TAG, i + 1)
+    return False
 def parse_row(line):
     if line.startswith("- ["):
         stamp, sep, rest = line[3:].partition("]")
-        if not sep or (rest and not rest.startswith(" ")) or not valid_stamp(stamp) or not rest[1:].strip():
-            raise ValueError("malformed legacy inbox row")
+        if not sep or (rest and not rest.startswith(" ")) or not valid_stamp(stamp) or not rest[1:].strip(): raise ValueError("malformed legacy inbox row")
         return stamp, rest[1:]
     if line.startswith("+"):
         head = line[1:].lstrip(" \t")
         if head.startswith("["):
             stamp, sep, rest = head[1:].partition("]")
-            if not sep:
-                if _PREFIX in head:
-                    raise ValueError("unclosed encoded inbox timestamp")
-                return None
-            if not _is_wire_body(rest):
-                return None
-            if not line.startswith("+ [") or not valid_stamp(stamp):
-                raise ValueError("invalid inbox timestamp")
-            if not rest.startswith(" " + _PREFIX):
-                raise ValueError(f"encoded inbox row missing {' ' + _PREFIX!r} separator")
+            if _has_wire_tag(stamp): raise ValueError("unclosed encoded inbox timestamp")
+            if not sep or not _is_wire_body(rest): return None
+            if not line.startswith("+ [") or not valid_stamp(stamp): raise ValueError("invalid inbox timestamp")
+            if not rest.startswith(" " + _PREFIX): raise ValueError(f"encoded inbox row missing {' ' + _PREFIX!r} separator")
             text = json.loads(rest[1 + len(_PREFIX):])
-            if not isinstance(text, str) or wire_body(text) != rest[1:]:
-                raise ValueError("non-canonical encoded inbox row")
+            if not isinstance(text, str) or wire_body(text) != rest[1:]: raise ValueError("non-canonical encoded inbox row")
             return stamp, text
+        if "]" in head and _is_wire_body(head.partition("]")[2]): raise ValueError("invalid inbox timestamp")
     return None
-
 @contextmanager
-def inbox_lock(path, timeout=10.0):
+def inbox_lock(path, timeout=10.0, *, is_link=None):
     """Serialize inbox appends via a never-deleted .append.lock sidecar."""
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
+    target = Path(path); target.parent.mkdir(parents=True, exist_ok=True)
     lock_path = target.with_name(target.name + ".append.lock")
-    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0), 0o666)
+    _check_not_link(lock_path, is_link)
+    fd = _open_nofollow(lock_path, os.O_CREAT | os.O_RDWR)
     deadline = time.monotonic() + timeout
     if os.name == "nt":
         import msvcrt
@@ -101,25 +93,25 @@ def _write_all(fd, data):
         total += written
     os.fsync(fd)
 
-def _check_not_link(target, is_link):
-    if is_link is not None and is_link(target):
+def _default_is_link(p):
+    p = Path(p)
+    if p.is_symlink() or (hasattr(os.path, "isjunction") and os.path.isjunction(p)): return True
+    try: return bool(getattr(p.lstat(), "st_file_attributes", 0) & 0x400)
+    except OSError: return False
+def _check_not_link(target, is_link=None):
+    if (is_link or _default_is_link)(target):
         raise InboxSymlinkError("Inbox file is a symlink (rejected for security)")
-
 def _open_nofollow(target, flags):
-    try:
-        return os.open(str(target), flags | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0), 0o666)
+    try: return os.open(str(target), flags | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0), 0o666)
     except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise InboxSymlinkError("Inbox file is a symlink (rejected for security)") from exc
+        if exc.errno == errno.ELOOP: raise InboxSymlinkError("Inbox file is a symlink (rejected for security)") from exc
         raise
-
 def append_inbox_row(path, row, *, header="", is_link=None):
     """Append an LF-terminated row under .append.lock, refusing symlinks or torn tails."""
     target = Path(path)
-    if not isinstance(row, str) or not row.endswith("\n"):
-        raise ValueError("inbox row must be LF-terminated")
+    if not isinstance(row, str) or not row.endswith("\n"): raise ValueError("inbox row must be LF-terminated")
     _check_not_link(target, is_link)
-    with inbox_lock(target):
+    with inbox_lock(target, is_link=is_link):
         _check_not_link(target, is_link)
         try:
             fd = _open_nofollow(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
