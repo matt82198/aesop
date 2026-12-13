@@ -14,9 +14,11 @@ non-git cwd, or simply zero PRs all degrade to a well-formed empty payload
 A tiny module-level cache (default 5s) keeps repeated polls snappy — `gh pr
 list` hits the network, so we do not want to run it on every dashboard tick.
 """
+from datetime import datetime, timezone
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -49,12 +51,13 @@ _REVIEW_VERDICT_KEYS = frozenset({
 })
 _FAILING_CHECK_STATES = frozenset({"FAILURE", "ERROR"})
 _FAILING_CHECK_CONCLUSIONS = frozenset({
-    "FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE",
+    "FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE",
 })
 _PENDING_CHECK_STATES = frozenset({"PENDING", "EXPECTED"})
 _PENDING_CHECK_STATUSES = frozenset({"QUEUED", "IN_PROGRESS", "PENDING", "WAITING", "REQUESTED"})
 _PASSING_CHECK_STATES = frozenset({"SUCCESS"})
-_PASSING_CHECK_CONCLUSIONS = frozenset({"SUCCESS", "NEUTRAL", "SKIPPED"})
+_PASSING_CHECK_CONCLUSIONS = frozenset({"SUCCESS"})
+_SKIPPED_CHECK_CONCLUSIONS = frozenset({"NEUTRAL", "SKIPPED"})
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 _SCP_GITHUB_RE = re.compile(r"^(?:[A-Za-z0-9._-]+@)?github\.com:/*([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)/?$", re.IGNORECASE)
 _GIT_REPO_ENV_VARS = frozenset({
@@ -80,9 +83,21 @@ def _gh_bin():
     return os.environ.get("AESOP_GH_BIN", "gh")
 
 
+def _resolve_gh_script(gh):
+    if os.path.basename(gh) != gh or os.path.splitdrive(gh)[0]:
+        return gh
+    found = shutil.which(gh)
+    if found:
+        return found
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        if entry and os.path.isfile(os.path.join(entry, gh)):
+            return os.path.join(entry, gh)
+    return gh
+
+
 def _gh_cmd(*args):
     gh = _gh_bin()
-    return ([sys.executable, gh] if gh.lower().endswith(".py") else [gh]) + list(args)
+    return ([sys.executable, _resolve_gh_script(gh)] if gh.lower().endswith(".py") else [gh]) + list(args)
 
 
 def _run(cmd):
@@ -92,9 +107,7 @@ def _run(cmd):
     decoded utf-8 with errors='replace' so undecodable bytes never raise.
     """
     try:
-        env = None
-        if cmd and os.path.basename(str(cmd[0])).lower() in ("git", "git.exe"):
-            env = {k: v for k, v in os.environ.items() if k not in _GIT_REPO_ENV_VARS}
+        env = {k: v for k, v in os.environ.items() if k not in _GIT_REPO_ENV_VARS}
         proc = subprocess.run(
             cmd,
             cwd=str(config.AESOP_ROOT),
@@ -128,25 +141,46 @@ def _is_valid_status_check_rollup(status_check_rollup):
     return True
 
 
-def _rollup_ci(status_check_rollup):
+def _parse_iso_epoch(raw):
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+        return (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).timestamp()
+    except ValueError:
+        return None
+
+
+def _evidence_stamp(raw_iso, fallback_epoch, now_epoch):
+    ep = _parse_iso_epoch(raw_iso)
+    if ep is None:
+        ep = fallback_epoch
+    iso = raw_iso.strip() if (isinstance(raw_iso, str) and _parse_iso_epoch(raw_iso) is not None) else time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ep))
+    return iso, max(0, int(now_epoch - ep))
+
+
+def _rollup_ci(status_check_rollup, head_sha=None):
     """Reduce gh's statusCheckRollup list to one state.
 
-    Returns one of: 'passing', 'failing', 'pending', 'unknown', 'none'.
-    Color-independent label; the frontend pairs it with an icon + text so
-    status never rides on color alone.
+    Returns one of: 'passing', 'failing', 'pending', 'stale', 'unknown', 'none'.
+    Requires at least one positive SUCCESS check; all-skipped/neutral rollups return 'none'.
     """
     if not status_check_rollup:
         return "none"
-    saw_pending = False
-    saw_unknown = False
+    saw_pending = saw_unknown = saw_stale = saw_positive = False
     for check in status_check_rollup:
-        # CheckRun uses `status`/`conclusion`; StatusContext uses `state`.
         state = (check.get("state") or "").strip().upper()
         status = (check.get("status") or "").strip().upper()
         conclusion = (check.get("conclusion") or "").strip().upper()
-
+        chk_sha = check.get("headSha") or check.get("head_sha")
+        if head_sha and isinstance(chk_sha, str) and chk_sha.strip() and chk_sha.strip().lower() != head_sha:
+            saw_stale = True
+            continue
         if state in _FAILING_CHECK_STATES or conclusion in _FAILING_CHECK_CONCLUSIONS:
             return "failing"
+        if state == "STALE" or conclusion == "STALE":
+            saw_stale = True
+            continue
         if state in _PENDING_CHECK_STATES or status in _PENDING_CHECK_STATUSES:
             saw_pending = True
             continue
@@ -156,35 +190,46 @@ def _rollup_ci(status_check_rollup):
         if status and status != "COMPLETED":
             saw_unknown = True
             continue
-        if conclusion and conclusion not in _PASSING_CHECK_CONCLUSIONS:
+        if conclusion and conclusion not in (_PASSING_CHECK_CONCLUSIONS | _SKIPPED_CHECK_CONCLUSIONS):
             saw_unknown = True
             continue
         if state in _PASSING_CHECK_STATES or conclusion in _PASSING_CHECK_CONCLUSIONS:
+            saw_positive = True
+            continue
+        if conclusion in _SKIPPED_CHECK_CONCLUSIONS:
             continue
         saw_unknown = True
+    if saw_stale:
+        return "stale"
     if saw_unknown:
         return "unknown"
     if saw_pending:
         return "pending"
-    return "passing"
+    return "passing" if saw_positive else "none"
 
 
-def _blocker(ci, mergeable, is_draft, review_decision, merge_state=""):
-    """Top single blocker for a PR, or None when it looks ready to merge."""
+def _blocker(ci, mergeable, is_draft, review_decision, merge_state="", *, has_mergeable=True):
+    """Top single blocker for a PR, or None only when positive readiness evidence holds."""
     ms = (merge_state or "").strip().upper()
+    mergeable_u = (mergeable or "").strip().upper()
+    review_u = (review_decision or "").strip().upper()
     if is_draft or ms == "DRAFT":
-        return "Draft — not ready for review"
+        return "Draft \u2014 not ready for review"
     if ci == "failing":
         return "CI failing"
-    if (mergeable or "").upper() == "CONFLICTING" or ms == "DIRTY":
+    if mergeable_u == "CONFLICTING" or ms == "DIRTY":
         return "Merge conflict"
+    if ci == "stale":
+        return "CI checks stale"
     if ci == "pending":
         return "CI pending"
     if ci == "unknown":
         return "CI status unknown"
-    if (review_decision or "").upper() == "CHANGES_REQUESTED":
+    if ci == "none":
+        return "No checks reported"
+    if review_u == "CHANGES_REQUESTED":
         return "Changes requested"
-    if (review_decision or "").upper() == "REVIEW_REQUIRED":
+    if review_u == "REVIEW_REQUIRED":
         return "Review required"
     if ms == "UNSTABLE":
         return "Checks unstable"
@@ -194,9 +239,22 @@ def _blocker(ci, mergeable, is_draft, review_decision, merge_state=""):
         return "Blocked by branch protection"
     if ms and ms not in _READY_MERGE_STATES:
         return "Merge state unknown"
-    if (mergeable or "").upper() == "UNKNOWN" and ms in _READY_MERGE_STATES:
+    if has_mergeable and mergeable_u != "MERGEABLE":
         return "Mergeability unknown"
     return None
+
+
+def _readiness_state(lifecycle_state, ci, blocker, *, has_pr=True, is_stale=False):
+    if not has_pr: return "no_pr"
+    if lifecycle_state == "READY_TO_LAND" and blocker is None: return "ready"
+    if is_stale or ci == "stale": return "stale"
+    mapped = {"DRAFT": "draft", "DIRTY": "conflict", "FIX_R1": "changes_requested", "FIX_R2": "changes_requested", "HELD_MATT": "held", "SUPERSEDED_CANDIDATE": "superseded", "BEHIND": "behind", "BLOCKED": "blocked"}
+    if lifecycle_state in mapped: return mapped[lifecycle_state]
+    if ci == "failing" or lifecycle_state == "UNSTABLE": return "failing"
+    if ci == "pending": return "pending"
+    if ci == "none": return "no_checks"
+    if lifecycle_state in ("INTAKE", "ACR_SEAT"): return "awaiting_review"
+    return "exempt" if (ci == "exempt" and blocker is None) else "unknown"
 
 
 def _classify_gh_pr(ci, mergeable, merge_state, is_draft, review):
@@ -260,19 +318,22 @@ def _collect_prs(repo_slug=""):
         rollup = item.get("statusCheckRollup")
         if "statusCheckRollup" in item and not _is_valid_status_check_rollup(rollup):
             return False, (f"{repo_slug}: Could not parse gh output." if repo_slug else "Could not parse gh output."), []
-        ci = _rollup_ci(rollup)
+        head_sha = (item.get("headRefOid") or "").strip().lower() or None
+        ci = _rollup_ci(rollup, head_sha=head_sha)
         mergeable = item.get("mergeable") or "UNKNOWN"
         raw_ms = item.get("mergeStateStatus")
         merge_state = raw_ms.strip().upper() if isinstance(raw_ms, str) and raw_ms.strip() else "UNKNOWN"
         is_draft = bool(item.get("isDraft"))
         review = item.get("reviewDecision") or ""
-        head_sha = (item.get("headRefOid") or "").strip().lower() or None
         pr_url = item.get("url") or ""
         pr_repo = repo_slug or _parse_github_repo_slug(pr_url)
         state, owner, next_action = _classify_gh_pr(ci, mergeable, merge_state, is_draft, review)
-        blocker = _blocker(ci, mergeable, is_draft, review, merge_state=merge_state)
+        blocker = _blocker(ci, mergeable, is_draft, review, merge_state=merge_state, has_mergeable=True)
         if blocker is None and state == "INTAKE":
             blocker = "Awaiting review seat"
+        now_ep = time.time()
+        chk_ts = next((c.get("completedAt") or c.get("startedAt") for c in (rollup or []) if isinstance(c, dict) and (c.get("completedAt") or c.get("startedAt"))), None)
+        ev_at, ev_age = _evidence_stamp(chk_ts, now_ep, now_ep)
         prs.append({
             "repo": pr_repo, "number": item.get("number"), "title": item.get("title") or "(untitled)",
             "branch": item.get("headRefName") or "", "head_sha": head_sha, "url": pr_url,
@@ -281,7 +342,8 @@ def _collect_prs(repo_slug=""):
             "owner": owner,
             "next_action": next_action,
             "acr_verdict": None,
-            "blocker": blocker, "has_pr": True,
+            "blocker": blocker, "readiness_state": _readiness_state(state, ci, blocker, has_pr=True),
+            "evidence_at": ev_at, "evidence_age_seconds": ev_age, "has_pr": True,
         })
     return True, None, prs
 
@@ -316,6 +378,10 @@ def _downgrade_unready_board_row(
         return "BLOCKED", "orchestrator", "unblock", "Blocked by branch protection"
     if ci == "pending" or ci_pending:
         return "UNKNOWN", "orchestrator", "recheck", "CI pending"
+    if ci == "stale":
+        return "UNKNOWN", "orchestrator", "recheck", "CI checks stale"
+    if ci == "none":
+        return "UNKNOWN", "orchestrator", "recheck", "No checks reported"
     if not ci_ready:
         return "UNKNOWN", "orchestrator", "recheck", "CI status unknown"
     if any(v in _PENDING_VERDICT_VALUES for v in adverse_review_values):
@@ -332,9 +398,12 @@ def _downgrade_unready_board_row(
 
 
 def _read_pr_board(board_path):
-    try: doc = json.loads(board_path.read_bytes().decode("utf-8-sig"))
+    try:
+        board_mtime = board_path.stat().st_mtime
+        doc = json.loads(board_path.read_bytes().decode("utf-8-sig"))
     except (OSError, UnicodeDecodeError, ValueError) as exc: return False, f"Invalid fleet pr-board.json: {exc}", []
     if not isinstance(doc, list): return False, "Invalid fleet pr-board.json: expected list", []
+    now_ep = time.time()
     seen, prs = set(), []
     for row in doc:
         if not isinstance(row, dict): return False, "Invalid fleet pr-board.json: row is not an object", []
@@ -347,24 +416,31 @@ def _read_pr_board(board_path):
         if state not in _LIFECYCLE_STATES or (head_sha is None and state in _HEAD_BOUND_STATES) or not isinstance(owner, str) or not owner.strip() or not isinstance(action, str) or not action.strip() or (action.strip().lower() == "land" and state != "READY_TO_LAND"):
             return False, f"Invalid lifecycle fields in pr-board.json for {repo}#{pr}", []
         raw_ci = str(row.get("ci") or row.get("ci_state") or "").strip().lower()
+        is_exempt = raw_ci == "exempt" or bool(row.get("checks_exempt") or row.get("ci_exempt"))
         rollup = row.get("statusCheckRollup")
         if "statusCheckRollup" in row:
             if not _is_valid_status_check_rollup(rollup):
                 return False, f"Invalid statusCheckRollup in pr-board.json for {repo}#{pr}", []
-            ci = _rollup_ci(rollup)
+            ci = _rollup_ci(rollup, head_sha=head_sha)
+            if ci == "none" and is_exempt:
+                ci = "exempt"
         elif raw_ci in _PASSING_CI_STRINGS:
             ci = "passing"
         elif raw_ci in _FAILING_CI_STRINGS:
             ci = "failing"
         elif raw_ci in _PENDING_CI_STRINGS:
             ci = "pending"
+        elif raw_ci == "stale":
+            ci = "stale"
         elif raw_ci == "unknown":
             ci = "unknown"
+        elif is_exempt:
+            ci = "exempt"
         else:
             ci = "none"
         ci_failing = ci == "failing"
         ci_pending = ci == "pending"
-        ci_ready = ci == "passing"
+        ci_ready = ci in ("passing", "exempt")
         for ci_key in ("ci", "ci_state"):
             raw_val = row.get(ci_key)
             if raw_val is None or (isinstance(raw_val, str) and not raw_val.strip()):
@@ -379,7 +455,7 @@ def _read_pr_board(board_path):
             elif norm_ci in _PENDING_CI_STRINGS:
                 ci_pending = True
                 ci_ready = False
-            elif norm_ci not in _PASSING_CI_STRINGS:
+            elif norm_ci not in (_PASSING_CI_STRINGS | {"exempt"}):
                 ci_ready = False
         is_draft = bool(row.get("is_draft") or row.get("isDraft"))
         raw_mergeable = row.get("mergeable")
@@ -432,16 +508,39 @@ def _read_pr_board(board_path):
             row_blocker = None
         else:
             row_blocker = str(raw_row_blocker)
-        explicit_blocker = _blocker(ci, mergeable, is_draft, review, merge_state=merge_state) or row_blocker
-        ready_allowed = ci_ready and review_ready and explicit_blocker is None and merge_ready and not is_draft
+        is_stale = bool(row.get("stale")) or ci == "stale"
+        hv_blocker = None
+        for sha_key in ("evidence_head_sha", "verdict_head_sha", "checked_head_sha"):
+            ev_sha = row.get(sha_key)
+            if isinstance(ev_sha, str) and ev_sha.strip() and head_sha and ev_sha.strip().lower() != head_sha:
+                is_stale = True
+                hv_blocker = "Stale evidence for previous head"
+        hv = row.get("head_verdict")
+        if isinstance(hv, dict):
+            hv_sha = hv.get("head_sha")
+            if isinstance(hv_sha, str) and hv_sha.strip() and head_sha and hv_sha.strip().lower() != head_sha:
+                is_stale = True
+                hv_blocker = "Stale head verdict for previous commit"
+            elif str(hv.get("overall") or "").strip().upper() != "MERGEABLE":
+                parts_fail = [str(x) for x in (hv.get("failing_parts") or []) if str(x).strip()]
+                hv_blocker = f"Head verdict not mergeable ({', '.join(parts_fail)})" if parts_fail else "Head verdict not mergeable"
+        elif isinstance(hv, str) and hv.strip() and hv.strip().upper() != "MERGEABLE":
+            hv_blocker = "Head verdict not mergeable"
+        if row.get("eligible_to_land") is False and not hv_blocker:
+            hv_blocker = "Not eligible to land"
+        explicit_blocker = hv_blocker or _blocker(ci, mergeable, is_draft, review, merge_state=merge_state, has_mergeable=has_mergeable) or row_blocker
+        ready_allowed = ci_ready and review_ready and explicit_blocker is None and merge_ready and not is_draft and not is_stale
         state_out, owner_out, action_out = state, owner.strip(), action.strip()
         downgrade_blocker = None
         if (state_out == "READY_TO_LAND" or action_out.lower() == "land") and not ready_allowed:
-            state_out, owner_out, action_out, downgrade_blocker = _downgrade_unready_board_row(
-                ci, ci_failing, ci_pending, ci_ready,
-                mergeable_u, merge_state, merge_ready, merge_state_ok,
-                is_draft, has_positive_review, adverse_review_values, explicit_blocker,
-            )
+            if is_stale or hv_blocker:
+                state_out, owner_out, action_out, downgrade_blocker = "UNKNOWN", "orchestrator", "recheck", (hv_blocker or "Evidence stale")
+            else:
+                state_out, owner_out, action_out, downgrade_blocker = _downgrade_unready_board_row(
+                    ci, ci_failing, ci_pending, ci_ready,
+                    mergeable_u, merge_state, merge_ready, merge_state_ok,
+                    is_draft, has_positive_review, adverse_review_values, explicit_blocker,
+                )
         blocker = explicit_blocker or downgrade_blocker or {
             "READY_TO_LAND": None,
             "ACR_SEAT": "ACR review in progress",
@@ -454,7 +553,8 @@ def _read_pr_board(board_path):
         }.get(state_out)
         raw_verdict = row.get("acr_verdict")
         verdict = raw_verdict if (isinstance(raw_verdict, str) and raw_verdict.strip()) else ("APPROVED" if state_out == "READY_TO_LAND" else "CHANGES_REQUESTED" if state_out in ("FIX_R1", "FIX_R2") else "PENDING" if state_out == "ACR_SEAT" else None)
-        prs.append({"repo": repo, "number": pr, "title": str(row.get("title") or f"{repo}#{pr}"), "branch": str(row.get("branch") or row.get("headRefName") or (head_sha[:8] if head_sha else "")), "head_sha": head_sha, "url": str(row.get("url") or f"https://github.com/{repo}/pull/{pr}"), "ci": ci, "mergeable": mergeable, "merge_state_status": merge_state or None, "is_draft": is_draft, "review_decision": review, "created_at": str(row.get("created_at") or row.get("createdAt") or ""), "lifecycle_state": state_out, "owner": owner_out, "next_action": action_out, "acr_verdict": verdict, "blocker": blocker, "has_pr": True})
+        ev_at, ev_age = _evidence_stamp(row.get("evidence_at") or row.get("verified_at") or row.get("updated_at"), board_mtime, now_ep)
+        prs.append({"repo": repo, "number": pr, "title": str(row.get("title") or f"{repo}#{pr}"), "branch": str(row.get("branch") or row.get("headRefName") or (head_sha[:8] if head_sha else "")), "head_sha": head_sha, "url": str(row.get("url") or f"https://github.com/{repo}/pull/{pr}"), "ci": ci, "mergeable": mergeable, "merge_state_status": merge_state or None, "is_draft": is_draft, "review_decision": review, "created_at": str(row.get("created_at") or row.get("createdAt") or ""), "lifecycle_state": state_out, "owner": owner_out, "next_action": action_out, "acr_verdict": verdict, "blocker": blocker, "readiness_state": _readiness_state(state_out, ci, blocker, has_pr=True, is_stale=is_stale), "evidence_at": ev_at, "evidence_age_seconds": ev_age, "has_pr": True})
     prs.sort(key=lambda p: (p["repo"].lower(), -(p["number"] or 0)))
     return True, None, prs
 
@@ -507,19 +607,23 @@ def _project_wave_prs(snapshot, repo):
     repo_errors = snapshot.get("repo_errors") or {}
     all_repos = snapshot["repos"]
     generated_at = snapshot["generated_at"]
+    ev_at, ev_age = _evidence_stamp(snapshot.get("evidence_at"), snapshot.get("evidence_epoch") or time.time(), time.time())
+    meta = {"source": source, "generated_at": generated_at, "evidence_at": ev_at, "evidence_age_seconds": ev_age, "repo_errors": dict(repo_errors)}
     if repo:
         repo_key = repo.lower()
         if source == "gh-repos":
             repo_err = repo_errors.get(repo_key)
             if repo_err:
-                return {"available": False, "error": repo_err, "source": source, "repos": all_repos, "generated_at": generated_at, "prs": []}
-            return {"available": True, "error": None, "source": source, "repos": all_repos, "generated_at": generated_at, "prs": [p for p in all_prs if (p.get("repo") or "").lower() == repo_key]}
+                return {"available": False, "error": repo_err, **meta, "repos": all_repos, "prs": []}
+            return {"available": True, "error": None, **meta, "repos": all_repos, "prs": [p for p in all_prs if (p.get("repo") or "").lower() == repo_key]}
         if not snapshot["available"]:
-            return {"available": False, "error": snapshot["error"], "source": source, "repos": all_repos, "generated_at": generated_at, "prs": []}
-        return {"available": True, "error": None, "source": source, "repos": all_repos, "generated_at": generated_at, "prs": [p for p in all_prs if (p.get("repo") or "").lower() == repo_key]}
+            return {"available": False, "error": snapshot["error"], **meta, "repos": all_repos, "prs": []}
+        return {"available": True, "error": None, **meta, "repos": all_repos, "prs": [p for p in all_prs if (p.get("repo") or "").lower() == repo_key]}
     if not snapshot["available"]:
-        return {"available": False, "error": snapshot["error"], "source": source, "repos": [], "generated_at": generated_at, "prs": []}
-    return {"available": True, "error": None, "source": source, "repos": all_repos, "generated_at": generated_at, "prs": all_prs}
+        if source == "gh-repos":
+            return {"available": False, "error": snapshot["error"], **meta, "repos": all_repos, "prs": all_prs}
+        return {"available": False, "error": snapshot["error"], **meta, "repos": [], "prs": []}
+    return {"available": True, "error": None, **meta, "repos": all_repos, "prs": all_prs}
 
 
 def _collect_branch_only(pr_branches, repo_slug=""):
@@ -556,6 +660,9 @@ def _collect_branch_only(pr_branches, repo_slug=""):
             "review_decision": "",
             "created_at": "",
             "blocker": "No PR opened yet",
+            "readiness_state": "no_pr",
+            "evidence_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "evidence_age_seconds": 0,
             "has_pr": False,
         })
     return rows
@@ -616,12 +723,15 @@ def get_wave_prs(force=False, repo=None):
             prs.sort(key=lambda p: (p["number"] is None, -(p["number"] or 0), p["branch"]))
 
     finished_at = time.time()
+    ev_epoch = (st.st_mtime if (source == "pr-board" and st) else finished_at)
     snapshot = {
         "available": available,
         "error": error,
         "source": source,
         "repos": sorted({p["repo"] for p in prs if p.get("repo")}, key=str.lower),
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(finished_at)),
+        "evidence_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ev_epoch)),
+        "evidence_epoch": ev_epoch,
         "prs": prs,
         "repo_errors": repo_errors,
     }

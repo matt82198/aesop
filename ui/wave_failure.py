@@ -51,22 +51,19 @@ When gh is missing/unauthed:
 """
 import json
 import os
-import re
 import subprocess
 import sys
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
 import config
+import wave_prs
 
 _CACHE_TTL_SECONDS = 5.0
+_CACHE_MAX_ENTRIES = 128
 _SUBPROCESS_TIMEOUT_SECONDS = 12
 _LOG_EXCERPT_LINES = 100
-_GIT_REPO_ENV_VARS = frozenset({
-    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
-    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_PREFIX", "GIT_SUPER_PREFIX", "GIT_NAMESPACE",
-})
+_GIT_REPO_ENV_VARS = wave_prs._GIT_REPO_ENV_VARS
 
 # Module-level cache: {(root, repo, pr_number, gh): (expires_at_epoch, payload_dict)}
 _cache: Dict[Any, Tuple[float, Dict[str, Any]]] = {}
@@ -83,7 +80,7 @@ def _gh_bin() -> str:
 
 def _gh_cmd(*args: str) -> List[str]:
     gh = _gh_bin()
-    return ([sys.executable, gh] if gh.lower().endswith(".py") else [gh]) + list(args)
+    return ([sys.executable, wave_prs._resolve_gh_script(gh)] if gh.lower().endswith(".py") else [gh]) + list(args)
 
 
 def _run(cmd: List[str]) -> Tuple[bool, str, str]:
@@ -93,9 +90,7 @@ def _run(cmd: List[str]) -> Tuple[bool, str, str]:
     decoded utf-8 with errors='replace' so undecodable bytes never raise.
     """
     try:
-        env = None
-        if cmd and os.path.basename(str(cmd[0])).lower() in ("git", "git.exe"):
-            env = {k: v for k, v in os.environ.items() if k not in _GIT_REPO_ENV_VARS}
+        env = {k: v for k, v in os.environ.items() if k not in _GIT_REPO_ENV_VARS}
         proc = subprocess.run(
             cmd,
             cwd=str(config.AESOP_ROOT),
@@ -257,12 +252,10 @@ def _get_job_log_excerpt(job_id: int, repo_slug: Optional[str] = None) -> Option
         owner, repo = repo_slug.split("/", 1)
     else:
         ok, repo_info, _err = _run(["git", "remote", "get-url", "origin"])
-        if not ok:
+        slug = wave_prs._parse_github_repo_slug(repo_info) if ok else ""
+        if not slug:
             return None
-        match = re.search(r'(?:github\.com[:/]|git@github\.com:)([^/]+)/([^/.]+)', repo_info)
-        if not match:
-            return None
-        owner, repo = match.group(1), match.group(2)
+        owner, repo = slug.split("/", 1)
 
     # Fetch log via gh api
     api_path = f"repos/{owner}/{repo}/actions/jobs/{job_id}/logs"
@@ -334,6 +327,8 @@ def get_wave_failure(pr_number: int, force: bool = False, repo: Optional[str] = 
     if repo is not None and not config.is_valid_repo_slug(repo):
         return {"available": False, "error": "Invalid repo parameter (expected owner/repo).", "repo": repo, "pr_number": pr_number, "branch": "", "latest_run": None, "jobs": []}
     now = time.time()
+    for k in [k for k, (exp, _) in list(_cache.items()) if now >= exp]:
+        _cache.pop(k, None)
     cache_key = (str(config.AESOP_ROOT), (repo or "").lower(), pr_number, _gh_bin())
     if not force and cache_key in _cache:
         expires, payload = _cache[cache_key]
@@ -371,5 +366,10 @@ def get_wave_failure(pr_number: int, force: bool = False, repo: Optional[str] = 
             "jobs": [],
         }
 
-    _cache[cache_key] = (time.time() + _CACHE_TTL_SECONDS, payload)
+    finished = time.time()
+    for k in [k for k, (exp, _) in list(_cache.items()) if finished >= exp]:
+        _cache.pop(k, None)
+    while len(_cache) >= _CACHE_MAX_ENTRIES and cache_key not in _cache:
+        _cache.pop(min(_cache, key=lambda k: _cache[k][0]), None)
+    _cache[cache_key] = (finished + _CACHE_TTL_SECONDS, payload)
     return payload
