@@ -35,6 +35,7 @@ USAGE
 
 import argparse
 from datetime import datetime, timezone
+from decimal import Decimal
 import json
 import math
 import os
@@ -47,12 +48,13 @@ import threading
 import time
 from dataclasses import dataclass, asdict, field
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 LITERAL_FEEDBACK_MAX_CHARS = 8000
 _DEFAULT_KEY_ENV = "BENCH" + "_" + "API" + "_" + "KEY"
 
 # Distinct nonzero exit codes for runner stops and preflight refusals.
+EXIT_SPEND_STOP = 10
 EXIT_INFRA_STOP = 12
 EXIT_ATTEMPT_TIMEOUT = 13
 EXIT_MISSING_API_KEY = 14
@@ -89,9 +91,72 @@ class _RunnerHalt(Exception):
     exit_code: int = 1
 
 
+class _SpendStopHalt(_RunnerHalt):
+    exit_code: int = EXIT_SPEND_STOP
+
+
 class _AttemptTimeoutHalt(_RunnerHalt):
     exit_code: int = EXIT_ATTEMPT_TIMEOUT
 
+
+class _SpendTracker:
+    """Cumulative USD cost monitor over an attempt-log JSONL file (fail-closed on null tokens)."""
+
+    def __init__(
+        self,
+        threshold_usd: Decimal,
+        price_in_per_m: Decimal,
+        price_out_per_m: Decimal,
+        attempt_log_path: Path,
+    ):
+        self.threshold_usd = threshold_usd
+        self.price_in_per_m = price_in_per_m
+        self.price_out_per_m = price_out_per_m
+        self.attempt_log_path = attempt_log_path
+
+    def sum_cost_usd(self) -> Decimal:
+        """Sum cost over every JSONL record in attempt_log_path; fail closed on null split tokens."""
+        if not self.attempt_log_path.exists():
+            return Decimal(0)
+        total_in = 0
+        total_out = 0
+        with open(self.attempt_log_path, encoding="utf-8") as f:
+            for line_no, line in enumerate(f, start=1):
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    raise _RunnerHalt(
+                        f"corrupt JSON in attempt log line {line_no}: {exc}"
+                    ) from exc
+                if not isinstance(row, dict):
+                    raise _RunnerHalt(
+                        f"non-object record in attempt log line {line_no}"
+                    )
+                in_tok = _as_real_int(row.get("input_tokens"))
+                out_tok = _as_real_int(row.get("output_tokens"))
+                if in_tok is None or out_tok is None or in_tok < 0 or out_tok < 0:
+                    raise _RunnerHalt(
+                        f"attempt log line {line_no} has null or invalid split tokens "
+                        f"(input_tokens={row.get('input_tokens')!r}, "
+                        f"output_tokens={row.get('output_tokens')!r}) while --spend-stop-usd is set"
+                    )
+                total_in += in_tok
+                total_out += out_tok
+        return (
+            Decimal(total_in) * self.price_in_per_m
+            + Decimal(total_out) * self.price_out_per_m
+        ) / Decimal(1_000_000)
+
+    def check_log_or_halt(self, write_stop_row_fn: Callable[[], None]) -> None:
+        """Halt fail-closed on null split tokens, or write spend_stop and halt when cost >= threshold."""
+        total_cost = self.sum_cost_usd()
+        if total_cost >= self.threshold_usd:
+            write_stop_row_fn()
+            raise _SpendStopHalt(
+                f"spend stop reached: ${total_cost:.6f} >= ${self.threshold_usd:.6f}"
+            )
 
 
 @dataclass
@@ -450,6 +515,41 @@ def _read_driver_response_records(driver) -> Optional[List[dict]]:
     return [r for r in raw if isinstance(r, dict)]
 
 
+def _make_spend_stop_row(
+    *,
+    run_id: str,
+    task_id: str,
+    band: str,
+    arm: str,
+    feedback: str,
+    rules: str,
+    model_id: str,
+    attempt_idx: int,
+) -> dict:
+    """Build the final attempt-log record emitted when --spend-stop-usd halts the run."""
+    return {
+        "run_id": run_id,
+        "task_id": task_id,
+        "band": band,
+        "arm": arm,
+        "feedback": feedback,
+        "rules": rules,
+        "model_id": model_id,
+        "returned_model_id": None,
+        "stop_reason": None,
+        "attempt": attempt_idx,
+        "prompt_bytes": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "total_tokens": 0,
+        "visible_exit": None,
+        "outcome": "spend_stop",
+        "rule_ids": [],
+        "wall_s": 0.0,
+        "utc_timestamp": _utc_now_iso(),
+    }
+
+
 def _run_bounded_repair(
     driver,
     task: TaskFixture,
@@ -465,6 +565,7 @@ def _run_bounded_repair(
     run_id: str = "",
     defer_winning_log: bool = False,
     attempt_timeout_s: Optional[float] = None,
+    spend_tracker: Optional[_SpendTracker] = None,
     outcome_sink: Optional[List[str]] = None,
 ) -> _RepairOutcome:
     """Run bounded repair loop with optional literal feedback, rule cache, and attempt log."""
@@ -666,6 +767,21 @@ def _run_bounded_repair(
             "utc_timestamp": utc_ts,
         }
 
+    def _write_spend_stop(attempt_idx: int) -> None:
+        _append_attempt_log(
+            attempt_log,
+            _make_spend_stop_row(
+                run_id=run_id,
+                task_id=task.task_id,
+                band=task.band,
+                arm=arm,
+                feedback=feedback,
+                rules=rules,
+                model_id=manifest_item.get("model") or model_id,
+                attempt_idx=attempt_idx,
+            ),
+        )
+
     def _dispatch_with_optional_timeout(item_dict: dict) -> Tuple[bool, object]:
         """Run dispatch_item, enforcing attempt_timeout_s via a daemon thread when set.
 
@@ -751,6 +867,8 @@ def _run_bounded_repair(
             _append_attempt_log(attempt_log, row)
             if outcome_sink is not None:
                 outcome_sink.append("infra_error")
+            if spend_tracker is not None:
+                spend_tracker.check_log_or_halt(lambda idx=attempt + 1: _write_spend_stop(idx))
             return _RepairOutcome(
                 ok=False,
                 worker_verdict=f"dispatch attempt {attempt} failed: {exc}",
@@ -867,6 +985,10 @@ def _run_bounded_repair(
                     _append_attempt_log(attempt_log, row)
                     if outcome_sink is not None:
                         outcome_sink.append(outcome)
+                    if spend_tracker is not None:
+                        spend_tracker.check_log_or_halt(
+                            lambda idx=attempt + 1: _write_spend_stop(idx)
+                        )
 
                 return _RepairOutcome(
                     ok=True,
@@ -884,6 +1006,10 @@ def _run_bounded_repair(
             if outcome_sink is not None:
                 outcome_sink.append(outcome)
 
+            if spend_tracker is not None:
+                spend_tracker.check_log_or_halt(
+                    lambda idx=attempt + 1: _write_spend_stop(idx)
+                )
 
             if is_infra_error:
                 return _RepairOutcome(
@@ -1088,6 +1214,7 @@ def execute_task_run(
     attempt_log: Optional[Path] = None,
     run_id: Optional[str] = None,
     attempt_timeout_s: Optional[float] = None,
+    spend_tracker: Optional[_SpendTracker] = None,
     outcome_sink: Optional[List[str]] = None,
 ) -> Result:
     """Execute one (task, tier, repeat, arm) run with bounded repair.
@@ -1145,6 +1272,7 @@ def execute_task_run(
                 run_id=effective_run_id,
                 defer_winning_log=True,
                 attempt_timeout_s=attempt_timeout_s,
+                spend_tracker=spend_tracker,
                 outcome_sink=outcome_sink,
             )
 
@@ -1377,6 +1505,24 @@ def main(argv: Optional[List[str]] = None):
         help="Optional JSONL path to append one record per model dispatch",
     )
     parser.add_argument(
+        "--spend-stop-usd",
+        type=float,
+        default=None,
+        help="Halt run when cumulative attempt-log cost reaches or exceeds this USD amount",
+    )
+    parser.add_argument(
+        "--price-in-per-m",
+        type=float,
+        default=1.0,
+        help="USD per 1M input tokens for --spend-stop-usd (default: 1)",
+    )
+    parser.add_argument(
+        "--price-out-per-m",
+        type=float,
+        default=5.0,
+        help="USD per 1M output tokens for --spend-stop-usd (default: 5)",
+    )
+    parser.add_argument(
         "--infra-stop",
         type=int,
         default=3,
@@ -1417,6 +1563,14 @@ def main(argv: Optional[List[str]] = None):
         parser.error("--infra-stop must be >= 1")
     if not math.isfinite(args.attempt_timeout_s) or args.attempt_timeout_s <= 0:
         parser.error("--attempt-timeout-s must be a finite number > 0")
+    if not math.isfinite(args.price_in_per_m) or args.price_in_per_m < 0:
+        parser.error("--price-in-per-m must be a finite number >= 0")
+    if not math.isfinite(args.price_out_per_m) or args.price_out_per_m < 0:
+        parser.error("--price-out-per-m must be a finite number >= 0")
+    if args.spend_stop_usd is not None and (
+        not math.isfinite(args.spend_stop_usd) or args.spend_stop_usd < 0
+    ):
+        parser.error("--spend-stop-usd must be a finite number >= 0")
 
     # Parse and validate tiers before any call or filesystem write.
     tiers = [t.strip() for t in args.tiers.split(",") if t.strip()]
@@ -1452,6 +1606,9 @@ def main(argv: Optional[List[str]] = None):
     if args.rule_cache is None:
         args.rule_cache = args.checkpoint.parent / "rule-cache.jsonl"
 
+    if args.spend_stop_usd is not None and args.attempt_log is None:
+        args.attempt_log = args.checkpoint.parent / "attempt-log.jsonl"
+
     # Ensure checkpoint directory exists.
     args.checkpoint.parent.mkdir(parents=True, exist_ok=True)
 
@@ -1485,6 +1642,33 @@ def main(argv: Optional[List[str]] = None):
     completed = load_checkpoint(args.checkpoint)
     run_id = f"seam-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{os.getpid()}"
 
+    spend_tracker: Optional[_SpendTracker] = None
+    if args.spend_stop_usd is not None:
+        spend_tracker = _SpendTracker(
+            threshold_usd=Decimal(str(args.spend_stop_usd)),
+            price_in_per_m=Decimal(str(args.price_in_per_m)),
+            price_out_per_m=Decimal(str(args.price_out_per_m)),
+            attempt_log_path=args.attempt_log,
+        )
+        try:
+            spend_tracker.check_log_or_halt(
+                lambda: _append_attempt_log(
+                    args.attempt_log,
+                    _make_spend_stop_row(
+                        run_id=run_id,
+                        task_id=tasks[0].task_id,
+                        band=tasks[0].band,
+                        arm=args.arm,
+                        feedback=args.feedback,
+                        rules=args.rules,
+                        model_id=tiers[0],
+                        attempt_idx=0,
+                    ),
+                )
+            )
+        except _RunnerHalt as halt:
+            print(f"HALT: {halt}", file=sys.stderr)
+            sys.exit(halt.exit_code)
 
     # Main loop.
     runs_done = 0
@@ -1579,6 +1763,7 @@ def main(argv: Optional[List[str]] = None):
                         attempt_log=args.attempt_log,
                         run_id=run_id,
                         attempt_timeout_s=args.attempt_timeout_s,
+                        spend_tracker=spend_tracker,
                         outcome_sink=task_outcomes,
                     )
                 except _RunnerHalt as halt:
@@ -1606,6 +1791,27 @@ def main(argv: Optional[List[str]] = None):
                             sys.exit(EXIT_INFRA_STOP)
                     else:
                         consecutive_infra_errors = 0
+
+                if spend_tracker is not None:
+                    try:
+                        spend_tracker.check_log_or_halt(
+                            lambda _t=task, _m=result.backend or tier, _r=result.retries_used: _append_attempt_log(
+                                args.attempt_log,
+                                _make_spend_stop_row(
+                                    run_id=run_id,
+                                    task_id=_t.task_id,
+                                    band=_t.band,
+                                    arm=args.arm,
+                                    feedback=args.feedback,
+                                    rules=args.rules,
+                                    model_id=_m,
+                                    attempt_idx=_r + 1,
+                                ),
+                            )
+                        )
+                    except _RunnerHalt as halt:
+                        print(f"HALT: {halt}", file=sys.stderr)
+                        sys.exit(halt.exit_code)
 
                 runs_done += 1
 

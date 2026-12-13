@@ -104,6 +104,125 @@ def _read_jsonl(path: Path) -> List[dict]:
     ]
 
 
+def test_spend_stop_halts_at_threshold_across_existing_and_new_rows(tmp_path, monkeypatch):
+    monkeypatch.setenv(_BENCH_KEY_VAR, "stub")
+    tasks_dir = tmp_path / "tasks"
+    _make_task_dir(tasks_dir, task_id="st_s1")
+    _make_task_dir(tasks_dir, task_id="st_s2")
+
+    attempt_log = tmp_path / "attempts.jsonl"
+    # Pre-existing row: 200_000 in ($0.20) + 20_000 out ($0.10) = $0.30 at default 1/5 prices.
+    prior_row = {
+        "run_id": "prior-run",
+        "task_id": "st_prior",
+        "band": "short",
+        "arm": "S",
+        "feedback": "exitcode",
+        "rules": "none",
+        "model_id": "claude-haiku-4-5-20251001",
+        "returned_model_id": "claude-haiku-4-5-20251001",
+        "stop_reason": "tool_use",
+        "attempt": 1,
+        "prompt_bytes": 42,
+        "input_tokens": 200_000,
+        "output_tokens": 20_000,
+        "total_tokens": 220_000,
+        "visible_exit": 0,
+        "outcome": "pass",
+        "rule_ids": [],
+        "wall_s": 0.1,
+        "utc_timestamp": "2026-12-12T00:00:00Z",
+    }
+    attempt_log.write_text(json.dumps(prior_row) + "\n", encoding="utf-8")
+
+    calls = {"n": 0}
+
+    def fake_dispatch(driver, item, workdir=None):
+        calls["n"] += 1
+        # Attempt 1 spends $0.10 + $0.10 = $0.20 -> cumulative $0.50 >= $0.50.
+        return {
+            "route": "driver",
+            "ok": False,
+            "testExit": 1,
+            "filesWritten": ["calc.py"],
+            "error": "test failed with exit 1",
+            "testStdout": "FAILED\n",
+            "testStderr": "",
+            "input_tokens": 100_000,
+            "output_tokens": 20_000,
+        }
+
+    monkeypatch.setattr(run_seam_s, "build_driver", lambda cfg: FakeDriver())
+    monkeypatch.setattr(run_seam_s, "dispatch_item", fake_dispatch)
+
+    ckpt = tmp_path / "ckpt.jsonl"
+    with pytest.raises(SystemExit) as exc_info:
+        run_seam_s.main([
+            "--tasks-dir", str(tasks_dir),
+            "--tiers", "claude-haiku-4-5-20251001",
+            "--repeats", "1",
+            "--repair-cap", "2",
+            "--checkpoint", str(ckpt),
+            "--attempt-log", str(attempt_log),
+            "--spend-stop-usd", "0.50",
+        ])
+
+    assert exc_info.value.code == 10
+    assert calls["n"] == 1
+    rows = _read_jsonl(attempt_log)
+    assert len(rows) == 3
+    assert rows[1]["outcome"] == "fail"
+    assert rows[-1]["outcome"] == "spend_stop"
+
+
+def test_spend_stop_custom_prices(tmp_path, monkeypatch):
+    monkeypatch.setenv(_BENCH_KEY_VAR, "stub")
+    tasks_dir = tmp_path / "tasks"
+    _make_task_dir(tasks_dir, task_id="st_price1")
+    _make_task_dir(tasks_dir, task_id="st_price2")
+
+    calls = {"n": 0}
+
+    def fake_dispatch(driver, item, workdir=None):
+        calls["n"] += 1
+        # At 3/15 per M: 100_000*3/1e6 ($0.30) + 50_000*15/1e6 ($0.75) = $1.05 >= $1.00.
+        # At default 1/5 per M: $0.10 + $0.25 = $0.35 < $1.00.
+        return {
+            "route": "driver",
+            "ok": False,
+            "testExit": 1,
+            "filesWritten": ["calc.py"],
+            "error": "test failed with exit 1",
+            "testStdout": "FAILED\n",
+            "testStderr": "",
+            "input_tokens": 100_000,
+            "output_tokens": 50_000,
+        }
+
+    monkeypatch.setattr(run_seam_s, "build_driver", lambda cfg: FakeDriver())
+    monkeypatch.setattr(run_seam_s, "dispatch_item", fake_dispatch)
+
+    attempt_log = tmp_path / "attempts-custom.jsonl"
+    ckpt = tmp_path / "ckpt-custom.jsonl"
+    with pytest.raises(SystemExit) as exc_info:
+        run_seam_s.main([
+            "--tasks-dir", str(tasks_dir),
+            "--tiers", "claude-haiku-4-5-20251001",
+            "--repeats", "1",
+            "--repair-cap", "2",
+            "--checkpoint", str(ckpt),
+            "--attempt-log", str(attempt_log),
+            "--spend-stop-usd", "1.00",
+            "--price-in-per-m", "3",
+            "--price-out-per-m", "15",
+        ])
+
+    assert exc_info.value.code == 10
+    assert calls["n"] == 1
+    rows = _read_jsonl(attempt_log)
+    assert rows[-1]["outcome"] == "spend_stop"
+
+
 def test_infra_stop_halts_after_n_consecutive_and_resets_on_non_infra(tmp_path, monkeypatch):
     monkeypatch.setenv(_BENCH_KEY_VAR, "stub")
     tasks_dir = tmp_path / "tasks"
