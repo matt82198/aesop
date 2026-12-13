@@ -126,3 +126,48 @@ class ContextEvidenceUnitTests(unittest.TestCase):
         assigned2 = proc2.stdout.strip()
         self.assertTrue(assigned2)
         self.assertEqual(Path(assigned2).name, "test-cas")
+class ContextPackWiringTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(); self.addCleanup(temp.cleanup); self.root = Path(temp.name)
+        env = patch.dict(os.environ, {"AESOP_CAS_ROOT": temp.name, "AESOP_CONTEXT_EXCERPT": "source"})
+        env.start(); self.addCleanup(env.stop)
+        self.raw = (b"routine\r\n" * 90 + b"ERROR: repeated\r\n" * 12
+                    + "caf\u00e9".encode() + b"\xff\x00" + b"\nroutine\n" * 90 + b"FINAL RESULT: 3 FAILED")
+    def test_build_and_add_evidence_seal_and_recover_exact_bytes(self):
+        from driver import context_pack
+        pack = context_pack.build_context_pack("verify", {}, evidence={"run": self.raw}, evidence_cap=180)
+        self.assertEqual(context_evidence.recover(pack.evidence_manifest[0]["original"]["sha256"]), self.raw)
+        self.assertTrue("FINAL RESULT: 3 FAILED" in pack.evidence["run"] and "ERROR:" in pack.evidence["run"] and pack.evidence_size_bytes <= 180)
+        context_pack.add_evidence_to_pack(pack, {"new": b"new"}, evidence_cap=9)
+        self.assertLessEqual(pack.evidence_size_bytes, 9)
+        self.assertEqual(context_evidence.recover(pack.evidence_manifest[0]["original"]["sha256"]), self.raw)
+        context_pack.add_evidence_to_pack(pack, {"run": "replacement"}, evidence_cap=100)
+        self.assertEqual((pack.evidence, pack.evidence_size_bytes), ({"run": "replacement", "new": "new"}, 14))
+    def test_prompt_manifest_cli_compat_and_fail_closed_rebudget(self):
+        import io
+        from types import SimpleNamespace
+        from driver import context_pack
+        from driver.orchestrator_driver import _build_decision_prompt
+        pack = context_pack.build_context_pack("test", {}, evidence={"log": self.raw}, evidence_cap=150)
+        ptr = pack.evidence_manifest[0]["original"]; prompt = _build_decision_prompt("test", pack)
+        embedded = json.loads(prompt.split("Manifest (what was included/truncated):\n", 1)[1].split("\n\n---", 1)[0])
+        self.assertEqual(embedded[0]["original"], {"sha256": ptr["sha256"], "bytes": ptr["bytes"]})
+        self.assertNotIn(json.dumps(ptr["path"])[1:-1], prompt)
+        orig_view = pack.evidence.copy(); Path(ptr["path"]).write_bytes(b"damaged")
+        with self.assertRaisesRegex(ValueError, "integrity"):
+            context_pack.add_evidence_to_pack(pack, {"another": b"more"}, evidence_cap=40)
+        self.assertEqual((pack.evidence, pack.evidence_size_cap), (orig_view, 150))
+        legacy = context_pack.ContextPack("test", evidence={"old": "cut"}, evidence_manifest=[
+            {"name": "old", "included": True, "truncated": True, "truncation_reason": "evidence_size_cap_exceeded", "size_bytes": 3}])
+        with self.assertRaisesRegex(ValueError, "original"):
+            context_pack.add_evidence_to_pack(legacy, {"extra": "ok"}, evidence_cap=4096)
+        self.assertEqual((legacy.evidence, legacy.evidence_manifest[0]["truncated"]), ({"old": "cut"}, True))
+        for env_val in ("", " source "):
+            with patch.dict(os.environ, {"AESOP_CONTEXT_EXCERPT": env_val}):
+                self.assertEqual(context_pack.build_context_pack("t", {}, evidence={"k": "hi"}).evidence, {"k": "hi"})
+        for cap, exp_trunc, exp_bytes in (("4096", False, 5), ("-1", True, 0)):
+            buf = io.StringIO()
+            with patch.object(sys, "argv", ["context_evidence", "pack", "--cap", cap]), patch.object(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(b"hello"))), patch.object(sys, "stdout", buf):
+                context_evidence.main()
+            m = json.loads(buf.getvalue())["evidence_manifest"][0]
+            self.assertEqual((m["source"], m["bytes"], m["truncated"], context_evidence.recover(m["original"]["sha256"])), ("evidence:log", exp_bytes, exp_trunc, b"hello"))
