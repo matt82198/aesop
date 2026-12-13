@@ -846,17 +846,19 @@ class TestReportRound2Fixes(unittest.TestCase):
         self.assertFalse(r["success"])
 
     def test_unbuilt_shipped_slug_honest_unknowns(self):
+        import wave_scheduler as ws
         shape = {"preflight_ok": True, "aborted": False, "built": [],
-                 "shipped": ["item-a"], "shipped_repos": []}
+                 "shipped": ["item-a"], "shipped_repos": [{"repo": str(ws.REPO), "committed": True, "sha": "s"}]}
         with tempfile.TemporaryDirectory() as td:
             r = self._run(td, shape)
         self.assertEqual((r["items_shipped"], bool(r.get("tracker_update_attempted")), r["success"]), ([], False, False))
         self.assertEqual((r["item_outcomes"][0]["shipped"], r["item_outcomes"][0]["tracker_status"]), (False, "todo"))
 
     def test_unverified_shipped_item_fails_success(self):
+        import wave_scheduler as ws
         shape = {"preflight_ok": True, "aborted": False,
                  "built": [{"slug": "item-a", "verified": False, "testExit": 1, "verificationTier": 2}],
-                 "shipped": ["item-a"], "shipped_repos": []}
+                 "shipped": ["item-a"], "shipped_repos": [{"repo": str(ws.REPO), "committed": True, "sha": "s"}]}
         with tempfile.TemporaryDirectory() as td:
             r = self._run(td, shape)
         self.assertEqual((r["items_shipped"], bool(r.get("tracker_update_attempted")), r["success"]), ([], False, False))
@@ -1049,6 +1051,7 @@ class TestWaveSchedulerOutcomeReconciliation(unittest.TestCase):
         import wave_scheduler as ws
         rows = [
             ("cross_repo", lambda td: {"preflight_ok": True, "aborted": False, "built": [{"slug": "feat/ok", "verified": True, "testExit": 0}], "shipped": ["feat/ok"], "shipped_repos": [{"repo": str(Path(td) / "other_repo"), "committed": True, "sha": "bad"}]}, False, ("FAILED", "git_ship", "missing_shipped_repo_result", False, "todo", "FAILED", "todo", 0)),
+            ("cwd_outside_repo", lambda td: {"preflight_ok": True, "aborted": False, "built": [{"slug": "feat/ok", "verified": True, "testExit": 0}], "shipped": ["feat/ok"], "shipped_repos": [{"repo": str(Path(td) / "other_repo"), "committed": True, "sha": "wrong"}, {"repo": str(REPO), "committed": True, "error": "git_push_failed"}]}, False, ("FAILED", "git_ship", "git_push_failed", False, "todo", "FAILED", "todo", 0)),
             ("abort_after_ship", lambda td: {"preflight_ok": True, "aborted": True, "abort_reason": "late_halt", "built": [{"slug": "feat/ok", "verified": True, "testExit": 0}], "shipped": ["feat/ok"], "shipped_repos": [{"repo": str(REPO), "committed": True, "sha": "s1"}]}, False, ("SUCCESS", "shipped", None, True, "in_progress", "PARTIAL", "in_progress", 1)),
             ("abort_before_ship", lambda td: {"preflight_ok": True, "aborted": True, "abort_reason": "halt_pre_ship", "built": [{"slug": "feat/ok", "verified": True, "testExit": 0}], "shipped": [], "shipped_repos": []}, False, ("FAILED", "wave_abort", "halt_pre_ship", False, "todo", "FAILED", "todo", 0)),
             ("unmapped", lambda td: {"preflight_ok": True, "aborted": False, "built": [{"slug": "feat/ok", "verified": True, "testExit": 0}], "shipped": ["feat/ok", "ghost"], "shipped_repos": [{"repo": str(REPO), "committed": True, "sha": "s2"}]}, False, ("SUCCESS", "shipped", None, True, "in_progress", "PARTIAL", "in_progress", 1)),
@@ -1056,17 +1059,18 @@ class TestWaveSchedulerOutcomeReconciliation(unittest.TestCase):
         ]
         for name, shape_fn, fail_emit, exp in rows:
             with self.subTest(case=name), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
-                (Path(td) / "other_repo").mkdir()
+                other = Path(td) / "other_repo"; other.mkdir()
                 tr = self._tracker(td, [self._item("id-ok", "feat/ok", "ok.py", td)])
-                orig_r, orig_e, calls = ws.run_wave, ws.emit_report, {"n": 0}
+                orig_r, orig_e, orig_cwd, calls = ws.run_wave, ws.emit_report, os.getcwd(), {"n": 0}
                 def _emit(*a, **k):
                     calls["n"] += 1
-                    if fail_emit and calls["n"] == 1 and k.get("phase") == "dispatch" and not k.get("error"):
-                        raise RuntimeError("emit_boom")
+                    if fail_emit and calls["n"] == 1 and k.get("phase") == "dispatch" and not k.get("error"): raise RuntimeError("emit_boom")
                     return orig_e(*a, **k)
                 ws.run_wave, ws.emit_report = (lambda **k: shape_fn(td)), _emit
-                try: rep = ws.run_wave_scheduler(tracker_path=str(tr), max_items=1, dry_run=False, driver=self._ScriptedDriver(), state_dir=Path(td) / "st")
-                finally: ws.run_wave, ws.emit_report = orig_r, orig_e
+                try:
+                    if name == "cwd_outside_repo": os.chdir(other)
+                    rep = ws.run_wave_scheduler(tracker_path=str(tr), max_items=1, dry_run=False, driver=self._ScriptedDriver(), state_dir=Path(td) / "st")
+                finally: os.chdir(orig_cwd); ws.run_wave, ws.emit_report = orig_r, orig_e
                 rec = rep["item_outcomes"][0]
                 self.assertEqual((rec["outcome"], rec["stage"], rec["reason"], rec["shipped"], rec["tracker_status"], rep["outcome"], json.loads(tr.read_text(encoding="utf-8"))["items"][0]["status"], len(rep["items_shipped"])), exp, msg=f"{name}: {rep}")
                 self.assertFalse(rep["success"])

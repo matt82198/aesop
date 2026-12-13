@@ -713,31 +713,27 @@ def _phase_build_manifest(
 
 def _norm_repo_keys(raw_repo: Any) -> Tuple[Optional[Set[str]], Optional[str]]:
     raw = str(raw_repo or "").strip()
-    if not raw or "\0" in raw:
-        return None, "invalid_repo_path"
+    if not raw or "\0" in raw: return None, "invalid_repo_path"
+    if raw == ".": return {".", str(REPO), str(REPO.resolve())}, None
     try:
-        return {raw, str(Path(raw).resolve())}, None
-    except (OSError, ValueError, RuntimeError) as exc:
-        return None, f"invalid_repo_path:{exc}"
+        p = Path(raw)
+        return {raw, str(p.resolve() if p.is_absolute() else (REPO / p).resolve())}, None
+    except (OSError, ValueError, RuntimeError) as exc: return None, f"invalid_repo_path:{exc}"
 
 
 def _match_item_repo_ship(
     item: Optional[Dict[str, Any]], built: Dict[str, Any], wave_result: Dict[str, Any],
 ) -> Tuple[bool, Optional[str]]:
-    if built.get("ship_error") or built.get("ship_warning"):
-        return False, str(built.get("ship_error") or built.get("ship_warning"))
+    if built.get("ship_error") or built.get("ship_warning"): return False, str(built.get("ship_error") or built.get("ship_warning"))
     repos = [r for r in (wave_result.get("shipped_repos") or []) if isinstance(r, dict) and r.get("repo")]
-    if not repos:
-        return False, "missing_shipped_repo_result"
+    if not repos: return False, "missing_shipped_repo_result"
     raw_repo = item.get("repo") if isinstance(item, dict) else None
-    explicit = raw_repo not in (None, "", ".")
-    target_keys, kerr = _norm_repo_keys(raw_repo) if explicit else ({".", str(REPO), str(REPO.resolve()), str(Path(".").resolve())}, None)
-    if kerr or not target_keys:
-        return False, kerr or "invalid_repo_path"
-    matched = next((rec for rec in repos if (rkeys := _norm_repo_keys(rec.get("repo"))[0]) and (rkeys & target_keys)), None)
-    if matched is None:
-        return False, "missing_shipped_repo_result"
-    return (False, str(matched["error"])) if matched.get("error") else ((True, None) if (matched.get("committed") or matched.get("no_changes")) else (False, "repo_not_committed"))
+    target_keys, kerr = _norm_repo_keys(raw_repo) if raw_repo not in (None, "", ".") else ({".", str(REPO), str(REPO.resolve())}, None)
+    if kerr or not target_keys: return False, kerr or "invalid_repo_path"
+    matches = [rec for rec in repos if (rkeys := _norm_repo_keys(rec.get("repo"))[0]) and (rkeys & target_keys)]
+    if not matches: return False, "missing_shipped_repo_result"
+    err = next((str(rec["error"]) for rec in matches if rec.get("error")), None)
+    return (False, err) if err else ((True, None) if all(rec.get("committed") or rec.get("no_changes") for rec in matches) else (False, "repo_not_committed"))
 
 
 def _build_items_shipped(
