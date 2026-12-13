@@ -764,6 +764,17 @@ def arm_auto_merge(pr_number, head, repo=None):
     return True, ""
 
 
+def _manifest_hold_reason(path, repo, number):
+    try:
+        active, _, _ = load_repos_manifest(path)
+    except ManifestError as exc:
+        return "repos manifest invalid: %s" % exc
+    for entry in active:
+        if entry["repo"].lower() == _norm_repo_key(repo):
+            return "HELD_MATT" if number in entry["held_matt_prs"] else None
+    return "repo %s not active in manifest" % repo
+
+
 def recheck_before_arm(pr_number, planned_head, *, repo, trunk, ledger_path,
                        held_matt_prs=None, manifest_path=None):
     """Re-read everything an arm depends on, immediately before that arm (rule b).
@@ -812,16 +823,11 @@ def recheck_before_arm(pr_number, planned_head, *, repo, trunk, ledger_path,
             if live_trunk != trunk:
                 changes.append("default branch changed to %r" % live_trunk)
             # A hold may have arrived during any of the preceding remote reads.
-            active_now, _, _ = load_repos_manifest(manifest_path)
-            entry = next((e for e in active_now if e["repo"].lower() == _norm_repo_key(repo)), None)
-            if entry is None:
-                changes.append("repo %s not active in manifest" % repo)
-            elif pr_number in entry["held_matt_prs"] and "HELD_MATT" not in changes:
-                changes.append("HELD_MATT")
+            reason = _manifest_hold_reason(manifest_path, repo, pr_number)
+            if reason and reason not in changes:
+                changes.append(reason)
         except GhError as exc:
             changes.append("repo read failed: %s" % exc)
-        except ManifestError as exc:
-            changes.append("repos manifest invalid: %s" % exc)
     if changes:
         return False, head, "; ".join(changes)
     return True, head, ""
@@ -1201,7 +1207,7 @@ def record_pr_failure(results, lines, log_path, pr_number, kind, reason, err):
     append_sweep_log(log_path, pr_number, kind, reason, "failed: %s" % err)
 
 
-def execute_plan(actions, repo, dry_run, queue_path, log_path=None, arm_recheck=None):
+def execute_plan(actions, repo, dry_run, queue_path, log_path=None, arm_recheck=None, manifest_path=None):
     """Carry out the plan. `arm_recheck(pr_number, planned_head) -> (ok, head, reason)`
     runs immediately before every real arm and the arm is pinned to the head it
     returns. None (no re-check wired) holds every arm, so the default fails closed.
@@ -1209,7 +1215,20 @@ def execute_plan(actions, repo, dry_run, queue_path, log_path=None, arm_recheck=
     lines = []
     results = {"armed": 0, "stacked_refused": 0, "behind_refused": 0, "signaled": 0,
                "retriggered": 0, "disarmed": 0, "held": 0, "errors": []}
+
+    def held(number):
+        if dry_run or manifest_path is None:
+            return False
+        reason = _manifest_hold_reason(manifest_path, repo, number)
+        if not reason:
+            return False
+        lines.append("HOLD #%s (%s)" % (number, reason))
+        results["held"] += 1
+        return True
+
     for a in actions:
+        if a["kind"] not in ("arm", "hold") and held(a["pr"]):
+            continue
         if a["kind"] == "arm":
             if dry_run:
                 lines.append("ARM #%s (auto-merge missing) %s" % (a["pr"], a.get("url", "")))
@@ -1286,6 +1305,8 @@ def execute_plan(actions, repo, dry_run, queue_path, log_path=None, arm_recheck=
                     if repo:
                         gh_write_args += ["--repo", repo]
                     gh_write(*gh_write_args)
+                    if held(a["pr"]):
+                        continue
                     body = (RETRY_MARK % a["head"]) + "\n" + (
                         "pr-sweep: head `%s` had zero check runs after %d+ min; dispatched "
                         "`%s` on `%s`. If still no check runs 24h from now, auto-merge is "
@@ -1303,10 +1324,14 @@ def execute_plan(actions, repo, dry_run, queue_path, log_path=None, arm_recheck=
                     if repo:
                         label_args += ["--repo", repo]
                     gh_write(*label_args)
+                    if held(a["pr"]):
+                        continue
                     edit_args = ["pr", "edit", str(a["pr"]), "--add-label", LABEL_NEEDS_REBASE]
                     if repo:
                         edit_args += ["--repo", repo]
                     gh_write(*edit_args)
+                    if held(a["pr"]):
+                        continue
                     body = (REBASE_MARK % a["head"]) + "\n" + (
                         "pr-sweep: head `%s` conflicts with the base branch, so GitHub creates no "
                         "CI run for it. Labelled `%s`; rebase onto main to resolve the conflict. "
@@ -1321,16 +1346,22 @@ def execute_plan(actions, repo, dry_run, queue_path, log_path=None, arm_recheck=
                     if repo:
                         disarm_args += ["--repo", repo]
                     gh_write(*disarm_args)
+                    if held(a["pr"]):
+                        continue
                     label_args = ["label", "create", ZERO_CHECK_LABEL, "--force",
                                   "--color", "FBCA04",
                                   "--description", "PR has zero CI runs; auto-merge disarmed"]
                     if repo:
                         label_args += ["--repo", repo]
                     gh_write(*label_args)
+                    if held(a["pr"]):
+                        continue
                     edit_args = ["pr", "edit", str(a["pr"]), "--add-label", ZERO_CHECK_LABEL]
                     if repo:
                         edit_args += ["--repo", repo]
                     gh_write(*edit_args)
+                    if held(a["pr"]):
+                        continue
                     body = (DISARM_MARK % a["head"]) + "\n" + (
                         "pr-sweep: no check runs for head `%s` 24h after CI dispatch; "
                         "auto-merge disarmed and labelled `%s`. Re-arm with "
@@ -1373,18 +1404,24 @@ def _run_multi_repo_manifest(args, parsed_manifest, queue_path, log_path, now, l
             print("ERROR: read failed, acted on nothing: %s" % exc, file=sys.stderr)
             return 3
         planned.append((repo, trunk, entry["held_matt_prs"], open_prs, draft_count, actions))
+    # The oldest candidates from each repo suffice to select the oldest fleet-wide.
+    created = {(repo, p["number"]): p.get("createdAt") or ""
+               for repo, _, _, prs, _, _ in planned for p in prs}
+    behind = [(repo, a["pr"]) for repo, *_, actions in planned for a in actions if a["kind"] == "behind"]
+    selected = set(sorted(behind, key=created.__getitem__)[:max(0, args.behind_cap)])
     # Phase 2: preflight succeeded across all repos; flush pending receipts then execute.
     if not args.dry_run:
         _flush_receipts_if_possible()
     all_lines, per_repo = [], {}
     totals = {"armed": 0, "stacked_refused": 0, "behind_refused": 0, "signaled": 0,
-              "retriggered": 0, "disarmed": 0, "held": 0, "errors": []}
+              "retriggered": 0, "disarmed": 0, "held": 0, "rebase_flagged": 0, "errors": []}
     total_open, total_drafts = 0, 0
     for ex in excluded_repos:
         all_lines.append("SKIP-REPO %s (%s)" % (ex["repo"], ex["reason"]))
     for hrepo in held_repos:
         all_lines.append("HOLD-REPO %s (HELD_MATT)" % hrepo)
     for repo, trunk, held_prs, open_prs, draft_count, actions in planned:
+        actions = [a for a in actions if a["kind"] != "behind" or (repo, a["pr"]) in selected]
         total_open += len(open_prs)
         total_drafts += draft_count
         arm_recheck = (None if args.dry_run or not any(a["kind"] == "arm" for a in actions)
@@ -1392,13 +1429,13 @@ def _run_multi_repo_manifest(args, parsed_manifest, queue_path, log_path, now, l
                                              manifest_path=args.repos_manifest))
         try:
             lines, res = execute_plan(actions, repo, args.dry_run, queue_path, log_path,
-                                      arm_recheck=arm_recheck)
+                                      arm_recheck=arm_recheck, manifest_path=args.repos_manifest)
         except GhError as exc:
             print("ERROR: write failed, sweep stopped: %s" % exc, file=sys.stderr)
             return 1
         all_lines.extend("[%s] %s" % (repo, ln) for ln in lines)
         per_repo[repo] = {"open_prs": len(open_prs), "draft_skipped": draft_count, "results": res}
-        for k in ("armed", "stacked_refused", "behind_refused", "signaled", "retriggered", "disarmed", "held"):
+        for k in ("armed", "stacked_refused", "behind_refused", "signaled", "retriggered", "disarmed", "held", "rebase_flagged"):
             totals[k] += res.get(k, 0)
         totals["errors"].extend("[%s] %s" % (repo, e) for e in res["errors"])
     prefix = "[DRY-RUN] " if args.dry_run else ""

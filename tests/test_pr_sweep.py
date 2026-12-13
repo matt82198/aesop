@@ -1948,6 +1948,55 @@ class TestReposManifestMultiRepo(PrSweepTestCase):
             rc = self.module.main(argv)
         return rc, out.getvalue(), err.getvalue()
 
+    def test_late_hold_blocks_disarm_retrigger_and_signal(self):
+        path = Path(self._tmp.name) / "repos.json"
+        path.write_text('[{"repo":"acme/a"},{"repo":"acme/b"}]', encoding="utf-8")
+        a = make_pr(1, head=HEAD_A, merge_state="DIRTY", now=self.now)
+        b = make_pr(2, head=HEAD_B, now=self.now)
+        view = dict(b, statusCheckRollup=[], commits=[{"oid": HEAD_B, "committedDate": iso(120, self.now)}])
+        fake = MultiRepoFakeGh({"acme/a": {"prs": [a, b], "view_by_pr": {2: view}}, "acme/b": {}})
+
+        def late_hold(*args):
+            if args[:2] == ("pr", "list") and fake._repo_from(args) == "acme/b":
+                path.write_text('[{"repo":"acme/a","held_matt_prs":[1,2]},{"repo":"acme/b"}]', encoding="utf-8")
+            return fake(*args)
+
+        rc, out, err = self._run_manifest(late_hold, path, [ledger_row(2, HEAD_B, "APPROVED", repo="acme/a")])
+        self.assertEqual((rc, fake.calls_matching("pr", "merge"), fake.calls_matching("workflow", "run"),
+                          self.queue_path.exists()), (0, [], [], False), err)
+        self.assertIn("HOLD #2", out)
+
+    def test_manifest_hold_after_dispatch_blocks_followup_comment(self):
+        path = Path(self._tmp.name) / "repos.json"
+        path.write_text('[{"repo":"acme/a"}]', encoding="utf-8")
+        calls = []
+
+        def dispatch(*args):
+            calls.append(args[:2])
+            path.write_text('[{"repo":"acme/a","held_matt_prs":[1]}]', encoding="utf-8")
+
+        action = {"pr": 1, "head": HEAD_A, "branch": "topic", "kind": "zero-retrigger", "reason": "idle"}
+        with patch.object(self.module, "gh", dispatch):
+            _, results = self.module.execute_plan([action], "acme/a", False, self.queue_path, manifest_path=path)
+        self.assertEqual((calls, results["held"]), ([("workflow", "run")], 1))
+
+    def test_fleet_behind_limit_and_rebase_total(self):
+        path = Path(self._tmp.name) / "repos.json"
+        path.write_text('[{"repo":"acme/a"},{"repo":"acme/b"}]', encoding="utf-8")
+        a = make_pr(1, head=HEAD_A, merge_state="BEHIND", now=self.now)
+        b = make_pr(2, head=HEAD_B, merge_state="BEHIND", created_min_ago=240, now=self.now)
+        c = make_pr(3, head=HEAD_A, merge_state="DIRTY", now=self.now)
+        view = dict(c, statusCheckRollup=[], commits=[{"oid": HEAD_A, "committedDate": iso(120, self.now)}])
+        fake = MultiRepoFakeGh({"acme/a": {"prs": [a, c], "view_by_pr": {3: view}}, "acme/b": {"prs": [b]}})
+        rows = [ledger_row(p["number"], p["headRefOid"], "APPROVED", repo=repo)
+                for p, repo in [(a, "acme/a"), (b, "acme/b"), (c, "acme/a")]]
+        rc, out, err = self._run_manifest(fake, path, rows, ["--behind-cap", "1", "--json"])
+        self.assertEqual(rc, 0, err)
+        summary = json.loads(out[out.index("{"):])
+        self.assertEqual(summary["results"]["behind_refused"], 1)
+        self.assertEqual(summary["per_repo"]["acme/b"]["results"]["behind_refused"], 1)
+        self.assertEqual(summary["results"]["rebase_flagged"], 1)
+
     def test_manifest_hold_added_while_checks_run(self):
         manifest = Path(self._tmp.name) / "repos.json"
         manifest.write_text('[{"repo":"acme/a"}]', encoding="utf-8")
