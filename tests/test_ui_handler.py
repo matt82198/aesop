@@ -450,6 +450,8 @@ class TestSubmitInboxWire(unittest.TestCase):
                 ("missing-tag-space", b'+ [2026-12-13T10:00:00Z] TEXT-JSON"a\\nb"\n'), ("unclosed-encoded-ts", b'+ [2026-12-13T10:00:00Z TEXT-JSON "a\\nb"\n'),
                 ("unclosed-ts-payload-bracket", b'+ [2026-12-13T10:00:00Z TEXT-JSON "a]\\nb"\n'), ("unclosed-ts-no-tag-space", b'+ [2026-12-13T10:00:00Z TEXT-JSON"a\\nb"\n'),
                 ("unclosed-ts-bare-tag", b"+ [2026-12-13T10:00:00Z TEXT-JSON\n"), ("missing-open-bracket-encoded", b'+ 2026-12-13T10:00:00Z] TEXT-JSON "a\\nb"\n'),
+                ("missing-open-bracket-no-close", b'+ 2026-12-13T10:00:00Z TEXT-JSON "a]\\nb"\n'), ("ctrl-before-tag", b'+ [2026-12-13T10:00:00Z] \rTEXT-JSON "a\\nb"\n'),
+                ("null-before-tag", b'+ [2026-12-13T10:00:00Z]\x00TEXT-JSON "a\\nb"\n'), ("tag-alnum-no-space", b"+ [2026-12-13T10:00:00Z] TEXT-JSONnull\n"),
                 ("malformed-json", b"+ [2026-12-13T10:00:00Z] TEXT-JSON {bad\n"), ("non-canonical-single-line", b'+ [2026-12-13T10:00:00Z] TEXT-JSON "plain"\n'),
             ):
                 with self.subTest(case=name):
@@ -462,6 +464,8 @@ class TestSubmitInboxWire(unittest.TestCase):
                 ("legacy-nonprintable-ts", b"- [\x01] pending\n"), ("legacy-empty-body", b"- [2026-12-13T10:00:00Z]\n"),
                 ("legacy-blank-body", b"- [2026-12-13T10:00:00Z]   \n"), ("legacy-missing-space", b"- [2026-12-13T10:00:00Z]no-space\n"),
                 ("legacy-unclosed", b"- [2026-12-13T10:00:00Z unclosed\n"), ("legacy-nested-bracket-ts", b"- [2026-12-13T10:00:00Z agy: [tag] body\n"),
+                ("legacy-missing-dash-space", b"-[2026-12-13T10:00:00Z] text\n"), ("legacy-extra-dash-space", b"-  [2026-12-13T10:00:00Z] text\n"),
+                ("legacy-missing-open-bracket", b"- 2026-12-13T10:00:00Z] text\n"),
             ):
                 with self.subTest(case=name):
                     inbox.write_bytes(b"- [2026-12-13T10:00:00Z] valid\n" + bad_row); seen.write_text("", encoding="utf-8")
@@ -477,22 +481,26 @@ class TestSubmitInboxWire(unittest.TestCase):
 
     def test_new_inbox_creation_passes_0o666_mode_not_executable_0o777(self):
         from unittest.mock import patch
-        stack, inbox, _, submit, _ = self._wire_env()
+        stack, inbox, _, submit, inbox_drain = self._wire_env()
         recorded_modes, real_open = [], os.open
         def spy_open(path, flags, mode=0o777, *args, **kwargs):
             if Path(path) == inbox and (flags & os.O_CREAT): recorded_modes.append(mode)
             return real_open(path, flags, mode, *args, **kwargs)
-        with stack, patch("os.open", side_effect=spy_open):
-            self.assertEqual(submit.append_to_inbox("bootstrap row"), (True, None))
-            self.assertEqual(recorded_modes, [0o666])
-            if os.name != "nt": self.assertEqual(inbox.stat().st_mode & 0o111, 0)
-        import inbox_wire
-        with patch.object(inbox_wire, "_default_is_link", side_effect=lambda p: Path(p).name.endswith(".append.lock")):
-            with self.assertRaises(inbox_wire.InboxSymlinkError):
-                with inbox_wire.inbox_lock(inbox): pass
-        with patch.object(inbox_wire, "_default_is_link", side_effect=lambda p: Path(p) == inbox):
-            with self.assertRaises(inbox_wire.InboxSymlinkError):
-                inbox_wire.append_inbox_row(inbox, "- [2026-12-13T10:00:00Z] x\n")
+        with stack:
+            with patch("os.open", side_effect=spy_open):
+                self.assertEqual(submit.append_to_inbox("bootstrap row"), (True, None))
+                self.assertEqual(recorded_modes, [0o666])
+                if os.name != "nt": self.assertEqual(inbox.stat().st_mode & 0o111, 0)
+            import inbox_wire
+            with patch.object(inbox_wire, "_default_is_link", side_effect=lambda p: Path(p).name.endswith(".append.lock")):
+                with self.assertRaises(inbox_wire.InboxSymlinkError):
+                    with inbox_wire.inbox_lock(inbox): pass
+                inbox.write_bytes(b"- [2026-12-13T10:00:00Z] partial")
+                with self.assertRaises(SystemExit) as ctx: inbox_drain.read_inbox()
+                self.assertIn("Cannot lock", str(ctx.exception))
+            with patch.object(inbox_wire, "_default_is_link", side_effect=lambda p: Path(p) == inbox):
+                with self.assertRaises(inbox_wire.InboxSymlinkError):
+                    inbox_wire.append_inbox_row(inbox, "- [2026-12-13T10:00:00Z] x\n")
 
 
 if __name__ == "__main__":

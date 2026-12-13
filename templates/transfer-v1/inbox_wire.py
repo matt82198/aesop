@@ -24,22 +24,28 @@ def render_row(stamp, text):
     body = wire_body(text)
     return _LAYOUT["encoded_line" if body != text else "line"].format(timestamp=stamp, body=body)
 def _is_id_ch(ch): return bool(ch) and (ch.isalnum() or ch in "_-")
-def _is_wire_body(body):
-    s = body.lstrip(" \t")
-    return s.startswith(_TAG) and not _is_id_ch(s[len(_TAG):len(_TAG) + 1])
+def _strip_ws_ctrl(s):
+    i = 0
+    while i < len(s) and (s[i].isspace() or not s[i].isprintable()): i += 1
+    return s[i:]
+def _is_wire_body(body): return _strip_ws_ctrl(body).startswith(_TAG)
 def _has_wire_tag(s):
     i = s.find(_TAG)
     while i != -1:
-        if not _is_id_ch(s[max(0, i - 1):i]) and not _is_id_ch(s[i + len(_TAG):i + len(_TAG) + 1]): return True
+        if not _is_id_ch(s[max(0, i - 1):i]): return True
         i = s.find(_TAG, i + 1)
     return False
 def parse_row(line):
-    if line.startswith("- ["):
-        stamp, sep, rest = line[3:].partition("]")
-        if not sep or (rest and not rest.startswith(" ")) or not valid_stamp(stamp) or not rest[1:].strip(): raise ValueError("malformed legacy inbox row")
-        return stamp, rest[1:]
+    if line.startswith("-"):
+        head = _strip_ws_ctrl(line[1:])
+        if head.startswith("["):
+            if not line.startswith("- ["): raise ValueError("malformed legacy inbox row")
+            stamp, sep, rest = head[1:].partition("]")
+            if not sep or (rest and not rest.startswith(" ")) or not valid_stamp(stamp) or not rest[1:].strip(): raise ValueError("malformed legacy inbox row")
+            return stamp, rest[1:]
+        if "]" in head and "[" not in head.partition("]")[0]: raise ValueError("malformed legacy inbox row")
     if line.startswith("+"):
-        head = line[1:].lstrip(" \t")
+        head = _strip_ws_ctrl(line[1:])
         if head.startswith("["):
             stamp, sep, rest = head[1:].partition("]")
             if _has_wire_tag(stamp): raise ValueError("unclosed encoded inbox timestamp")
@@ -49,7 +55,7 @@ def parse_row(line):
             text = json.loads(rest[1 + len(_PREFIX):])
             if not isinstance(text, str) or wire_body(text) != rest[1:]: raise ValueError("non-canonical encoded inbox row")
             return stamp, text
-        if "]" in head and _is_wire_body(head.partition("]")[2]): raise ValueError("invalid inbox timestamp")
+        if _has_wire_tag(head): raise ValueError("invalid inbox timestamp")
     return None
 @contextmanager
 def inbox_lock(path, timeout=10.0, *, is_link=None):
@@ -69,38 +75,29 @@ def inbox_lock(path, timeout=10.0, *, is_link=None):
         def _unlock(): fcntl.flock(fd, fcntl.LOCK_UN)
     try:
         while True:
-            try:
-                _lock()
-                break
+            try: _lock(); break
             except OSError:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(f"timed out locking {lock_path}")
+                if time.monotonic() >= deadline: raise TimeoutError(f"timed out locking {lock_path}")
                 time.sleep(0.01)  # sleep-ok: bounded lock poll
-        try:
-            yield
+        try: yield
         finally:
             try: _unlock()
             except OSError: pass
-    finally:
-        os.close(fd)
-
+    finally: os.close(fd)
 def _write_all(fd, data):
     view, total = memoryview(data), 0
     while total < len(view):
         written = os.write(fd, view[total:])
-        if written <= 0:
-            raise OSError("short write to inbox")
+        if written <= 0: raise OSError("short write to inbox")
         total += written
     os.fsync(fd)
-
 def _default_is_link(p):
     p = Path(p)
     if p.is_symlink() or (hasattr(os.path, "isjunction") and os.path.isjunction(p)): return True
     try: return bool(getattr(p.lstat(), "st_file_attributes", 0) & 0x400)
     except OSError: return False
 def _check_not_link(target, is_link=None):
-    if (is_link or _default_is_link)(target):
-        raise InboxSymlinkError("Inbox file is a symlink (rejected for security)")
+    if (is_link or _default_is_link)(target): raise InboxSymlinkError("Inbox file is a symlink (rejected for security)")
 def _open_nofollow(target, flags):
     try: return os.open(str(target), flags | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0), 0o666)
     except OSError as exc:
@@ -113,8 +110,7 @@ def append_inbox_row(path, row, *, header="", is_link=None):
     _check_not_link(target, is_link)
     with inbox_lock(target, is_link=is_link):
         _check_not_link(target, is_link)
-        try:
-            fd = _open_nofollow(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        try: fd = _open_nofollow(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         except FileExistsError:
             _check_not_link(target, is_link)
             fd = _open_nofollow(target, os.O_RDWR)
@@ -122,14 +118,10 @@ def append_inbox_row(path, row, *, header="", is_link=None):
                 size = os.fstat(fd).st_size
                 if size > 0:
                     os.lseek(fd, size - 1, os.SEEK_SET)
-                    if os.read(fd, 1) != b"\n":
-                        raise InboxTailError("Inbox has an unterminated tail row; append refused")
+                    if os.read(fd, 1) != b"\n": raise InboxTailError("Inbox has an unterminated tail row; append refused")
                 os.lseek(fd, 0, os.SEEK_END)
                 _write_all(fd, row.encode("utf-8"))
-            finally:
-                os.close(fd)
+            finally: os.close(fd)
             return
-        try:
-            _write_all(fd, (header + row).encode("utf-8"))
-        finally:
-            os.close(fd)
+        try: _write_all(fd, (header + row).encode("utf-8"))
+        finally: os.close(fd)

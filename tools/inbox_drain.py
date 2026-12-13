@@ -132,7 +132,7 @@ def read_inbox():
         try:
             with inbox_lock(INBOX_PATH):
                 raw_lines = _read_raw_lines()
-        except (OSError, TimeoutError) as exc:
+        except (OSError, TimeoutError, ValueError) as exc:
             raise SystemExit(f"Cannot lock {INBOX_PATH.absolute()}: {exc}") from exc
         if raw_lines and not raw_lines[-1].endswith(b"\n"):
             raise SystemExit(f"Unterminated inbox tail row in {INBOX_PATH.absolute()}:{len(raw_lines)}")
