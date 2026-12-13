@@ -271,8 +271,6 @@ def classify_required_checks(pr_number, repo=None):
         if NO_CHECKS_MARK in low:
             return [], "no_checks"
         raise GhError("pr checks #%s failed: %s" % (pr_number, result["error"]))
-    if result == "":
-        return [], "exempt"
     if isinstance(result, str):
         low = result.lower()
         if NO_REQUIRED_CHECKS_MARK in low:

@@ -908,6 +908,21 @@ class TestArmRecheckBeforeEachArm(PrSweepTestCase):
         self.assertIn("HOLD #965 (re-check before arm: ", out)
         self.assertIn("gh read failed", out)
 
+    def test_blank_checks_after_passing_plan_hold_the_pr(self):
+        def blank_checks(fake):
+            fake.checks_by_pr[967] = ""
+
+        pr = make_pr(967, auto_merge=False, now=self.now)
+        fake = RacingFakeGh([pr], 967, blank_checks,
+                            checks_by_pr={967: [{"name": "ci", "bucket": "pass"}]})
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = self.run_sweep(fake)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(fake.calls_matching("pr", "checks", "967")), 2)
+        self.assertEqual(fake.calls_matching("pr", "merge"), [])
+        self.assertIn("HOLD #967 (re-check before arm: gh read failed", out.getvalue())
+
     def test_unchanged_state_arms_pinned_to_the_reread_head(self):
         fake, rc, out, _ = self.racing_run(966, lambda f: None)
         self.assertEqual(rc, 0)
