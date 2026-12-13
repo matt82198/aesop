@@ -546,128 +546,35 @@ class StoreFramingAndRecoveryTests(unittest.TestCase):
             s.append("note", "o", text, ts=ts)
         return root
 
-    def test_f1_missing_final_newline_fails_verify_and_load(self):
-        for label, events, day_name, expect_line in [
-            ("single-event", [("one", "2026-10-01T10:00:00Z")], "2026-10-01.jsonl", 1),
-            ("multi-day", [
-                ("one", "2026-10-01T10:00:00Z"),
-                ("two", "2026-10-01T11:00:00Z"),
-                ("three", "2026-10-02T09:00:00Z"),
-            ], "2026-10-02.jsonl", 1),
-        ]:
-            with self.subTest(case=label):
-                root = self._seed("f1-" + label, events)
-                day = root / "events" / day_name
-                day.write_bytes(day.read_bytes()[:-1])
-                problems = Store(root).verify()
-                self.assertTrue(
-                    any("%s:%d:" % (day_name, expect_line) in p and "missing trailing newline" in p
-                        for p in problems), problems)
-                with self.assertRaises(StoreError):
-                    Store(root).load()
-
-    def test_f2_head_verified_delimiter_recovery_same_day_and_cross_day(self):
-        for label, next_ts, expect_count in [
-            ("same-day", "2026-10-01T12:00:00Z", 2),
-            ("cross-day", "2026-10-02T09:00:00Z", 2),
-        ]:
-            with self.subTest(case=label):
-                root = self._seed("f2-" + label, [("one", "2026-10-01T10:00:00Z")])
-                day1 = root / "events" / "2026-10-01.jsonl"
-                rec1 = day1.read_bytes()[:-1]
-                day1.write_bytes(rec1)
-                ev2 = Store(root).append("note", "o", "two", ts=next_ts)
-                self.assertEqual(ev2["seq"], 2)
-                self.assertEqual(ev2["prev"], sha(rec1))
-                self.assertTrue(day1.read_bytes().endswith(b"\n"))
-                self.assertEqual(Store(root).verify(), [])
-                loaded = Store(root).load()
-                self.assertEqual([e["seq"] for e in loaded], list(range(1, expect_count + 1)))
-
-    def _assert_refused(self, root, day, *, expect_prefix="", check_verify=True, check_load=True,
-                        next_ts="2026-10-02T10:00:00Z", label=""):
-        before_day = day.read_bytes() if day is not None else None
-        before_meta = (root / "store.json").read_bytes()
+    def _assert_refused(self, root, day, *, expect_prefix="", check_verify=True, check_load=True, next_ts="2026-10-02T10:00:00Z", label=""):
+        before_day, before_meta = (day.read_bytes() if day is not None else None), (root / "store.json").read_bytes()
         if check_verify:
             problems = Store(root).verify()
-            if expect_prefix:
-                self.assertTrue(any(p.startswith(expect_prefix) for p in problems), "%s: %r" % (label, problems))
-            else:
-                self.assertTrue(problems, label)
+            self.assertTrue(any(p.startswith(expect_prefix) for p in problems) if expect_prefix else bool(problems), "%s: %r" % (label, problems))
         if check_load:
-            with self.assertRaises(StoreError):
-                Store(root).load()
-        with self.assertRaises(StoreError):
-            Store(root).append("note", "o", "next", ts=next_ts)
-        if day is not None:
-            self.assertEqual(day.read_bytes(), before_day)
+            with self.assertRaises(StoreError): Store(root).load()
+        with self.assertRaises(StoreError): Store(root).append("note", "o", "next", ts=next_ts)
+        if day is not None: self.assertEqual(day.read_bytes(), before_day)
         self.assertEqual((root / "store.json").read_bytes(), before_meta)
 
-    def test_f3_ambiguous_unterminated_tails_refused_without_writing(self):
-        from event_store.store import encode_event
-        def _case(name, fn):
-            r = self._seed("f3-" + name, [("one", "2026-10-01T10:00:00Z")])
-            d = r / "events" / "2026-10-01.jsonl"
-            fn(r, d)
-            return r, d
-        def _uncomm(r, d):
-            r1 = d.read_bytes()[:-1]
-            r2 = encode_event({"v": 2, "ts": "2026-10-01T11:00:00Z", "seq": 2, "kind": "note",
-                               "actor": "o", "session": "", "text": "two", "refs": {}, "prev": sha(r1)})
-            d.write_bytes(r1 + b"\n" + r2)
-        def _badprev(r, d):
-            r1 = d.read_bytes()[:-1]
-            bad = encode_event({"v": 2, "ts": "2026-10-01T11:00:00Z", "seq": 2, "kind": "note",
-                                "actor": "o", "session": "", "text": "two", "refs": {}, "prev": "0" * 64})
-            d.write_bytes(r1 + b"\n" + bad)
-            (r / "store.json").write_text(json.dumps({"project": "keyrun", "schema": 2, "head": sha(bad)}), encoding="utf-8")
-        for label, fn in [
-            ("2-byte-trunc", lambda r, d: d.write_bytes(d.read_bytes()[:-2])),
-            ("uncommitted-seq2", _uncomm),
-            ("trailing-space", lambda r, d: d.write_bytes(d.read_bytes()[:-1] + b" ")),
-            ("missing-head", lambda r, d: (d.write_bytes(d.read_bytes()[:-1]),
-                                           (r / "store.json").write_text(json.dumps({"project": "keyrun", "schema": 2}), encoding="utf-8"))),
-            ("broken-prev-chain", _badprev),
-        ]:
-            with self.subTest(case=label):
-                root, day = _case(label, fn)
-                self._assert_refused(root, day, check_verify=False, check_load=False, next_ts="2026-10-01T12:00:00Z", label=label)
-
-    def test_f4_every_record_boundary_checked_by_verify_load_and_append(self):
-        base = [("one", "2026-10-01T10:00:00Z"), ("two", "2026-10-01T11:00:00Z"), ("three", "2026-10-02T09:00:00Z")]
-        def _mut(day_name, prefix, fn):
-            def _run(root):
-                d = root / "events" / day_name
-                d.write_bytes(fn(d.read_bytes()))
-                return d, prefix
-            return _run
-        for label, mut in [
-            ("leading-blank", _mut("2026-10-01.jsonl", "2026-10-01.jsonl:1:", lambda b: b"\n" + b)),
-            ("middle-blank", _mut("2026-10-01.jsonl", "2026-10-01.jsonl:2:", lambda b: b"\n\n".join(b.split(b"\n")[:-1]) + b"\n")),
-            ("trailing-blank", _mut("2026-10-02.jsonl", "2026-10-02.jsonl:2:", lambda b: b + b"\n")),
-            ("earlier-day-missing-lf", _mut("2026-10-01.jsonl", "2026-10-01.jsonl:2:", lambda b: b[:-1])),
-            ("crlf", _mut("2026-10-02.jsonl", "2026-10-02.jsonl:1:", lambda b: b.replace(b"\n", b"\r\n"))),
-        ]:
-            with self.subTest(case=label):
-                root = self._seed("f4-" + label, base)
-                day, prefix = mut(root)
-                self._assert_refused(root, day, expect_prefix=prefix, label=label)
-
-    def test_f5_whitespace_only_record_before_valid_tail_refused_by_verify_load_and_append(self):
-        base = [("one", "2026-10-01T10:00:00Z"), ("two", "2026-10-01T11:00:00Z")]
-        for label, make_bytes in [
-            ("middle-spaces-tabs", lambda ls: ls[0] + b"\n   \t  \n" + ls[1] + b"\n"),
-            ("leading-spaces", lambda ls: b"   \n" + ls[0] + b"\n" + ls[1] + b"\n"),
-        ]:
-            with self.subTest(case=label):
-                root = self._seed("f5-" + label, base)
-                day = root / "events" / "2026-10-01.jsonl"
-                day.write_bytes(make_bytes(day.read_bytes().split(b"\n")[:-1]))
-                self._assert_refused(root, day, expect_prefix="2026-10-01.jsonl:", next_ts="2026-10-01T12:00:00Z", label=label)
-
-    def test_f6_cross_day_delimiter_recovery_fsyncs_repaired_file_before_next_day_write(self):
+    def test_f1_missing_final_newline_and_delimiter_recovery(self):
         from unittest import mock
-        root = self._seed("f6-fsync", [("one", "2026-10-01T10:00:00Z")])
+        d3 = [("one", "2026-10-01T10:00:00Z"), ("two", "2026-10-01T11:00:00Z"), ("three", "2026-10-02T09:00:00Z")]
+        for label, events, day_name, expect_line in [("single-event", d3[:1], "2026-10-01.jsonl", 1), ("multi-day", d3, "2026-10-02.jsonl", 1)]:
+            with self.subTest(f1=label):
+                root = self._seed("f1-" + label, events)
+                day = root / "events" / day_name; day.write_bytes(day.read_bytes()[:-1])
+                problems = Store(root).verify()
+                self.assertTrue(any("%s:%d:" % (day_name, expect_line) in p and "missing trailing newline" in p for p in problems), problems)
+                with self.assertRaises(StoreError): Store(root).load()
+        for label, next_ts in [("same-day", "2026-10-01T12:00:00Z"), ("cross-day", "2026-10-02T09:00:00Z")]:
+            with self.subTest(f2=label):
+                root = self._seed("f2-" + label, d3[:1])
+                day1 = root / "events" / "2026-10-01.jsonl"; rec1 = day1.read_bytes()[:-1]; day1.write_bytes(rec1)
+                ev2 = Store(root).append("note", "o", "two", ts=next_ts)
+                self.assertEqual((ev2["seq"], ev2["prev"], day1.read_bytes().endswith(b"\n"), Store(root).verify(), [e["seq"] for e in Store(root).load()]), (2, sha(rec1), True, [], [1, 2]))
+        # Cross-day delimiter recovery fsyncs repaired day1 before creating day2
+        root = self._seed("f6-fsync", d3[:1])
         day1, day2 = root / "events" / "2026-10-01.jsonl", root / "events" / "2026-10-02.jsonl"
         day1.write_bytes(day1.read_bytes()[:-1])
         real_fsync, observed = os.fsync, []
@@ -676,36 +583,56 @@ class StoreFramingAndRecoveryTests(unittest.TestCase):
             return real_fsync(fd)
         with mock.patch("event_store.store.os.fsync", side_effect=spy_fsync):
             ev2 = Store(root).append("note", "o", "two", ts="2026-10-02T09:00:00Z")
-        self.assertEqual(ev2["seq"], 2)
-        self.assertEqual(observed, [(True, True, False), (False, True, True)])
-        self.assertEqual(Store(root).verify(), [])
+        self.assertEqual((ev2["seq"], observed, Store(root).verify()), (2, [(True, True, False), (False, True, True)], []))
+
+    def test_f3_ambiguous_tails_and_record_boundaries_refused(self):
+        from event_store.store import encode_event
+        _mk = lambda prev: encode_event({"v": 2, "ts": "2026-10-01T11:00:00Z", "seq": 2, "kind": "note", "actor": "o", "session": "", "text": "two", "refs": {}, "prev": prev})
+        def _badprev(r, d):
+            r1 = d.read_bytes()[:-1]; bad = _mk("0" * 64); d.write_bytes(r1 + b"\n" + bad)
+            (r / "store.json").write_text(json.dumps({"project": "keyrun", "schema": 2, "head": sha(bad)}), encoding="utf-8")
+        for label, fn in [
+            ("2-byte-trunc", lambda r, d: d.write_bytes(d.read_bytes()[:-2])),
+            ("uncommitted-seq2", lambda r, d: d.write_bytes(d.read_bytes()[:-1] + b"\n" + _mk(sha(d.read_bytes()[:-1])))),
+            ("trailing-space", lambda r, d: d.write_bytes(d.read_bytes()[:-1] + b" ")),
+            ("missing-head", lambda r, d: (d.write_bytes(d.read_bytes()[:-1]), (r / "store.json").write_text(json.dumps({"project": "keyrun", "schema": 2}), encoding="utf-8"))),
+            ("broken-prev-chain", _badprev),
+        ]:
+            with self.subTest(f3=label):
+                root = self._seed("f3-" + label, [("one", "2026-10-01T10:00:00Z")])
+                day = root / "events" / "2026-10-01.jsonl"; fn(root, day)
+                self._assert_refused(root, day, check_verify=False, check_load=False, next_ts="2026-10-01T12:00:00Z", label=label)
+        base = [("one", "2026-10-01T10:00:00Z"), ("two", "2026-10-01T11:00:00Z"), ("three", "2026-10-02T09:00:00Z")]
+        for label, day_name, prefix, fn in [
+            ("leading-blank", "2026-10-01.jsonl", "2026-10-01.jsonl:1:", lambda b: b"\n" + b),
+            ("middle-blank", "2026-10-01.jsonl", "2026-10-01.jsonl:2:", lambda b: b"\n\n".join(b.split(b"\n")[:-1]) + b"\n"),
+            ("trailing-blank", "2026-10-02.jsonl", "2026-10-02.jsonl:2:", lambda b: b + b"\n"),
+            ("earlier-day-missing-lf", "2026-10-01.jsonl", "2026-10-01.jsonl:2:", lambda b: b[:-1]),
+            ("crlf", "2026-10-02.jsonl", "2026-10-02.jsonl:1:", lambda b: b.replace(b"\n", b"\r\n")),
+            ("middle-spaces-tabs", "2026-10-01.jsonl", "2026-10-01.jsonl:", lambda b: (ls := b.split(b"\n")[:-1])[0] + b"\n   \t  \n" + ls[1] + b"\n"),
+            ("leading-spaces", "2026-10-01.jsonl", "2026-10-01.jsonl:", lambda b: b"   \n" + b),
+        ]:
+            with self.subTest(f4=label):
+                root = self._seed("f4-" + label, base)
+                day = root / "events" / day_name; day.write_bytes(fn(day.read_bytes()))
+                self._assert_refused(root, day, expect_prefix=prefix, label=label)
 
     def test_f7_full_chain_lost_record_joined_line_missing_lf_and_failed_fsync_table(self):
         from unittest import mock
         from event_store.store import encode_event
         d1_only = [("one", "2026-10-01T10:00:00Z"), ("two", "2026-10-01T11:00:00Z"), ("three", "2026-10-01T12:00:00Z")]
         two_day = [("one", "2026-10-01T10:00:00Z"), ("two", "2026-10-01T11:00:00Z"), ("three", "2026-10-02T09:00:00Z")]
-        def _mut_d1(fn, load_fails=True):
-            def _m(root):
-                d = root / "events" / "2026-10-01.jsonl"
-                d.write_bytes(fn(d.read_bytes().split(b"\n")[:-1]))
-                return d, load_fails
-            return _m
-        def _drop_day1_lf(root):
+        _mut_d1 = lambda fn, lf=True: (lambda r: ((d := r / "events" / "2026-10-01.jsonl").write_bytes(fn(d.read_bytes().split(b"\n")[:-1])), (d, lf))[1])
+        def _drop_d1_lf(root):
             (root / "events" / "2026-10-01.jsonl").unlink()
-            d2 = root / "events" / "2026-10-02.jsonl"
-            d2.write_bytes(d2.read_bytes()[:-1])
-            return d2, True
+            d2 = root / "events" / "2026-10-02.jsonl"; d2.write_bytes(d2.read_bytes()[:-1]); return d2, True
         def _uncomm(root):
-            d = root / "events" / "2026-10-01.jsonl"
-            r1 = d.read_bytes()[:-1]
-            r2 = encode_event({"v": 2, "ts": "2026-10-01T11:00:00Z", "seq": 2, "kind": "note",
-                               "actor": "o", "session": "", "text": "two", "refs": {}, "prev": sha(r1)})
-            d.write_bytes(r1 + b"\n" + r2)
-            return d, True
+            d = root / "events" / "2026-10-01.jsonl"; r1 = d.read_bytes()[:-1]
+            r2 = encode_event({"v": 2, "ts": "2026-10-01T11:00:00Z", "seq": 2, "kind": "note", "actor": "o", "session": "", "text": "two", "refs": {}, "prev": sha(r1)})
+            d.write_bytes(r1 + b"\n" + r2); return d, True
         for label, events, mutate in [
             ("lost-first-event-plus-missing-lf", d1_only, _mut_d1(lambda ls: ls[1] + b"\n" + ls[2])),
-            ("lost-first-day-plus-missing-lf", two_day, _drop_day1_lf),
+            ("lost-first-day-plus-missing-lf", two_day, _drop_d1_lf),
             ("lost-all-day-files-stale-head", d1_only[:2], lambda r: ((r / "events" / "2026-10-01.jsonl").unlink(), (None, False))[1]),
             ("deleted-last-event-stale-head", d1_only, _mut_d1(lambda ls: b"\n".join(ls[:-1]) + b"\n", False)),
             ("tampered-last-event-text", d1_only, _mut_d1(lambda ls: b"\n".join(ls[:-1] + [ls[-1].replace(b'"three"', b'"tampered"')]) + b"\n", False)),
@@ -731,29 +658,60 @@ class StoreFramingAndRecoveryTests(unittest.TestCase):
             with self.subTest(case=label):
                 root = self._seed("f7-" + label, d1_only)
                 day1, day2 = root / "events" / "2026-10-01.jsonl", root / "events" / "2026-10-02.jsonl"
-                day1.write_bytes(day1.read_bytes()[:-1])
-                before_meta = (root / "store.json").read_bytes()
-                calls = {"n": 0, "synced_day1_before_next": False}
+                day1.write_bytes(day1.read_bytes()[:-1]); before_meta = (root / "store.json").read_bytes()
+                calls = {"n": 0, "synced": False}
                 def flaky_fsync(fd):
                     calls["n"] += 1
-                    if calls["n"] <= fail_calls:
-                        raise OSError(5, "simulated fsync failure")
+                    if calls["n"] <= fail_calls: raise OSError(5, "simulated fsync failure")
                     if os.path.samestat(os.fstat(fd), day1.stat()) and (not check_day2 or not day2.exists()) and count_events(root) == 3:
-                        calls["synced_day1_before_next"] = True
+                        calls["synced"] = True
                     return real_fsync(fd)
                 with mock.patch("event_store.store.os.fsync", side_effect=flaky_fsync):
                     for _ in range(fail_calls):
-                        with self.assertRaises(OSError):
-                            Store(root).append("note", "o", "four", ts=next_ts)
-                        self.assertEqual(count_events(root), 3)
-                        if check_day2:
-                            self.assertFalse(day2.exists())
-                        self.assertEqual((root / "store.json").read_bytes(), before_meta)
+                        with self.assertRaises(OSError): Store(root).append("note", "o", "four", ts=next_ts)
+                        self.assertEqual((count_events(root), (root / "store.json").read_bytes()), (3, before_meta))
+                        if check_day2: self.assertFalse(day2.exists())
                     ev4 = Store(root).append("note", "o", "four", ts=next_ts)
-                self.assertEqual(ev4["seq"], 4)
-                self.assertTrue(calls["synced_day1_before_next"], label)
-                self.assertEqual(Store(root).verify(), [])
-                self.assertFalse((root / ".recovery-sync-pending").exists())
+                self.assertEqual((ev4["seq"], calls["synced"], Store(root).verify(), (root / ".recovery-sync-pending").exists()), (4, True, [], False))
+
+    def test_f8_consecutive_head_failures_uncertain_fsync_and_float_seq(self):
+        from unittest import mock
+        from event_store.store import AppendSyncError, HeadWriteError, _replace_with_retry
+        # (a) Consecutive _write_head failures (:419): pre-append stale-head repair keeps head <= 1 behind
+        root, n_rep = self._seed("f8-head", [("one", "2026-10-01T10:00:00Z")]), {"i": 0}
+        def fail_post_heads(src, dst):
+            n_rep["i"] += 1
+            if n_rep["i"] in (1, 3): raise PermissionError(13, "reader lock")
+            return _replace_with_retry(src, dst)
+        with mock.patch("event_store.store._replace_with_retry", side_effect=fail_post_heads):
+            with self.assertRaises(HeadWriteError): Store(root).append("note", "o", "two", ts="2026-10-01T11:00:00Z")
+            with self.assertRaises(HeadWriteError): Store(root).append("note", "o", "three", ts="2026-10-01T12:00:00Z")
+        ev4 = Store(root).append("note", "o", "four", ts="2026-10-01T13:00:00Z")
+        self.assertEqual((ev4["seq"], [e["text"] for e in Store(root).load()], Store(root).verify()), (4, ["one", "two", "three", "four"], []))
+        r2 = self._seed("f8-repair-fail", [("one", "2026-10-01T10:00:00Z")])
+        with mock.patch("event_store.store._replace_with_retry", side_effect=PermissionError(13, "lock")):
+            with self.assertRaises(HeadWriteError): Store(r2).append("note", "o", "two", ts="2026-10-01T11:00:00Z")
+            with self.assertRaises(StoreError): Store(r2).append("note", "o", "three", ts="2026-10-01T12:00:00Z")
+        self.assertEqual((count_events(r2), Store(r2).append("note", "o", "three", ts="2026-10-01T12:00:00Z")["seq"], Store(r2).verify()), (2, 3, []))
+        # (b) Event fsync failure after write/flush (:487): raises AppendSyncError and blocks blind retry duplicate
+        r3 = self._seed("f8-fsync-uncertain", [("one", "2026-10-01T10:00:00Z")])
+        with mock.patch("event_store.store.os.fsync", side_effect=OSError(5, "disk io")):
+            with self.assertRaises(AppendSyncError) as cm: Store(r3).append("note", "o", "two", ts="2026-10-01T11:00:00Z")
+        self.assertNotIsInstance(cm.exception, HeadWriteError)
+        with self.assertRaises(StoreError): Store(r3).append("note", "o", "two", ts="2026-10-01T11:00:00Z")
+        self.assertTrue(any(".append-uncertain" in p for p in Store(r3).verify()))
+        with self.assertRaises(StoreError): Store(r3).load()
+        r4, real_open = self._seed("f8-open-fail", [("one", "2026-10-01T10:00:00Z")]), open
+        with mock.patch("builtins.open", side_effect=lambda p, m="r", *a, **kw: (_ for _ in ()).throw(PermissionError(13, "denied")) if m == "ab" and str(p).endswith("2026-10-01.jsonl") else real_open(p, m, *a, **kw)):
+            with self.assertRaises(PermissionError): Store(r4).append("note", "o", "two", ts="2026-10-01T11:00:00Z")
+        self.assertEqual(((r4 / ".append-uncertain").exists(), Store(r4).append("note", "o", "two", ts="2026-10-01T11:00:00Z")["seq"], Store(r4).verify()), (False, 2, []))
+        # (c) Floating-point seq 1.0 rejected by both verify() and append() (:576)
+        r5 = make_store(self.tmp / "f8-float-seq", "keyrun")
+        bad_line = json.dumps({"v": 2, "ts": "2026-10-01T10:00:00Z", "seq": 1.0, "kind": "note", "actor": "o", "session": "", "text": "one", "refs": {}, "prev": ""}, separators=(",", ":")).encode("utf-8")
+        (r5 / "events" / "2026-10-01.jsonl").write_bytes(bad_line + b"\n")
+        (r5 / "store.json").write_text(json.dumps({"project": "keyrun", "schema": 2, "head": sha(bad_line)}), encoding="utf-8")
+        self.assertTrue(any("seq 1.0, expected 1" in p for p in Store(r5).verify()))
+        with self.assertRaises(StoreError): Store(r5).append("note", "o", "two", ts="2026-10-01T11:00:00Z")
 
 
 if __name__ == "__main__":
