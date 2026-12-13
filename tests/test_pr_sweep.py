@@ -1701,6 +1701,19 @@ class TestNoChecksIsolationAndRepoDedup(PrSweepTestCase):
 
 
 class TestReposManifestLoaderAndGuards(PrSweepTestCase):
+    def test_manifest_rejects_null_held_matt_flag(self):
+        path = Path(self._tmp.name) / "repos.json"
+        path.write_text(json.dumps([{"repo": "acme/a", "held_matt": None}]), encoding="utf-8")
+        with self.assertRaisesRegex(self.module.ManifestError, "held_matt must be a boolean"):
+            self.module.load_repos_manifest(path)
+
+    def test_list_open_prs_rejects_malformed_labels(self):
+        for labels in ({"name": "held-matt"}, 1, None, ["held-matt"], [{}], [{"name": 1}]):
+            row = {"number": 11, "labels": labels}
+            with self.subTest(labels=labels), patch.object(self.module, "gh", return_value=[row]):
+                with self.assertRaises(self.module.GhError):
+                    self.module.list_open_prs("acme/a")
+
     def test_empty_repo_lists_rejected_but_all_excluded_manifest_is_valid(self):
         path = Path(self._tmp.name) / "repos.json"
         path.write_text(json.dumps([{"repo": "acme/old", "archived": True}]), encoding="utf-8")

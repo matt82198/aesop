@@ -251,8 +251,8 @@ def _parse_pos_int(val, field):
 def _bool_group(entry, *keys):
     vals = set()
     for key in keys:
-        val = entry.get(key)
-        if val is not None:
+        if key in entry:
+            val = entry[key]
             if not isinstance(val, bool):
                 raise ManifestError("%s must be a boolean, got %r" % (key, val))
             vals.add(val)
@@ -386,6 +386,12 @@ def list_open_prs(repo=None):
     if len(result) >= PR_LIST_LIMIT:
         raise GhError("PR listing reached the %d-row cap; refusing a partial sweep"
                       % PR_LIST_LIMIT)
+    for row in result:
+        labels = row.get("labels")
+        if not isinstance(labels, list) or not all(
+                isinstance(label, dict) and isinstance(label.get("name"), str)
+                for label in labels):
+            raise GhError("pr list #%s has malformed labels" % row["number"])
     return result
 
 
