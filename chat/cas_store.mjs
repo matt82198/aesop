@@ -27,8 +27,8 @@ export function resolveCasRoot(env = process.env, platform = process.platform) {
   const home = cands.find((c) => isQualifiedAbs(c, platform)) || homedir();
   return mod.join(trimSep(home, platform), '.aesop', 'state', 'cas');
 }
-const rootOf = (o = {}) => { const r = o.casRoot ?? resolveCasRoot(o.env); if (!isQualifiedAbs(r)) throw new Error(`casRoot must be absolute: ${r}`); return trimSep(r); };
-const noSymlink = (...ps) => { for (const raw of ps) { const p = trimSep(String(raw)); try { if (fs.lstatSync(p).isSymbolicLink()) throw new CasIntegrityError(`symlink refused: ${p}`); } catch (e) { if (e instanceof CasIntegrityError || e.code !== 'ENOENT') throw e; } } };
+const rootOf = (o = {}) => { const r = o.casRoot ?? resolveCasRoot(o.env); if (!isQualifiedAbs(r)) throw new Error(`casRoot must be absolute: ${r}`); return trimSep(path.normalize(r)); };
+const noSymlink = (...ps) => { for (const raw of ps) { const p = trimSep(path.normalize(String(raw))); try { if (fs.lstatSync(p).isSymbolicLink()) throw new CasIntegrityError(`symlink refused: ${p}`); } catch (e) { if (e instanceof CasIntegrityError || e.code !== 'ENOENT') throw e; } } };
 function verifyFile(p, expected) {
   noSymlink(p); let raw;
   try { raw = fs.readFileSync(p); } catch (e) { if (e.code === 'ENOENT') throw new CasIntegrityError(`missing CAS object: ${p}`); throw e; }
@@ -80,7 +80,7 @@ function extract(raw, exitCode = null, statusWord = null) {
   return [sections, { exit_code: exitCode ?? (ecM ? Number.parseInt(ecM[1], 10) : null), head_lines: clines.filter((l) => l.replace(/^[ \t]+|[ \t]+$/g, '') !== '').slice(0, 5).map((l) => Array.from(l).slice(0, 160).join('')), numbers: uniq(all(NUM_RE)), paths: uniq(all(PATH_RE, (m) => m[1].replace(/\\/g, '/'))), pr_refs: uniq(all(PR_RE, (m) => `#${m[1]}`)), shas: uniq(all(SHA_RE)), status_word: statusWord ?? (swM ? swM[1] : null) }, rlines.length];
 }
 export function pinEnvelope(input = {}, opts = {}) {
-  const root = rootOf(opts), spec = Buffer.isBuffer(input) || typeof input === 'string' ? { body: input } : input, toBuf = (v) => (Buffer.isBuffer(v) ? Buffer.from(v) : Buffer.from(String(v ?? ''), 'utf8')), rawFields = { body: toBuf(spec.body ?? '') }, fieldsMeta = {};
+  const root = rootOf(opts), spec = Buffer.isBuffer(input) || typeof input === 'string' ? { body: input } : input, toBuf = (v) => (Buffer.isBuffer(v) ? Buffer.from(v) : Buffer.from(String(v ?? ''), 'utf8')), rawFields = Object.assign(Object.create(null), { body: toBuf(spec.body ?? '') }), fieldsMeta = Object.create(null);
   for (const [k, v] of Object.entries(spec.fields ?? {})) rawFields[k] = toBuf(v);
   for (const fname of Object.keys(rawFields).sort()) {
     const fdata = rawFields[fname], chunks = [];
@@ -106,13 +106,16 @@ export function resolveShortPtr(prefix, ids, opts = {}) {
       if (!shSt.isDirectory()) continue;
       let names;
       try { names = fs.readdirSync(sh); } catch (e) { if (e.code === 'ENOENT') continue; throw e; }
+      const shardHex = path.basename(sh);
       for (const n of names) {
-        if (!n.endsWith('.json') || !HEX64_RE.test(n.slice(0, -5))) continue;
+        if (!n.endsWith('.json')) continue;
+        const full = n.slice(0, -5);
+        if (!HEX64_RE.test(full) || !full.startsWith(shardHex)) continue;
         const ep = path.join(sh, n);
         let eSt;
         try { eSt = fs.lstatSync(ep); } catch (e) { if (e.code === 'ENOENT') continue; throw e; }
         if (eSt.isSymbolicLink()) throw new CasIntegrityError(`symlink refused: ${ep}`);
-        if (eSt.isFile()) pool.push(n.slice(0, -5));
+        if (eSt.isFile()) pool.push(full);
       }
     }
   }

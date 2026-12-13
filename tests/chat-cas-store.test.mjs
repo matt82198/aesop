@@ -148,3 +148,47 @@ test('putCas EXDEV fallback writes via shard-local temp + rename instead of dire
   assert.throws(() => slicePtr(badEnv.payload_sha256, { offset: 0, limit: 16, casRoot }), CasIntegrityError);
   void realLink;
 }));
+
+test('ACR 612a3878 [P1]: trailing dot symlinked casRoot refuses writes', (t) => withCas((casRoot) => {
+  const symBase = path.dirname(casRoot), realTarget = path.join(symBase, 'real-cas-dot-target'), symLink = path.join(symBase, 'sym-cas-dot-root');
+  fs.mkdirSync(realTarget, { recursive: true });
+  fs.symlinkSync(realTarget, symLink, process.platform === 'win32' ? 'junction' : 'dir');
+  for (const rawRoot of [`${symLink}/.`, `${symLink}/./`, `${symLink}${path.sep}.`, `${symLink}${path.sep}.${path.sep}`]) {
+    assert.throws(() => pinEnvelope({ body: 'must-not-write-dot' }, { casRoot: rawRoot }), CasIntegrityError);
+  }
+  assert.deepEqual(fs.readdirSync(realTarget), []);
+  // Also simulate POSIX lstat('/path/link/.') returning target stats when trailing '/.' is not normalized away
+  fs.mkdirSync(casRoot, { recursive: true });
+  const realLstat = fs.lstatSync.bind(fs), normRoot = path.resolve(casRoot);
+  const m = t.mock.method(fs, 'lstatSync', (p, ...r) => (String(p) === normRoot ? { ...realLstat(p, ...r), isSymbolicLink: () => true } : realLstat(p, ...r)));
+  try {
+    for (const rawRoot of [`${casRoot}/.`, `${casRoot}/./`, `${casRoot}${path.sep}.`]) {
+      assert.throws(() => pinEnvelope({ body: 'must-normalize-dot' }, { casRoot: rawRoot }), CasIntegrityError);
+    }
+  } finally { m.mock.restore(); }
+}));
+
+test('ACR 612a3878 [P2]: pinEnvelope with JSON-parsed __proto__ field stores and round-trips', () => withCas((casRoot) => {
+  const parsedFields = JSON.parse('{"__proto__":"proto-val","extra":"ok"}');
+  const protoEnv = pinEnvelope({ body: 'proto-body', fields: parsedFields, created_utc: '2026-12-05T00:00:00Z' }, { casRoot });
+  assert.ok(Object.hasOwn(protoEnv.fields, '__proto__'));
+  assert.deepEqual(rawBytes(protoEnv.ptr_id, { field: '__proto__', casRoot }), Buffer.from('proto-val', 'utf8'));
+  assert.deepEqual(rawBytes(protoEnv.ptr_id, { field: 'extra', casRoot }), Buffer.from('ok', 'utf8'));
+  assert.equal(slicePtr(protoEnv.ptr_id, { field: '__proto__', offset: 0, limit: 16, casRoot }).data, 'proto-val');
+  assert.ok(Object.hasOwn(inspectPtr(protoEnv.ptr_id, { casRoot }).fields, '__proto__'));
+}));
+
+test('ACR 612a3878 [P2]: resolveShortPtr ignores shard-mismatched envelope filenames', () => withCas((casRoot) => {
+  const shardRoot = path.join(path.dirname(casRoot), 'cas-shard-mismatch');
+  const misplacedId = `ab${'0'.repeat(62)}`;
+  fs.mkdirSync(path.join(shardRoot, 'envelopes', 'ac'), { recursive: true });
+  fs.writeFileSync(path.join(shardRoot, 'envelopes', 'ac', `${misplacedId}.json`), '{}');
+  assert.throws(() => resolveShortPtr('a', null, { casRoot: shardRoot }), /ptr not found: a/);
+  let aEnv;
+  for (let i = 0; i < 256; i += 1) {
+    const cand = pinEnvelope({ body: `a-prefix-seed-${i}`, created_utc: '2026-12-05T00:00:00Z' }, { casRoot: shardRoot });
+    if (cand.ptr_id.startsWith('a')) { aEnv = cand; break; }
+  }
+  assert.ok(aEnv, 'expected an envelope ptr_id starting with a');
+  assert.equal(resolveShortPtr('a', null, { casRoot: shardRoot }), aEnv.ptr_id);
+}));
