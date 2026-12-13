@@ -393,8 +393,9 @@ class TestFleetPrBoardApi(FleetWaveApiCase):
         self.assertEqual((st_bad, body_bad["available"], body_bad["prs"]), (200, False, []))
         self.assertIn("HTTP 502", body_bad["error"] or "")
         st_all, body_all = self._get_json("/api/wave/prs")
-        self.assertEqual((st_all, body_all["available"], body_all["prs"]), (200, False, []))
+        self.assertEqual((st_all, body_all["available"], [p["number"] for p in body_all["prs"]], body_all["repos"]), (200, False, [1609], ["matt82198/aesop"]))
         self.assertIn("matt82198/claude-scripts", body_all["error"] or "")
+        self.assertIn("matt82198/claude-scripts", body_all.get("repo_errors") or {})
         self.fake_gh_spec.write_text(json.dumps({"pr_list": {
             "matt82198/aesop": {"error": "HTTP 503"},
             "matt82198/claude-scripts": [{"number": 591, "title": "board", "headRefName": "feat/board", "headRefOid": "de7026bae1e08fd3097ba7fef9e36090434fd501", "mergeable": "MERGEABLE", "isDraft": False, "url": "https://github.com/matt82198/claude-scripts/pull/591", "createdAt": "2026-12-12T19:00:00Z", "reviewDecision": "APPROVED", "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}]}],
@@ -1090,6 +1091,133 @@ class TestFleetPrBoardApi(FleetWaveApiCase):
         self.assertEqual((st, body["available"], body["error"]), (200, True, None))
         self.assertIsNone(body["latest_run"])
         self.assertEqual(body["jobs"], [])
+
+    def test_basename_py_wrapper_resolved_on_path_for_prs_and_failure(self):
+        bin_dir = Path(tempfile.mkdtemp(prefix="aesop-gh-path-"))
+        self.addCleanup(_rmtree_strict, bin_dir)
+        wrap = bin_dir / "gh_path_wrap.py"
+        wrap.write_text(FAKE_GH, encoding="utf-8")
+        wrap.chmod(0o755)
+        sha = "9" * 40
+        (self.fixture_root / "aesop.config.json").write_text(json.dumps({"repos": ["acme/widgets"]}), encoding="utf-8")
+        self.fake_gh_spec.write_text(json.dumps({
+            "pr_list": {"acme/widgets": [{"number": 12, "title": "path wrap", "headRefName": "feat/path", "headRefOid": sha, "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "isDraft": False, "url": "https://github.com/acme/widgets/pull/12", "createdAt": "2026-12-12T20:00:00Z", "reviewDecision": "APPROVED", "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}]}]},
+            "pr_view": {"acme/widgets#12": {"headRefName": "feat/path", "headRefOid": sha}},
+            "run_list": {"acme/widgets:feat/path": [{"databaseId": 321, "name": "CI", "status": "completed", "conclusion": "failure", "url": "u", "headSha": sha}]},
+            "run_view": {"acme/widgets:321": {"jobs": [{"databaseId": 654, "name": "unit", "status": "completed", "conclusion": "failure", "url": "u"}]}},
+            "api": {"repos/acme/widgets/actions/jobs/654/logs": "FAIL path_resolved_ok\n"},
+        }), encoding="utf-8")
+        old_path = os.environ.get("PATH", "")
+        self.addCleanup(os.environ.__setitem__, "PATH", old_path)
+        os.environ["PATH"] = str(bin_dir) + os.pathsep + old_path
+        os.environ["AESOP_GH_BIN"] = "gh_path_wrap.py"
+        self._reload_server()
+        st_p, bp = self._get_json("/api/wave/prs?force=1")
+        self.assertEqual((st_p, bp["available"], [p["number"] for p in bp["prs"]]), (200, True, [12]))
+        st_f, bf = self._get_json("/api/wave/failure?pr=12&repo=acme/widgets")
+        self.assertEqual((st_f, bf["available"]), (200, True))
+        self.assertIn("path_resolved_ok", bf["jobs"][0]["log_excerpt"] or "")
+
+    def test_wave_failure_strips_caller_git_env_for_gh_and_evicts_expired_cache(self):
+        self._init_fixture_git_repo("ssh://git@github.com:22/acme/dotted.io.git")
+        env_Probe = self.fixture_root / "gh_env_probe.py"
+        env_Probe.write_text("import json, os, sys\nif any(k in os.environ for k in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE')): sys.stderr.write('leaked GIT_DIR into gh\\n'); sys.exit(1)\n" + FAKE_GH, encoding="utf-8")
+        sha = "7" * 40
+        self.fake_gh_spec.write_text(json.dumps({"pr_view": {"#55": {"headRefName": "feat/env", "headRefOid": sha}}, "run_list": {":feat/env": [{"databaseId": 710, "name": "CI", "status": "completed", "conclusion": "failure", "url": "u", "headSha": sha}]}, "run_view": {":710": {"jobs": [{"databaseId": 711, "name": "lint", "status": "completed", "conclusion": "failure", "url": "u"}]}}, "api": {"repos/acme/dotted.io/actions/jobs/711/logs": "FAIL clean_git_env_log\n"}}), encoding="utf-8")
+        saved = {k: os.environ.get(k) for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}
+        self.addCleanup(lambda: [os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v) for k, v in saved.items()])
+        os.environ.update({"GIT_DIR": "/tmp/wrong/.git", "GIT_WORK_TREE": "/tmp/wrong", "GIT_INDEX_FILE": "/tmp/wrong/index", "AESOP_GH_BIN": str(env_Probe)})
+        self._reload_server()
+        st, body = self._get_json("/api/wave/failure?pr=55")
+        self.assertEqual((st, body["available"]), (200, True), body.get("error"))
+        self.assertIn("clean_git_env_log", body["jobs"][0]["log_excerpt"] or "")
+        import wave_failure
+        wave_failure._cache.clear()
+        exp = wave_failure.time.time() + 60.0
+        for idx in range(140):
+            wave_failure._cache[("cap", f"acme/r{idx}", idx, "gh")] = (exp, {"available": True})
+        wave_failure.get_wave_failure(55, force=True, repo="acme/dotted.io")
+        self.assertEqual((len(wave_failure._cache), sum(1 for k in wave_failure._cache if k[0] == "cap")), (128, 127))
+
+    def test_audit9_no_checks_all_skipped_and_stale_checks_never_report_ready(self):
+        (self.fixture_root / "aesop.config.json").write_text(json.dumps({"repos": ["acme/widgets"]}), encoding="utf-8")
+        base = {"headRefOid": "a" * 40, "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "isDraft": False, "createdAt": "2026-12-12T20:00:00Z", "reviewDecision": "APPROVED"}
+        self.fake_gh_spec.write_text(json.dumps({"pr_list": {"acme/widgets": [
+            {**base, "number": 1101, "title": "no checks", "headRefName": "feat/nochecks", "url": "https://github.com/acme/widgets/pull/1101", "statusCheckRollup": []},
+            {**base, "number": 1102, "title": "all skipped", "headRefName": "feat/skipped", "url": "https://github.com/acme/widgets/pull/1102", "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SKIPPED"}, {"status": "COMPLETED", "conclusion": "NEUTRAL"}]},
+            {**base, "number": 1103, "title": "stale check", "headRefName": "feat/stale", "url": "https://github.com/acme/widgets/pull/1103", "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "STALE"}]},
+            {**base, "number": 1104, "title": "unknown merge", "headRefName": "feat/unk", "mergeable": "UNKNOWN", "url": "https://github.com/acme/widgets/pull/1104", "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}]},
+            {**base, "number": 1105, "title": "real pass + skip", "headRefName": "feat/ok", "url": "https://github.com/acme/widgets/pull/1105", "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}, {"status": "COMPLETED", "conclusion": "SKIPPED"}]},
+        ]}}), encoding="utf-8")
+        os.environ["AESOP_GH_BIN"] = str(self.fake_gh_py); self._reload_server()
+        st, body = self._get_json("/api/wave/prs?force=1")
+        self.assertEqual((st, body["available"]), (200, True))
+        self.assertIsInstance(body.get("evidence_age_seconds"), int)
+        by_num = {p["number"]: p for p in body["prs"]}
+        self.assertEqual((by_num[1101]["ci"], by_num[1101]["readiness_state"], by_num[1101]["blocker"]), ("none", "no_checks", "No checks reported"))
+        self.assertEqual((by_num[1102]["ci"], by_num[1102]["readiness_state"], by_num[1102]["blocker"]), ("none", "no_checks", "No checks reported"))
+        self.assertEqual((by_num[1103]["ci"], by_num[1103]["readiness_state"], by_num[1103]["blocker"]), ("stale", "stale", "CI checks stale"))
+        self.assertEqual((by_num[1104]["readiness_state"], by_num[1104]["blocker"]), ("unknown", "Mergeability unknown"))
+        for n in (1101, 1102, 1103, 1104):
+            self.assertNotEqual(by_num[n]["lifecycle_state"], "READY_TO_LAND", n)
+            self.assertIsNotNone(by_num[n]["blocker"], n)
+        self.assertEqual((by_num[1105]["ci"], by_num[1105]["readiness_state"], by_num[1105]["lifecycle_state"], by_num[1105]["blocker"]), ("passing", "ready", "READY_TO_LAND", None))
+        self.assertIsInstance(by_num[1105]["evidence_age_seconds"], int)
+
+    def test_audit9_pr_board_exempt_stale_head_verdict_and_evidence_age(self):
+        sha = "c" * 40
+        other_sha = "d" * 40
+        rows = [
+            {"repo": "acme/widgets", "pr": 1201, "head_sha": sha, "lifecycle_state": "READY_TO_LAND", "owner": "orchestrator", "next_action": "land", "checks_exempt": True, "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "acr_verdict": "APPROVED", "evidence_at": "2026-12-13T15:00:00Z"},
+            {"repo": "acme/widgets", "pr": 1202, "head_sha": sha, "lifecycle_state": "INTAKE", "owner": "orchestrator", "next_action": "seat", "checks_exempt": True, "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN"},
+            {"repo": "acme/widgets", "pr": 1203, "head_sha": sha, "lifecycle_state": "READY_TO_LAND", "owner": "orchestrator", "next_action": "land", "ci": "passing", "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "acr_verdict": "APPROVED", "head_verdict": {"head_sha": other_sha, "overall": "MERGEABLE", "failing_parts": []}},
+            {"repo": "acme/widgets", "pr": 1204, "head_sha": sha, "lifecycle_state": "READY_TO_LAND", "owner": "orchestrator", "next_action": "land", "ci": "passing", "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "acr_verdict": "APPROVED", "head_verdict": {"head_sha": sha, "overall": "NOT_MERGEABLE", "failing_parts": ["receipt"]}},
+        ]
+        by_num = self._read_single_pr_board_rows(rows)
+        self.assertEqual((by_num[1201]["ci"], by_num[1201]["readiness_state"], by_num[1201]["lifecycle_state"], by_num[1201]["blocker"]), ("exempt", "ready", "READY_TO_LAND", None))
+        self.assertIsInstance(by_num[1201]["evidence_age_seconds"], int)
+        self.assertEqual((by_num[1202]["ci"], by_num[1202]["readiness_state"], by_num[1202]["blocker"]), ("exempt", "awaiting_review", "Awaiting review seat"))
+        self.assertEqual(by_num[1203]["readiness_state"], "stale")
+        self.assertNotEqual(by_num[1203]["lifecycle_state"], "READY_TO_LAND")
+        self.assertIsNotNone(by_num[1203]["blocker"])
+        self.assertNotEqual(by_num[1204]["lifecycle_state"], "READY_TO_LAND")
+        self.assertIn("receipt", by_num[1204]["blocker"] or "")
+
+    def test_seat_1624_r1_p1_and_p2_regressions(self):
+        import wave_failure, wave_prs
+        sha = "e" * 40
+        base = {"repo": "acme/widgets", "head_sha": sha, "lifecycle_state": "READY_TO_LAND", "owner": "orchestrator", "next_action": "land", "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "acr_verdict": "APPROVED"}
+        by_num = self._read_single_pr_board_rows([
+            {**base, "pr": 1301, "checks_exempt": "false"},
+            {**base, "pr": 1302, "ci": "passing", "head_verdict": {"head_sha": sha, "overall": "MERGEABLE", "failing_parts": ["receipt"]}},
+            {**base, "pr": 1303, "checks_exempt": True, "ci": "none", "statusCheckRollup": []},
+            {**base, "pr": 1305, "ci": "passing", "mergeStateStatus": "BLOCKED", "eligible_to_land": False},
+        ])
+        self.assertEqual((by_num[1301]["ci"], by_num[1301]["readiness_state"]), ("none", "no_checks"))
+        self.assertNotEqual(by_num[1301]["lifecycle_state"], "READY_TO_LAND")
+        self.assertNotEqual(by_num[1302]["lifecycle_state"], "READY_TO_LAND")
+        self.assertIn("receipt", by_num[1302]["blocker"] or "")
+        self.assertEqual((by_num[1303]["ci"], by_num[1303]["lifecycle_state"], by_num[1303]["blocker"]), ("exempt", "READY_TO_LAND", None))
+        self.assertEqual((by_num[1305]["lifecycle_state"], by_num[1305]["next_action"]), ("BLOCKED", "unblock"))
+        bp = self.fixture_root / "state" / "pr-board.json"
+        for bad_row in ({**base, "pr": 1304, "ci": "passing", "head_verdict": {"head_sha": sha, "overall": "NOT_MERGEABLE", "failing_parts": 7}}, {**base, "pr": 1306, "checks_exempt": True, "eligible_to_land": "false"}):
+            bp.write_text(json.dumps([bad_row]), encoding="utf-8"); self.serve.config.reload()
+            self.assertEqual([(wave_prs.get_wave_prs(force=True))["available"]], [False])
+        c_pass, c_fail = {"status": "COMPLETED", "conclusion": "SUCCESS", "completedAt": "2026-12-12T10:00:00Z"}, {"status": "COMPLETED", "conclusion": "FAILURE", "completedAt": "2026-12-12T11:00:00Z"}
+        for rollup in ([c_pass, c_fail], [c_fail, c_pass]):
+            with mock.patch.object(wave_prs, "_run", return_value=(True, json.dumps([{"number": 9, "headRefOid": sha, "statusCheckRollup": rollup}]), "")):
+                ok, _, rows = wave_prs._collect_prs("acme/widgets")
+            self.assertEqual((ok, rows[0]["ci"], rows[0]["evidence_at"]), (True, "failing", "2026-12-12T11:00:00Z"))
+        acquires, real_lock = [], wave_failure._cache_lock
+        class _SpyLock:
+            def __enter__(self): acquires.append(1); return real_lock.__enter__()
+            def __exit__(self, *a): return real_lock.__exit__(*a)
+        with mock.patch.object(wave_failure, "_cache_lock", _SpyLock()), mock.patch.object(wave_failure, "_get_failure_details", return_value=(True, None, None, [])):
+            wave_failure.get_wave_failure(9, force=True, repo="acme/widgets"); after_miss = len(acquires)
+            wave_failure.get_wave_failure(9, force=False, repo="acme/widgets")
+        with mock.patch.object(wave_prs.shutil, "which", return_value=os.path.join("tools", "rel_gh.py")):
+            resolved = wave_prs._resolve_gh_script("rel_gh.py")
+        self.assertEqual((os.path.isabs(resolved), after_miss, len(acquires)), (True, 2, 3))
 
 
 class TestFleetWaveApiCaseCleanup(unittest.TestCase):
