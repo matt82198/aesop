@@ -339,43 +339,39 @@ def _verify_gate_availability() -> Tuple[bool, Optional[str]]:
 # Manifest Building
 # ========================================================================
 
-def build_wave_manifest(
+OUTCOME_SUCCESS, OUTCOME_PARTIAL, OUTCOME_FAILED, OUTCOME_BLOCKED, OUTCOME_NO_WORK = (
+    "SUCCESS", "PARTIAL", "FAILED", "BLOCKED", "NO_WORK",
+)
+WAVE_OUTCOMES = (OUTCOME_SUCCESS, OUTCOME_PARTIAL, OUTCOME_FAILED, OUTCOME_BLOCKED, OUTCOME_NO_WORK)
+
+
+def _build_wave_manifest_with_reasons(
     selected_items: List[Dict[str, Any]], driver: AgentDriver
-) -> Tuple[Dict[str, Any], List[str]]:
-    """Build a wave manifest from selected tracker items (P1-6).
-
-    Returns:
-        (manifest_dict, items_failed_build_ids)
-
-    Items that fail to build are excluded from manifest and reported separately.
-    """
+) -> Tuple[Dict[str, Any], List[str], Dict[str, str]]:
+    """Build wave manifest and record per-item build failure reasons."""
     try:
         from wave_bridge import build_manifest_item
     except ImportError:
         from driver.wave_bridge import build_manifest_item
-
-    manifest_items = []
-    failed_ids = []
-
+    manifest_items, failed_ids, failed_reasons = [], [], {}
     for item in selected_items:
+        item_id = item.get("id", "unknown")
         try:
-            m_item = build_manifest_item(driver, item)
-            manifest_items.append(m_item)
+            manifest_items.append(build_manifest_item(driver, item))
         except Exception as e:
-            # P1-6: failed builds are recorded, not selected
-            failed_ids.append(item.get("id", "unknown"))
-            print(f"[wave_scheduler] Failed to build manifest for {item.get('id')}: {e}", file=sys.stderr)
-            continue
-
+            failed_ids.append(item_id)
+            failed_reasons[item_id] = f"manifest_build_failed: {e}"
+            print(f"[wave_scheduler] Failed to build manifest for {item_id}: {e}", file=sys.stderr)
     wave_id = str(uuid.uuid4())
-    return (
-        {
-            "wave_id": wave_id,
-            "items": manifest_items,
-            "wave_description": f"WS3a pilot wave {wave_id[:8]}",
-        },
-        failed_ids,
-    )
+    return {"wave_id": wave_id, "items": manifest_items, "wave_description": f"WS3a pilot wave {wave_id[:8]}"}, failed_ids, failed_reasons
+
+
+def build_wave_manifest(
+    selected_items: List[Dict[str, Any]], driver: AgentDriver
+) -> Tuple[Dict[str, Any], List[str]]:
+    """Build a wave manifest from selected tracker items (P1-6)."""
+    manifest, failed_ids, _ = _build_wave_manifest_with_reasons(selected_items, driver)
+    return manifest, failed_ids
 
 
 # ========================================================================
@@ -527,6 +523,8 @@ def emit_report(
     merged: bool = False,
     blocked: Optional[List[Dict[str, Any]]] = None,
     orchestrator_gate: Optional[Dict[str, Any]] = None,
+    outcome: Optional[str] = None,
+    item_outcomes: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Emit a Report JSON structure (GATE-1 HANDOFF KIT).
 
@@ -550,6 +548,10 @@ def emit_report(
     Returns:
         report dict (ready to serialize)
     """
+    if outcome is None:
+        outcome = OUTCOME_NO_WORK if (not items_selected and success) else (
+            OUTCOME_BLOCKED if (halt_reason or ceiling_reason) else (OUTCOME_SUCCESS if success else OUTCOME_FAILED)
+        )
     report = {
         "phase": phase,
         "wave_id": wave_id,
@@ -558,6 +560,8 @@ def emit_report(
         "merged": merged,  # P2c: explicit merged=false in pilot
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "success": success,
+        "outcome": outcome,
+        "item_outcomes": list(item_outcomes) if item_outcomes is not None else [],
     }
 
     if items_failed_build:
@@ -621,12 +625,15 @@ def _phase_intake_and_validate(
         else:
             items_skipped.append({"id": item.get("id", "unknown"), "reason": error_reason})
 
+    if not todo_items:
+        return False, {"phase": "intake", "items_selected": [], "items_skipped": None, "outcome": OUTCOME_NO_WORK, "success": True}
     if not valid_items:
         return False, {
             "phase": "intake",
             "items_selected": [],
             "items_skipped": items_skipped if items_skipped else None,
-            "success": True,
+            "outcome": OUTCOME_FAILED,
+            "success": False,
         }
 
     # ====== PHASE 3: DISJOINT SELECTION ======
@@ -637,6 +644,7 @@ def _phase_intake_and_validate(
             "phase": "intake",
             "items_selected": [],
             "items_skipped": items_skipped if items_skipped else None,
+            "outcome": OUTCOME_NO_WORK,
             "success": True,
         }
 
@@ -647,6 +655,23 @@ def _phase_intake_and_validate(
         "all_items": all_items,
         "intake_hash": intake_hash,
     }
+
+
+def _early_outcomes(
+    selected_items: List[Dict[str, Any]], outcome: str, stage: str,
+    reason: Optional[str], failed_reasons: Optional[Dict[str, str]] = None,
+) -> List[Dict[str, Any]]:
+    fmap = failed_reasons or {}
+    return [
+        {
+            "id": it.get("id", "unknown"), "slug": it.get("slug", "unknown"),
+            "outcome": OUTCOME_FAILED if it.get("id", "unknown") in fmap else outcome,
+            "stage": "manifest_build" if it.get("id", "unknown") in fmap else stage,
+            "reason": fmap.get(it.get("id", "unknown"), reason),
+            "verified": False, "testExit": None, "shipped": False, "tracker_status": "todo",
+        }
+        for it in selected_items
+    ]
 
 
 def _phase_build_manifest(
@@ -662,28 +687,62 @@ def _phase_build_manifest(
         result_dict contains phase-result fields (manifest, failed_build_ids, selected_ids).
     """
     try:
-        manifest, failed_build_ids = build_wave_manifest(selected_items, driver)
+        manifest, failed_build_ids, failed_build_reasons = _build_wave_manifest_with_reasons(selected_items, driver)
     except Exception as e:
         return False, {
             "phase": "manifest",
             "items_selected": selected_ids,
             "error": str(e),
+            "outcome": OUTCOME_FAILED,
+            "item_outcomes": _early_outcomes(selected_items, OUTCOME_FAILED, "manifest_build", str(e)),
             "success": False,
         }
-
-    # Remove failed items from selected_ids
-    updated_ids = [id for id in selected_ids if id not in failed_build_ids]
 
     return True, {
         "manifest": manifest,
         "failed_build_ids": failed_build_ids,
-        "selected_ids": updated_ids,
+        "failed_build_reasons": failed_build_reasons,
+        "selected_ids": list(selected_ids),
     }
+
+
+def _repo_errors_from_wave(wave_result: Dict[str, Any]) -> Tuple[Dict[str, str], Optional[str]]:
+    repos = [r for r in (wave_result.get("shipped_repos") or []) if isinstance(r, dict)]
+    errs: Dict[str, str] = {}
+    for rec in repos:
+        if rec.get("error") and rec.get("repo"):
+            errs[str(rec["repo"])] = str(rec["error"])
+            try:
+                errs[str(Path(rec["repo"]).resolve())] = str(rec["error"])
+            except (OSError, ValueError):
+                pass
+    single = str(repos[0]["error"]) if len(repos) == 1 and repos[0].get("error") else None
+    return errs, single
+
+
+def _item_git_error(
+    item: Optional[Dict[str, Any]], built: Dict[str, Any],
+    errors_by_repo: Dict[str, str], single_err: Optional[str],
+) -> Optional[str]:
+    if built.get("ship_error") or built.get("ship_warning"):
+        return str(built.get("ship_error") or built.get("ship_warning"))
+    repo_val = item.get("repo") if isinstance(item, dict) else None
+    if repo_val:
+        if str(repo_val) in errors_by_repo:
+            return errors_by_repo[str(repo_val)]
+        try:
+            res = str(Path(repo_val).resolve())
+            if res in errors_by_repo:
+                return errors_by_repo[res]
+        except (OSError, ValueError):
+            pass
+    return errors_by_repo.get(str(REPO.resolve()), single_err)
 
 
 def _build_items_shipped(
     wave_result: Dict[str, Any],
     backend_name: str,
+    selected_items: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[str]]:
     """Build items_shipped list and shipped_slugs from wave_result.
 
@@ -693,13 +752,17 @@ def _build_items_shipped(
     built_by_slug = {
         b.get("slug"): b for b in (wave_result.get("built") or []) if isinstance(b, dict)
     }
+    item_by_slug = {it.get("slug"): it for it in (selected_items or []) if isinstance(it, dict) and it.get("slug")}
+    errors_by_repo, single_err = _repo_errors_from_wave(wave_result)
     items_shipped = []
     shipped_slugs = []
     for slug in wave_result.get("shipped", []) or []:
         if isinstance(slug, dict):  # tolerate dict-shaped fakes
             slug = slug.get("slug", "unknown")
-        shipped_slugs.append(slug)
         b = built_by_slug.get(slug, {})
+        if _item_git_error(item_by_slug.get(slug), b, errors_by_repo, single_err):
+            continue
+        shipped_slugs.append(slug)
         items_shipped.append({
             "slug": slug,
             "backend": backend_name,
@@ -811,6 +874,7 @@ def _build_orchestrator_gate(
 def _phase_process_wave_result(
     wave_result: Dict[str, Any],
     driver: AgentDriver,
+    selected_items: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[str], List[Dict[str, Any]], Optional[Dict[str, Any]]]:
     """Process wave_result to extract items_shipped, shipped_slugs, blocked_lane, orchestrator_gate.
 
@@ -818,7 +882,7 @@ def _phase_process_wave_result(
         (items_shipped, shipped_slugs, blocked_lane, orchestrator_gate)
     """
     backend_name = driver.probe_capabilities().name
-    items_shipped, shipped_slugs = _build_items_shipped(wave_result, backend_name)
+    items_shipped, shipped_slugs = _build_items_shipped(wave_result, backend_name, selected_items)
 
     # HS-2 BLOCK GATE: extract the orchestrator seat's review
     review = wave_result.get("orchestrator_review")
@@ -886,9 +950,62 @@ def _phase_update_tracker_and_derive_success(
             tracker_update_error = f"tracker_update_exception: {te}"
 
     wave_ok = bool(wave_result.get("preflight_ok")) and not wave_result.get("aborted")
-    all_verified = all(i.get("verified") for i in items_shipped) if items_shipped else True
+    all_verified = bool(items_shipped) and all(i.get("verified") for i in items_shipped)
 
     return tracker_update_attempted, tracker_update_error, wave_ok, all_verified, tracker_unmapped
+
+
+def _reconcile_selected_items(
+    selected_items: List[Dict[str, Any]], failed_reasons: Dict[str, str],
+    wave_result: Dict[str, Any], shipped_slugs: List[str], blocked_lane: List[Dict[str, Any]],
+    tracker_update_error: Optional[str], tracker_unmapped: List[str], wave_ok: bool,
+) -> List[Dict[str, Any]]:
+    built_map = {b.get("slug"): b for b in (wave_result.get("built") or []) if isinstance(b, dict) and b.get("slug")}
+    raw_shipped = {(s.get("slug", "unknown") if isinstance(s, dict) else s) for s in (wave_result.get("shipped") or [])}
+    shipped_set, unmapped_set = set(shipped_slugs), set(tracker_unmapped or [])
+    blocked_map = {e["slug"]: e.get("reason") or "orchestrator final_catch verdict: block" for e in blocked_lane if isinstance(e, dict) and e.get("slug")}
+    repo_errs, single_err = _repo_errors_from_wave(wave_result)
+    out = []
+    for it in selected_items:
+        item_id, slug = it.get("id", "unknown"), it.get("slug", "unknown")
+        if item_id in failed_reasons:
+            rec = (OUTCOME_FAILED, "manifest_build", failed_reasons[item_id], False, None, False, "todo")
+        else:
+            b = built_map.get(slug)
+            te = b.get("testExit") if isinstance(b, dict) else None
+            if slug in blocked_map:
+                rec = (OUTCOME_FAILED, "tracker", "unmapped_slug" if slug in unmapped_set else tracker_update_error, False, te, False, "unmapped" if slug in unmapped_set else "update_failed") if (slug in unmapped_set or tracker_update_error is not None) else (OUTCOME_BLOCKED, "orchestrator_gate", blocked_map[slug], False, te, False, "blocked")
+            elif not isinstance(b, dict) or not b.get("verified", False):
+                stg = ("wave_abort" if wave_result.get("aborted") else "preflight") if (not wave_ok and not b) else "verify"
+                rsn = (b.get("error") if isinstance(b, dict) else None) or (f"test_exit_{te}" if te is not None else None) or (wave_result.get("abort_reason") if not wave_ok else None) or ("unbuilt_shipped_slug" if slug in raw_shipped else "missing_build_record")
+                rec = (OUTCOME_FAILED, stg, rsn, False, te, False, "todo")
+            else:
+                gerr = _item_git_error(it, b, repo_errs, single_err)
+                if gerr or slug not in shipped_set or not wave_ok:
+                    rec = (OUTCOME_FAILED, "git_ship" if (gerr or wave_ok) else "wave_abort", gerr or wave_result.get("abort_reason") or "verified_item_not_shipped", True, te, False, "todo")
+                elif slug in unmapped_set or tracker_update_error is not None:
+                    rec = (OUTCOME_FAILED, "tracker", "unmapped_slug" if slug in unmapped_set else tracker_update_error, True, te, True, "unmapped" if slug in unmapped_set else "update_failed")
+                else:
+                    rec = (OUTCOME_SUCCESS, "shipped", None, True, te, True, "in_progress")
+        out.append({"id": item_id, "slug": slug, "outcome": rec[0], "stage": rec[1], "reason": rec[2], "verified": rec[3], "testExit": rec[4], "shipped": rec[5], "tracker_status": rec[6]})
+    return out
+
+
+def _derive_wave_outcome(
+    item_outcomes: List[Dict[str, Any]], wave_ok: bool,
+    tracker_update_error: Optional[str], tracker_unmapped: List[str],
+) -> str:
+    fault = (not wave_ok) or (tracker_update_error is not None) or bool(tracker_unmapped)
+    n = len(item_outcomes)
+    if n == 0:
+        return OUTCOME_FAILED if fault else OUTCOME_NO_WORK
+    n_ok = sum(1 for r in item_outcomes if r["outcome"] == OUTCOME_SUCCESS)
+    n_blk = sum(1 for r in item_outcomes if r["outcome"] == OUTCOME_BLOCKED)
+    if n_ok == n and not fault:
+        return OUTCOME_SUCCESS
+    if n_blk == n and not fault:
+        return OUTCOME_BLOCKED
+    return OUTCOME_PARTIAL if n_ok > 0 else OUTCOME_FAILED
 
 
 def _phase_run_wave_and_process(
@@ -902,6 +1019,7 @@ def _phase_run_wave_and_process(
     wave_id: str,
     failed_build_ids: List[str],
     orchestrator_backend: Optional[Any],
+    failed_build_reasons: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """Phase 8: Run wave, process results, update tracker, emit report.
 
@@ -910,6 +1028,7 @@ def _phase_run_wave_and_process(
     # Initialize tracker outcome tracking for exception envelope (HIGH: must survive crashes)
     tracker_update_attempted = False
     tracker_update_error = None
+    fail_reasons = failed_build_reasons or {fid: "manifest_build_failed" for fid in failed_build_ids}
 
     try:
         state_dir.mkdir(parents=True, exist_ok=True)
@@ -925,7 +1044,7 @@ def _phase_run_wave_and_process(
 
         # Process wave result
         items_shipped, shipped_slugs, blocked_lane, orchestrator_gate = (
-            _phase_process_wave_result(wave_result, driver)
+            _phase_process_wave_result(wave_result, driver, selected_items)
         )
 
         # Update tracker and derive success
@@ -948,13 +1067,14 @@ def _phase_run_wave_and_process(
 
         # Ship sha comes from the per-repo ship results (no top-level sha key).
         repo_results = wave_result.get("shipped_repos") or []
-        sha = next((r.get("sha") for r in repo_results if isinstance(r, dict) and r.get("sha")), None)
+        sha = next((r.get("sha") for r in repo_results if isinstance(r, dict) and r.get("sha") and not r.get("error")), None)
         branch = None  # run_wave ships on the current branch; scheduler does not switch branches
 
-        # Extract blocked slugs from orchestrator_gate
-        blocked_slugs = (
-            [s for s in (orchestrator_gate["blocked"] if orchestrator_gate else [])]
+        item_outcomes = _reconcile_selected_items(
+            selected_items, fail_reasons, wave_result, shipped_slugs,
+            blocked_lane, tracker_update_error, tracker_unmapped, wave_ok,
         )
+        wave_outcome = _derive_wave_outcome(item_outcomes, wave_ok, tracker_update_error, tracker_unmapped)
 
         return emit_report(
             phase="dispatch",
@@ -967,15 +1087,12 @@ def _phase_run_wave_and_process(
             tracker_update_attempted=tracker_update_attempted,
             tracker_update_error=tracker_update_error,
             tracker_unmapped_slugs=tracker_unmapped if tracker_unmapped else None,
-            success=(
-                wave_ok
-                and all_verified
-                and tracker_update_error is None
-                and not blocked_slugs
-            ),
+            success=(wave_outcome == OUTCOME_SUCCESS),
             merged=False,  # P2c: pilot stops before merge
             blocked=blocked_lane if orchestrator_gate else None,
             orchestrator_gate=orchestrator_gate,
+            outcome=wave_outcome,
+            item_outcomes=item_outcomes,
         )
 
     except Exception as e:
@@ -988,11 +1105,14 @@ def _phase_run_wave_and_process(
             phase="dispatch",
             wave_id=wave_id,
             items_selected=selected_ids,
+            items_failed_build=failed_build_ids if failed_build_ids else None,
             error=str(e),
             tracker_update_attempted=tracker_update_attempted,
             tracker_update_error=tracker_update_error,
             success=False,
             merged=False,
+            outcome=OUTCOME_FAILED,
+            item_outcomes=_early_outcomes(selected_items, OUTCOME_FAILED, "dispatch_exception", str(e), fail_reasons),
         )
 
 
@@ -1077,6 +1197,7 @@ def run_wave_scheduler(
             items_selected=intake_result.get("items_selected", []),
             items_skipped=intake_result.get("items_skipped"),
             success=intake_result.get("success", False),
+            outcome=intake_result.get("outcome"),
         )
 
     selected_items = intake_result["selected_items"]
@@ -1096,20 +1217,26 @@ def run_wave_scheduler(
             items_selected=build_result.get("items_selected", []),
             error=build_result.get("error"),
             success=build_result.get("success", False),
+            outcome=OUTCOME_FAILED,
+            item_outcomes=build_result.get("item_outcomes"),
         )
 
     manifest = build_result["manifest"]
     failed_build_ids = build_result["failed_build_ids"]
+    failed_build_reasons = build_result.get("failed_build_reasons") or {}
     selected_ids = build_result["selected_ids"]
 
-    # ====== PHASE 5: DRY-RUN CHECK ======
-    if dry_run:
+    # ====== PHASE 5: DRY-RUN / EMPTY MANIFEST CHECK ======
+    if dry_run or not manifest.get("items"):
+        phase_out = OUTCOME_FAILED if not manifest.get("items") else (OUTCOME_PARTIAL if failed_build_ids else OUTCOME_SUCCESS)
         return emit_report(
             phase="manifest",
             wave_id=wave_id,
             items_selected=selected_ids,
             items_failed_build=failed_build_ids if failed_build_ids else None,
-            success=True,
+            success=(dry_run and phase_out == OUTCOME_SUCCESS),
+            outcome=phase_out,
+            item_outcomes=_early_outcomes(selected_items, OUTCOME_SUCCESS if dry_run else OUTCOME_FAILED, "manifest_ready" if dry_run else "manifest_build", None if dry_run else "manifest_build_failed", failed_build_reasons),
         )
 
     # ====== PHASE 6: COST CEILING CHECK (P2b: before final HALT) ======
@@ -1131,6 +1258,8 @@ def run_wave_scheduler(
             items_selected=selected_ids,
             ceiling_reason=ceiling_reason,
             success=False,
+            outcome=OUTCOME_BLOCKED,
+            item_outcomes=_early_outcomes(selected_items, OUTCOME_BLOCKED, "ceiling", ceiling_reason, failed_build_reasons),
         )
 
     # ====== PHASE 7: FINAL HALT CHECK (P2b, P4: immediately before dispatch) ======
@@ -1152,6 +1281,8 @@ def run_wave_scheduler(
             items_selected=selected_ids,
             halt_reason=halt_reason,
             success=False,
+            outcome=OUTCOME_BLOCKED,
+            item_outcomes=_early_outcomes(selected_items, OUTCOME_BLOCKED, "halt", halt_reason, failed_build_reasons),
         )
 
     # ====== PHASE 8: RUN WAVE ======
@@ -1166,6 +1297,7 @@ def run_wave_scheduler(
         wave_id=wave_id,
         failed_build_ids=failed_build_ids,
         orchestrator_backend=orchestrator_backend,
+        failed_build_reasons=failed_build_reasons,
     )
 
 
