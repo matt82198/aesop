@@ -76,7 +76,7 @@ is the project's brand). Default mode (no flag) is byte-identical to before.
 
 **wave_context.py** â€” Wave context file listing: files touched by wave agents for context display.
 
-**api/__init__.py**, **api/tracker.py**, **api/submit.py**: Mutation handlers (tracker CRUD, inbox append).
+**api/__init__.py**, **api/tracker.py**, **api/submit.py**: Mutation handlers (tracker CRUD; `api/submit.py` encodes inbox rows via `templates/transfer-v1/inbox_wire.render_row` with exclusive LF creation and `400` on empty text).
 
 ## Frontend (React 18 + Vite + TypeScript)
 

@@ -350,5 +350,61 @@ class TestHostHeaderRejectedLateBody(HostHeaderTestCase):
                          f"{len(failures)}/{self.ATTEMPTS} attempts failed; first: {failures[:3]}")
 
 
+class TestSubmitInboxWire(unittest.TestCase):
+    """ui/api/submit.py encodes multiline notes via inbox_wire and rejects empty text."""
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self._td.name)
+        if str(UI_PATH) not in sys.path:
+            sys.path.insert(0, str(UI_PATH))
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def test_submit_append_to_inbox_encodes_multiline_and_rejects_empty(self):
+        import io
+        from contextlib import redirect_stdout
+        import config
+        from api import submit
+        from tools import inbox_drain
+        from unittest.mock import patch
+
+        inbox = self.tmp_path / "ui-inbox.md"
+        seen = self.tmp_path / ".ui-inbox-seen"
+        with (patch.object(config, "INBOX_FILE", inbox),
+              patch.object(inbox_drain, "INBOX_PATH", inbox),
+              patch.object(inbox_drain, "SEEN_PATH", seen)):
+            ok, err = submit.append_to_inbox("   \n  ")
+            self.assertFalse(ok)
+            self.assertEqual(err[0], 400)
+            self.assertFalse(inbox.exists())
+
+            msg = "line1\r\nline2\u2028TEXT-JSON literal"
+            ok, err = submit.append_to_inbox(msg)
+            self.assertTrue(ok)
+            self.assertIsNone(err)
+            raw = inbox.read_bytes()
+            self.assertNotIn(b"\r", raw)
+            self.assertIn(b"TEXT-JSON ", raw)
+            self.assertEqual([text for _, text in inbox_drain.read_inbox()], [msg])
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                inbox_drain.cmd_pending()
+            self.assertIn("TEXT-JSON ", buf.getvalue())
+            self.assertEqual(len(buf.getvalue().splitlines()), 1)
+
+            with inbox.open("ab") as fh:
+                fh.write(b"- [2026-12-13T12:00:00Z] partial without newline")
+            self.assertEqual([text for _, text in inbox_drain.read_inbox()], [msg])
+            with inbox.open("ab") as fh:
+                fh.write(b"\n")
+            self.assertEqual(
+                [text for _, text in inbox_drain.read_inbox()],
+                [msg, "partial without newline"],
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

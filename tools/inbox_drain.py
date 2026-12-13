@@ -46,6 +46,9 @@ import sys
 from datetime import date
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "templates/transfer-v1"))
+from inbox_wire import parse_row, wire_body
+
 
 def load_config():
     """Load aesop.config.json if present; return dict."""
@@ -119,20 +122,25 @@ def read_inbox():
         List of (ts, text) tuples; empty list if file missing/empty.
     """
     try:
-        try:
-            content = INBOX_PATH.read_text(encoding="utf-8")
-        except FileNotFoundError:
-            return []
-        except UnicodeDecodeError:
-            content = INBOX_PATH.read_text(encoding="latin-1")
+        with INBOX_PATH.open("rb") as source:
+            raw_lines = list(source)
+    except FileNotFoundError:
+        return []
     except OSError as exc:
         raise SystemExit(f"Cannot read {INBOX_PATH.absolute()}: {exc}") from exc
 
     items = []
-    for line in content.splitlines():
-        if line.startswith("- [") and "]" in line:
-            end_bracket = line.index("]")
-            items.append((line[3:end_bracket], line[end_bracket + 2:]))
+    for raw in raw_lines:
+        if not raw.endswith(b"\n"):
+            continue
+        raw = raw[:-1].removesuffix(b"\r")
+        try:
+            line = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            line = raw.decode("latin-1")
+        row = parse_row(line)
+        if row is not None:
+            items.append(row)
     return items
 
 
@@ -186,7 +194,7 @@ def cmd_pending(count=False):
         return
 
     for ts, text in pending:
-        print(f"[{ts}] {text}")
+        print(f"[{ts}] {wire_body(text)}")
 
 
 def cmd_mark(timestamp):

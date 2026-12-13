@@ -1,0 +1,4 @@
+{
+  "line": "- [{timestamp}] {body}\n",
+  "quoted_prefix": "TEXT-JSON "
+}
