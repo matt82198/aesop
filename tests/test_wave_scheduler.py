@@ -770,7 +770,7 @@ class TestReportRealWaveShape(unittest.TestCase):
             "built": [{"slug": "item-a", "dispatched": True, "verified": True,
                        "testExit": 0, "verificationTier": 2, "filesWritten": ["f.py"]}],
             "shipped": ["item-a"],
-            "shipped_repos": [{"repo": "X", "committed": True, "sha": "abc123"}],
+            "shipped_repos": [{"repo": str(ws.REPO), "committed": True, "sha": "abc123"}],
         }
         with tempfile.TemporaryDirectory() as td:
             tracker = Path(td) / "tracker.json"
@@ -866,7 +866,7 @@ class TestReportRound2Fixes(unittest.TestCase):
         import wave_scheduler as ws
         shape = {"preflight_ok": True, "aborted": False,
                  "built": [{"slug": "item-a", "verified": True, "testExit": 0, "verificationTier": 2}],
-                 "shipped": ["item-a"], "shipped_repos": [{"repo": "X", "committed": True, "sha": "s"}]}
+                 "shipped": ["item-a"], "shipped_repos": [{"repo": str(ws.REPO), "committed": True, "sha": "s"}]}
         with tempfile.TemporaryDirectory() as td:
             tracker = self._tracker(td)
             orig_run, orig_emit = ws.run_wave, ws.emit_report
@@ -940,8 +940,7 @@ class TestWaveSchedulerOutcomeReconciliation(unittest.TestCase):
     class _ScriptedDriver(FakeDriver):
         def __init__(self, exits=None, default_exit=0, commit_exit=0, push_exit=0):
             super().__init__()
-            self.exits, self.default_exit = exits or {}, default_exit
-            self.commit_exit, self.push_exit, self.test_runs = commit_exit, push_exit, 0
+            self.exits, self.default_exit, self.commit_exit, self.push_exit, self.test_runs = exits or {}, default_exit, commit_exit, push_exit, 0
 
         def dispatch_worker(self, request: WorkerRequest) -> WorkerResult:
             res = super().dispatch_worker(request)
@@ -968,53 +967,40 @@ class TestWaveSchedulerOutcomeReconciliation(unittest.TestCase):
         p.write_text(json.dumps({"items": items}), encoding="utf-8")
         return p
 
-    def test_all_red_wave_reports_failed_not_success(self):
+    def test_all_red_green_and_partial_verify_outcomes(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
-            tr = self._tracker(td, [self._item("id-red", "feat/red", "red.py", td)])
-            drv = self._ScriptedDriver(default_exit=7)
-            rep = run_wave_scheduler(tracker_path=str(tr), max_items=1, dry_run=False, driver=drv, state_dir=Path(td) / "state")
-            after = json.loads(tr.read_text(encoding="utf-8"))["items"][0]["status"]
-        self.assertEqual(drv.test_runs, 3)
-        self.assertEqual((rep["items_selected"], rep["items_shipped"], after), (["id-red"], [], "todo"))
-        self.assertFalse(rep["success"])
-        self.assertEqual(rep["outcome"], "FAILED")
-        rec = rep["item_outcomes"][0]
-        self.assertEqual((rec["id"], rec["outcome"], rec["stage"], rec["testExit"], rec["shipped"], rec["tracker_status"]), ("id-red", "FAILED", "verify", 7, False, "todo"))
-        self.assertEqual(rec["reason"], "identical-failure-repeat")
-
-    def test_all_green_and_partial_verify_outcomes(self):
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
-            d1, d2 = Path(td) / "d1", Path(td) / "d2"
-            d1.mkdir(); d2.mkdir()
-            tr1 = self._tracker(d1, [self._item("id-ok", "feat/ok", "ok.py", d1)])
-            r1 = run_wave_scheduler(tracker_path=str(tr1), max_items=1, dry_run=False, driver=self._ScriptedDriver(), state_dir=d1 / "state")
-            self.assertTrue(r1["success"])
-            self.assertEqual((r1["outcome"], r1["item_outcomes"][0]["stage"], r1["item_outcomes"][0]["tracker_status"]), ("SUCCESS", "shipped", "in_progress"))
-            tr2 = self._tracker(d2, [self._item("id-1", "feat/ok", "ok.py", d2, "t-ok"), self._item("id-2", "feat/bad", "bad.py", d2, "t-bad")])
-            r2 = run_wave_scheduler(tracker_path=str(tr2), max_items=2, dry_run=False, driver=self._ScriptedDriver(exits={"t-ok": 0, "t-bad": 7}), state_dir=d2 / "state")
-            self.assertFalse(r2["success"])
-            self.assertEqual(r2["outcome"], "PARTIAL")
-            by_id = {r["id"]: r for r in r2["item_outcomes"]}
-            self.assertEqual((by_id["id-1"]["outcome"], by_id["id-1"]["tracker_status"]), ("SUCCESS", "in_progress"))
-            self.assertEqual((by_id["id-2"]["outcome"], by_id["id-2"]["stage"], by_id["id-2"]["tracker_status"]), ("FAILED", "verify", "todo"))
+            d0, d1, d2 = Path(td) / "d0", Path(td) / "d1", Path(td) / "d2"
+            d0.mkdir(); d1.mkdir(); d2.mkdir()
+            tr0, drv0 = self._tracker(d0, [self._item("id-red", "feat/red", "red.py", d0)]), self._ScriptedDriver(default_exit=7)
+            r0 = run_wave_scheduler(tracker_path=str(tr0), max_items=1, dry_run=False, driver=drv0, state_dir=d0 / "st")
+            self.assertEqual((drv0.test_runs, r0["items_selected"], r0["items_shipped"], json.loads(tr0.read_text(encoding="utf-8"))["items"][0]["status"], r0["success"], r0["outcome"]), (3, ["id-red"], [], "todo", False, "FAILED"))
+            rec0 = r0["item_outcomes"][0]
+            self.assertEqual((rec0["id"], rec0["outcome"], rec0["stage"], rec0["testExit"], rec0["shipped"], rec0["tracker_status"], rec0["reason"]), ("id-red", "FAILED", "verify", 7, False, "todo", "identical-failure-repeat"))
+            r1 = run_wave_scheduler(tracker_path=str(self._tracker(d1, [self._item("id-ok", "feat/ok", "ok.py", d1)])), max_items=1, dry_run=False, driver=self._ScriptedDriver(), state_dir=d1 / "st")
+            self.assertEqual((r1["success"], r1["outcome"], r1["item_outcomes"][0]["stage"], r1["item_outcomes"][0]["tracker_status"]), (True, "SUCCESS", "shipped", "in_progress"))
+            r2 = run_wave_scheduler(tracker_path=str(self._tracker(d2, [self._item("id-1", "feat/ok", "ok.py", d2, "t-ok"), self._item("id-2", "feat/bad", "bad.py", d2, "t-bad")])), max_items=2, dry_run=False, driver=self._ScriptedDriver(exits={"t-ok": 0, "t-bad": 7}), state_dir=d2 / "st")
+            by2 = {r["id"]: r for r in r2["item_outcomes"]}
+            self.assertEqual((r2["success"], r2["outcome"], by2["id-1"]["outcome"], by2["id-1"]["tracker_status"], by2["id-2"]["outcome"], by2["id-2"]["stage"], by2["id-2"]["tracker_status"]), (False, "PARTIAL", "SUCCESS", "in_progress", "FAILED", "verify", "todo"))
 
     def test_manifest_build_failures_reconciled_all_and_partial(self):
         import wave_scheduler as ws
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
-            d1, d2 = Path(td) / "d1", Path(td) / "d2"
-            d1.mkdir(); d2.mkdir()
-            orig_b, orig_r, called = ws._build_wave_manifest_with_reasons, ws.run_wave, {"n": 0}
-            tr1 = self._tracker(d1, [self._item("id-1", "feat/one", "one.py", d1)])
-            ws._build_wave_manifest_with_reasons = lambda items, drv: ({"wave_id": "w", "items": []}, ["id-1"], {"id-1": "bad"})
-            ws.run_wave = lambda **k: called.__setitem__("n", called["n"] + 1)
-            try: r_all = ws.run_wave_scheduler(tracker_path=str(tr1), max_items=1, dry_run=False, driver=self._ScriptedDriver(), state_dir=d1 / "state")
-            finally: ws._build_wave_manifest_with_reasons, ws.run_wave = orig_b, orig_r
+            d1, d2 = Path(td) / "d1", Path(td) / "d2"; d1.mkdir(); d2.mkdir()
+            orig_b, orig_r, called = ws.build_wave_manifest, ws.run_wave, {"n": 0}
+            def _fail_all(items, drv, failed_reasons=None):
+                if failed_reasons is not None: failed_reasons["id-1"] = "bad"
+                return {"wave_id": "w", "items": []}, ["id-1"]
+            def _fail_one(items, drv, failed_reasons=None):
+                if failed_reasons is not None: failed_reasons["id-2"] = "bad"
+                return {"wave_id": "w", "items": [items[0]]}, ["id-2"]
+            ws.build_wave_manifest, ws.run_wave = _fail_all, (lambda **k: called.__setitem__("n", called["n"] + 1))
+            try: r_all = ws.run_wave_scheduler(tracker_path=str(self._tracker(d1, [self._item("id-1", "feat/one", "one.py", d1)])), max_items=1, dry_run=False, driver=self._ScriptedDriver(), state_dir=d1 / "st")
+            finally: ws.build_wave_manifest, ws.run_wave = orig_b, orig_r
             self.assertEqual((called["n"], r_all["success"], r_all["outcome"], r_all["items_selected"], r_all["item_outcomes"][0]["stage"]), (0, False, "FAILED", ["id-1"], "manifest_build"))
-            tr2 = self._tracker(d2, [self._item("id-1", "feat/one", "one.py", d2), self._item("id-2", "feat/two", "two.py", d2)])
-            ws._build_wave_manifest_with_reasons = lambda items, drv: ({"wave_id": "w", "items": [items[0]]}, ["id-2"], {"id-2": "bad"})
+            ws.build_wave_manifest = _fail_one
             ws.run_wave = lambda **k: {"preflight_ok": True, "aborted": False, "built": [{"slug": "feat/one", "verified": True, "testExit": 0}], "shipped": ["feat/one"], "shipped_repos": [{"repo": str(REPO), "committed": True, "sha": "abc"}]}
-            try: r_part = ws.run_wave_scheduler(tracker_path=str(tr2), max_items=2, dry_run=False, driver=self._ScriptedDriver(), state_dir=d2 / "state")
-            finally: ws._build_wave_manifest_with_reasons, ws.run_wave = orig_b, orig_r
+            try: r_part = ws.run_wave_scheduler(tracker_path=str(self._tracker(d2, [self._item("id-1", "feat/one", "one.py", d2), self._item("id-2", "feat/two", "two.py", d2)])), max_items=2, dry_run=False, driver=self._ScriptedDriver(), state_dir=d2 / "st")
+            finally: ws.build_wave_manifest, ws.run_wave = orig_b, orig_r
             by_id = {r["id"]: r for r in r_part["item_outcomes"]}
             self.assertEqual((r_part["success"], r_part["outcome"], sorted(r_part["items_selected"]), by_id["id-1"]["outcome"], by_id["id-2"]["stage"]), (False, "PARTIAL", ["id-1", "id-2"], "SUCCESS", "manifest_build"))
 
@@ -1023,56 +1009,69 @@ class TestWaveSchedulerOutcomeReconciliation(unittest.TestCase):
         for label, kw, expected_err in [("commit", {"commit_exit": 1}, "git_commit_failed"), ("push", {"push_exit": 128}, "git_push_failed")]:
             with self.subTest(case=label), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
                 tr = self._tracker(td, [self._item("id-g", "feat/git", "g.py", td)])
-                rep = run_wave_scheduler(tracker_path=str(tr), max_items=1, dry_run=False, driver=self._ScriptedDriver(**kw), state_dir=Path(td) / "state")
-                after = json.loads(tr.read_text(encoding="utf-8"))["items"][0]["status"]
-                self.assertEqual((rep["success"], rep["outcome"], rep["items_shipped"], after), (False, "FAILED", [], "todo"))
-                self.assertEqual((rep["item_outcomes"][0]["stage"], rep["item_outcomes"][0]["reason"]), ("git_ship", expected_err))
+                rep = run_wave_scheduler(tracker_path=str(tr), max_items=1, dry_run=False, driver=self._ScriptedDriver(**kw), state_dir=Path(td) / "st")
+                self.assertEqual((rep["success"], rep["outcome"], rep["items_shipped"], json.loads(tr.read_text(encoding="utf-8"))["items"][0]["status"], rep["item_outcomes"][0]["stage"], rep["item_outcomes"][0]["reason"]), (False, "FAILED", [], "todo", "git_ship", expected_err))
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
-            d1, d2 = Path(td) / "d1", Path(td) / "d2"
-            d1.mkdir(); d2.mkdir()
-            tr1 = self._tracker(d1, [self._item("id-m1", "feat/def", "a.py", d1), {**self._item("id-m2", "feat/b", "b.py", d1), "repo": str(d2)}])
-            orig_r = ws.run_wave
+            d1, d2 = Path(td) / "d1", Path(td) / "d2"; d1.mkdir(); d2.mkdir()
+            orig_r, orig_w = ws.run_wave, ws._write_tracker_status_atomic
             ws.run_wave = lambda **k: {"preflight_ok": True, "aborted": False, "built": [{"slug": "feat/def", "verified": True, "testExit": 0}, {"slug": "feat/b", "verified": True, "testExit": 0}], "shipped": ["feat/def", "feat/b"], "shipped_repos": [{"repo": str(REPO), "committed": True, "error": "git_push_failed"}, {"repo": str(d2), "committed": True, "sha": "b2"}]}
-            try: rm = ws.run_wave_scheduler(tracker_path=str(tr1), max_items=2, dry_run=False, driver=self._ScriptedDriver(), state_dir=d1 / "state")
+            try: rm = ws.run_wave_scheduler(tracker_path=str(self._tracker(d1, [self._item("id-m1", "feat/def", "a.py", d1), {**self._item("id-m2", "feat/b", "b.py", d1), "repo": str(d2)}])), max_items=2, dry_run=False, driver=self._ScriptedDriver(), state_dir=d1 / "st")
             finally: ws.run_wave = orig_r
             by_id = {r["id"]: r for r in rm["item_outcomes"]}
             self.assertEqual((rm["outcome"], [i["slug"] for i in rm["items_shipped"]], by_id["id-m1"]["outcome"], by_id["id-m2"]["outcome"]), ("PARTIAL", ["feat/b"], "FAILED", "SUCCESS"))
-            tr2 = self._tracker(d2, [self._item("id-nr", "feat/nr", "nr.py", d2)])
             ws.run_wave = lambda **k: {"preflight_ok": True, "aborted": False, "built": [{"slug": "feat/nr", "verified": True, "testExit": 0}], "shipped": ["feat/nr"], "shipped_repos": []}
-            try: rnr = ws.run_wave_scheduler(tracker_path=str(tr2), max_items=1, dry_run=False, driver=self._ScriptedDriver(), state_dir=d2 / "state")
+            try: rnr = ws.run_wave_scheduler(tracker_path=str(self._tracker(d2, [self._item("id-nr", "feat/nr", "nr.py", d2)])), max_items=1, dry_run=False, driver=self._ScriptedDriver(), state_dir=d2 / "st")
             finally: ws.run_wave = orig_r
             self.assertEqual((rnr["success"], rnr["outcome"], rnr["items_shipped"], rnr["item_outcomes"][0]["reason"]), (False, "FAILED", [], "missing_shipped_repo_result"))
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
-            tr, orig_w = self._tracker(td, [self._item("id-t", "feat/tr", "tr.py", td)]), ws._write_tracker_status_atomic
             ws._write_tracker_status_atomic = lambda *a, **k: (False, "tracker_conflict")
-            try: rep = ws.run_wave_scheduler(tracker_path=str(tr), max_items=1, dry_run=False, driver=self._ScriptedDriver(), state_dir=Path(td) / "state")
+            try: rt = ws.run_wave_scheduler(tracker_path=str(self._tracker(td, [self._item("id-t", "feat/tr", "tr.py", td)])), max_items=1, dry_run=False, driver=self._ScriptedDriver(), state_dir=Path(td) / "st2")
             finally: ws._write_tracker_status_atomic = orig_w
-            self.assertEqual((rep["success"], rep["outcome"], rep["item_outcomes"][0]["stage"], rep["item_outcomes"][0]["tracker_status"]), (False, "FAILED", "tracker", "update_failed"))
+            self.assertEqual((rt["success"], rt["outcome"], rt["item_outcomes"][0]["stage"], rt["item_outcomes"][0]["tracker_status"]), (False, "FAILED", "tracker", "update_failed"))
 
     def test_blocked_no_work_and_invalid_only_intake_outcomes(self):
         from orchestrator_backend import FakeOrchestratorBackend
+        import wave_scheduler as ws
         block = {"verdict": "block", "evidence": ["flagged"], "confidence": 0.9, "hold_reason": "flagged"}
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             tr0 = self._tracker(td, [])
             r0 = run_wave_scheduler(tracker_path=str(tr0), max_items=1, dry_run=False, driver=self._ScriptedDriver(), state_dir=Path(td) / "s0")
-            self.assertEqual((r0["success"], r0["outcome"], r0["item_outcomes"]), (True, "NO_WORK", []))
-            tr1 = self._tracker(td, [self._item("id-inv", "feat/inv", "/etc/passwd", td)])
-            r1 = run_wave_scheduler(tracker_path=str(tr1), max_items=1, dry_run=False, driver=self._ScriptedDriver(), state_dir=Path(td) / "s1")
-            self.assertEqual((r1["success"], r1["outcome"]), (False, "FAILED"))
-            tr2 = self._tracker(td, [self._item("id-b", "feat/blk", "b.py", td)])
-            r2 = run_wave_scheduler(tracker_path=str(tr2), max_items=1, dry_run=False, driver=self._ScriptedDriver(), state_dir=Path(td) / "s2", orchestrator_backend=FakeOrchestratorBackend([block]))
-            self.assertEqual((r2["success"], r2["outcome"], r2["item_outcomes"][0]["outcome"], r2["item_outcomes"][0]["tracker_status"]), (False, "BLOCKED", "BLOCKED", "blocked"))
-            import wave_scheduler as ws
-            blk_rec = ws._reconcile_selected_items([{"id": "id-b", "slug": "feat/blk"}], {}, {"preflight_ok": True, "built": [{"slug": "feat/blk", "verified": True, "testExit": 0}]}, [], [{"slug": "feat/blk", "reason": "flagged"}], None, [], True)[0]
-            self.assertEqual((blk_rec["outcome"], blk_rec["verified"], blk_rec["testExit"]), ("BLOCKED", True, 0))
-            tr_sel = self._tracker(td, [self._item("id-sel", "feat/sel", "sel.py", td)])
-            r_sel = run_wave_scheduler(tracker_path=str(tr_sel), max_items=0, dry_run=False, driver=self._ScriptedDriver(), state_dir=Path(td) / "s2b")
-            self.assertEqual((r_sel["success"], r_sel["outcome"], r_sel.get("error")), (False, "BLOCKED", "empty_disjoint_selection"))
-            hdir = Path(td) / "s3"
-            hdir.mkdir()
-            (hdir / ".HALT").write_text(json.dumps({"reason": "manual halt"}), encoding="utf-8")
+            r1 = run_wave_scheduler(tracker_path=str(self._tracker(td, [self._item("id-inv", "feat/inv", "/etc/passwd", td)])), max_items=1, dry_run=False, driver=self._ScriptedDriver(), state_dir=Path(td) / "s1")
+            r2 = run_wave_scheduler(tracker_path=str(self._tracker(td, [self._item("id-b", "feat/blk", "b.py", td)])), max_items=1, dry_run=False, driver=self._ScriptedDriver(), state_dir=Path(td) / "s2", orchestrator_backend=FakeOrchestratorBackend([block]))
+            r_sel = run_wave_scheduler(tracker_path=str(self._tracker(td, [self._item("id-sel", "feat/sel", "sel.py", td)])), max_items=0, dry_run=False, driver=self._ScriptedDriver(), state_dir=Path(td) / "s2b")
+            hdir = Path(td) / "s3"; hdir.mkdir(); (hdir / ".HALT").write_text(json.dumps({"reason": "manual halt"}), encoding="utf-8")
             r3 = run_wave_scheduler(tracker_path=str(tr0), max_items=1, dry_run=False, driver=self._ScriptedDriver(), state_dir=hdir)
-            self.assertEqual((r3["success"], r3["outcome"]), (False, "BLOCKED"))
+            blk_rec = ws._reconcile_selected_items([{"id": "id-b", "slug": "feat/blk"}], {}, {"preflight_ok": True, "built": [{"slug": "feat/blk", "verified": True, "testExit": 0}]}, [], [{"slug": "feat/blk", "reason": "flagged"}], None, [], True)[0]
+            self.assertEqual((r0["success"], r0["outcome"], r0["item_outcomes"], r1["success"], r1["outcome"]), (True, "NO_WORK", [], False, "FAILED"))
+            self.assertEqual((r2["success"], r2["outcome"], r2["item_outcomes"][0]["outcome"], r2["item_outcomes"][0]["tracker_status"], blk_rec["outcome"], blk_rec["verified"], blk_rec["testExit"]), (False, "BLOCKED", "BLOCKED", "blocked", "BLOCKED", True, 0))
+            self.assertEqual((r_sel["success"], r_sel["outcome"], r_sel.get("error"), r3["success"], r3["outcome"]), (False, "BLOCKED", "empty_disjoint_selection", False, "BLOCKED"))
+
+    def test_per_item_outcomes_computed_once_table(self):
+        import wave_scheduler as ws
+        rows = [
+            ("cross_repo", lambda td: {"preflight_ok": True, "aborted": False, "built": [{"slug": "feat/ok", "verified": True, "testExit": 0}], "shipped": ["feat/ok"], "shipped_repos": [{"repo": str(Path(td) / "other_repo"), "committed": True, "sha": "bad"}]}, False, ("FAILED", "git_ship", "missing_shipped_repo_result", False, "todo", "FAILED", "todo", 0)),
+            ("abort_after_ship", lambda td: {"preflight_ok": True, "aborted": True, "abort_reason": "late_halt", "built": [{"slug": "feat/ok", "verified": True, "testExit": 0}], "shipped": ["feat/ok"], "shipped_repos": [{"repo": str(REPO), "committed": True, "sha": "s1"}]}, False, ("SUCCESS", "shipped", None, True, "in_progress", "PARTIAL", "in_progress", 1)),
+            ("abort_before_ship", lambda td: {"preflight_ok": True, "aborted": True, "abort_reason": "halt_pre_ship", "built": [{"slug": "feat/ok", "verified": True, "testExit": 0}], "shipped": [], "shipped_repos": []}, False, ("FAILED", "wave_abort", "halt_pre_ship", False, "todo", "FAILED", "todo", 0)),
+            ("unmapped", lambda td: {"preflight_ok": True, "aborted": False, "built": [{"slug": "feat/ok", "verified": True, "testExit": 0}], "shipped": ["feat/ok", "ghost"], "shipped_repos": [{"repo": str(REPO), "committed": True, "sha": "s2"}]}, False, ("SUCCESS", "shipped", None, True, "in_progress", "PARTIAL", "in_progress", 1)),
+            ("report_failure", lambda td: {"preflight_ok": True, "aborted": False, "built": [{"slug": "feat/ok", "verified": True, "testExit": 0}], "shipped": ["feat/ok"], "shipped_repos": [{"repo": str(REPO), "committed": True, "sha": "s3"}]}, True, ("SUCCESS", "shipped", None, True, "in_progress", "PARTIAL", "in_progress", 1)),
+        ]
+        for name, shape_fn, fail_emit, exp in rows:
+            with self.subTest(case=name), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+                (Path(td) / "other_repo").mkdir()
+                tr = self._tracker(td, [self._item("id-ok", "feat/ok", "ok.py", td)])
+                orig_r, orig_e, calls = ws.run_wave, ws.emit_report, {"n": 0}
+                def _emit(*a, **k):
+                    calls["n"] += 1
+                    if fail_emit and calls["n"] == 1 and k.get("phase") == "dispatch" and not k.get("error"):
+                        raise RuntimeError("emit_boom")
+                    return orig_e(*a, **k)
+                ws.run_wave, ws.emit_report = (lambda **k: shape_fn(td)), _emit
+                try: rep = ws.run_wave_scheduler(tracker_path=str(tr), max_items=1, dry_run=False, driver=self._ScriptedDriver(), state_dir=Path(td) / "st")
+                finally: ws.run_wave, ws.emit_report = orig_r, orig_e
+                rec = rep["item_outcomes"][0]
+                self.assertEqual((rec["outcome"], rec["stage"], rec["reason"], rec["shipped"], rec["tracker_status"], rep["outcome"], json.loads(tr.read_text(encoding="utf-8"))["items"][0]["status"], len(rep["items_shipped"])), exp, msg=f"{name}: {rep}")
+                self.assertFalse(rep["success"])
+                if name == "unmapped": self.assertEqual((rep.get("tracker_update_error"), rep.get("tracker_unmapped_slugs")), ("unmapped_slugs", ["ghost"]))
+                if fail_emit: self.assertEqual(rep.get("error"), "emit_boom")
 
 
 if __name__ == "__main__":
