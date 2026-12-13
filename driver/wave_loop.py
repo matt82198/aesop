@@ -66,6 +66,18 @@ from math import ceil
 from pathlib import Path
 from typing import Optional, Dict, Any, List, Tuple
 
+DELIVERY_STATES = (
+    "BUILT",
+    "VERIFIED",
+    "COMMITTED",
+    "PUSHED",
+    "PR_OPEN",
+    "APPROVED",
+    "MERGED",
+    "LANDING_VERIFIED",
+)
+_SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+
 # Add driver/ to path for imports.
 REPO = Path(__file__).resolve().parent.parent
 DRIVER_DIR = REPO / "driver"
@@ -1856,12 +1868,14 @@ def _try_resume_from_journal(
     try:
         test_result = driver.run_command(test_cmd, cwd=workdir)
         if test_result.exit_code == 0:
+            resumed_state = journal_entry.get("delivery_state")
             return (
                 item_index,
                 {
                     "slug": slug,
                     "dispatched": False,
                     "verified": True,
+                    "delivery_state": resumed_state if resumed_state in DELIVERY_STATES else "VERIFIED",
                     "testExit": 0,
                     "repairs": 0,
                     "error": None,
@@ -2024,6 +2038,7 @@ def _dispatch_and_journal(
             "slug": slug,
             "dispatched": dispatch_result.get("route") == "driver",
             "verified": dispatch_result.get("verified", False),
+            "delivery_state": "VERIFIED" if dispatch_result.get("verified", False) else "BUILT",
             "testExit": dispatch_result.get("testExit"),
             "repairs": 0,
             "error": dispatch_result.get("error"),
@@ -2042,6 +2057,7 @@ def _dispatch_and_journal(
         if state_dir:
             _write_journal_entry(state_dir, slug, "dispatched", {
                 "verified": item_result["verified"],
+                "delivery_state": item_result["delivery_state"],
                 "testExit": item_result["testExit"],
                 "instance_id": instance_id,
                 "filesWritten": item_result["filesWritten"],
@@ -2865,17 +2881,153 @@ def _ship_add_files(
     return files_to_add, None
 
 
+def _persist_delivery_state(
+    state_dir: Optional[str],
+    repo_path: str,
+    repo_items: List[Tuple[int, Dict[str, Any], Dict[str, Any]]],
+    state: str,
+    commit_sha: Optional[str] = None,
+    ship_error: Optional[str] = None,
+) -> None:
+    """Persist delivery_state (COMMITTED / PUSHED) on item results and journal."""
+    for _, item, item_result in repo_items:
+        item_result["delivery_state"] = state
+        if ship_error:
+            item_result["ship_error"] = ship_error
+        else:
+            item_result.pop("ship_error", None)
+        if state_dir:
+            _write_journal_entry(
+                state_dir,
+                item_result["slug"],
+                state.lower(),
+                {
+                    "verified": bool(item_result.get("verified", True)),
+                    "testExit": item_result.get("testExit", 0),
+                    "fingerprint": _item_fingerprint(item),
+                    "filesWritten": list(item_result.get("filesWritten") or []),
+                    "delivery_state": state,
+                    "commit_sha": commit_sha,
+                    "ship_error": ship_error,
+                },
+                repo=repo_path,
+            )
+
+
+def _get_head_and_branch(repo_path: str, driver: AgentDriver) -> Tuple[Optional[str], Optional[str]]:
+    """Read local HEAD 40-hex SHA and symbolic short branch name."""
+    sha_res = driver.run_command("git rev-parse HEAD", cwd=repo_path)
+    sha = (sha_res.stdout or "").strip() if sha_res.exit_code == 0 else ""
+    commit_sha = sha if _SHA40_RE.match(sha) else None
+    sym_res = driver.run_command("git symbolic-ref --quiet --short HEAD", cwd=repo_path)
+    branch = (sym_res.stdout or "").strip() if sym_res.exit_code == 0 else ""
+    return commit_sha, (branch or None)
+
+
+def _remote_branch_matches_sha(
+    repo_path: str, branch: Optional[str], commit_sha: Optional[str], driver: AgentDriver
+) -> bool:
+    """Verify origin refs/heads/<branch> equals commit_sha via git ls-remote."""
+    if not branch or not commit_sha:
+        return False
+    ls_res = driver.run_command(f"git ls-remote --heads origin {_quote_arg(branch)}", cwd=repo_path)
+    if ls_res.exit_code != 0:
+        return False
+    target_ref = f"refs/heads/{branch}"
+    for line in (ls_res.stdout or "").splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2 and parts[1] == target_ref and parts[0] == commit_sha:
+            return True
+    return False
+
+
+def _push_and_verify_remote(
+    repo_path: str,
+    repo_items: List[Tuple[int, Dict[str, Any], Dict[str, Any]]],
+    commit_sha: Optional[str],
+    branch: Optional[str],
+    driver: AgentDriver,
+    state_dir: Optional[str] = None,
+    *,
+    no_changes: bool = False,
+    retried: bool = False,
+) -> Tuple[Dict[str, Any], List[str]]:
+    """Push committed HEAD and verify remote branch SHA before marking PUSHED."""
+    if not commit_sha or not branch:
+        _persist_delivery_state(state_dir, repo_path, repo_items, "COMMITTED", commit_sha, "git_remote_verify_failed")
+        return {
+            "repo": repo_path, "committed": True, "pushed": False,
+            "delivery_state": "COMMITTED", "sha": commit_sha,
+            "error": "git_remote_verify_failed", "files_count": len(repo_items),
+        }, []
+
+    push_result = driver.run_command("git push", cwd=repo_path)
+    if push_result.exit_code != 0:
+        _persist_delivery_state(state_dir, repo_path, repo_items, "COMMITTED", commit_sha, "git_push_failed")
+        return {
+            "repo": repo_path, "committed": True, "pushed": False,
+            "delivery_state": "COMMITTED", "sha": commit_sha,
+            "error": "git_push_failed", "files_count": len(repo_items),
+        }, []
+
+    if not _remote_branch_matches_sha(repo_path, branch, commit_sha, driver):
+        _persist_delivery_state(state_dir, repo_path, repo_items, "COMMITTED", commit_sha, "git_remote_verify_failed")
+        return {
+            "repo": repo_path, "committed": True, "pushed": False,
+            "delivery_state": "COMMITTED", "sha": commit_sha,
+            "error": "git_remote_verify_failed", "files_count": len(repo_items),
+        }, []
+
+    _persist_delivery_state(state_dir, repo_path, repo_items, "PUSHED", commit_sha)
+    shipped_slugs = [item_result["slug"] for _, _, item_result in repo_items]
+    rec: Dict[str, Any] = {
+        "repo": repo_path, "committed": not no_changes, "pushed": True,
+        "delivery_state": "PUSHED", "sha": commit_sha, "files_count": len(repo_items),
+    }
+    if no_changes:
+        rec["no_changes"] = True
+        for _, _, item_result in repo_items:
+            item_result["ship_no_changes"] = True
+    if retried:
+        rec["retried_from_committed"] = True
+    return rec, shipped_slugs
+
+
+def _ensure_head_pushed(
+    repo_path: str,
+    repo_items: List[Tuple[int, Dict[str, Any], Dict[str, Any]]],
+    driver: AgentDriver,
+    state_dir: Optional[str] = None,
+) -> Tuple[Dict[str, Any], List[str]]:
+    """Verify remote branch matches HEAD on no-changes/restart; retry push if ahead."""
+    commit_sha, branch = _get_head_and_branch(repo_path, driver)
+    if _remote_branch_matches_sha(repo_path, branch, commit_sha, driver):
+        for _, _, item_result in repo_items:
+            item_result["ship_no_changes"] = True
+        _persist_delivery_state(state_dir, repo_path, repo_items, "PUSHED", commit_sha)
+        return {
+            "repo": repo_path, "committed": False, "pushed": True,
+            "no_changes": True, "delivery_state": "PUSHED",
+            "sha": commit_sha, "files_count": len(repo_items),
+        }, [item_result["slug"] for _, _, item_result in repo_items]
+    _persist_delivery_state(state_dir, repo_path, repo_items, "COMMITTED", commit_sha)
+    return _push_and_verify_remote(
+        repo_path, repo_items, commit_sha, branch, driver, state_dir,
+        no_changes=True, retried=True,
+    )
+
+
 def _ship_commit_and_push(
     repo_path: str,
     repo_items: List[Tuple[int, Dict[str, Any], Dict[str, Any]]],
     driver: AgentDriver,
+    state_dir: Optional[str] = None,
 ) -> Tuple[Dict[str, Any], List[str]]:
     """Commit and push the already-staged files for one repo.
 
     Returns:
         Tuple of (repo_ship_result, shipped_slugs).
     """
-    shipped_slugs = []
     commit_msg = f"Wave: {len(repo_items)} items verified"
     commit_cmd = f"git commit -m {_quote_arg(commit_msg)}"
     commit_result = driver.run_command(commit_cmd, cwd=repo_path)
@@ -2884,23 +3036,9 @@ def _ship_commit_and_push(
         "nothing to commit"
         in ((commit_result.stdout or "") + (commit_result.stderr or "")).lower()
     ):
-        # RS3-W N3: the staged content is ALREADY in HEAD (e.g. a prior run
-        # committed then crashed before the tracker was marked). The item
-        # is verified and its work is committed: emit a terminal shipped
-        # record instead of failing forever on re-commit.
-        for _, _, item_result in repo_items:
-            item_result["ship_no_changes"] = True
-            shipped_slugs.append(item_result["slug"])
-        return {
-            "repo": repo_path,
-            "committed": False,
-            "no_changes": True,
-            "files_count": len(repo_items),
-        }, shipped_slugs
+        return _ensure_head_pushed(repo_path, repo_items, driver, state_dir)
 
     if commit_result.exit_code != 0:
-        # UNSTAGE P3: Commit failed; run git reset to unstage the files.
-        # This prevents staged-files residue on partial failure.
         reset_result = driver.run_command("git reset", cwd=repo_path)
         unstage_ok = reset_result.exit_code == 0
 
@@ -2914,41 +3052,21 @@ def _ship_commit_and_push(
             "files_count": len(repo_items),
             "files_unstaged": unstage_ok,
             "unstage_error": None if unstage_ok else reset_result.stderr,
-        }, shipped_slugs
+        }, []
 
-    sha_result = driver.run_command("git rev-parse HEAD", cwd=repo_path)
-    commit_sha = sha_result.stdout.strip() if sha_result.exit_code == 0 else None
-
-    push_result = driver.run_command("git push", cwd=repo_path)
-    if push_result.exit_code != 0:
-        for _, _, item_result in repo_items:
-            item_result["ship_warning"] = "git_push_failed"
-            shipped_slugs.append(item_result["slug"])
-        return {
-            "repo": repo_path,
-            "committed": True,
-            "sha": commit_sha,
-            "error": "git_push_failed",
-            "files_count": len(repo_items),
-        }, shipped_slugs
-
-    for _, _, item_result in repo_items:
-        shipped_slugs.append(item_result["slug"])
-    return {
-        "repo": repo_path,
-        "committed": True,
-        "sha": commit_sha,
-        "files_count": len(repo_items),
-    }, shipped_slugs
+    commit_sha, branch = _get_head_and_branch(repo_path, driver)
+    _persist_delivery_state(state_dir, repo_path, repo_items, "COMMITTED", commit_sha)
+    return _push_and_verify_remote(repo_path, repo_items, commit_sha, branch, driver, state_dir)
 
 
 def _ship_one_repo(
     repo_path: str,
     repo_items: List[Tuple[int, Dict[str, Any], Dict[str, Any]]],
     driver: AgentDriver,
+    state_dir: Optional[str] = None,
 ) -> Tuple[Dict[str, Any], List[str]]:
     """Ship one repo's verified items: per-repo toplevel guard, stage,
-    commit, push -- or an honest no-changes terminal record.
+    commit, push -- or an honest remote-verified no-changes record.
 
     Returns:
         Tuple of (repo_ship_result, shipped_slugs).
@@ -2962,23 +3080,9 @@ def _ship_one_repo(
         return add_error, []
 
     if not files_to_add:
-        # RS3-W N3: a VERIFIED item with no files to add must still reach a
-        # TERMINAL shipped record -- otherwise the scheduler never marks
-        # the tracker and the item is re-selected, re-verified, and
-        # "succeeds" every wave, forever (recovery livelock). Nothing to
-        # commit is an honest no-op ship, not a silent drop.
-        shipped_slugs = []
-        for _, _, item_result in repo_items:
-            item_result["ship_no_changes"] = True
-            shipped_slugs.append(item_result["slug"])
-        return {
-            "repo": repo_path,
-            "committed": False,
-            "no_changes": True,
-            "files_count": len(repo_items),
-        }, shipped_slugs
+        return _ensure_head_pushed(repo_path, repo_items, driver, state_dir)
 
-    return _ship_commit_and_push(repo_path, repo_items, driver)
+    return _ship_commit_and_push(repo_path, repo_items, driver, state_dir)
 
 
 def _ship_verified_items_per_repo(
@@ -2987,6 +3091,7 @@ def _ship_verified_items_per_repo(
     result: Dict[str, Any],
     driver: AgentDriver,
     claim_ctx: "_ClaimContext",
+    state_dir: Optional[str] = None,
 ) -> bool:
     """PHASE 7: per-repo ship. Groups verified items by resolved repo and
     runs the git sequence (add, commit, push) separately for each, with the
@@ -3010,7 +3115,7 @@ def _ship_verified_items_per_repo(
     repo_ship_results = []
 
     for repo_path, repo_items in repo_to_items.items():
-        repo_result, repo_shipped = _ship_one_repo(repo_path, repo_items, driver)
+        repo_result, repo_shipped = _ship_one_repo(repo_path, repo_items, driver, state_dir)
         repo_ship_results.append(repo_result)
         shipped_items.extend(repo_shipped)
 
@@ -3253,7 +3358,7 @@ def _run_wave_inner(
     # PHASE 7: Per-repo ship (git operations, if configured)
     # ========================================================================
     if git is not None:
-        if _ship_verified_items_per_repo(git, items, result, driver, claim_ctx):
+        if _ship_verified_items_per_repo(git, items, result, driver, claim_ctx, state_dir=state_dir):
             return result
 
     return result

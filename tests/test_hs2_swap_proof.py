@@ -159,6 +159,10 @@ class ShipCapableFakeDriver(AgentDriver):
             )
         if command.strip() == "git rev-parse HEAD":
             return CommandResult(exit_code=0, stdout="f" * 40)
+        if command.strip() == "git symbolic-ref --quiet --short HEAD":
+            return CommandResult(exit_code=0, stdout="main\n")
+        if command.strip().startswith("git ls-remote --heads origin"):
+            return CommandResult(exit_code=0, stdout=f"{'f' * 40}\trefs/heads/main\n")
         if command.startswith("git"):
             return CommandResult(exit_code=0, stdout="OK")
         # The item's test command.
