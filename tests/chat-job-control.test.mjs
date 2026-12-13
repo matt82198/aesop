@@ -962,7 +962,7 @@ test('a probe that says alive and early is NOT enough on its own: the owner hand
 test('Windows coarse Date.now lagging behind precise GetProcessTimes within one 15.625ms tick still confirms live own child', async () => {
   const jc = await load();
   assert.equal(typeof jc.preciseWallNow, 'function', 'preciseWallNow helper must be exported');
-  assert.equal(jc.preciseWallNow({ coarseNow: () => T0, preciseNow: () => T0 + 14.2, platform: 'win32' }), T0 + 15);
+  assert.equal(jc.preciseWallNow({ coarseNow: () => T0, preciseNow: () => T0 + 14.2, platform: 'win32' }), T0 + 14);
   assert.equal(jc.preciseWallNow({ coarseNow: () => T0, preciseNow: () => T0 + 5000, platform: 'win32' }), T0);
   assert.equal(jc.preciseWallNow({ coarseNow: () => T0, preciseNow: () => T0 + 14.2, platform: 'linux' }), T0);
 
@@ -1002,8 +1002,16 @@ test('Windows single clock allowance: precise registration applies zero extra sk
   assert.equal(typeof jc.preciseWallSample, 'function', 'preciseWallSample helper must be exported');
   assert.deepEqual(
     jc.preciseWallSample({ coarseNow: () => T0, preciseNow: () => T0 + 14.2, platform: 'win32' }),
-    { time: T0 + 15, precise: true },
+    { time: T0 + 14, precise: true },
   );
+  // P1 (:107): an integer mtime equal to coarseNow() (coarse volume) must NOT claim precision; retain skew fallback.
+  for (const coarseMtime of [T0, T0 + 10]) {
+    const coarseVol = jc.preciseWallSample({ coarseNow: () => T0, preciseNow: () => coarseMtime, platform: 'win32' });
+    assert.deepEqual(coarseVol, { time: T0, precise: false });
+    const volSkew = jc.resolveConfirmClockSkewMs({ probeAll: jc.defaultProbeAll, platform: 'win32', registeredAtPrecise: coarseVol.precise });
+    assert.equal(volSkew, jc.WINDOWS_CLOCK_SKEW_MS);
+    assert.equal(jc.decideIdentity(alive(isoAt(T0 + 8))(), { began: coarseVol.time, owned, clockSkewMs: volSkew }).identity, 'confirmed');
+  }
   assert.deepEqual(
     jc.preciseWallSample({ coarseNow: () => T0, preciseNow: () => T0 + 5000, platform: 'win32' }),
     { time: T0, precise: false },
@@ -1086,11 +1094,10 @@ test('Windows single clock allowance: precise registration applies zero extra sk
       assert.notEqual(job.registeredAtPrecise, true);
     }
 
-    // With live synchronized kernel time (T0 + 0.2 after backward step), preciseWallSample returns T0 + 1
-    // and rejects a replacement process created 5ms later (T0 + 5).
+    // P2 (:105): floor sub-ms sample to Date.parse() ms precision so T0 + 0.2 -> T0 and rejects a T0 + 1 start.
     const afterStep = jc.preciseWallSample({ coarseNow: () => T0, preciseNow: () => T0 + 0.2, platform: 'win32' });
-    assert.deepEqual(afterStep, { time: T0 + 1, precise: true });
-    const afterStepDecision = jc.decideIdentity(alive(isoAt(T0 + 5))(), {
+    assert.deepEqual(afterStep, { time: T0, precise: true });
+    const afterStepDecision = jc.decideIdentity(alive(isoAt(T0 + 1))(), {
       began: afterStep.time,
       owned,
       clockSkewMs: jc.resolveConfirmClockSkewMs({
@@ -1100,6 +1107,19 @@ test('Windows single clock allowance: precise registration applies zero extra sk
       }),
     });
     assert.deepEqual([afterStepDecision.identity, afterStepDecision.reason], ['unconfirmed', 'started-after-registration']);
+
+    // P2 (:519): register() must forward clockSkewMs to confirm() identically to registerPending() + confirm().
+    const regSkewFile = join(tmp(), 'jobs-register-skew.jsonl');
+    const regWithSkew = await jc.register(
+      { pid: 4247, kind: 'agy', logFile: 'x', startedAt: T0, title: 'register-skew-forward' },
+      { file: regSkewFile, probeAll: batch(alive(isoAt(T0 + 8))), now: () => T0, stillOwned: owned, clockSkewMs: 10 },
+    );
+    assert.equal(regWithSkew.identity, 'confirmed');
+    const regZeroSkew = await jc.register(
+      { pid: 4248, kind: 'agy', logFile: 'x', startedAt: T0, title: 'register-skew-zero' },
+      { file: regSkewFile, probeAll: batch(alive(isoAt(T0 + 5))), now: () => T0, stillOwned: owned, clockSkewMs: 0 },
+    );
+    assert.deepEqual([regZeroSkew.identity, regZeroSkew.identityReason], ['unconfirmed', 'started-after-registration']);
 
     // Custom coarse now fallback gets one allowance (WINDOWS_CLOCK_SKEW_MS = 20), not double.
     const coarseFile = join(tmp(), 'jobs-coarse.jsonl');

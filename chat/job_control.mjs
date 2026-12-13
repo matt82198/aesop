@@ -101,8 +101,8 @@ export function preciseWallSample({
   const coarse = coarseNow();
   if (platform !== 'win32') return { time: coarse, precise: true };
   const rawPrecise = preciseNow();
-  if (!Number.isFinite(rawPrecise)) return { time: coarse, precise: false };
-  const precise = Math.max(coarse, Math.ceil(rawPrecise));
+  if (!Number.isFinite(rawPrecise) || Number.isInteger(rawPrecise)) return { time: coarse, precise: false };
+  const precise = Math.max(coarse, Math.floor(rawPrecise));
   const ahead = precise - coarse;
   return rawPrecise >= coarse - 1 && ahead <= WINDOWS_CLOCK_SKEW_MS
     ? { time: precise, precise: true }
@@ -514,9 +514,9 @@ export async function confirm(jobId, {
  * Never throws for a probe failure: an undecidable start time is recorded as unconfirmed.
  * @returns {Promise<object>}
  */
-export async function register(entry, { file = jobsPath(), probeAll = defaultProbeAll, now = preciseWallNow, stillOwned } = {}) {
+export async function register(entry, { file = jobsPath(), probeAll = defaultProbeAll, now = preciseWallNow, stillOwned, clockSkewMs } = {}) {
   const job = registerPending(entry, { file, now });
-  await confirm(job.id, { file, probeAll, now, stillOwned });
+  await confirm(job.id, { file, probeAll, now, stillOwned, clockSkewMs });
   return get(job.id, { file });
 }
 
