@@ -1282,6 +1282,21 @@ test_audit11_class_c_health_last_blocked_id_and_local_mirror() {
   if [ "$ec1" -eq 1 ] && [ "$ec2" -eq 3 ] && [ "$ec3" -eq 1 ] && [ "$ec4" -eq 1 ] && [ "$blk" = "p1/app" ] && [ "$blk_after" = "p1/app" ] && "$(_a11_py)" -c 'import json,sys; assert all(json.load(open(p)).get("cycle_completed") is False and json.load(open(p)).get("backup_health")=="FAILED" for p in sys.argv[1:])' "$TEST_DIR/c1-h.json" "$c1/state/.watchdog-health.json" "$TEST_DIR/c3-h.json" "$AESOP_FIXTURE/state/.watchdog-health.json"; then pass "AUDIT #11 Class (c): heartbeat/mirror/autodiscovery fail closed with FAILED health + disambiguated blocked marker"
   else fail "AUDIT #11 Class (c): ec1=$ec1 ec2=$ec2 ec3=$ec3 ec4=$ec4 blk='$blk' blk_after='$blk_after'"; fi
 }
+test_wip_per_dest_isolation() {
+  setup_fixture; create_mock_scanner; local d1="$TEST_DIR/d1.git" d2="$TEST_DIR/d2.git" dw="$TEST_DIR/dw" wip="backup/wip-$(date +%Y%m%d)"; git init -q --bare "$d1" && git init -q --bare "$d2" && git -C "$d1" config receive.denyNonFastForwards true && git -C "$d2" config receive.denyNonFastForwards true && mkdir -p "$TEST_DIR/cond-w/state" && _a11_git_init "$dw" "$d1" && echo base > "$dw/README.md" && git -C "$dw" add README.md && git -C "$dw" commit -q -m base && git -C "$dw" push -q -u origin HEAD:main && git -C "$dw" push -q "$d2" HEAD:refs/heads/main
+  local h=$(git -C "$dw" rev-parse HEAD); for k in 1 2; do local dk="$TEST_DIR/d$k.git" ck="$TEST_DIR/dw$k"; git clone -q -b main "$dk" "$ck" && git -C "$ck" config user.email t@e && git -C "$ck" config user.name T && echo "p$k" > "$ck/dest$k-only.txt" && git -C "$ck" add "dest$k-only.txt" && git -C "$ck" commit -q -m "w$k" && git -C "$ck" push -q origin "HEAD:refs/heads/$wip"; done
+  local w1=$(git --git-dir="$d1" rev-parse "refs/heads/$wip") w2=$(git --git-dir="$d2" rev-parse "refs/heads/$wip"); git -C "$dw" remote set-url --push origin "$d1" && git -C "$dw" remote set-url --add --push origin "$d2" && echo wip > "$dw/wip.txt"; printf '{"repos":[{"path":"%s"}]}\n' "$dw" > "$AESOP_FIXTURE/aesop.config.json"
+  AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$TEST_DIR/cond-w" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/dw.log" 2>&1; local ec=$? p1=$(git --git-dir="$d1" show -s --format=%P "refs/heads/$wip" 2>/dev/null) p2=$(git --git-dir="$d2" show -s --format=%P "refs/heads/$wip" 2>/dev/null)
+  if [ "$ec" -eq 0 ] && [ "$p1" = "$h $w1" ] && [ "$p2" = "$h $w2" ] && ! git --git-dir="$d1" cat-file -e "$w2" 2>/dev/null && ! git --git-dir="$d2" cat-file -e "$w1" 2>/dev/null; then pass "R-AUDIT-BKP-3: per-dest WIP snapshots isolate divergent prior histories"; else fail "R-AUDIT-BKP-3: WIP history leaked (ec=$ec p1='$p1' want='$h $w1' p2='$p2' want='$h $w2')"; fi
+}
+test_secondary_push_retry_after_primary_advances() {
+  setup_fixture; create_mock_scanner; local s1="$TEST_DIR/s1.git" s2="$TEST_DIR/s2.git" sr="$TEST_DIR/sr" py="$(_a11_py)" gs='import json,sys;r=json.load(open(sys.argv[1]));print(r[0]["state"] if r else "SKIP")'
+  git init -q --bare "$s1" && git init -q --bare "$s2" && mkdir -p "$TEST_DIR/cond-s/state" && _a11_git_init "$sr" "$s1" && git -C "$sr" checkout -q -b feat/s && echo s0 > "$sr/f" && git -C "$sr" add f && git -C "$sr" commit -q -m s0 && git -C "$sr" push -q -u origin feat/s && git -C "$sr" remote set-url --push origin "$s1" && git -C "$sr" remote set-url --add --push origin "$s2"
+  printf '#!/usr/bin/env bash\nexit 1\n' > "$s2/hooks/pre-receive"; chmod +x "$s2/hooks/pre-receive"; echo s1 >> "$sr/f" && git -C "$sr" commit -q -am s1; local h1=$(git -C "$sr" rev-parse HEAD); printf '{"repos":[{"path":"%s"}]}\n' "$sr" > "$AESOP_FIXTURE/aesop.config.json"
+  AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$TEST_DIR/cond-s" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/s1.log" 2>&1; local st1=$("$py" -c "$gs" "$AESOP_FIXTURE/state/.watchdog-repos.json"); AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$TEST_DIR/cond-s" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/s2.log" 2>&1; local st2=$("$py" -c "$gs" "$AESOP_FIXTURE/state/.watchdog-repos.json"); rm -f "$s2/hooks/pre-receive"
+  AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$TEST_DIR/cond-s" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/s3.log" 2>&1; local st3=$("$py" -c "$gs" "$AESOP_FIXTURE/state/.watchdog-repos.json") r2=$(git --git-dir="$s2" rev-parse --verify -q refs/heads/feat/s 2>/dev/null || true); AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$TEST_DIR/cond-s" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/s4.log" 2>&1; local st4=$("$py" -c "$gs" "$AESOP_FIXTURE/state/.watchdog-repos.json")
+  if [ "$st1" = "FAILED" ] && [ "$st2" = "FAILED" ] && [ "$st3" = "PUSHED" ] && [ "$r2" = "$h1" ] && [ "$st4" = "CLEAN" ]; then pass "R-AUDIT-BKP-3: failed secondary push retried until synced then CLEAN"; else fail "R-AUDIT-BKP-3: secondary push retry (st1=$st1 st2=$st2 st3=$st3 st4=$st4 r2='$r2' h1='$h1')"; fi
+}
 
 # ===== Run all tests =====
 
@@ -1370,6 +1385,8 @@ log "Running AUDIT #11 table tests (Classes a, b, c)..."
 test_audit11_class_a_allowlisted_diag_and_push_cleanup
 test_audit11_class_b_pinned_tuple_and_push_url_scan
 test_audit11_class_c_health_last_blocked_id_and_local_mirror
+test_wip_per_dest_isolation
+test_secondary_push_retry_after_primary_advances
 echo ""
 
 echo "=================================================="
