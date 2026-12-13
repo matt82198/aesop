@@ -682,6 +682,47 @@ class StoreFramingAndRecoveryTests(unittest.TestCase):
                 self.assertEqual(day.read_bytes(), before_day)
                 self.assertEqual((root / "store.json").read_bytes(), before_meta)
 
+    def test_f5_whitespace_only_record_before_valid_tail_refused_by_verify_load_and_append(self):
+        base_events = [("one", "2026-10-01T10:00:00Z"), ("two", "2026-10-01T11:00:00Z")]
+        for label, make_bytes in [
+            ("middle-spaces-tabs", lambda lines: lines[0] + b"\n   \t  \n" + lines[1] + b"\n"),
+            ("leading-spaces", lambda lines: b"   \n" + lines[0] + b"\n" + lines[1] + b"\n"),
+        ]:
+            with self.subTest(case=label):
+                root = self._seed("f5-" + label, base_events)
+                day = root / "events" / "2026-10-01.jsonl"
+                lines = day.read_bytes().split(b"\n")[:-1]
+                day.write_bytes(make_bytes(lines))
+                before_day = day.read_bytes()
+                before_meta = (root / "store.json").read_bytes()
+                problems = Store(root).verify()
+                self.assertTrue(any("2026-10-01.jsonl:" in p for p in problems), problems)
+                with self.assertRaises(StoreError):
+                    Store(root).load()
+                with self.assertRaises(StoreError):
+                    Store(root).append("note", "o", "three", ts="2026-10-01T12:00:00Z")
+                self.assertEqual(day.read_bytes(), before_day)
+                self.assertEqual((root / "store.json").read_bytes(), before_meta)
+
+    def test_f6_cross_day_delimiter_recovery_fsyncs_repaired_file_before_next_day_write(self):
+        from unittest import mock
+        root = self._seed("f6-fsync", [("one", "2026-10-01T10:00:00Z")])
+        day1 = root / "events" / "2026-10-01.jsonl"
+        day2 = root / "events" / "2026-10-02.jsonl"
+        day1.write_bytes(day1.read_bytes()[:-1])
+        real_fsync = os.fsync
+        observed = []
+
+        def spy_fsync(fd):
+            observed.append((day1.read_bytes().endswith(b"\n"), day2.exists()))
+            return real_fsync(fd)
+
+        with mock.patch("event_store.store.os.fsync", side_effect=spy_fsync):
+            ev2 = Store(root).append("note", "o", "two", ts="2026-10-02T09:00:00Z")
+        self.assertEqual(ev2["seq"], 2)
+        self.assertEqual(observed, [(True, False)])
+        self.assertEqual(Store(root).verify(), [])
+
 
 if __name__ == "__main__":
     unittest.main()

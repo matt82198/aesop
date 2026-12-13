@@ -346,7 +346,7 @@ class Store:
             if unterminated:
                 raise StoreError("missing trailing newline in %s" % f.name)
             for n, raw in enumerate(lines, 1):
-                if not raw or raw.endswith(b"\r"):
+                if not raw.strip() or raw.endswith(b"\r"):
                     raise StoreError("invalid record framing in %s:%d" % (f.name, n))
                 out.append(json.loads(raw.decode("utf-8")))
         return out
@@ -360,7 +360,7 @@ class Store:
         for idx, f in enumerate(files):
             lines, unterminated = self._framed_lines(f)
             for lno, raw in enumerate(lines, 1):
-                if not raw or raw.endswith(b"\r"):
+                if not raw.strip() or raw.endswith(b"\r"):
                     raise StoreError("invalid record framing in %s:%d; append refused, nothing written"
                                      % (f.name, lno))
             if unterminated and idx != len(files) - 1:
@@ -407,6 +407,7 @@ class Store:
             with open(tail_file, "ab") as rfh:
                 rfh.write(b"\n")
                 rfh.flush()
+                os.fsync(rfh.fileno())
         return last_raw, seq
 
     def _tail(self):
