@@ -55,6 +55,7 @@ _DEFAULT_KEY_ENV = "BENCH" + "_" + "API" + "_" + "KEY"
 
 # Distinct nonzero exit codes for runner stops and preflight refusals.
 EXIT_SPEND_STOP = 10
+EXIT_SPEND_NULL_TOKENS = 11
 EXIT_INFRA_STOP = 12
 EXIT_ATTEMPT_TIMEOUT = 13
 EXIT_MISSING_API_KEY = 14
@@ -95,6 +96,10 @@ class _SpendStopHalt(_RunnerHalt):
     exit_code: int = EXIT_SPEND_STOP
 
 
+class _SpendNullTokensHalt(_RunnerHalt):
+    exit_code: int = EXIT_SPEND_NULL_TOKENS
+
+
 class _AttemptTimeoutHalt(_RunnerHalt):
     exit_code: int = EXIT_ATTEMPT_TIMEOUT
 
@@ -127,17 +132,17 @@ class _SpendTracker:
                 try:
                     row = json.loads(line)
                 except json.JSONDecodeError as exc:
-                    raise _RunnerHalt(
+                    raise _SpendNullTokensHalt(
                         f"corrupt JSON in attempt log line {line_no}: {exc}"
                     ) from exc
                 if not isinstance(row, dict):
-                    raise _RunnerHalt(
+                    raise _SpendNullTokensHalt(
                         f"non-object record in attempt log line {line_no}"
                     )
                 in_tok = _as_real_int(row.get("input_tokens"))
                 out_tok = _as_real_int(row.get("output_tokens"))
                 if in_tok is None or out_tok is None or in_tok < 0 or out_tok < 0:
-                    raise _RunnerHalt(
+                    raise _SpendNullTokensHalt(
                         f"attempt log line {line_no} has null or invalid split tokens "
                         f"(input_tokens={row.get('input_tokens')!r}, "
                         f"output_tokens={row.get('output_tokens')!r}) while --spend-stop-usd is set"
@@ -961,6 +966,17 @@ def _run_bounded_repair(
                     outcome_sink.append("timeout")
                 raise _AttemptTimeoutHalt(
                     f"attempt {attempt + 1} timed out ({wall_s:.2f}s): {error}"
+                )
+
+            if spend_tracker is not None and (
+                _as_real_int(in_tok) is None or _as_real_int(out_tok) is None
+            ):
+                row_written = True
+                _append_attempt_log(attempt_log, row)
+                raise _SpendNullTokensHalt(
+                    f"attempt {attempt + 1} recorded null split tokens "
+                    f"(input_tokens={in_tok!r}, output_tokens={out_tok!r}) "
+                    "while --spend-stop-usd is set"
                 )
 
             if not tamper_reason and (ok or (files_written and not visible_test_ran_and_failed)):

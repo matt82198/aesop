@@ -223,6 +223,75 @@ def test_spend_stop_custom_prices(tmp_path, monkeypatch):
     assert rows[-1]["outcome"] == "spend_stop"
 
 
+def test_spend_stop_fails_closed_on_null_split_tokens(tmp_path, monkeypatch):
+    monkeypatch.setenv(_BENCH_KEY_VAR, "stub")
+    tasks_dir = tmp_path / "tasks"
+    _make_task_dir(tasks_dir, task_id="st_null1")
+    _make_task_dir(tasks_dir, task_id="st_null2")
+
+    # Subcase A: attempt produces null split tokens while --spend-stop-usd is active.
+    calls_a = {"n": 0}
+
+    def null_token_dispatch(driver, item, workdir=None):
+        calls_a["n"] += 1
+        return {
+            "route": "driver",
+            "ok": False,
+            "testExit": 1,
+            "filesWritten": ["calc.py"],
+            "error": "test failed with exit 1",
+            "testStdout": "FAILED\n",
+            "testStderr": "",
+        }
+
+    monkeypatch.setattr(run_seam_s, "build_driver", lambda cfg: FakeDriver(tokens=500))
+    monkeypatch.setattr(run_seam_s, "dispatch_item", null_token_dispatch)
+
+    log_a = tmp_path / "attempts-null-a.jsonl"
+    with pytest.raises(SystemExit) as exc_a:
+        run_seam_s.main([
+            "--tasks-dir", str(tasks_dir),
+            "--tiers", "claude-haiku-4-5-20251001",
+            "--repeats", "1",
+            "--repair-cap", "2",
+            "--checkpoint", str(tmp_path / "ckpt-null-a.jsonl"),
+            "--attempt-log", str(log_a),
+            "--spend-stop-usd", "10.0",
+        ])
+
+    assert exc_a.value.code == 11
+    assert calls_a["n"] == 1
+    rows_a = _read_jsonl(log_a)
+    assert len(rows_a) == 1
+    assert rows_a[0]["outcome"] != "spend_stop"
+
+    # Subcase B: pre-existing row in attempt log has null split tokens -> halts before any call.
+    calls_b = {"n": 0}
+
+    def counting_dispatch(driver, item, workdir=None):
+        calls_b["n"] += 1
+        return null_token_dispatch(driver, item, workdir)
+
+    monkeypatch.setattr(run_seam_s, "dispatch_item", counting_dispatch)
+    log_b = tmp_path / "attempts-null-b.jsonl"
+    log_b.write_text(
+        json.dumps({"input_tokens": None, "output_tokens": 50, "outcome": "pass"}) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(SystemExit) as exc_b:
+        run_seam_s.main([
+            "--tasks-dir", str(tasks_dir),
+            "--tiers", "claude-haiku-4-5-20251001",
+            "--repeats", "1",
+            "--checkpoint", str(tmp_path / "ckpt-null-b.jsonl"),
+            "--attempt-log", str(log_b),
+            "--spend-stop-usd", "10.0",
+        ])
+
+    assert exc_b.value.code == 11
+    assert calls_b["n"] == 0
+
+
 def test_infra_stop_halts_after_n_consecutive_and_resets_on_non_infra(tmp_path, monkeypatch):
     monkeypatch.setenv(_BENCH_KEY_VAR, "stub")
     tasks_dir = tmp_path / "tasks"
@@ -561,3 +630,16 @@ def test_unknown_tier_refused_before_any_call(tmp_path, monkeypatch):
     assert exc_info.value.code == 15
     assert build_calls["n"] == 0
     assert dispatch_calls["n"] == 0
+
+
+def test_stop_exit_codes_are_distinct_nonzero():
+    codes = {
+        run_seam_s.EXIT_SPEND_STOP,
+        run_seam_s.EXIT_SPEND_NULL_TOKENS,
+        run_seam_s.EXIT_INFRA_STOP,
+        run_seam_s.EXIT_ATTEMPT_TIMEOUT,
+        run_seam_s.EXIT_MISSING_API_KEY,
+        run_seam_s.EXIT_UNKNOWN_TIER,
+    }
+    assert len(codes) == 6
+    assert all(isinstance(c, int) and c > 0 and c not in (1, 2) for c in codes)
