@@ -12,9 +12,11 @@ Each case builds a real throwaway git repository in a temp dir; nothing touches 
 
 import contextlib
 import io
+import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -125,44 +127,113 @@ class TestMainWithRanges(_TwoBranchRepo):
         self.assertIn("ERROR", out)
 
 
+_MAIN_MOVED_TPL_LOCK = threading.Lock()
+
+
+def _git_in(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", *GIT_USER, *args],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+    ).stdout
+
+
+def _commit_in(repo: Path, path: str, text: str, message: str) -> None:
+    target = repo / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding="utf-8")
+    _git_in(repo, "add", "-A")
+    _git_in(repo, "commit", "-q", "-m", message)
+
+
+def _populate_main_moved_repo(repo: Path) -> None:
+    _git_in(repo, "init", "-q", "-b", "main")
+    _commit_in(repo, "base.txt", "base\n", "base")
+    _git_in(repo, "checkout", "-q", "-b", "feat")
+    _commit_in(repo, "hooks/a.sh", "echo a\n", "add a")
+    _git_in(repo, "checkout", "-q", "main")
+    _commit_in(repo, "tests/new.test.mjs", "export {};\n", "main gains a file after the fork")
+    _git_in(repo, "update-ref", "refs/remotes/origin/main", "main")
+    _git_in(repo, "checkout", "-q", "feat")
+
+
 class _MainMovedRepo(unittest.TestCase):
     """feat forks from main, then main GAINS tests/new.test.mjs (the landing during a push).
 
     origin/main is pinned to main's tip, as a fetched remote-tracking ref would be. feat adds
     hooks/a.sh. The branch's own change is therefore exactly hooks/a.sh.
+
+    On Windows, setUpClass builds an immutable template repository once per suite in an
+    isolated TemporaryDirectory and setUp materializes each test's mutable repo via
+    shutil.copytree; non-Windows platforms retain per-test git initialization unchanged.
     """
 
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        if sys.platform != "win32":
+            return
+        with _MAIN_MOVED_TPL_LOCK:
+            if cls.__dict__.get("_suite_tpl_repo") is not None:
+                return
+            td = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+            try:
+                tpl = Path(td.name) / "repo"
+                tpl.mkdir()
+                _populate_main_moved_repo(tpl)
+            except BaseException:
+                td.cleanup()
+                raise
+            cls._suite_tpl_tmp = td
+            cls._suite_tpl_repo = tpl
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            with _MAIN_MOVED_TPL_LOCK:
+                td = cls.__dict__.get("_suite_tpl_tmp")
+                cls._suite_tpl_tmp = None
+                cls._suite_tpl_repo = None
+            if td is not None:
+                td.cleanup()
+        finally:
+            super().tearDownClass()
+
     def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
-        self.repo = Path(self._tmp.name)
-        self._git("init", "-q", "-b", "main")
-        self._commit("base.txt", "base\n", "base")
-        self._git("checkout", "-q", "-b", "feat")
-        self._commit("hooks/a.sh", "echo a\n", "add a")
-        self._git("checkout", "-q", "main")
-        self._commit("tests/new.test.mjs", "export {};\n", "main gains a file after the fork")
-        self._git("update-ref", "refs/remotes/origin/main", "main")
-        self._git("checkout", "-q", "feat")
+        if sys.platform == "win32":
+            self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+            try:
+                with _MAIN_MOVED_TPL_LOCK:
+                    tpl = type(self).__dict__.get("_suite_tpl_repo")
+                if tpl is not None:
+                    self.repo = Path(self._tmp.name) / "repo"
+                    shutil.copytree(tpl, self.repo)
+                else:
+                    self.repo = Path(self._tmp.name)
+                    _populate_main_moved_repo(self.repo)
+            except BaseException:
+                self._tmp.cleanup()
+                raise
+        else:
+            self._tmp = tempfile.TemporaryDirectory()
+            try:
+                self.repo = Path(self._tmp.name)
+                _populate_main_moved_repo(self.repo)
+            except BaseException:
+                self._tmp.cleanup()
+                raise
 
     def tearDown(self):
         self._tmp.cleanup()
 
     def _git(self, *args):
-        return subprocess.run(
-            ["git", *GIT_USER, *args],
-            cwd=self.repo,
-            check=True,
-            capture_output=True,
-            encoding="utf-8",
-            errors="replace",
-        ).stdout
+        return _git_in(self.repo, *args)
 
     def _commit(self, path, text, message):
-        target = self.repo / path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(text, encoding="utf-8")
-        self._git("add", "-A")
-        self._git("commit", "-q", "-m", message)
+        _commit_in(self.repo, path, text, message)
 
 
 def _run_main_spy(argv, repo):

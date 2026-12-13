@@ -70,18 +70,12 @@ def make_anthropic_transport(
 
     def transport(payload: dict) -> dict:
         """POST to Anthropic messages API via urllib."""
-        # Look up the key from the configured env var, then the bench key, then
-        # the conventional ANTHROPIC_API_KEY — the seam study supplies the key
-        # as BENCH_API_KEY (pay-per-use), not ANTHROPIC_API_KEY.
-        api_key = (
-            os.environ.get(api_key_env)
-            or os.environ.get("BENCH_API_KEY")
-            or os.environ.get("ANTHROPIC_API_KEY")
-        )
+        # Look up ONLY the configured env var; no fallback to other env vars.
+        api_key = os.environ.get(api_key_env)
         if not api_key:
             raise RuntimeError(
-                f"No API key found ({api_key_env} / BENCH_API_KEY / ANTHROPIC_API_KEY "
-                f"all unset). Set one before running, or use a FakeTransport in tests."
+                f"No API key found ({api_key_env} unset). "
+                f"Set {api_key_env} before running, or use a FakeTransport in tests."
             )
 
         endpoint = "https://api.anthropic.com/v1/messages"

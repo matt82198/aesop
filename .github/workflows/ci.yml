@@ -145,14 +145,14 @@ jobs:
           # - bin/** (CLI entry points, npm scripts platform-specific)
           # - package.json, package-lock.json (npm, PATH handling differs)
           # - ui/web/** (vite build outputs, line ending sensitivity)
-          # - .github/workflows/** (CI configuration)
+          # - .github/workflows/** and .github/shard-timing-windows.json (CI configuration)
           # - specific tools/ files with OS-specific behavior:
           #   ci_shard_runner.py, halt.py, test_isolation_tripwire.py,
           #   remote_refs_tripwire.py, test_network_isolation.py,
           #   subprocess_common.py, encoding_lint.py, power_selftest.py,
           #   hook_preflight.py, task_cadence_check.py, build_static_dash.py,
           #   init_project.py (git-dir path resolution; Windows main-full red 38673452130)
-          if echo "$CHANGED" | grep -qE '^(daemons/|hooks/|bin/|ui/web/|\.github/workflows/)|\.ps1$|\.sh$|^package(-lock)?\.json$|^tools/(ci_shard_runner|halt|test_isolation_tripwire|remote_refs_tripwire|test_network_isolation|subprocess_common|encoding_lint|power_selftest|hook_preflight|task_cadence_check|build_static_dash|init_project)\.py$' || echo "$ADDED" | grep -qE '^tests/(test_[^/]*\.py|[^/]+\.test\.mjs|[^/]+\.sh)$'; then
+          if echo "$CHANGED" | grep -qE '^(daemons/|hooks/|bin/|ui/web/|\.github/workflows/)|^\.github/shard-timing-windows\.json$|\.ps1$|\.sh$|^package(-lock)?\.json$|^tools/(ci_shard_runner|halt|test_isolation_tripwire|remote_refs_tripwire|test_network_isolation|subprocess_common|encoding_lint|power_selftest|hook_preflight|task_cadence_check|build_static_dash|init_project)\.py$' || echo "$ADDED" | grep -qE '^tests/(test_[^/]*\.py|[^/]+\.test\.mjs|[^/]+\.sh)$'; then
             echo "windows_touched=true" >> $GITHUB_OUTPUT
           else
             echo "windows_touched=false" >> $GITHUB_OUTPUT
@@ -464,6 +464,58 @@ jobs:
         if: matrix.python-shard == 0
         run: python "$RUNNER_TEMP/gate-base/tools/secret_scan.py" .
 
+  windows-node:
+    needs: [docs-only-gate, windows-sensitive-paths]
+    # Dedicated Windows Node.js suite job so windows-shard 0 does not run Node then Python
+    # in series. Uses the identical gating as windows-shard and feeds the required `windows`
+    # aggregator check.
+    if: |
+      always() && (
+        (github.event_name == 'pull_request' && needs.windows-sensitive-paths.outputs.windows_touched == 'true') ||
+        (github.event_name != 'pull_request' && (needs.docs-only-gate.result != 'success' || needs.docs-only-gate.outputs.is_docs_only != 'true'))
+      )
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+
+      - name: Point origin/HEAD at the default branch (gate-runability base resolution)
+        run: git remote set-head origin "${{ github.event.repository.default_branch }}"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Install Python test dependencies
+        # Scaffold Node tests invoke tools/pyflakes_gate.py --update-baseline.
+        run: pip install -r requirements-ci.txt
+
+      - name: Set temporary directory
+        shell: bash
+        run: |
+          NODE_TMP="${RUNNER_TEMP:-/tmp}/windows-node"
+          mkdir -p "$NODE_TMP"
+          if command -v cygpath >/dev/null 2>&1; then
+            NODE_TMP="$(cygpath -w "$NODE_TMP")"
+          fi
+          echo "TMPDIR=$NODE_TMP" >> "$GITHUB_ENV"
+
+      - name: Run Node.js tests
+        env:
+          AESOP_TEST_CHILD_TIMEOUT_MS: '120000'
+        run: python tools/test_isolation_tripwire.py -- node --import ./tests/helpers/isolated-env.mjs --test --test-force-exit --test-timeout=180000 tests/*.test.mjs
+
   windows-shard:
     needs: [docs-only-gate, windows-sensitive-paths]
     # On pull_request, run only if Windows-sensitive paths are touched, OR if docs-only-gate
@@ -478,7 +530,8 @@ jobs:
         (github.event_name == 'pull_request' && needs.windows-sensitive-paths.outputs.windows_touched == 'true') ||
         (github.event_name != 'pull_request' && (needs.docs-only-gate.result != 'success' || needs.docs-only-gate.outputs.is_docs_only != 'true'))
       )
-    # Sharded test suite: runs Node tests (shard 0 only) and Python tests distributed 4-way
+    # Sharded test suite: Python tests distributed 4-way with Windows-specific weights
+    # (Node tests run in parallel in windows-node).
     # Excludes: shell test suite (Git Bash variance on Windows), browser proofs (Playwright setup cost)
     runs-on: windows-latest
     timeout-minutes: 15
@@ -493,7 +546,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           # On pull_request, check out the PR HEAD commit (not the merge commit).
-          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.ref }}
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
           # Full history: tests/test_ci_gate_runability.py runs the gate over the real workflows, and
           # the gate resolves the PR base branch and base sha locally (fail closed when absent). A
           # depth-1 checkout has neither, which turned main and PR runs red (2026-11-29).
@@ -534,24 +587,18 @@ jobs:
           fi
           echo "TMPDIR=$SHARD_TMP" >> "$GITHUB_ENV"
 
-      - name: Run Node.js tests (shard 0 only)
-        if: matrix.python-shard == 0
-        env:
-          AESOP_TEST_CHILD_TIMEOUT_MS: '120000'
-        run: python tools/test_isolation_tripwire.py -- node --import ./tests/helpers/isolated-env.mjs --test --test-force-exit --test-timeout=180000 tests/*.test.mjs
-
       - name: Run Python tests (shard ${{ matrix.python-shard }}/4, PYTHONUTF8=1 for Windows encoding)
         env:
           PYTHONUTF8: '1'
           PYTEST_TIMEOUT: '120'
         shell: bash
-        run: python tools/remote_refs_tripwire.py --attributed -- python tools/ci_shard_runner.py ${{ matrix.python-shard }} 4 --timing-file .github/shard-timing.json
+        run: python tools/remote_refs_tripwire.py --attributed -- python tools/ci_shard_runner.py ${{ matrix.python-shard }} 4 --timing-file .github/shard-timing-windows.json
 
   windows:
-    # Aggregator job: enforces that all windows-shard shards succeeded or were skipped.
+    # Aggregator job: enforces that windows-shard and windows-node succeeded or were skipped.
     # Keeps the required check name for branch protection (no config change needed).
     # Always reports a conclusion (success when matrix was intentionally skipped on pull_request).
-    needs: [windows-shard, windows-sensitive-paths, docs-only-gate]
+    needs: [windows-shard, windows-node, windows-sensitive-paths, docs-only-gate]
     runs-on: ubuntu-latest
     if: always()
     steps:
@@ -570,18 +617,18 @@ jobs:
             true|false) ;;
             *) echo "windows-sensitive-paths produced no usable windows_touched output (got '$WT'); failing closed"; exit 1 ;;
           esac
-          # On pull_request with no Windows-sensitive changes, windows-shard is skipped
-          # (via job-level if:). Accept ONLY that exact skip.
-          if [ "${{ github.event_name }}" = "pull_request" ] && [ "$WT" = "false" ] && [ "${{ needs.windows-shard.result }}" = "skipped" ]; then
+          # On pull_request with no Windows-sensitive changes, windows-shard and windows-node are skipped
+          # (via job-level if:). Accept ONLY when both skipped.
+          if [ "${{ github.event_name }}" = "pull_request" ] && [ "$WT" = "false" ] && [ "${{ needs.windows-shard.result }}" = "skipped" ] && [ "${{ needs.windows-node.result }}" = "skipped" ]; then
             echo "Windows-sensitive paths not touched on PR; skipped (expected)"
             exit 0
           fi
-          # On a docs-only HEAD (push/schedule), windows-shard's own if: deliberately skips it
+          # On a docs-only HEAD (push/schedule), windows-shard and windows-node deliberately skip
           # once docs-only-gate concluded success with is_docs_only=true. Accept ONLY that exact
           # path. Any other skip (e.g. docs-only-gate failed/cancelled) means Windows never ran
           # and must stay red, never a false green. On pull_request, windows_touched=true means
           # Windows-sensitive code changed even if docs-only classified it, so that skip is red.
-          if [ "${{ needs.windows-shard.result }}" = "skipped" ] && [ "${{ needs.docs-only-gate.result }}" = "success" ] && [ "${{ needs.docs-only-gate.outputs.is_docs_only }}" = "true" ]; then
+          if [ "${{ needs.windows-shard.result }}" = "skipped" ] && [ "${{ needs.windows-node.result }}" = "skipped" ] && [ "${{ needs.docs-only-gate.result }}" = "success" ] && [ "${{ needs.docs-only-gate.outputs.is_docs_only }}" = "true" ]; then
             if [ "${{ github.event_name }}" = "pull_request" ] && [ "$WT" = "true" ]; then
               echo "windows-shard skipped on a pull request while windows_touched=true; Windows never ran, failing closed"
               exit 1
@@ -589,9 +636,13 @@ jobs:
             echo "Docs-only change; windows-shard skipped by design (expected)"
             exit 0
           fi
-          # Otherwise, windows-shard ran: check its result
+          # Otherwise, Windows jobs ran: check both results
           if [ "${{ needs.windows-shard.result }}" != "success" ]; then
             echo "One or more Windows shards failed"
+            exit 1
+          fi
+          if [ "${{ needs.windows-node.result }}" != "success" ]; then
+            echo "Windows Node tests failed (result=${{ needs.windows-node.result }})"
             exit 1
           fi
 

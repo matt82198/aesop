@@ -51,20 +51,24 @@ When gh is missing/unauthed:
 """
 import json
 import os
-import re
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
 import config
+import wave_prs
 
 _CACHE_TTL_SECONDS = 5.0
+_CACHE_MAX_ENTRIES = 128
 _SUBPROCESS_TIMEOUT_SECONDS = 12
 _LOG_EXCERPT_LINES = 100
+_GIT_REPO_ENV_VARS = wave_prs._GIT_REPO_ENV_VARS
 
-# Module-level cache: {pr_number: (expires_at_epoch, payload_dict)}
-_cache: Dict[int, Tuple[float, Dict[str, Any]]] = {}
+# Module-level cache: {(root, repo, pr_number, gh): (expires_at_epoch, payload_dict)}
+_cache: Dict[Any, Tuple[float, Dict[str, Any]]] = {}
+_cache_lock = threading.Lock()
 
 
 def _gh_bin() -> str:
@@ -76,6 +80,11 @@ def _gh_bin() -> str:
     return os.environ.get("AESOP_GH_BIN", "gh")
 
 
+def _gh_cmd(*args: str) -> List[str]:
+    gh = _gh_bin()
+    return ([sys.executable, wave_prs._resolve_gh_script(gh)] if gh.lower().endswith(".py") else [gh]) + list(args)
+
+
 def _run(cmd: List[str]) -> Tuple[bool, str, str]:
     """Run a subprocess, return (ok, stdout, stderr).
 
@@ -83,9 +92,11 @@ def _run(cmd: List[str]) -> Tuple[bool, str, str]:
     decoded utf-8 with errors='replace' so undecodable bytes never raise.
     """
     try:
+        env = {k: v for k, v in os.environ.items() if k not in _GIT_REPO_ENV_VARS}
         proc = subprocess.run(
             cmd,
             cwd=str(config.AESOP_ROOT),
+            env=env,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -101,65 +112,136 @@ def _run(cmd: List[str]) -> Tuple[bool, str, str]:
     return proc.returncode == 0, proc.stdout or "", proc.stderr or ""
 
 
-def _get_branch_for_pr(pr_number: int) -> Optional[str]:
+def _get_pr_head(pr_number: int, repo: Optional[str] = None) -> Tuple[Optional[str], Optional[str]]:
+    """Get (headRefName, headRefOid) for a PR number via gh pr view.
+
+    Returns (branch, head_sha) or (None, None) if lookup fails or lacks head SHA.
+    """
+    ok, out, _err = _run(
+        _gh_cmd("pr", "view", str(pr_number), "--json", "headRefName,headRefOid")
+        + (["--repo", repo] if repo else [])
+    )
+    if not ok or not out.strip():
+        return None, None
+    try:
+        data = json.loads(out)
+    except (ValueError, TypeError):
+        return None, None
+    if not isinstance(data, dict):
+        return None, None
+    raw_branch = data.get("headRefName")
+    raw_sha = data.get("headRefOid")
+    branch = raw_branch.strip() if isinstance(raw_branch, str) and raw_branch.strip() else None
+    head_sha = raw_sha.strip().lower() if isinstance(raw_sha, str) and raw_sha.strip() else None
+    if not branch or not head_sha:
+        return None, None
+    return branch, head_sha
+
+
+def _get_branch_for_pr(pr_number: int, repo: Optional[str] = None) -> Optional[str]:
     """Get the branch name for a PR number via gh pr view.
 
     Returns the headRefName (branch) for the PR, or None if lookup fails.
     """
-    ok, out, _err = _run([
-        _gh_bin(), "pr", "view", str(pr_number),
-        "--json", "headRefName"
-    ])
-    if not ok or not out.strip():
-        return None
-    try:
-        data = json.loads(out)
-        return data.get("headRefName")
-    except (ValueError, TypeError):
-        return None
+    branch, _head_sha = _get_pr_head(pr_number, repo=repo)
+    return branch
 
 
-def _get_latest_run(branch: str) -> Optional[Dict[str, Any]]:
-    """Get the latest workflow run for a branch.
+def _first_err_line(err: str, fallback: str) -> str:
+    lines = [line.strip() for line in (err or "").splitlines() if line.strip()]
+    return lines[0] if lines else fallback
 
-    Shells: gh run list --branch <branch> --limit 1 --json id,name,status,conclusion,url
-    Returns a run object or None if lookup fails.
+
+def _get_latest_run(
+    branch: str,
+    repo: Optional[str] = None,
+    head_sha: Optional[str] = None,
+) -> Tuple[bool, Optional[str], Optional[Dict[str, Any]]]:
+    """Get the latest workflow run matching a PR's branch and head commit SHA.
+
+    Shells: gh run list --branch <branch> --commit <head_sha> --limit 20 --json databaseId,name,status,conclusion,url,headSha
+    Returns (ok, error, run) where run is None when no run matches the PR's head SHA.
     """
-    ok, out, _err = _run([
-        _gh_bin(), "run", "list", "--branch", branch,
-        "--limit", "1",
-        "--json", "id,name,status,conclusion,url"
-    ])
-    if not ok or not out.strip():
-        return None
+    target_sha = head_sha.strip().lower() if isinstance(head_sha, str) and head_sha.strip() else ""
+    if not target_sha:
+        return False, "Missing PR head commit SHA for workflow run lookup.", None
+    ok, out, err = _run(
+        _gh_cmd(
+            "run", "list",
+            "--branch", branch,
+            "--commit", target_sha,
+            "--limit", "20",
+            "--json", "databaseId,name,status,conclusion,url,headSha",
+        )
+        + (["--repo", repo] if repo else [])
+    )
+    if not ok:
+        return False, _first_err_line(err, "gh run list failed"), None
+    if not out.strip():
+        return True, None, None
     try:
         data = json.loads(out)
-        return data[0] if data else None
-    except (ValueError, TypeError, IndexError):
-        return None
+    except (ValueError, TypeError):
+        return False, "Could not parse gh run list output.", None
+    if not isinstance(data, list):
+        return False, "Invalid gh run list output.", None
+    if not data:
+        return True, None, None
+    matched_run = None
+    for raw_run in data:
+        if not isinstance(raw_run, dict):
+            return False, "Invalid gh run list entry.", None
+        if matched_run is None:
+            raw_sha = raw_run.get("headSha")
+            if isinstance(raw_sha, str) and raw_sha.strip().lower() == target_sha:
+                matched_run = raw_run
+    if matched_run is None:
+        return True, None, None
+    run = dict(matched_run)
+    run_id = run.get("databaseId")
+    if run_id is None:
+        run_id = run.get("id")
+    if run_id is None or isinstance(run_id, bool) or not str(run_id).strip():
+        return False, "gh run list returned a run without an identifier.", None
+    run["id"] = str(run_id).strip()
+    return True, None, run
 
 
-def _get_jobs_for_run(run_id: str) -> List[Dict[str, Any]]:
+def _get_jobs_for_run(run_id: Any, repo: Optional[str] = None) -> Tuple[bool, Optional[str], List[Dict[str, Any]]]:
     """Get all jobs in a run.
 
-    Shells: gh run view <run_id> --json jobs --json id,name,status,conclusion,url
-    Returns a list of job objects, or empty list if lookup fails.
+    Shells: gh run view <run_id> --json jobs
+    Returns (ok, error, jobs) with each job's identifier normalized into `id`.
     """
-    ok, out, _err = _run([
-        _gh_bin(), "run", "view", run_id,
-        "--json", "jobs"
-    ])
-    if not ok or not out.strip():
-        return []
+    ok, out, err = _run(_gh_cmd("run", "view", str(run_id), "--json", "jobs") + (["--repo", repo] if repo else []))
+    if not ok:
+        return False, _first_err_line(err, "gh run view failed"), []
+    if not out.strip():
+        return True, None, []
     try:
         data = json.loads(out)
-        # data should be {"jobs": [{...}, ...]}
-        return data.get("jobs", []) if isinstance(data, dict) else data if isinstance(data, list) else []
     except (ValueError, TypeError):
-        return []
+        return False, "Could not parse gh run view output.", []
+    raw_jobs = data.get("jobs", []) if isinstance(data, dict) else data if isinstance(data, list) else None
+    if not isinstance(raw_jobs, list):
+        return False, "Invalid gh run view jobs payload.", []
+    jobs: List[Dict[str, Any]] = []
+    for raw_job in raw_jobs:
+        if not isinstance(raw_job, dict):
+            continue
+        job = dict(raw_job)
+        job_id = job.get("databaseId")
+        if job_id is None:
+            job_id = job.get("id")
+        if job_id is not None and not isinstance(job_id, bool):
+            if isinstance(job_id, str) and job_id.strip().isdigit():
+                job_id = int(job_id.strip())
+            job["id"] = job_id
+        jobs.append(job)
+    return True, None, jobs
 
 
-def _get_job_log_excerpt(job_id: int) -> Optional[str]:
+def _get_job_log_excerpt(job_id: int, repo_slug: Optional[str] = None) -> Optional[str]:
     """Fetch the full log for a job and extract ~100-line tail excerpt.
 
     Shells: gh api repos/{owner}/{repo}/actions/jobs/{job_id}/logs
@@ -168,26 +250,18 @@ def _get_job_log_excerpt(job_id: int) -> Optional[str]:
 
     Returns the tail excerpt (plain text, utf-8 with errors='replace'), or None if fetch fails.
     """
-    # Determine owner/repo from the current repo (gh api can infer them)
-    ok, repo_info, _err = _run([
-        "git", "remote", "get-url", "origin"
-    ])
-    if not ok:
-        return None
-
-    # Try to extract owner/repo from the remote URL
-    # Supports: https://github.com/owner/repo.git or git@github.com:owner/repo.git
-    match = re.search(r'(?:github\.com[:/]|git@github\.com:)([^/]+)/([^/.]+)', repo_info)
-    if not match:
-        return None
-
-    owner, repo = match.group(1), match.group(2)
+    if repo_slug:
+        owner, repo = repo_slug.split("/", 1)
+    else:
+        ok, repo_info, _err = _run(["git", "remote", "get-url", "origin"])
+        slug = wave_prs._parse_github_repo_slug(repo_info) if ok else ""
+        if not slug:
+            return None
+        owner, repo = slug.split("/", 1)
 
     # Fetch log via gh api
     api_path = f"repos/{owner}/{repo}/actions/jobs/{job_id}/logs"
-    ok, out, _err = _run([
-        _gh_bin(), "api", api_path
-    ])
+    ok, out, _err = _run(_gh_cmd("api", api_path))
     if not ok or not out.strip():
         return None
 
@@ -197,7 +271,7 @@ def _get_job_log_excerpt(job_id: int) -> Optional[str]:
     return "\n".join(tail_lines) if tail_lines else None
 
 
-def _get_failure_details(pr_number: int) -> Tuple[bool, Optional[str], Optional[Dict[str, Any]], List[Dict[str, Any]]]:
+def _get_failure_details(pr_number: int, repo: Optional[str] = None) -> Tuple[bool, Optional[str], Optional[Dict[str, Any]], List[Dict[str, Any]]]:
     """Collect failure details for a PR.
 
     Returns: (available, error, latest_run, jobs)
@@ -206,26 +280,30 @@ def _get_failure_details(pr_number: int) -> Tuple[bool, Optional[str], Optional[
       - latest_run: run object or None
       - jobs: list of job objects with log_excerpt fields
     """
-    # Get the branch for the PR
-    branch = _get_branch_for_pr(pr_number)
-    if not branch:
-        return False, f"Could not find branch for PR #{pr_number}", None, []
+    # Get the branch and current head SHA for the PR
+    branch, head_sha = _get_pr_head(pr_number, repo=repo)
+    if not branch or not head_sha:
+        return False, f"Could not find head commit for PR #{pr_number}", None, []
 
-    # Get the latest run for the branch
-    run = _get_latest_run(branch)
+    # Get the latest run matching the PR's head commit SHA
+    run_ok, run_err, run = _get_latest_run(branch, repo=repo, head_sha=head_sha)
+    if not run_ok:
+        return False, run_err or "gh run list failed", None, []
     if not run:
-        # Could mean: no runs at all, or gh failure
-        # Assume success (no failure data to show) rather than error
         return True, None, None, []
 
     # Get all jobs in the run
-    jobs = _get_jobs_for_run(run["id"])
+    jobs_ok, jobs_err, jobs = _get_jobs_for_run(run["id"], repo=repo)
+    if not jobs_ok:
+        return False, jobs_err or "gh run view failed", None, []
 
     # For each job, fetch log excerpt if it failed
     for job in jobs:
         job_id = job.get("id")
-        if job_id and job.get("conclusion") == "failure":
-            excerpt = _get_job_log_excerpt(job_id)
+        if job_id is None:
+            job_id = job.get("databaseId")
+        if job_id is not None and not isinstance(job_id, bool) and (job.get("conclusion") or "").lower() == "failure":
+            excerpt = _get_job_log_excerpt(job_id, repo_slug=repo)
             job["log_excerpt"] = excerpt
         else:
             job["log_excerpt"] = None
@@ -233,7 +311,7 @@ def _get_failure_details(pr_number: int) -> Tuple[bool, Optional[str], Optional[
     return True, None, run, jobs
 
 
-def get_wave_failure(pr_number: int, force: bool = False) -> Dict[str, Any]:
+def get_wave_failure(pr_number: int, force: bool = False, repo: Optional[str] = None) -> Dict[str, Any]:
     """Get consolidated failure drill-down data for a PR.
 
     Shape:
@@ -248,25 +326,31 @@ def get_wave_failure(pr_number: int, force: bool = False) -> Dict[str, Any]:
 
     Cached for _CACHE_TTL_SECONDS so rapid polls don't re-run gh. Never raises.
     """
+    if repo is not None and not config.is_valid_repo_slug(repo):
+        return {"available": False, "error": "Invalid repo parameter (expected owner/repo).", "repo": repo, "pr_number": pr_number, "branch": "", "latest_run": None, "jobs": []}
     now = time.time()
-    if not force and pr_number in _cache:
-        expires, payload = _cache[pr_number]
-        if now < expires:
-            return payload
+    cache_key = (str(config.AESOP_ROOT), (repo or "").lower(), pr_number, _gh_bin())
+    with _cache_lock:
+        for k in [k for k, (exp, _) in list(_cache.items()) if now >= exp]:
+            _cache.pop(k, None)
+        cached = None if force else _cache.get(cache_key)
+    if cached is not None and now < cached[0]:
+        return cached[1]
 
     try:
-        available, error, run, jobs = _get_failure_details(pr_number)
+        available, error, run, jobs = _get_failure_details(pr_number, repo=repo)
 
         # Get branch name for the response
         branch = ""
         if run:
             # Try to infer branch from run or PR
-            branch_name = _get_branch_for_pr(pr_number)
+            branch_name = _get_branch_for_pr(pr_number, repo=repo)
             branch = branch_name or ""
 
         payload = {
             "available": available,
             "error": error,
+            "repo": repo,
             "pr_number": pr_number,
             "branch": branch,
             "latest_run": run,
@@ -277,11 +361,18 @@ def get_wave_failure(pr_number: int, force: bool = False) -> Dict[str, Any]:
         payload = {
             "available": False,
             "error": f"Internal error: {e}",
+            "repo": repo,
             "pr_number": pr_number,
             "branch": "",
             "latest_run": None,
             "jobs": [],
         }
 
-    _cache[pr_number] = (now + _CACHE_TTL_SECONDS, payload)
+    finished = time.time()
+    with _cache_lock:
+        for k in [k for k, (exp, _) in list(_cache.items()) if finished >= exp]:
+            _cache.pop(k, None)
+        while len(_cache) >= _CACHE_MAX_ENTRIES and cache_key not in _cache:
+            _cache.pop(min(_cache, key=lambda k: _cache[k][0]), None)
+        _cache[cache_key] = (finished + _CACHE_TTL_SECONDS, payload)
     return payload
