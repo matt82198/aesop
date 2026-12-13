@@ -1701,6 +1701,44 @@ class TestNoChecksIsolationAndRepoDedup(PrSweepTestCase):
 
 
 class TestReposManifestLoaderAndGuards(PrSweepTestCase):
+    def test_empty_repo_lists_rejected_but_all_excluded_manifest_is_valid(self):
+        path = Path(self._tmp.name) / "repos.json"
+        path.write_text(json.dumps([{"repo": "acme/old", "archived": True}]), encoding="utf-8")
+        self.assertEqual(self.module.load_repos_manifest(path),
+                         ([], [{"repo": "acme/old", "reason": "archived"}], []))
+        for doc in ([], {"repos": []}):
+            with self.subTest(doc=doc):
+                path.write_text(json.dumps(doc), encoding="utf-8")
+                with self.assertRaises(self.module.ManifestError):
+                    self.module.load_repos_manifest(path)
+
+    def test_unknown_pr_lifecycle_status_rejects_manifest(self):
+        path = Path(self._tmp.name) / "repos.json"
+        for field in ("status", "lifecycle_state", "state"):
+            with self.subTest(field=field):
+                repos = [{"repo": "acme/a", "prs": [{"pr": 10, field: "HELD_MAT"}]}]
+                path.write_text(json.dumps(repos), encoding="utf-8")
+                with self.assertRaises(self.module.ManifestError):
+                    self.module.load_repos_manifest(path)
+
+    def test_held_matt_disarms_unapproved_fresh_head_for_either_label_source(self):
+        listed = make_pr(11, auto_merge=False, labels=["held-matt"], head=HEAD_A)
+        fresh = make_pr(12, auto_merge=True, head=HEAD_B)
+        approved = make_pr(13, auto_merge=True, labels=["held-matt"], head=HEAD_A)
+        fake = FakeGh([listed, fresh, approved], view_by_pr={
+            11: {"headRefOid": HEAD_B, "autoMergeRequest": fresh["autoMergeRequest"], "labels": []},
+            12: {"labels": [{"name": "held-matt"}]},
+        })
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = self.run_sweep(fake, verdicts=[ledger_row(11, HEAD_A, "APPROVED"),
+                                                ledger_row(13, HEAD_A, "APPROVED")])
+        self.assertEqual(rc, 0)
+        self.assertCountEqual([call[2:4] for call in fake.calls_matching("pr", "merge")],
+                              [("11", "--disable-auto"), ("12", "--disable-auto")])
+        for num in (11, 12, 13):
+            self.assertIn("HOLD #%d (HELD_MATT" % num, out.getvalue())
+
     def test_load_repos_manifest_valid_schema_and_fail_closed_rejections(self):
         good = Path(self._tmp.name) / "repos.json"
         good.write_text(json.dumps({"default_owner": "acme", "repos": [

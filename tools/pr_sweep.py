@@ -291,6 +291,8 @@ def load_repos_manifest(path):
         rows = doc
     else:
         raise ManifestError("manifest root must be a list or an object with 'repos'")
+    if not rows:
+        raise ManifestError("manifest must contain at least one repository")
     active, excluded, held_repos, seen = [], [], [], set()
     for idx, entry in enumerate(rows):
         if not isinstance(entry, dict):
@@ -358,7 +360,7 @@ def load_repos_manifest(path):
                 p_sts = set()
                 for sf in ("status", "lifecycle_state", "state"):
                     if row.get(sf) is not None:
-                        if not isinstance(row[sf], str) or not row[sf].strip():
+                        if not isinstance(row[sf], str) or row[sf].strip().upper() not in _MANIFEST_STATUSES:
                             raise ManifestError("manifest entry %s pr #%d invalid %s" % (slug, ids[0], sf))
                         p_sts.add(row[sf].strip().upper())
                 if len(p_sts) > 1 or (p_held is True and p_sts - {"HELD_MATT"}) or (p_held is False and "HELD_MATT" in p_sts):
@@ -1030,10 +1032,6 @@ def build_plan(open_prs, repo, now, queue_path, behind_cap=DEFAULT_BEHIND_CAP,
         num = p["number"]
         if has_held_matt_label(p):
             held_matt_nums.add(num)
-            actions.append({"kind": "hold", "pr": num, "url": p.get("url", ""),
-                            "head": p.get("headRefOid", "") or "",
-                            "reason": "HELD_MATT: held for Matt"})
-            continue
         try:
             state = read_pr_state(num, repo)
         except GhError as exc:
@@ -1041,17 +1039,18 @@ def build_plan(open_prs, repo, now, queue_path, behind_cap=DEFAULT_BEHIND_CAP,
                             "reason": "gh read failed: %s" % exc})
             continue
         head = state["headRefOid"]
-        if has_held_matt_label(state):
+        if num in held_matt_nums or has_held_matt_label(state):
             held_matt_nums.add(num)
             actions.append({"kind": "hold", "pr": num, "url": p.get("url", ""), "head": head,
                             "reason": "HELD_MATT: label held-matt"})
-            continue
         approved = head_has_approving_verdict_in_ledgers(ledger_row_lists, repo, num, head)
         if state.get("autoMergeRequest"):
             if not approved:
                 disarm_nums.add(num)
                 actions.append({"kind": "disarm", "pr": num, "url": p.get("url", ""),
                                 "head": head})
+            continue
+        if num in held_matt_nums:
             continue
         fresh_base = state["baseRefName"]
         if fresh_base != trunk:
