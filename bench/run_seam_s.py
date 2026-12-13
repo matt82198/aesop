@@ -53,6 +53,7 @@ LITERAL_FEEDBACK_MAX_CHARS = 8000
 _DEFAULT_KEY_ENV = "BENCH" + "_" + "API" + "_" + "KEY"
 
 # Distinct nonzero exit codes for runner stops and preflight refusals.
+EXIT_INFRA_STOP = 12
 EXIT_ATTEMPT_TIMEOUT = 13
 EXIT_MISSING_API_KEY = 14
 EXIT_UNKNOWN_TIER = 15
@@ -464,6 +465,7 @@ def _run_bounded_repair(
     run_id: str = "",
     defer_winning_log: bool = False,
     attempt_timeout_s: Optional[float] = None,
+    outcome_sink: Optional[List[str]] = None,
 ) -> _RepairOutcome:
     """Run bounded repair loop with optional literal feedback, rule cache, and attempt log."""
     # Get owned files from task context_files.
@@ -495,6 +497,8 @@ def _run_bounded_repair(
     try:
         manifest_item = build_manifest_item(driver, dispatch_item_dict)
     except Exception as exc:
+        if outcome_sink is not None:
+            outcome_sink.append("infra_error")
         return _RepairOutcome(
             ok=False,
             worker_verdict=f"build_manifest failed: {exc}",
@@ -719,6 +723,8 @@ def _run_bounded_repair(
                 returned_model_id=ret_model,
             )
             _append_attempt_log(attempt_log, row)
+            if outcome_sink is not None:
+                outcome_sink.append("timeout")
             raise _AttemptTimeoutHalt(
                 f"attempt {attempt + 1} timed out after {wall_s:.2f}s: {exc}"
             ) from exc
@@ -743,6 +749,8 @@ def _run_bounded_repair(
                 returned_model_id=ret_model,
             )
             _append_attempt_log(attempt_log, row)
+            if outcome_sink is not None:
+                outcome_sink.append("infra_error")
             return _RepairOutcome(
                 ok=False,
                 worker_verdict=f"dispatch attempt {attempt} failed: {exc}",
@@ -773,6 +781,8 @@ def _run_bounded_repair(
                 returned_model_id=ret_model,
             )
             _append_attempt_log(attempt_log, row)
+            if outcome_sink is not None:
+                outcome_sink.append("timeout")
             raise _AttemptTimeoutHalt(
                 f"attempt {attempt + 1} exceeded timeout {attempt_timeout_s}s ({wall_s:.2f}s)"
             )
@@ -829,6 +839,8 @@ def _run_bounded_repair(
             if outcome == "timeout" and attempt_timeout_s is not None:
                 row_written = True
                 _append_attempt_log(attempt_log, row)
+                if outcome_sink is not None:
+                    outcome_sink.append("timeout")
                 raise _AttemptTimeoutHalt(
                     f"attempt {attempt + 1} timed out ({wall_s:.2f}s): {error}"
                 )
@@ -853,6 +865,8 @@ def _run_bounded_repair(
                 if not defer_winning_log:
                     row_written = True
                     _append_attempt_log(attempt_log, row)
+                    if outcome_sink is not None:
+                        outcome_sink.append(outcome)
 
                 return _RepairOutcome(
                     ok=True,
@@ -867,6 +881,9 @@ def _run_bounded_repair(
             # Failed attempt: log immediately.
             row_written = True
             _append_attempt_log(attempt_log, row)
+            if outcome_sink is not None:
+                outcome_sink.append(outcome)
+
 
             if is_infra_error:
                 return _RepairOutcome(
@@ -951,6 +968,8 @@ def _run_bounded_repair(
                         returned_model_id=ret_model,
                     ),
                 )
+                if outcome_sink is not None:
+                    outcome_sink.append("error")
             raise
 
     # All attempts exhausted, last one failed.
@@ -1069,6 +1088,7 @@ def execute_task_run(
     attempt_log: Optional[Path] = None,
     run_id: Optional[str] = None,
     attempt_timeout_s: Optional[float] = None,
+    outcome_sink: Optional[List[str]] = None,
 ) -> Result:
     """Execute one (task, tier, repeat, arm) run with bounded repair.
 
@@ -1125,6 +1145,7 @@ def execute_task_run(
                 run_id=effective_run_id,
                 defer_winning_log=True,
                 attempt_timeout_s=attempt_timeout_s,
+                outcome_sink=outcome_sink,
             )
 
             worker_ok = repair_out.ok
@@ -1152,6 +1173,8 @@ def execute_task_run(
                     winning_row = dict(repair_out.pending_winning_log)
                     winning_row["outcome"] = final_outcome
                     _append_attempt_log(attempt_log, winning_row)
+                if outcome_sink is not None:
+                    outcome_sink.append(final_outcome)
 
                 if (
                     oracle_passed
@@ -1354,6 +1377,12 @@ def main(argv: Optional[List[str]] = None):
         help="Optional JSONL path to append one record per model dispatch",
     )
     parser.add_argument(
+        "--infra-stop",
+        type=int,
+        default=3,
+        help="Halt run after N consecutive infra_error outcomes (default: 3)",
+    )
+    parser.add_argument(
         "--attempt-timeout-s",
         type=float,
         default=600.0,
@@ -1384,6 +1413,8 @@ def main(argv: Optional[List[str]] = None):
             f"(got --feedback {args.feedback} --rules {args.rules})"
         )
 
+    if args.infra_stop < 1:
+        parser.error("--infra-stop must be >= 1")
     if not math.isfinite(args.attempt_timeout_s) or args.attempt_timeout_s <= 0:
         parser.error("--attempt-timeout-s must be a finite number > 0")
 
@@ -1457,6 +1488,7 @@ def main(argv: Optional[List[str]] = None):
 
     # Main loop.
     runs_done = 0
+    consecutive_infra_errors = 0
     for task in tasks:
         for tier in tiers:
             for repeat in range(1, args.repeats + 1):
@@ -1532,6 +1564,7 @@ def main(argv: Optional[List[str]] = None):
                     f"RUN {task.task_id} {tier} repeat {repeat} arm={args.arm} "
                     f"(backend={backend_name}, applied_repair_cap={applied_repair_cap})"
                 )
+                task_outcomes: List[str] = []
                 try:
                     result = execute_task_run(
                         driver,
@@ -1546,6 +1579,7 @@ def main(argv: Optional[List[str]] = None):
                         attempt_log=args.attempt_log,
                         run_id=run_id,
                         attempt_timeout_s=args.attempt_timeout_s,
+                        outcome_sink=task_outcomes,
                     )
                 except _RunnerHalt as halt:
                     print(f"HALT: {halt}", file=sys.stderr)
@@ -1559,6 +1593,19 @@ def main(argv: Optional[List[str]] = None):
                     f"policy_cap={result.policy_repair_cap} applied_cap={result.applied_repair_cap} "
                     f"duration={result.duration_s:.1f}s"
                 )
+
+                for out in task_outcomes:
+                    if out == "infra_error":
+                        consecutive_infra_errors += 1
+                        if consecutive_infra_errors >= args.infra_stop:
+                            print(
+                                f"HALT: {consecutive_infra_errors} consecutive infra_error outcomes "
+                                f"(limit --infra-stop={args.infra_stop})",
+                                file=sys.stderr,
+                            )
+                            sys.exit(EXIT_INFRA_STOP)
+                    else:
+                        consecutive_infra_errors = 0
 
                 runs_done += 1
 

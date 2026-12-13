@@ -104,6 +104,79 @@ def _read_jsonl(path: Path) -> List[dict]:
     ]
 
 
+def test_infra_stop_halts_after_n_consecutive_and_resets_on_non_infra(tmp_path, monkeypatch):
+    monkeypatch.setenv(_BENCH_KEY_VAR, "stub")
+    tasks_dir = tmp_path / "tasks"
+    for i in range(1, 5):
+        _make_task_dir(tasks_dir, task_id=f"st_inf{i}")
+
+    # Subcase A: default --infra-stop (3) halts on 3rd consecutive infra_error.
+    calls_a = {"n": 0}
+
+    def always_infra(driver, item, workdir=None):
+        calls_a["n"] += 1
+        raise RuntimeError("transport 503 service unavailable")
+
+    monkeypatch.setattr(run_seam_s, "build_driver", lambda cfg: FakeDriver())
+    monkeypatch.setattr(run_seam_s, "dispatch_item", always_infra)
+
+    log_a = tmp_path / "attempts-infra-a.jsonl"
+    with pytest.raises(SystemExit) as exc_a:
+        run_seam_s.main([
+            "--tasks-dir", str(tasks_dir),
+            "--tiers", "claude-haiku-4-5-20251001",
+            "--repeats", "1",
+            "--repair-cap", "0",
+            "--checkpoint", str(tmp_path / "ckpt-infra-a.jsonl"),
+            "--attempt-log", str(log_a),
+        ])
+
+    assert exc_a.value.code == 12
+    assert calls_a["n"] == 3
+    rows_a = _read_jsonl(log_a)
+    assert [r["outcome"] for r in rows_a] == ["infra_error", "infra_error", "infra_error"]
+
+    # Subcase B: --infra-stop 2 resets streak on a non-infra outcome ("fail").
+    calls_b = {"n": 0}
+
+    def mixed_outcomes(driver, item, workdir=None):
+        calls_b["n"] += 1
+        if calls_b["n"] in (1, 3, 4):
+            raise RuntimeError("transport 503 service unavailable")
+        return {
+            "route": "driver",
+            "ok": False,
+            "testExit": 1,
+            "filesWritten": ["calc.py"],
+            "error": "test failed with exit 1",
+            "testStdout": "FAILED\n",
+            "testStderr": "",
+        }
+
+    monkeypatch.setattr(run_seam_s, "dispatch_item", mixed_outcomes)
+    log_b = tmp_path / "attempts-infra-b.jsonl"
+    with pytest.raises(SystemExit) as exc_b:
+        run_seam_s.main([
+            "--tasks-dir", str(tasks_dir),
+            "--tiers", "claude-haiku-4-5-20251001",
+            "--repeats", "1",
+            "--repair-cap", "0",
+            "--checkpoint", str(tmp_path / "ckpt-infra-b.jsonl"),
+            "--attempt-log", str(log_b),
+            "--infra-stop", "2",
+        ])
+
+    assert exc_b.value.code == 12
+    assert calls_b["n"] == 4
+    rows_b = _read_jsonl(log_b)
+    assert [r["outcome"] for r in rows_b] == [
+        "infra_error",
+        "fail",
+        "infra_error",
+        "infra_error",
+    ]
+
+
 def test_attempt_timeout_records_timeout_and_halts(tmp_path, monkeypatch):
     monkeypatch.setenv(_BENCH_KEY_VAR, "stub")
     tasks_dir = tmp_path / "tasks"
