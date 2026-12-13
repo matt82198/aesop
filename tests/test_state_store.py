@@ -313,5 +313,108 @@ class ApiAndExportTest(unittest.TestCase):
                 self._round_trip(real, "real")
 
 
+class IngestTransactionalValidationTest(unittest.TestCase):
+    """Wave 4 Finding #12: upfront validation, atomic batch ingest, projection check."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.db = os.path.join(self.tmp, "events.db")
+        self.api = StateAPI(self.db)
+
+    def tearDown(self):
+        import shutil
+        self.api.close()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _write_tracker(self, name: str, payload) -> str:
+        path = Path(self.tmp) / name
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        return str(path)
+
+    def test_malformed_second_item_persists_zero_events(self):
+        path = self._write_tracker(
+            "bad_second.json",
+            {"items": [{"id": "ok-1", "title": "First"}, "not-a-dict"]},
+        )
+        with self.assertRaises(TypeError):
+            ingest_tracker_json(self.api, path)
+        self.assertEqual(self.api.get("tracker"), [])
+
+    def test_missing_or_invalid_id_rejected_with_zero_events(self):
+        cases = [
+            ("missing_id", [{"title": "no id"}]),
+            ("none_id", [{"id": None, "title": "none"}]),
+            ("empty_id", [{"id": "", "title": "empty"}]),
+            ("blank_id", [{"id": "   ", "title": "blank"}]),
+            ("int_id", [{"id": 42, "title": "int"}]),
+            ("bool_id", [{"id": True, "title": "bool"}]),
+        ]
+        for label, items in cases:
+            with self.subTest(case=label):
+                path = self._write_tracker(f"{label}.json", {"items": items})
+                with self.assertRaises(ValueError):
+                    ingest_tracker_json(self.api, path)
+                self.assertEqual(self.api.get("tracker"), [])
+
+    def test_duplicate_ids_in_input_rejected_with_zero_events(self):
+        path = self._write_tracker(
+            "dup_ids.json",
+            {"items": [{"id": "dup", "title": "One"}, {"id": "dup", "title": "Two"}]},
+        )
+        with self.assertRaises(ValueError):
+            ingest_tracker_json(self.api, path)
+        self.assertEqual(self.api.get("tracker"), [])
+
+    def test_wrong_or_missing_root_keys_rejected(self):
+        cases = [
+            ("wrong_key", {"tasks": [{"id": "1", "title": "T"}]}),
+            ("empty_dict", {}),
+            ("version_only", {"version": 1}),
+            ("extra_unknown_key", {"items": [{"id": "1"}], "unknown_root": True}),
+            ("bad_version_str", {"version": "1", "items": []}),
+            ("bad_version_bool", {"version": True, "items": []}),
+            ("bad_version_zero", {"version": 0, "items": []}),
+        ]
+        for label, payload in cases:
+            with self.subTest(case=label):
+                path = self._write_tracker(f"{label}.json", payload)
+                with self.assertRaises(ValueError):
+                    ingest_tracker_json(self.api, path)
+                self.assertEqual(self.api.get("tracker"), [])
+
+    def test_projection_mismatch_against_existing_stream_rolls_back(self):
+        self.api.append("tracker", "item_created", {"id": "a", "lane": "proposed"}, "u")
+        self.api.append("tracker", "item_updated", {"id": "a", "lane": "done"}, "u")
+        path = self._write_tracker(
+            "conflict.json",
+            {"items": [{"id": "b", "lane": "todo"}, {"id": "a", "lane": "proposed"}]},
+        )
+        with self.assertRaises(ValueError):
+            ingest_tracker_json(self.api, path)
+        events = self.api.get("tracker")
+        self.assertEqual([e["version"] for e in events], [1, 2])
+        self.assertEqual([it["id"] for it in self.api.project("tracker")["items"]], ["a"])
+
+    def test_transactional_batch_ingest_matches_projection_dict_and_list(self):
+        dict_items = [
+            {"id": "i1", "title": "One", "lane": "proposed"},
+            {"id": "i2", "title": "Two", "lane": "in-progress"},
+        ]
+        path1 = self._write_tracker("dict.json", {"version": 1, "items": dict_items})
+        self.assertEqual(ingest_tracker_json(self.api, path1), 2)
+        self.assertEqual([e["version"] for e in self.api.get("tracker")], [1, 2])
+        self.assertEqual(self.api.project("tracker")["items"], dict_items)
+
+        db2 = os.path.join(self.tmp, "events_list.db")
+        api2 = StateAPI(db2)
+        try:
+            list_items = [{"id": "l1", "title": "Bare", "status": "todo"}]
+            path2 = self._write_tracker("list.json", list_items)
+            self.assertEqual(ingest_tracker_json(api2, path2), 1)
+            self.assertEqual(api2.project("tracker")["items"], list_items)
+        finally:
+            api2.close()
+
+
 if __name__ == "__main__":
     unittest.main()

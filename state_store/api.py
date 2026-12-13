@@ -63,6 +63,23 @@ class StateAPI:
         """
         return self._store.append(stream, event_type, payload, actor, expected_version)
 
+    def append_batch(
+        self,
+        stream: str,
+        events: list[tuple[str, dict]],
+        actor: str = "system",
+        expected_version: int | None = None,
+        post_verify=None,
+    ) -> list[int]:
+        """Atomically append a batch of ``(event_type, payload)`` pairs to ``stream``."""
+        return self._store.append_batch(
+            stream,
+            events,
+            actor=actor,
+            expected_version=expected_version,
+            post_verify=post_verify,
+        )
+
     def get(self, stream: str) -> list:
         """Return all events in ``stream`` ascending by version."""
         return self._store.read(stream)
