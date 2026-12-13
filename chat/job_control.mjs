@@ -28,7 +28,7 @@
 // unwired-ok: staged ahead of its caller (chat/peer_bus.mjs and chat/cli.mjs wire it in a later lane, after PR 1496).
 
 import { execFile, execFileSync } from 'node:child_process';
-import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, statSync, unlinkSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
@@ -67,66 +67,23 @@ export const REGISTER_PROBE_TOTAL_MS = 15000;
  */
 export const WINDOWS_CLOCK_SKEW_MS = 20;
 
-/**
- * Samples live Windows kernel wall time (`KeQuerySystemTimePrecise`) via an ephemeral local file stamp.
- * Unlike `performance.timeOrigin + performance.now()`, this tracks OS wall-clock adjustments immediately and
- * shares the same kernel clock domain as `GetProcessTimes`.
- */
-export function sampleWindowsKernelWallMs(dir = tmpdir()) {
-  const probe = join(dir, `.aesop-clk-${process.pid}-${randomBytes(4).toString('hex')}`);
-  let fd;
-  try {
-    fd = openSync(probe, 'wx');
-    return fstatSync(fd).mtimeMs;
-  } catch {
-    return Number.NaN;
-  } finally {
-    if (fd !== undefined) {
-      try { closeSync(fd); } catch { /* best effort */ }
-      try { unlinkSync(probe); } catch { /* best effort */ }
-    }
+function assertValidClockSkewMs(clockSkewMs) {
+  if (typeof clockSkewMs !== 'number' || !Number.isFinite(clockSkewMs) || clockSkewMs < 0) {
+    throw new RangeError(`confirm: clockSkewMs must be a non-negative finite number, got ${String(clockSkewMs)}`);
   }
+  return clockSkewMs;
 }
 
 /**
- * Samples wall-clock ms aligned with high-resolution kernel process creation times on Windows
- * when live kernel wall time agrees with coarse Date.now() within one interrupt tick; falls back to coarse Date.now()
- * with `precise: false` on unavailable/divergent readings or to coarse Date.now() on non-Windows.
+ * Resolves clock-skew tolerance once in confirm(): WINDOWS_CLOCK_SKEW_MS for real Windows probes
+ * (covering coarse Date.now() 15.625ms ticks vs precise GetProcessTimes), 0 elsewhere, or explicit clockSkewMs.
  */
-export function preciseWallSample({
-  coarseNow = Date.now,
-  preciseNow = sampleWindowsKernelWallMs,
-  platform = process.platform,
-} = {}) {
-  const coarse = coarseNow();
-  if (platform !== 'win32') return { time: coarse, precise: true };
-  const rawPrecise = preciseNow();
-  if (!Number.isFinite(rawPrecise) || Number.isInteger(rawPrecise)) return { time: coarse, precise: false };
-  const precise = Math.max(coarse, Math.floor(rawPrecise));
-  const ahead = precise - coarse;
-  return rawPrecise >= coarse - 1 && ahead <= WINDOWS_CLOCK_SKEW_MS
-    ? { time: precise, precise: true }
-    : { time: coarse, precise: false };
-}
-
-/**
- * Returns a wall-clock ms timestamp aligned with high-resolution kernel process creation times on Windows
- * when live kernel wall time agrees with coarse Date.now() within one interrupt tick; falls back to coarse Date.now()
- * on non-Windows or when the precise sample is unavailable or divergent.
- */
-export function preciseWallNow(opts = {}) {
-  return preciseWallSample(opts).time;
-}
-
-/** Resolves clock-skew tolerance once: 0 when registeredAt already used precise time; otherwise WINDOWS_CLOCK_SKEW_MS for real Windows probes. */
 export function resolveConfirmClockSkewMs({
   probeAll,
   platform = process.platform,
   clockSkewMs,
-  registeredAtPrecise = false,
 } = {}) {
-  if (registeredAtPrecise === true) return 0;
-  if (typeof clockSkewMs === 'number' && Number.isFinite(clockSkewMs) && clockSkewMs >= 0) return clockSkewMs;
+  if (clockSkewMs !== undefined) return assertValidClockSkewMs(clockSkewMs);
   if (probeAll === defaultProbeAll && platform === 'win32') return WINDOWS_CLOCK_SKEW_MS;
   return 0;
 }
@@ -397,13 +354,13 @@ function validateEntry(entry) {
  *   pgid?: number, spawnedAt?: number}} entry
  *   pgid: the process group the launcher started the worker in (the worker leads it). spawnedAt: when the launcher
  *   spawned it (recorded for audit; the decision does not use it).
- * @param {{file?: string, now?: Function}} [o] now() is the registration clock (default preciseWallNow)
+ * @param {{file?: string, now?: Function}} [o] now() is the registration clock (default Date.now)
  * @returns {object} the pending job record, with id and registeredAt
  */
-export function registerPending(entry, { file = jobsPath(), now = preciseWallNow } = {}) {
+export function registerPending(entry, { file = jobsPath(), now = Date.now } = {}) {
   validateEntry(entry);
   const { pid, kind, logFile, startedAt, title, threadId, pgid, spawnedAt } = entry;
-  const sample = now === preciseWallNow ? preciseWallSample() : { time: now(), precise: false };
+  const registeredAt = now();
   const job = {
     type: 'job',
     id: `job-${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`,
@@ -412,9 +369,8 @@ export function registerPending(entry, { file = jobsPath(), now = preciseWallNow
     logFile,
     startedAt,
     title,
-    registeredAt: sample.time,
+    registeredAt,
     identity: 'pending',
-    ...(sample.precise ? { registeredAtPrecise: true } : {}),
     ...(threadId === undefined ? {} : { threadId }),
     ...(pgid === undefined ? {} : { pgid }),
     ...(spawnedAt === undefined ? {} : { spawnedAt }),
@@ -442,6 +398,7 @@ const decisive = (answer) => !!answer && (answer.alive === true || answer.alive 
  * @returns {{identity: 'confirmed', fingerprint: string} | {identity: 'unconfirmed', reason: string}}
  */
 export function decideIdentity(answer, { began, owned, clockSkewMs = 0 }) {
+  assertValidClockSkewMs(clockSkewMs);
   if (!decisive(answer)) return { identity: 'unconfirmed', reason: 'probe-timeout' };
   if (answer.alive === false) return { identity: 'unconfirmed', reason: 'owner-gone' };
   const started = Date.parse(answer.fingerprint);
@@ -467,7 +424,7 @@ const inFlight = new Map();
 export async function confirm(jobId, {
   file = jobsPath(),
   probeAll = defaultProbeAll,
-  now = preciseWallNow,
+  now = Date.now,
   stillOwned,
   clockSkewMs,
 } = {}) {
@@ -481,6 +438,7 @@ export async function confirm(jobId, {
         ? { identity: 'confirmed', fingerprint: job.startFingerprint }
         : { identity: 'unconfirmed', reason: job.identityReason };
     }
+    const skewMs = resolveConfirmClockSkewMs({ probeAll, clockSkewMs });
     const deadline = job.registeredAt + REGISTER_PROBE_TOTAL_MS;
     let decision;
     if (now() >= deadline) {
@@ -491,11 +449,6 @@ export async function confirm(jobId, {
         const left = deadline - now();
         if (left > 0) answer = await probeOnce(probeAll, job.pid, left);
       }
-      const skewMs = resolveConfirmClockSkewMs({
-        probeAll,
-        clockSkewMs,
-        registeredAtPrecise: job.registeredAtPrecise === true,
-      });
       decision = decideIdentity(answer, { began: job.registeredAt, owned: stillOwned, clockSkewMs: skewMs });
     }
     appendLine(file, { type: 'outcome', id: jobId, ...decision, at: now() });
@@ -514,7 +467,8 @@ export async function confirm(jobId, {
  * Never throws for a probe failure: an undecidable start time is recorded as unconfirmed.
  * @returns {Promise<object>}
  */
-export async function register(entry, { file = jobsPath(), probeAll = defaultProbeAll, now = preciseWallNow, stillOwned, clockSkewMs } = {}) {
+export async function register(entry, { file = jobsPath(), probeAll = defaultProbeAll, now = Date.now, stillOwned, clockSkewMs } = {}) {
+  resolveConfirmClockSkewMs({ probeAll, clockSkewMs });
   const job = registerPending(entry, { file, now });
   await confirm(job.id, { file, probeAll, now, stillOwned, clockSkewMs });
   return get(job.id, { file });
