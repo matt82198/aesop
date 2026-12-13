@@ -366,40 +366,29 @@ class TestWindowsLinuxParity(unittest.TestCase):
 
 class _LocalOTLPCollector:
     """In-process loopback HTTP OTLP collector for offline acceptance tests."""
-
-    def __init__(self, status_code=200):
+    def __init__(self, status_code=200, response_body=b"{}", route_status=None):
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
         import threading
-
-        self.status_code, self.requests = status_code, []
+        self.status_code, self.response_body, self.route_status, self.requests = status_code, response_body, route_status or {}, []
         outer = self
-
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
                 raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
                 outer.requests.append({"path": self.path, "body": json.loads(raw.decode("utf-8")) if raw else {}})
-                self.send_response(outer.status_code)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(b"{}")
-
-            def log_message(self, format, *args):
-                return
-
+                self.send_response(outer.route_status.get(self.path, outer.status_code))
+                self.send_header("Content-Type", "application/json"); self.end_headers()
+                self.wfile.write(outer.response_body)
+            def log_message(self, format, *args): return
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self._server.server_address[1]}"
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
-
     def close(self):
-        self._server.shutdown()
-        self._server.server_close()
-        self._thread.join(timeout=5)
+        self._server.shutdown(); self._server.server_close(); self._thread.join(timeout=5)
 
 
 class TestOTLPRealDeliveryAndFailureModes(unittest.TestCase):
     """Acceptance tests for real OTLP delivery, flush, preview label, and non-zero exit."""
-
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.state_dir = Path(self.temp_dir.name) / "state"
@@ -407,98 +396,134 @@ class TestOTLPRealDeliveryAndFailureModes(unittest.TestCase):
         (self.state_dir / "heartbeats" / "watchdog").write_text(f"{int(time.time())}\n", encoding="utf-8")
         (self.state_dir / "tracker.json").write_text(json.dumps({"items": [{"id": "i1", "status": "done"}]}), encoding="utf-8")
         (self.state_dir / "orchestrator-status.json").write_text(
-            json.dumps({"phase": "verify", "activity": "otlp", "updated_at": datetime.now(timezone.utc).isoformat()}),
-            encoding="utf-8",
-        )
-
-    def tearDown(self):
-        self.temp_dir.cleanup()
-
+            json.dumps({"phase": "verify", "activity": "otlp", "updated_at": datetime.now(timezone.utc).isoformat()}), encoding="utf-8")
+    def tearDown(self): self.temp_dir.cleanup()
     def _run_cli(self, args, env_extra=None):
         import subprocess
-        env = os.environ.copy()
-        env.pop("OTEL_EXPORTER_OTLP_ENDPOINT", None)
-        if env_extra:
-            env.update(env_extra)
-        return subprocess.run(
-            [sys.executable, str(repo_root / "tools" / "otel_sink.py")] + args,
-            capture_output=True, encoding="utf-8", errors="replace", env=env, timeout=20,
-        )
+        env = {k: v for k, v in os.environ.items() if k != "OTEL_EXPORTER_OTLP_ENDPOINT"}
+        if env_extra: env.update(env_extra)
+        return subprocess.run([sys.executable, str(repo_root / "tools" / "otel_sink.py")] + args,
+                              capture_output=True, encoding="utf-8", errors="replace", env=env, timeout=20)
 
     def test_local_collector_receives_spans_events_and_metrics_and_cli_exits_0(self):
-        collector = _LocalOTLPCollector(status_code=200)
-        self.addCleanup(collector.close)
-        sink = OTelSink(state_dir=self.state_dir, endpoint=collector.url, dry_run=False)
-        sink.ingest_all()
+        collector = _LocalOTLPCollector(200); self.addCleanup(collector.close)
+        sink = OTelSink(state_dir=self.state_dir, endpoint=collector.url, dry_run=False); sink.ingest_all()
         parent = SpanContext("wave.run", 1700000000.0, 1700000002.5, {"wave": 4, "ok": True})
         parent.add_event(SpanContext("lane.done", 1700000001.0, 1700000001.5, {"lane": "a"}))
         sink.add_span(parent)
         sink.add_metric(Metric("gate.runs", 3, "counter", 1700000002.0, {"gate": "py"}))
         sink.add_metric(Metric("phase.sec", 1.5, "histogram", 1700000002.0, {"phase": "fix"}))
         out = sink.export()
-        self.assertTrue(sink.last_export_ok, out)
-        self.assertTrue(out.startswith("VERIFIED:"), out)
+        self.assertTrue(sink.last_export_ok and out.startswith("VERIFIED:"), out)
         by_path = {r["path"]: r for r in collector.requests}
         spans = {s["name"]: s for s in by_path["/v1/traces"]["body"]["resourceSpans"][0]["scopeSpans"][0]["spans"]}
-        self.assertEqual(spans["wave.run"]["events"][0]["name"], "lane.done")
         metrics = {m["name"]: m for m in by_path["/v1/metrics"]["body"]["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]}
-        self.assertIn("sum", metrics["gate.runs"])
-        self.assertIn("histogram", metrics["phase.sec"])
+        self.assertEqual(spans["wave.run"]["events"][0]["name"], "lane.done")
+        self.assertTrue("sum" in metrics["gate.runs"] and "histogram" in metrics["phase.sec"])
         collector.requests.clear()
         proc = self._run_cli(["--endpoint", collector.url, "--state-dir", str(self.state_dir)])
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("VERIFIED:", proc.stdout)
-        self.assertEqual({r["path"] for r in collector.requests}, {"/v1/traces", "/v1/metrics"})
+        self.assertTrue(proc.returncode == 0 and "VERIFIED:" in proc.stdout and {r["path"] for r in collector.requests} == {"/v1/traces", "/v1/metrics"}, proc.stderr)
 
-    def test_cli_exits_nonzero_when_endpoint_missing_or_unreachable_or_503(self):
+    def test_cli_exits_nonzero_and_dry_run_sdk_checks(self):
         import socket
-        proc_missing = self._run_cli(["--state-dir", str(self.state_dir)])
-        self.assertNotEqual(proc_missing.returncode, 0)
-        self.assertIn("ERROR:", proc_missing.stderr + proc_missing.stdout)
-        bad_collector = _LocalOTLPCollector(status_code=503)
-        self.addCleanup(bad_collector.close)
-        proc_503 = self._run_cli(["--endpoint", bad_collector.url, "--state-dir", str(self.state_dir)])
-        self.assertNotEqual(proc_503.returncode, 0)
-        self.assertIn("ERROR:", proc_503.stderr + proc_503.stdout)
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.bind(("127.0.0.1", 0))
-            closed_port = sock.getsockname()[1]
-        proc_down = self._run_cli(["--endpoint", f"http://127.0.0.1:{closed_port}", "--state-dir", str(self.state_dir)])
-        self.assertNotEqual(proc_down.returncode, 0)
-        self.assertIn("ERROR:", proc_down.stderr + proc_down.stdout)
-
-    def test_injected_exporter_flushes_and_fails_closed_when_flush_false(self):
-        from tools.otel_sink import FakeExporter
-        ok_exp = FakeExporter()
-        sink = OTelSink(state_dir=self.state_dir, dry_run=False, exporter=ok_exp)
-        sink.ingest_all()
-        out = sink.export()
-        self.assertTrue(sink.last_export_ok and out.startswith("VERIFIED:") and ok_exp.flushed and ok_exp.shut_down)
-        self.assertGreater(len(ok_exp.spans), 0)
-
-        class FailingFlushExporter(FakeExporter):
-            def force_flush(self):
-                return False
-
-        bad_sink = OTelSink(state_dir=self.state_dir, dry_run=False, exporter=FailingFlushExporter())
-        bad_sink.ingest_all()
-        bad_out = bad_sink.export()
-        self.assertFalse(bad_sink.last_export_ok)
-        self.assertTrue(bad_out.startswith("ERROR:"), bad_out)
-
-    def test_dry_run_labels_preview_and_sends_zero_requests(self):
-        collector = _LocalOTLPCollector(status_code=200)
-        self.addCleanup(collector.close)
-        proc = self._run_cli(["--dry-run", "--state-dir", str(self.state_dir)], env_extra={"OTEL_EXPORTER_OTLP_ENDPOINT": collector.url})
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("PREVIEW", proc.stdout)
-        self.assertEqual(collector.requests, [])
-
-    def test_sdk_check_requires_opentelemetry_sdk_not_api_only(self):
         from unittest.mock import patch
+        bad_collector, ok_collector = _LocalOTLPCollector(503), _LocalOTLPCollector(200)
+        self.addCleanup(bad_collector.close); self.addCleanup(ok_collector.close)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0)); closed_url = f"http://127.0.0.1:{sock.getsockname()[1]}"
+        for extra in ([], ["--endpoint", closed_url], ["--endpoint", bad_collector.url]):
+            proc = self._run_cli(extra + ["--state-dir", str(self.state_dir)])
+            self.assertTrue(proc.returncode != 0 and "ERROR:" in proc.stderr + proc.stdout, (extra, proc.stderr))
+        dry = self._run_cli(["--dry-run", "--state-dir", str(self.state_dir)], env_extra={"OTEL_EXPORTER_OTLP_ENDPOINT": ok_collector.url})
+        self.assertTrue(dry.returncode == 0 and "PREVIEW" in dry.stdout and ok_collector.requests == [])
         with patch.dict(sys.modules, {"opentelemetry.sdk": None, "opentelemetry.sdk.trace": None}):
-            sink = OTelSink(state_dir=self.state_dir, dry_run=True)
-            self.assertFalse(sink._sdk_available)
+            self.assertFalse(OTelSink(state_dir=self.state_dir, dry_run=True)._sdk_available)
+
+    def test_delivery_failure_modes_and_sdk_parity_table(self):
+        import enum, types
+        from unittest.mock import patch
+        from tools.otel_sink import FakeExporter
+
+        class Result(enum.Enum):
+            SUCCESS = 0
+            FAILURE = 1
+
+        # 1. HTTP 200 partialSuccess & invalid JSON fail closed; metrics-only skips /v1/traces
+        for body in (b'{"partialSuccess":{"rejectedSpans":1}}', b'{"partialSuccess":{"rejectedDataPoints":"2"}}',
+                     b'{"partialSuccess":{"rejectedSpans":["1"]}}', b'{"partialSuccess":{"errorMessage":"dropped"}}', b"not-json"):
+            col = _LocalOTLPCollector(200, response_body=body); self.addCleanup(col.close)
+            s = OTelSink(state_dir=self.state_dir, endpoint=col.url, dry_run=False); s.ingest_all()
+            out = s.export()
+            self.assertTrue(not s.last_export_ok and out.startswith("ERROR:"), (body, out))
+        col_m = _LocalOTLPCollector(200, route_status={"/v1/traces": 500}); self.addCleanup(col_m.close)
+        s_m = OTelSink(state_dir=self.state_dir, endpoint=col_m.url, dry_run=False)
+        s_m.add_metric(Metric("only.metric", 1, "gauge", 1700000000.0))
+        out_m = s_m.export()
+        self.assertTrue(s_m.last_export_ok and out_m.startswith("VERIFIED:") and [r["path"] for r in col_m.requests] == ["/v1/metrics"])
+
+        # 2. Injected exporter: return values checked (SUCCESS.value==0 != False); shutdown runs in finally
+        for name, overrides, ok in (
+            ("ok_enum", {"export_spans": lambda self, sp: Result.SUCCESS, "export_metrics": lambda self, mt: Result.SUCCESS}, True),
+            ("span_false", {"export_spans": lambda self, sp: False}, False),
+            ("span_fail", {"export_spans": lambda self, sp: Result.FAILURE}, False),
+            ("metric_false", {"export_metrics": lambda self, mt: False}, False),
+            ("flush_false", {"force_flush": lambda self: False}, False),
+            ("shut_false", {"shutdown": lambda self: (setattr(self, "shut_down", True) or False)}, False),
+        ):
+            exp = type(f"Exp_{name}", (FakeExporter,), overrides)()
+            s = OTelSink(state_dir=self.state_dir, dry_run=False, exporter=exp); s.ingest_all()
+            out = s.export()
+            self.assertTrue(s.last_export_ok is ok and exp.shut_down and out.startswith("VERIFIED:" if ok else "ERROR:"), (name, out))
+
+        # 3. SDK path: observed export FAILURE/raise fails closed even when force_flush() is True; parent ctx + shutdown
+        def _flush_list(items, payload):
+            for it in items:
+                try: it.exporter.export(payload)
+                except Exception: pass
+            return True
+
+        for mode, ok in (("ok", True), ("span_fail", False), ("metric_raise", False)):
+            calls = {"starts": [], "shut_t": False, "shut_m": False}
+            procs, readers = [], []
+            def _mk_tracer():
+                return types.SimpleNamespace(
+                    add_span_processor=procs.append,
+                    get_tracer=lambda _: types.SimpleNamespace(start_span=lambda nm, **kw: (
+                        calls["starts"].append((nm, kw.get("context"))) or types.SimpleNamespace(name=nm, add_event=lambda *a, **k: None, end=lambda **k: None))),
+                    force_flush=lambda: _flush_list(procs, ["s"]),
+                    shutdown=lambda: (calls.__setitem__("shut_t", True) or True),
+                )
+            def _mk_meter(metric_readers):
+                readers.extend(metric_readers)
+                return types.SimpleNamespace(
+                    get_meter=lambda _: types.SimpleNamespace(create_gauge=lambda n: types.SimpleNamespace(set=lambda *a, **k: None)),
+                    force_flush=lambda: _flush_list(readers, ["m"]),
+                    shutdown=lambda: (calls.__setitem__("shut_m", True) or True),
+                )
+            def _m_exp(batch):
+                if mode == "metric_raise": raise RuntimeError("grpc down")
+                return Result.SUCCESS
+            mods = {n: types.ModuleType(n) for n in ("opentelemetry", "opentelemetry.sdk", "opentelemetry.exporter",
+                    "opentelemetry.exporter.otlp", "opentelemetry.exporter.otlp.proto", "opentelemetry.exporter.otlp.proto.grpc")}
+            mods.update({
+                "opentelemetry.trace": types.SimpleNamespace(set_span_in_context=lambda sp: f"ctx:{sp.name}"),
+                "opentelemetry.sdk.trace": types.SimpleNamespace(TracerProvider=_mk_tracer),
+                "opentelemetry.sdk.trace.export": types.SimpleNamespace(BatchSpanProcessor=lambda e: types.SimpleNamespace(exporter=e)),
+                "opentelemetry.exporter.otlp.proto.grpc.trace_exporter": types.SimpleNamespace(
+                    OTLPSpanExporter=lambda endpoint: types.SimpleNamespace(export=lambda b: Result.FAILURE if mode == "span_fail" else Result.SUCCESS)),
+                "opentelemetry.sdk.metrics": types.SimpleNamespace(MeterProvider=_mk_meter),
+                "opentelemetry.sdk.metrics.export": types.SimpleNamespace(PeriodicExportingMetricReader=lambda e: types.SimpleNamespace(exporter=e)),
+                "opentelemetry.exporter.otlp.proto.grpc.metric_exporter": types.SimpleNamespace(
+                    OTLPMetricExporter=lambda endpoint: types.SimpleNamespace(export=_m_exp)),
+            })
+            with patch.dict(sys.modules, mods):
+                s = OTelSink(state_dir=self.state_dir, endpoint="grpc://collector:4317", dry_run=False)
+                p = SpanContext("root", 10.0, 12.0)
+                s.add_span(p); s.add_span(SpanContext("child", 11.0, 11.5, parent_span=p))
+                s.add_metric(Metric("g", 1, "gauge", 11.0))
+                out = s.export()
+            self.assertTrue(s.last_export_ok is ok and calls["shut_t"] and calls["shut_m"], (mode, out))
+            self.assertTrue(calls["starts"] == [("root", None), ("child", "ctx:root")] and out.startswith("VERIFIED:" if ok else "ERROR:"), (mode, out))
 
 
 if __name__ == "__main__":
