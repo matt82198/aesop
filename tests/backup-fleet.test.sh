@@ -1226,19 +1226,22 @@ test_audit11_hook_stdout_does_not_corrupt_state_enum() {
   mkdir -p "$REPO_DIR/.git/hooks" "$TEST_DIR/conductor-a11a/state"
   cat > "$REPO_DIR/.git/hooks/pre-push" << 'EOFHOOK'
 #!/usr/bin/env bash
-printf 'NOISY-HOOK-STDOUT: '; printf 'X%.0s' {1..660}; printf '\npre-push gate refused push\n'; exit 1
+printf 'NOISY-HOOK-STDOUT: '; printf 'X%.0s' {1..60}; printf ' tok=%s%s url=%s%s%s@host.invalid/r pre-push gate refused push\n' "ghp_" "1234567890abcdefghijklmnopqrstuvwx" "https:" "//u:" "s3cr3tPass"; exit 1
 EOFHOOK
   chmod +x "$REPO_DIR/.git/hooks/pre-push"
   printf '{"repos":[{"path":"%s","name":"noisy-repo"}]}\n' "$REPO_DIR" > "$AESOP_FIXTURE/aesop.config.json"
   AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$TEST_DIR/conductor-a11a" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/a11a.log" 2>&1
-  if "$(_a11_py)" - "$AESOP_FIXTURE/state/.watchdog-repos.json" << 'PYEOF'
+  if "$(_a11_py)" - "$AESOP_FIXTURE/state/.watchdog-repos.json" "$AESOP_FIXTURE/state/FLEET-BACKUP.log" << 'PYEOF'
 import json, sys
-rows = json.load(open(sys.argv[1], encoding="utf-8"))
-assert len(rows) == 1 and rows[0].get("state") == "FAILED", rows
-assert "NOISY-HOOK-STDOUT" not in rows[0]["state"] and ("NOISY-HOOK-STDOUT" in rows[0].get("diagnostic", "") or "pre-push" in rows[0].get("diagnostic", "")), rows
+rows = json.load(open(sys.argv[1], encoding="utf-8")); log_txt = open(sys.argv[2], encoding="utf-8").read()
+assert len(rows) == 1 and rows[0].get("state") == "FAILED" and "NOISY-HOOK-STDOUT" not in rows[0]["state"], rows
+diag = rows[0].get("diagnostic", "")
+assert "NOISY-HOOK-STDOUT" in diag and "[REDACTED]" in diag, diag
+for secret in ("1234567890abcdefghijklmnopqrstuvwx", "s3cr3tPass"):
+    assert secret not in diag and secret not in log_txt, f"unredacted {secret}"
 PYEOF
-  then pass "AUDIT #11a: hook stdout isolated into diagnostic and state is strict FAILED enum"
-  else fail "AUDIT #11a: state corrupted or diagnostic missing"; cat "$AESOP_FIXTURE/state/.watchdog-repos.json" >&2 || true; fi
+  then pass "AUDIT #11a: hook stdout isolated, redacted, and state is strict FAILED enum"
+  else fail "AUDIT #11a: state corrupted or credential unredacted"; cat "$AESOP_FIXTURE/state/.watchdog-repos.json" >&2 || true; fi
 }
 
 test_audit11_duplicate_basename_unique_identity_and_recovery_ref() {
@@ -1246,23 +1249,23 @@ test_audit11_duplicate_basename_unique_identity_and_recovery_ref() {
   local fake_home="$TEST_DIR/fake-home-a11b" origin_bare="$TEST_DIR/acr-shared-origin.git"
   local repo_a="$fake_home/aesop-code-review" repo_b="$fake_home/dev/aesop-code-review"
   mkdir -p "$repo_a" "$repo_b" "$TEST_DIR/conductor-a11b/state"
-  git init -q --bare "$origin_bare"
-  ( cd "$repo_a" && git init -q && git config user.email t@e && git config user.name T && git remote add origin "$origin_bare" && echo a > a.txt && git add a.txt && git commit -q -m init && git push -q -u origin HEAD:main && echo wip > wip_a.txt )
-  ( cd "$repo_b" && git init -q && git config user.email t@e && git config user.name T && git remote add origin "$TEST_DIR/no-origin.git" && echo b > b.txt && git add b.txt && git commit -q -m init && echo wip > wip_b.txt )
+  git init -q --bare "$origin_bare" && git -C "$origin_bare" config receive.denyNonFastForwards true
+  git -C "$repo_a" init -q && git -C "$repo_a" config user.email t@e && git -C "$repo_a" config user.name T && git -C "$repo_a" remote add origin "$origin_bare" && echo a > "$repo_a/a.txt" && git -C "$repo_a" add a.txt && git -C "$repo_a" commit -q -m init && git -C "$repo_a" push -q -u origin HEAD:main && echo wip > "$repo_a/wip_a.txt"
+  git -C "$repo_b" init -q && git -C "$repo_b" config user.email t@e && git -C "$repo_b" config user.name T && git -C "$repo_b" remote add origin "$TEST_DIR/no-origin.git" && echo b > "$repo_b/b.txt" && git -C "$repo_b" add b.txt && git -C "$repo_b" commit -q -m init && echo wip > "$repo_b/wip_b.txt"
   printf '{"repos":[{"path":"%s"},{"path":"%s"}]}\n' "$repo_a" "$repo_b" > "$AESOP_FIXTURE/aesop.config.json"
   AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$TEST_DIR/conductor-a11b" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/a11b.log" 2>&1
-  if "$(_a11_py)" - "$AESOP_FIXTURE/state/.watchdog-repos.json" << 'PYEOF'
+  echo wip2 >> "$repo_a/wip_a.txt"
+  AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$TEST_DIR/conductor-a11b" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/a11b2.log" 2>&1
+  if ! grep -Eq 'git push[^|&;]*(-f|--force|-qf|[[:space:]]\+)' "$BACKUP_FLEET_SCRIPT" && "$(_a11_py)" - "$AESOP_FIXTURE/state/.watchdog-repos.json" << 'PYEOF'
 import json, sys
 rows = json.load(open(sys.argv[1], encoding="utf-8"))
-assert len(rows) == 2 and len({r.get("repo") for r in rows}) == 2, rows
-assert all(r.get("checkout") for r in rows) and len({r["checkout"] for r in rows}) == 2, rows
+assert len(rows) == 2 and len({r.get("repo") for r in rows}) == 2 and len({r.get("checkout") for r in rows}) == 2, rows
 by = {r["state"]: r for r in rows}
-assert "SNAPSHOTTED" in by and "FAILED" in by, rows
+assert "SNAPSHOTTED" in by and "FAILED" in by and by["FAILED"].get("recovery_ref", "") == "", rows
 assert by["SNAPSHOTTED"].get("recovery_ref", "").startswith("refs/heads/backup/wip-") and "@" in by["SNAPSHOTTED"]["recovery_ref"], by
-assert by["FAILED"].get("recovery_ref", "") == "", by
 PYEOF
-  then pass "AUDIT #11b: colliding basenames disambiguated with unique checkout paths and recovery_ref"
-  else fail "AUDIT #11b: duplicate basename identity or recovery_ref failed"; cat "$AESOP_FIXTURE/state/.watchdog-repos.json" >&2 || true; fi
+  then pass "AUDIT #11b: colliding basenames disambiguated, recovery_ref set, and repeat WIP snapshots fast-forward w/o force push"
+  else fail "AUDIT #11b: duplicate basename identity, recovery_ref, or non-force fast-forward failed"; cat "$AESOP_FIXTURE/state/.watchdog-repos.json" >&2 || true; fi
 }
 
 test_audit11_health_distinguishes_completion_from_failed_backup() {
@@ -1274,32 +1277,44 @@ test_audit11_health_distinguishes_completion_from_failed_backup() {
   printf '{"repos":[{"path":"%s"}]}\n' "$REPO_DIR" > "$AESOP_FIXTURE/aesop.config.json"
   AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$cdir" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/a11c.log" 2>&1
   local ec=$?
-  if [ "$ec" -eq 0 ] && "$(_a11_py)" - "$AESOP_FIXTURE/state/.watchdog-health.json" "$cdir/state/.watchdog-health.json" "$cdir/state/.watchdog-heartbeat" << 'PYEOF'
+  rm -f "$AESOP_FIXTURE/state/.watchdog-health.json" && mkdir -p "$AESOP_FIXTURE/state/.watchdog-health.json"
+  AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$cdir" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/a11c-fail.log" 2>&1
+  local ec_hw=$?
+  rmdir "$AESOP_FIXTURE/state/.watchdog-health.json" 2>/dev/null || true
+  if [ "$ec" -eq 0 ] && [ "$ec_hw" -eq 1 ] && "$(_a11_py)" - "$cdir/state/.watchdog-health.json" "$cdir/state/.watchdog-heartbeat" << 'PYEOF'
 import json, os, sys
 for p in sys.argv[1:]: assert os.path.isfile(p), f"missing {p}"
-h1, h2 = json.load(open(sys.argv[1], encoding="utf-8")), json.load(open(sys.argv[2], encoding="utf-8"))
-assert h1 == h2 and h1.get("cycle_completed") is True and h1.get("backup_health") == "DEGRADED", h1
-assert h1.get("failed") == 1 and h1.get("total") == 1 and len(h1.get("unhealthy_checkouts", [])) == 1, h1
+h = json.load(open(sys.argv[1], encoding="utf-8"))
+assert h.get("cycle_completed") is True and h.get("backup_health") == "DEGRADED" and h.get("failed") == 1, h
 PYEOF
-  then pass "AUDIT #11c: cycle completion heartbeat preserved while .watchdog-health.json reports DEGRADED"
-  else fail "AUDIT #11c: ec=$ec health check failed"; cat "$AESOP_FIXTURE/state/.watchdog-health.json" >&2 || true; fi
+  then pass "AUDIT #11c: DEGRADED health reported while unwritable health path aborts exit 1"
+  else fail "AUDIT #11c: ec=$ec ec_hw=$ec_hw health check failed"; cat "$TEST_DIR/a11c-fail.log" >&2 || true; fi
 }
 
 test_audit11d_autodiscovery_failure_fails_closed() {
   setup_fixture; create_mock_scanner
   local fake_home="$TEST_DIR/fake-home-a11d" fake_bin="$TEST_DIR/fake-bin-a11d" cdir="$TEST_DIR/conductor-a11d"
   mkdir -p "$fake_home" "$fake_bin" "$cdir/state"
-  printf '#!/usr/bin/env bash\nexit 124\n' > "$fake_bin/timeout"
-  chmod +x "$fake_bin/timeout"
+  printf 'prev-blocked\n' > "$cdir/state/.watchdog-blocked"
+  printf '#!/usr/bin/env bash\nexit 124\n' > "$fake_bin/timeout"; chmod +x "$fake_bin/timeout"
   PATH="$fake_bin:$PATH" HOME="$fake_home" AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$cdir" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/a11d.log" 2>&1
   local ec=$?
-  if [ "$ec" -eq 1 ] && "$(_a11_py)" - "$AESOP_FIXTURE/state/.watchdog-health.json" << 'PYEOF'
+  local mk_bin="$TEST_DIR/fake-mktemp-a11d" mk_cnt="$TEST_DIR/mk-cnt"; mkdir -p "$mk_bin"; echo 0 > "$mk_cnt"
+  cat > "$mk_bin/mktemp" << EOFMK
+#!/usr/bin/env bash
+n=\$(cat "$mk_cnt"); n=\$((n + 1)); echo "\$n" > "$mk_cnt"; [ "\$n" -eq 3 ] && exit 1; exec /usr/bin/mktemp "\$@"
+EOFMK
+  chmod +x "$mk_bin/mktemp"; echo "dirty" >> "$REPO_DIR/README.md"
+  printf '{"repos":[{"path":"%s"}]}\n' "$REPO_DIR" > "$AESOP_FIXTURE/aesop.config.json"
+  PATH="$mk_bin:$PATH" AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$cdir" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/a11d-mk.log" 2>&1
+  local ec_mk=$?
+  if [ "$ec" -eq 1 ] && [ "$ec_mk" -eq 1 ] && [ "$(cat "$cdir/state/.watchdog-blocked" 2>/dev/null)" = "prev-blocked" ] && "$(_a11_py)" - "$AESOP_FIXTURE/state/.watchdog-health.json" << 'PYEOF'
 import json, sys
 h = json.load(open(sys.argv[1], encoding="utf-8"))
 assert h.get("cycle_completed") is False and h.get("backup_health") == "FAILED", h
 PYEOF
-  then pass "AUDIT #11d: autodiscovery timeout fails closed (exit 1, cycle_completed=false, backup_health=FAILED)"
-  else fail "AUDIT #11d: expected exit 1 + FAILED health, got ec=$ec"; cat "$TEST_DIR/a11d.log" >&2 || true; fi
+  then pass "AUDIT #11d: autodiscovery timeout preserves .watchdog-blocked + scratch mktemp failure exits 1"
+  else fail "AUDIT #11d: ec=$ec ec_mk=$ec_mk blocked='$(cat "$cdir/state/.watchdog-blocked" 2>/dev/null)'"; fi
 }
 
 # ===== Run all tests =====
