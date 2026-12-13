@@ -126,3 +126,47 @@ class ContextEvidenceUnitTests(unittest.TestCase):
         assigned2 = proc2.stdout.strip()
         self.assertTrue(assigned2)
         self.assertEqual(Path(assigned2).name, "test-cas")
+class ContextPackWiringTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        env = patch.dict(os.environ, {"AESOP_CAS_ROOT": temp.name, "AESOP_CONTEXT_EXCERPT": "source"})
+        env.start()
+        self.addCleanup(env.stop)
+        self.raw = (b"routine\r\n" * 90 + b"ERROR: repeated\r\n" * 12
+                    + "caf\u00e9".encode() + b"\xff\x00" + b"\nroutine\n" * 90 + b"FINAL RESULT: 3 FAILED")
+
+    def test_build_and_add_evidence_seal_and_recover_exact_bytes(self):
+        from driver import context_pack
+        pack = context_pack.build_context_pack("verify", {}, evidence={"run": self.raw}, evidence_cap=180)
+        item = pack.evidence_manifest[0]
+        self.assertEqual(context_evidence.recover(item["original"]["sha256"]), self.raw)
+        self.assertIn("FINAL RESULT: 3 FAILED", pack.evidence["run"])
+        self.assertIn("ERROR:", pack.evidence["run"])
+        self.assertLessEqual(pack.evidence_size_bytes, 180)
+        context_pack.add_evidence_to_pack(pack, {"new": b"new"}, evidence_cap=9)
+        self.assertLessEqual(pack.evidence_size_bytes, 9)
+        self.assertEqual(context_evidence.recover(pack.evidence_manifest[0]["original"]["sha256"]), self.raw)
+        context_pack.add_evidence_to_pack(pack, {"run": "replacement"}, evidence_cap=100)
+        self.assertEqual(pack.evidence, {"run": "replacement", "new": "new"})
+        self.assertEqual(pack.evidence_size_bytes, 14)
+
+    def test_prompt_exposes_recovery_digest_and_omits_local_blob_path(self):
+        from driver import context_pack
+        from driver.orchestrator_driver import _build_decision_prompt
+        pack = context_pack.build_context_pack("test", {}, evidence={"log": self.raw}, evidence_cap=150)
+        pointer = pack.evidence_manifest[0]["original"]
+        prompt = _build_decision_prompt("test", pack)
+        self.assertIn(pointer["sha256"], prompt)
+        self.assertNotIn(pointer["path"], prompt)
+
+    def test_rebudget_is_atomic_on_corrupted_blob(self):
+        from driver import context_pack
+        pack = context_pack.build_context_pack("test", {}, evidence={"log": self.raw}, evidence_cap=150)
+        original_view = pack.evidence.copy()
+        Path(pack.evidence_manifest[0]["original"]["path"]).write_bytes(b"damaged")
+        with self.assertRaisesRegex(ValueError, "integrity"):
+            context_pack.add_evidence_to_pack(pack, {"another": b"more"}, evidence_cap=40)
+        self.assertEqual(pack.evidence, original_view)
+        self.assertEqual(pack.evidence_size_cap, 150)
