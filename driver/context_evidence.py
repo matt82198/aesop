@@ -55,12 +55,13 @@ def _slice(data, start, end, budget, tail=False):
     return text, [start, end]
 
 
-def _select(choices, mode):
+def select_index(choices, mode, operation="context-excerpt"):
+    """Select one local menu entry and return a validated index and provenance."""
     if mode == "source" or len(choices) < 2:
         return None, "source", "deterministic"
     script = Path(__file__).resolve().parents[1] / "chat" / "context_excerpt.mjs"
     try:
-        proc = subprocess.run(["node", str(script), mode], input=json.dumps(choices),
+        proc = subprocess.run(["node", str(script), operation, mode], input=json.dumps(choices),
                               capture_output=True, text=True, encoding="utf-8", errors="replace",
                               timeout=130, check=True)
         choice = json.loads(proc.stdout)
@@ -107,7 +108,7 @@ def excerpt(data, budget, mode):
     candidates = sorted(ranked)
     choices = [f"bytes {a}-{b}: failure rows {f}, traceback rows {t}, error words {e}, assertion words {s}"
                for a, b, f, t, e, s in candidates]
-    index, backend, status = _select(choices, mode)
+    index, backend, status = select_index(choices, mode)
     start, end, *_ = ranked[0] if index is None else candidates[index]
     body, body_range = _slice(data, start, end, width)
     parts = sorted(((body_range, body), (tail_range, tail)))
@@ -135,22 +136,15 @@ def main():
         else:
             sys.stdout.buffer.write(raw)
         return
-    raw = sys.stdin.buffer.read()
-    cap = max(0, args.cap)
-    mode = "qwen-haiku" if args.haiku_fallback else (os.environ.get("AESOP_CONTEXT_EXCERPT", "").strip() or "qwen")
-    ref = seal(raw)
-    entry = {"source": "evidence:log", "original": ref, "truncated": len(raw) > cap}
-    if len(raw) <= cap:
-        view = raw.decode("utf-8", errors="replace")
-        if len(view.encode("utf-8")) > cap:
-            view, meta = excerpt(raw, cap, mode)
-            entry["truncated"] = True
-            entry["excerpt"] = meta
+    if __package__:
+        from .context_pack import build_context_pack
     else:
-        view, meta = excerpt(raw, cap, mode)
-        entry["excerpt"] = meta
-    entry["bytes"] = len(view.encode("utf-8"))
-    print(json.dumps({"evidence": {"log": view}, "evidence_manifest": [entry]}))
+        from context_pack import build_context_pack
+    result = build_context_pack("log", {}, evidence={"log": sys.stdin.buffer.read()},
+                                evidence_cap=max(0, args.cap),
+                                excerpt_mode="qwen-haiku" if args.haiku_fallback else None)
+    manifest = [{**m, "source": f"evidence:{m['name']}", "bytes": m["size_bytes"]} for m in result.evidence_manifest]
+    print(json.dumps({"evidence": result.evidence, "evidence_manifest": manifest}))
 
 
 if __name__ == "__main__":

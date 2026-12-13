@@ -1089,10 +1089,13 @@ const IGNORED_ARTIFACT_NAMES = new Set([
   'node_modules',
   'aesop-fleet',
   '.git',
+  '.venv',
+  'venv',
   'build',
   'coverage',
   '.pytest_cache',
-  '.mypy_cache'
+  '.mypy_cache',
+  '.ruff_cache'
 ]);
 
 function isIgnoredArtifactEntry(name) {
