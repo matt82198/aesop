@@ -1476,11 +1476,11 @@ class TestFinding2DeliveryStatesAndPushVerify(unittest.TestCase):
         self.assertEqual(json.loads(tracker_path.read_text(encoding="utf-8"))["items"][0]["status"], "todo")
 
         # Attach a real bare remote and restart: commit hits "nothing to commit", push retries and verifies remote SHA.
-        subprocess.run(["git", "init", "--bare", "-q", str(bare_dir)], capture_output=True, encoding="utf-8", errors="replace", check=True)
+        subprocess.run(["git", "init", "--bare", "-q", str(bare_dir)], cwd=str(tmp), capture_output=True, encoding="utf-8", errors="replace", check=True)
         subprocess.run(["git", "remote", "add", "origin", str(bare_dir)], cwd=str(repo_dir), capture_output=True, encoding="utf-8", errors="replace", check=True)
         branch = subprocess.run(["git", "symbolic-ref", "--quiet", "--short", "HEAD"], cwd=str(repo_dir), capture_output=True, encoding="utf-8", errors="replace", check=True).stdout.strip()
-        subprocess.run(["git", "config", f"branch.{branch}.remote", "origin"], cwd=str(repo_dir), capture_output=True, encoding="utf-8", errors="replace", check=True)
-        subprocess.run(["git", "config", f"branch.{branch}.merge", f"refs/heads/{branch}"], cwd=str(repo_dir), capture_output=True, encoding="utf-8", errors="replace", check=True)
+        subprocess.run(["git", "-C", str(repo_dir), "config", f"branch.{branch}.remote", "origin"], capture_output=True, encoding="utf-8", errors="replace", check=True)
+        subprocess.run(["git", "-C", str(repo_dir), "config", f"branch.{branch}.merge", f"refs/heads/{branch}"], capture_output=True, encoding="utf-8", errors="replace", check=True)
 
         res2 = run_wave(ClaudeCodeDriver(), {"items": [item]}, state_dir=str(state_dir), git={"expectTopLevel": str(repo_dir)}, resume_journal=True)
         self.assertEqual(res2.get("shipped"), ["f2-item"])
