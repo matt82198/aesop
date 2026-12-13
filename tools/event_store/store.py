@@ -327,13 +327,87 @@ class Store:
     def _lines(path):
         return [x for x in path.read_bytes().split(b"\n") if x]
 
+    @staticmethod
+    def _framed_lines(path):
+        """Return (raw_lines, unterminated_last) preserving every record boundary."""
+        data = path.read_bytes()
+        if not data:
+            return [], False
+        parts = data.split(b"\n")
+        if data.endswith(b"\n"):
+            return parts[:-1], False
+        return parts, True
+
     def load(self):
-        """All events in file order, parsed."""
+        """All events in file order, parsed. Refuses framing errors."""
         out = []
         for f in self.day_files():
-            for raw in self._lines(f):
+            lines, unterminated = self._framed_lines(f)
+            if unterminated:
+                raise StoreError("missing trailing newline in %s" % f.name)
+            for n, raw in enumerate(lines, 1):
+                if not raw or raw.endswith(b"\r"):
+                    raise StoreError("invalid record framing in %s:%d" % (f.name, n))
                 out.append(json.loads(raw.decode("utf-8")))
         return out
+
+    def _prepare_tail_under_lock(self, files):
+        """Verify framing under _append_lock, recover a head-proven trailing LF, return (last, seq)."""
+        prev_raw = None
+        last_raw = None
+        tail_file = None
+        tail_unterminated = False
+        for idx, f in enumerate(files):
+            lines, unterminated = self._framed_lines(f)
+            for lno, raw in enumerate(lines, 1):
+                if not raw or raw.endswith(b"\r"):
+                    raise StoreError("invalid record framing in %s:%d; append refused, nothing written"
+                                     % (f.name, lno))
+            if unterminated and idx != len(files) - 1:
+                raise StoreError("missing trailing newline in %s; append refused, nothing written" % f.name)
+            if not lines:
+                continue
+            prev_raw = lines[-2] if len(lines) >= 2 else last_raw
+            last_raw = lines[-1]
+            tail_file = f
+            tail_unterminated = unterminated
+        if last_raw is None:
+            return None, 0
+        try:
+            ev = json.loads(last_raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise StoreError("torn or unparseable last line in %s (%s); append "
+                             "refused, nothing written" % (tail_file.name, exc))
+        seq = ev.get("seq") if isinstance(ev, dict) else None
+        if not isinstance(seq, int) or isinstance(seq, bool) or seq < 1:
+            raise StoreError("malformed last line in %s; append refused, nothing written" % tail_file.name)
+        if tail_unterminated:
+            meta_path = self.path / "store.json"
+            try:
+                meta = json.loads(_read_meta_with_retry(meta_path))
+            except (OSError, ValueError) as exc:
+                raise StoreError("cannot read %s: %s" % (meta_path, exc))
+            head = meta.get("head") if isinstance(meta, dict) else None
+            chain_ok = False
+            if (tail_file == files[-1] and _is_sha256(head) and line_sha(last_raw) == head
+                    and ev.get("v") == 2 and encode_event(ev) == last_raw):
+                if prev_raw is None:
+                    chain_ok = (ev.get("prev") == "" and seq == 1)
+                else:
+                    try:
+                        prev_ev = json.loads(prev_raw.decode("utf-8"))
+                    except (UnicodeDecodeError, ValueError):
+                        prev_ev = None
+                    pseq = prev_ev.get("seq") if isinstance(prev_ev, dict) else None
+                    chain_ok = (isinstance(pseq, int) and not isinstance(pseq, bool)
+                                and seq == pseq + 1 and ev.get("prev") == line_sha(prev_raw))
+            if not chain_ok:
+                raise StoreError("unterminated ambiguous tail in %s; append refused, nothing written"
+                                 % tail_file.name)
+            with open(tail_file, "ab") as rfh:
+                rfh.write(b"\n")
+                rfh.flush()
+        return last_raw, seq
 
     def _tail(self):
         """(last line bytes, last seq) across the store, or (None, 0)."""
@@ -342,7 +416,7 @@ class Store:
             if lines:
                 try:
                     seq = json.loads(lines[-1].decode("utf-8"))["seq"]
-                except ValueError as exc:
+                except (UnicodeDecodeError, ValueError) as exc:
                     raise StoreError("torn or unparseable last line in %s (%s); append "
                                      "refused, nothing written" % (f.name, exc))
                 return lines[-1], seq
@@ -365,7 +439,7 @@ class Store:
             if files and day < files[-1].stem:
                 raise StoreError("ts %s is older than latest day file %s"
                                  % (ts, files[-1].name))
-            last, seq = self._tail()
+            last, seq = self._prepare_tail_under_lock(files)
             event = {"v": 2, "ts": ts, "seq": seq + 1, "kind": kind, "actor": actor,
                      "session": session or "", "text": text, "refs": dict(refs or {}),
                      "prev": line_sha(last) if last is not None else ""}
@@ -419,11 +493,22 @@ class Store:
                 file_seq = 0  # v1: seq restarts at 1 in each day file
                 file_ts = None  # v1: last ts seen in this day file
                 first_ts = None  # v1: first ts in this day file
-            for n, raw in enumerate(self._lines(f), 1):
+            lines, unterminated = self._framed_lines(f)
+            for n, raw in enumerate(lines, 1):
                 where = "%s:%d" % (f.name, n)
+                if not raw:
+                    problems.append("%s: empty line (unparseable line)" % where)
+                    prev_line = raw
+                    continue
+                if raw.endswith(b"\r"):
+                    problems.append("%s: CRLF line ending (expected LF only)" % where)
                 try:
                     ev = json.loads(raw.decode("utf-8"))
-                except ValueError:
+                except (UnicodeDecodeError, ValueError):
+                    problems.append("%s: unparseable line" % where)
+                    prev_line = raw
+                    continue
+                if not isinstance(ev, dict):
                     problems.append("%s: unparseable line" % where)
                     prev_line = raw
                     continue
@@ -478,6 +563,8 @@ class Store:
                                                 "file's last ts" % (where, ts))
                         file_ts = ts
                 prev_line = raw
+            if unterminated:
+                problems.append("%s:%d: missing trailing newline" % (f.name, len(lines)))
             if not v2 and file_ts is not None:
                 prev_file_ts = file_ts
         head = self._meta.get("head") if v2 else None
