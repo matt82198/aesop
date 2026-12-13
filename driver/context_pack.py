@@ -270,7 +270,8 @@ def build_context_pack(
 
 
 def _mode(mode):
-    value = mode if mode is not None else os.environ.get("AESOP_CONTEXT_EXCERPT", "qwen")
+    raw = os.environ.get("AESOP_CONTEXT_EXCERPT", "") if mode is None else mode
+    value = (raw.strip() or "qwen") if isinstance(raw, str) and (mode is None or raw.strip()) else raw
     if value not in ("source", "qwen", "qwen-haiku"):
         raise ValueError("unknown context excerpt mode")
     return value
@@ -295,10 +296,13 @@ def add_evidence_to_pack(
     for name, text in pack.evidence.items():
         if name in evidence:
             continue
-        pointer = prior.get(name, {}).get("original")
+        prior_item = prior.get(name, {})
+        pointer = prior_item.get("original")
         if pointer:
             pointers[name] = pointer
             raw_inputs[name] = logs.recover(pointer["sha256"])
+        elif prior_item.get("truncated"):
+            raise ValueError(f"truncated evidence {name!r} missing original pointer")
         else:
             raw_inputs[name] = text.encode()
     for name, value in evidence.items():

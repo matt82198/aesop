@@ -140,9 +140,11 @@ def main():
         from .context_pack import build_context_pack
     else:
         from context_pack import build_context_pack
-    result = build_context_pack("log", {}, evidence={"log": sys.stdin.buffer.read()}, evidence_cap=args.cap,
+    result = build_context_pack("log", {}, evidence={"log": sys.stdin.buffer.read()},
+                                evidence_cap=max(0, args.cap),
                                 excerpt_mode="qwen-haiku" if args.haiku_fallback else None)
-    print(json.dumps({"evidence": result.evidence, "evidence_manifest": result.evidence_manifest}))
+    manifest = [{**m, "source": f"evidence:{m['name']}", "bytes": m["size_bytes"]} for m in result.evidence_manifest]
+    print(json.dumps({"evidence": result.evidence, "evidence_manifest": manifest}))
 
 
 if __name__ == "__main__":
