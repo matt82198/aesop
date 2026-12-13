@@ -1009,35 +1009,35 @@ class TestRecordAcrVerdict(unittest.TestCase):
                 {"kind": "review_run", "actor": "aesop-review", "payload": {k: v for k, v in pl.items() if k != "trusted"}},
                 {"kind": "review_run", "actor": "aesop-review", "payload": {**pl, "trusted": "true"}},
                 {"kind": "review_run", "actor": "aesop-review", "payload": {**pl, "schema_version": 2}},
+                {"kind": "review_run", "actor": "aesop-review", "payload": {**pl, "schema_version": None}},
                 {"kind": "review_run", "actor": "aesop-review", "payload": {**pl, "trust_level": "untrusted"}},
                 {"kind": "review_run", "actor": "aesop-review", "payload": {**pl, "provenance": {"trusted": False}}},
                 {"kind": "review_run", "actor": "reconcile-pr", "payload": {**pl}},
             ):
                 self.assertEqual(mod.evaluate_review_run_verdict(bad_row)[1], "UNTRUSTED")
 
+            rid8 = uuid.uuid4().hex
+            _write_verdict(_FIXTURE_STATE_DIR / "runs" / rid8 / "verdict.json", pr_number=1568, run_id=rid8)
+            vf_neg = {n: str(_write_verdict(tmp_path / f"rn{n}" / "verdict.json", pr_number=n)) for n in (1567, 1569, 1571, 1572, 1573, 1574)}
+            base_leg = {"verdict": "APPROVED", "stage": "pr_review", "repo_slug": "matt82198/aesop",
+                        "base_sha": BASE_A1, "head_sha": HEAD_A, "diff_sha256": DIFF_1}
             mig = tmp_path / "legacy.jsonl"
             prev = "0" * 64
             seeded = [
-                ("aesop-review", {"verdict": "APPROVED", "stage": "pr_review", "repo_slug": "matt82198/aesop",
-                 "pr_number": 1565, "base_sha": BASE_A1, "head_sha": HEAD_A, "diff_sha256": DIFF_1,
-                 "layer1_passed": True, "p0_count": 0, "p1_count": 0,
-                 "seat_ids": ["heuristic-v1", "review-codex"], "producer_family": "agy"}),
-                ("aesop-review", {"verdict": "APPROVED", "stage": "pr_review", "repo_slug": "matt82198/aesop",
-                 "pr_number": 1565, "base_sha": BASE_1, "head_sha": HEAD_B, "diff_sha256": "f" * 64,
-                 "layer1_passed": True, "p0_count": 0, "p1_count": 0, "seat_ids": ["review-codex"]}),
-                ("aesop-review", {"verdict": "APPROVED", "stage": "pr_review", "repo_slug": "matt82198/aesop",
-                 "pr_number": 1566, "base_sha": BASE_A1, "head_sha": HEAD_A, "diff_sha256": DIFF_1,
-                 "layer1_passed": True, "p0_count": 0, "p1_count": 0, "seat_ids": ["heuristic-v1"]}),
-                ("aesop-review", {"verdict": "APPROVED", "stage": "pr_review", "repo_slug": "matt82198/aesop",
-                 "pr_number": 1567, "base_sha": BASE_A1, "head_sha": HEAD_A, "diff_sha256": DIFF_1,
-                 "layer1_passed": True, "p0_count": 0, "p1_count": 0, "seat_ids": ["review-codex"]}),
-                ("aesop-review", {"verdict": "CHANGES_REQUESTED", "trusted": True, "stage": "pr_review",
-                 "repo_slug": "matt82198/aesop", "pr_number": 1567, "base_sha": BASE_A1, "head_sha": HEAD_A,
-                 "diff_sha256": DIFF_1}),
+                ("aesop-review", {**base_leg, "pr_number": 1565, "verdict_paths": [str(vf)]}),
+                ("aesop-review", {**base_leg, "pr_number": 1568, "review_run_ids": [rid8]}),
+                ("aesop-review", {**base_leg, "pr_number": 1566, "layer1_passed": True, "p0_count": 0, "p1_count": 0, "seat_ids": ["review-codex"]}),
+                ("aesop-review", {**base_leg, "pr_number": 1569, "verdict_paths": [vf_neg[1569]], "provenance": {"trusted": False}}),
+                ("aesop-review", {**base_leg, "pr_number": 1571, "verdict_paths": [vf_neg[1571]], "schema_version": 2}),
+                ("aesop-review", {**base_leg, "pr_number": 1572, "verdict_paths": [vf_neg[1572]], "grade_source": "external_s5"}),
+                ("aesop-review", {**base_leg, "pr_number": 1573, "verdict_paths": [vf_neg[1573]], "diff_sha256": "f" * 64}),
+                ("aesop-review", {**base_leg, "pr_number": 1574, "verdict_paths": [vf_neg[1574]], "diff_sha256s": ["f" * 64]}),
+                ("aesop-review", {**base_leg, "pr_number": 1567, "verdict_paths": [vf_neg[1567]]}),
+                ("aesop-review", {**base_leg, "pr_number": 1567, "verdict": "CHANGES_REQUESTED", "trusted": True}),
             ]
             out_lines = []
             for seq, (act, pay) in enumerate(seeded, 1):
-                ts = "2026-12-12T00:00:0%dZ" % seq
+                ts = "2026-12-12T00:00:%02dZ" % seq
                 rh = mod._compute_ledger_row_sha256(seq=seq, timestamp=ts, kind="review_run", actor=act, payload=pay, prev_sha256=prev)
                 out_lines.append(json.dumps({"seq": seq, "timestamp": ts, "kind": "review_run", "actor": act, "payload": pay, "prev_sha256": prev, "sha256": rh}))
                 prev = rh
@@ -1047,13 +1047,13 @@ class TestRecordAcrVerdict(unittest.TestCase):
             self.assertFalse(pr_sweep.head_has_approving_verdict(pre_rows, "matt82198/aesop", 1565, HEAD_A))
             self.assertEqual(mod.main(["--migrate-legacy", "--ledger", str(mig), "--repo-root", str(_FIXTURE_REPO)]), 0)
             post_rows, _ = pr_sweep.load_review_rows(mig)
-            self.assertEqual(len(post_rows), 6)
-            self.assertTrue(pr_sweep.head_has_approving_verdict(post_rows, "matt82198/aesop", 1565, HEAD_A))
-            self.assertFalse(pr_sweep.head_has_approving_verdict(post_rows, "matt82198/aesop", 1565, HEAD_B))
-            self.assertFalse(pr_sweep.head_has_approving_verdict(post_rows, "matt82198/aesop", 1566, HEAD_A))
-            self.assertFalse(pr_sweep.head_has_approving_verdict(post_rows, "matt82198/aesop", 1567, HEAD_A))
+            self.assertEqual(len(post_rows), 12)
+            for ok_pr in (1565, 1568):
+                self.assertTrue(pr_sweep.head_has_approving_verdict(post_rows, "matt82198/aesop", ok_pr, HEAD_A))
+            for bad_pr in (1566, 1567, 1569, 1571, 1572, 1573, 1574):
+                self.assertFalse(pr_sweep.head_has_approving_verdict(post_rows, "matt82198/aesop", bad_pr, HEAD_A))
             self.assertEqual(mod.main(["--migrate-legacy", "--ledger", str(mig), "--repo-root", str(_FIXTURE_REPO)]), 0)
-            self.assertEqual(len(pr_sweep.load_review_rows(mig)[0]), 6)
+            self.assertEqual(len(pr_sweep.load_review_rows(mig)[0]), 12)
 
 
 if __name__ == "__main__":

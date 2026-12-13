@@ -74,9 +74,10 @@ def evaluate_review_run_verdict(row, *, allow_sha_prefix=False):
     if not sha_re.fullmatch(head_norm):
         return None, None
     key = (repo_slug.strip().lower(), pr_number, head_norm)
-    ver = payload.get("schema_version")
-    if ver is not None and (isinstance(ver, bool) or not isinstance(ver, int) or ver != ACR_VERDICT_SCHEMA_VERSION):
-        return key, "UNTRUSTED"
+    if "schema_version" in payload:
+        ver = payload["schema_version"]
+        if isinstance(ver, bool) or not isinstance(ver, int) or ver != ACR_VERDICT_SCHEMA_VERSION:
+            return key, "UNTRUSTED"
     if payload.get("trusted") is not True:
         return key, "UNTRUSTED"
     if str(payload.get("trust_level") or "").strip().lower() == "untrusted":
@@ -1058,52 +1059,57 @@ def append_review_run(verdict_files, ledger_path, actor="aesop-review", repo_roo
     return body
 
 
-def _verify_legacy_row_provenance(row, root, git_env, state_dir):
+def _verify_legacy_row_provenance(row, root, state_dir):
     payload = row["payload"]
     if row.get("actor") != "aesop-review" or payload.get("stage") != "pr_review":
         raise VerdictRecordError("unverified actor or stage on seq=%s" % row.get("seq"))
-    if str(payload.get("trust_level") or "").strip().lower() == "untrusted":
-        raise VerdictRecordError("explicit untrusted trust_level on seq=%s" % row.get("seq"))
-    base_sha = str(payload.get("base_sha") or "").strip().lower()
-    head_sha = str(payload.get("head_sha") or "").strip().lower()
-    diff_sha = str(payload.get("diff_sha256") or "").strip().lower()
+    if evaluate_review_run_verdict({**row, "payload": {**payload, "trusted": True}})[1] != "APPROVED":
+        raise VerdictRecordError("legacy row rejected by trust/provenance check on seq=%s" % row.get("seq"))
+    if ("layer1_passed" in payload and payload["layer1_passed"] is not True) or payload.get("p0_count", 0) != 0 or payload.get("p1_count", 0) != 0:
+        raise VerdictRecordError("legacy row carries non-passing counts/layer1 on seq=%s" % row.get("seq"))
+    raw_base, raw_head, raw_diff = payload.get("base_sha"), payload.get("head_sha"), payload.get("diff_sha256")
+    base_sha = raw_base.strip().lower() if isinstance(raw_base, str) else ""
+    head_sha = raw_head.strip().lower() if isinstance(raw_head, str) else ""
+    diff_sha = raw_diff.strip().lower() if isinstance(raw_diff, str) else ""
     if not _HEX40_RE.fullmatch(base_sha) or not _HEX40_RE.fullmatch(head_sha) or base_sha == head_sha or not _HEX64_RE.fullmatch(diff_sha):
         raise VerdictRecordError("invalid SHAs on seq=%s" % row.get("seq"))
+    cpaths = payload.get("chunk_diff_paths")
+    if "chunk_diff_paths" in payload and (not isinstance(cpaths, list) or not cpaths or not all(isinstance(x, str) and x.strip() for x in cpaths)):
+        raise VerdictRecordError("invalid chunk_diff_paths on seq=%s" % row.get("seq"))
     if "verdict_paths" in payload:
         vpaths = payload.get("verdict_paths")
-        if not isinstance(vpaths, list) or not vpaths or not all(isinstance(x, str) and x for x in vpaths):
+        if not isinstance(vpaths, list) or not vpaths or not all(isinstance(x, str) and x.strip() for x in vpaths):
             raise VerdictRecordError("invalid verdict_paths on seq=%s" % row.get("seq"))
-        summary = collect_approved_verdicts(vpaths, repo_root=root, state_dir=state_dir)
-        if (summary["repo_slug"].lower(), summary["pr_number"], summary["base_sha"], summary["head_sha"]) != (
-            payload["repo_slug"].strip().lower(), payload["pr_number"], base_sha, head_sha
-        ):
-            raise VerdictRecordError("verdict_paths identity mismatch on seq=%s" % row.get("seq"))
-        seat_ids, pf = summary["seat_ids"], summary["producer_family"]
     else:
-        seats = payload.get("seat_ids")
-        if (
-            payload.get("layer1_passed") is not True or payload.get("p0_count") != 0 or payload.get("p1_count") != 0
-            or not isinstance(seats, list) or not seats or not all(isinstance(s, str) and s.strip() for s in seats)
-            or not any(not s.strip().lower().startswith("heuristic") for s in seats)
-        ):
-            raise VerdictRecordError("missing layer1/zero-P0-P1/model-seat provenance on seq=%s" % row.get("seq"))
-        _git_verify_commit(root, base_sha, git_env)
-        _git_verify_commit(root, head_sha, git_env)
-        anc = subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", base_sha, head_sha],
-                             capture_output=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, env=git_env, timeout=15)
-        if anc.returncode != 0:
-            raise VerdictRecordError("base_sha not ancestor of head_sha on seq=%s" % row.get("seq"))
-        recomputed = hashlib.sha256(_git_diff_norm(root, git_env, "%s...%s" % (base_sha, head_sha), None, "seq=%s" % row["seq"]).encode("utf-8", errors="replace")).hexdigest()
-        if recomputed != diff_sha:
-            raise VerdictRecordError("diff_sha256 mismatch on seq=%s" % row.get("seq"))
-        seat_ids = [s.strip() for s in seats]
-        raw_pf = payload.get("producer_family")
-        pf = raw_pf.strip() if isinstance(raw_pf, str) and raw_pf.strip() else None
+        rids = payload["review_run_ids"] if "review_run_ids" in payload else ([payload["review_run_id"]] if "review_run_id" in payload else None)
+        if not isinstance(rids, list) or not rids or not all(isinstance(x, str) and _HEX32_RE.fullmatch(x.strip().lower()) for x in rids):
+            raise VerdictRecordError("missing attested verdict_paths or review_run_ids on seq=%s" % row.get("seq"))
+        sdir = _resolve_review_state_dir(state_dir)
+        vpaths = [str(sdir / "runs" / x.strip().lower() / "verdict.json") for x in rids]
+    summary = collect_approved_verdicts(vpaths, repo_root=root, state_dir=state_dir, chunk_diffs=cpaths)
+    if (summary["repo_slug"].lower(), summary["pr_number"], summary["base_sha"], summary["head_sha"], summary["diff_sha256"]) != (
+        payload["repo_slug"].strip().lower(), payload["pr_number"], base_sha, head_sha, diff_sha
+    ):
+        raise VerdictRecordError("verdict summary mismatch on seq=%s" % row.get("seq"))
+    if "diff_sha256s" in payload:
+        raw_ds = payload.get("diff_sha256s")
+        if not isinstance(raw_ds, list) or not all(isinstance(x, str) for x in raw_ds) or [x.strip().lower() for x in raw_ds] != summary["diff_sha256s"]:
+            raise VerdictRecordError("diff_sha256s mismatch on seq=%s" % row.get("seq"))
+    if "review_run_ids" in payload:
+        raw_rids = payload.get("review_run_ids")
+        if not isinstance(raw_rids, list) or not all(isinstance(x, str) for x in raw_rids) or [x.strip().lower() for x in raw_rids] != summary["review_run_ids"]:
+            raise VerdictRecordError("review_run_ids mismatch on seq=%s" % row.get("seq"))
+    if "review_run_id" in payload:
+        raw_rid = payload.get("review_run_id")
+        if not isinstance(raw_rid, str) or [raw_rid.strip().lower()] != summary["review_run_ids"]:
+            raise VerdictRecordError("review_run_id mismatch on seq=%s" % row.get("seq"))
     return {
         "schema_version": ACR_VERDICT_SCHEMA_VERSION, "trusted": True, "verdict": "APPROVED",
-        "stage": "pr_review", "layer1_passed": True, "repo_slug": payload["repo_slug"].strip(),
-        "pr_number": payload["pr_number"], "base_sha": base_sha, "head_sha": head_sha,
-        "diff_sha256": diff_sha, "seat_ids": seat_ids, "producer_family": pf,
+        "stage": "pr_review", "layer1_passed": True, "repo_slug": summary["repo_slug"],
+        "pr_number": summary["pr_number"], "base_sha": summary["base_sha"], "head_sha": summary["head_sha"],
+        "diff_sha256": summary["diff_sha256"], "diff_sha256s": summary["diff_sha256s"],
+        "verdict_paths": summary["verdict_paths"], "review_run_ids": summary["review_run_ids"],
+        "seat_ids": summary["seat_ids"], "producer_family": summary["producer_family"],
         "migrated_from_seq": row["seq"],
         "provenance": {"trusted": True, "source": "verified_ledger_migration",
                        "migrated_from_seq": row["seq"], "migrated_from_sha256": row["sha256"]},
@@ -1117,7 +1123,6 @@ def migrate_legacy_verdict_rows(ledger_path, actor="aesop-review", repo_root=Non
     clean_actor = actor.strip()
     target = Path(ledger_path)
     root = _resolve_repo_root(repo_root)
-    git_env = _scrubbed_git_env()
     migrated, skipped = [], []
     try:
         with _append_lock(target.parent):
@@ -1135,7 +1140,7 @@ def migrate_legacy_verdict_rows(ledger_path, actor="aesop-review", repo_root=Non
                 if "trusted" in pl or pl.get("verdict") != "APPROVED":
                     continue
                 try:
-                    new_pl = _verify_legacy_row_provenance(r, root, git_env, state_dir)
+                    new_pl = _verify_legacy_row_provenance(r, root, state_dir)
                 except VerdictRecordError as exc:
                     skipped.append((r["seq"], str(exc)))
                     continue
