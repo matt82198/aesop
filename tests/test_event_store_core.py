@@ -676,7 +676,7 @@ class StoreFramingAndRecoveryTests(unittest.TestCase):
 
     def test_f8_consecutive_head_failures_uncertain_fsync_and_float_seq(self):
         from unittest import mock
-        from event_store.store import AppendSyncError, HeadWriteError, _replace_with_retry
+        from event_store.store import AppendSyncError, HeadWriteError, _replace_with_retry, encode_event
         # (a) Consecutive _write_head failures (:419): pre-append stale-head repair keeps head <= 1 behind
         root, n_rep = self._seed("f8-head", [("one", "2026-10-01T10:00:00Z")]), {"i": 0}
         def fail_post_heads(src, dst):
@@ -709,6 +709,14 @@ class StoreFramingAndRecoveryTests(unittest.TestCase):
         with self.assertRaises(StoreError): Store(r3).append("note", "o", "two", ts="2026-10-01T11:00:00Z")
         self.assertTrue(any(".append-uncertain" in p for p in Store(r3).verify()))
         with self.assertRaises(StoreError): Store(r3).load()
+        r3m, real_wt = self._seed("f8-marker-fail", [("one", "2026-10-01T10:00:00Z")]), Path.write_text
+        meta_before = (r3m / "store.json").read_bytes()
+        with mock.patch("event_store.store.os.fsync", side_effect=OSError(5, "disk io")), \
+                mock.patch("event_store.store._replace_with_retry", side_effect=OSError(28, "no space")), \
+                mock.patch.object(Path, "write_text", lambda p, *a, **kw: (_ for _ in ()).throw(OSError(28, "no space")) if p.name == ".append-uncertain" else real_wt(p, *a, **kw)):
+            with self.assertRaises(AppendSyncError): Store(r3m).append("note", "o", "two", ts="2026-10-01T11:00:00Z")
+        with self.assertRaises(StoreError): Store(r3m).append("note", "o", "three", ts="2026-10-01T12:00:00Z")
+        self.assertEqual(((r3m / ".append-uncertain").exists(), (r3m / ".recovery-sync-pending").exists(), count_events(r3m), (r3m / "store.json").read_bytes()), (False, True, 2, meta_before))
         r4, real_open = self._seed("f8-open-fail", [("one", "2026-10-01T10:00:00Z")]), open
         with mock.patch("builtins.open", side_effect=lambda p, m="r", *a, **kw: (_ for _ in ()).throw(PermissionError(13, "denied")) if m == "ab" and str(p).endswith("2026-10-01.jsonl") else real_open(p, m, *a, **kw)):
             with self.assertRaises(PermissionError): Store(r4).append("note", "o", "two", ts="2026-10-01T11:00:00Z")
@@ -725,6 +733,13 @@ class StoreFramingAndRecoveryTests(unittest.TestCase):
         wt_ign = self.tmp / "f8-init-ign"; wt_ign.mkdir(); es_init._write_store_files(wt_ign, "keyrun")
         ign_lines = set((wt_ign / ".gitignore").read_text(encoding="utf-8").splitlines())
         self.assertTrue({".append.lock", ".append-uncertain", ".recovery-sync-pending"} <= ign_lines)
+        ev2 = {"v": 2, "ts": "2026-10-01T11:00:00Z", "seq": 2, "kind": "note", "actor": "o", "session": "", "text": "two", "refs": {}}
+        for label, bad_obj in (("min-keys", {"v": 2, "seq": 2}), ("extra", {**ev2, "x": 1}), ("bad-refs", {**ev2, "refs": []}), ("bad-text", {**ev2, "text": 9}), ("bad-ts", {**ev2, "ts": 9}), ("bad-day", {**ev2, "ts": "2026-10-02T11:00:00Z"})):
+            for mode in ("crash-behind", "unterminated"):
+                r6 = self._seed(f"f8-{label}-{mode}", [("one", "2026-10-01T10:00:00Z")]); d6 = r6 / "events" / "2026-10-01.jsonl"; r1 = d6.read_bytes()[:-1]; bad = encode_event({**bad_obj, "prev": sha(r1)})
+                d6.write_bytes(r1 + b"\n" + bad + (b"\n" if mode == "crash-behind" else b""))
+                if mode == "unterminated": (r6 / "store.json").write_text(json.dumps({"project": "keyrun", "schema": 2, "head": sha(bad)}), encoding="utf-8")
+                self._assert_refused(r6, d6, check_verify=False, check_load=False, next_ts="2026-10-01T12:00:00Z", label=f"{label}-{mode}")
 
 
 if __name__ == "__main__":

@@ -367,11 +367,14 @@ class Store:
                 out.append(self._parse_record(raw, f.name, n))
         return out
 
-    def _prepare_tail_under_lock(self, files, target):
+    def _prepare_tail_under_lock(self, files):
         """Validate full v2 chain under _append_lock, recover head-proven LF, sync durability."""
         self.__dict__.pop("_locked_meta", None)
-        if (self.path / UNCERTAIN_MARKER).exists():
-            raise StoreError("previous append left uncertain durability (%s); append refused, nothing written" % UNCERTAIN_MARKER)
+        pending_marker = self.path / RECOVERY_MARKER
+        uncertain = UNCERTAIN_MARKER if (self.path / UNCERTAIN_MARKER).exists() else (
+            RECOVERY_MARKER if pending_marker.exists() and pending_marker.read_text(encoding="utf-8", errors="replace").startswith("inflight:") else "")
+        if uncertain:
+            raise StoreError("previous append left uncertain durability (%s); append refused, nothing written" % uncertain)
         meta_path = self.path / "store.json"
         try:
             meta = json.loads(_read_meta_with_retry(meta_path))
@@ -397,7 +400,6 @@ class Store:
                 raise StoreError("missing trailing newline in %s; append refused, nothing written" % f.name)
             if lines:
                 tail_file, tail_unterminated = f, unterminated
-        pending_marker = self.path / RECOVERY_MARKER
         if last_raw is None:
             if head is not None:
                 raise StoreError("store.json head does not match empty store; append refused, nothing written")
@@ -405,12 +407,16 @@ class Store:
                 pending_marker.unlink()
             return None, 0, dict(meta)
         tail_sha, crash_behind = line_sha(last_raw), False
+        tail_ok = (encode_event(last_ev) == last_raw and tuple(last_ev) == tuple(sorted(V2_KEYS))
+                   and type(last_ev["v"]) is int and last_ev["v"] == 2 and type(last_ev["seq"]) is int and isinstance(last_ev["refs"], dict)
+                   and all(isinstance(last_ev[k], str) for k in ("ts", "kind", "actor", "session", "text", "prev"))
+                   and last_ev["ts"][:10] == tail_file.stem)
         if tail_unterminated:
-            if not (tail_file == files[-1] and _is_sha256(head) and head == tail_sha and encode_event(last_ev) == last_raw):
+            if not (tail_file == files[-1] and _is_sha256(head) and head == tail_sha and tail_ok):
                 raise StoreError("unterminated ambiguous tail in %s; append refused, nothing written" % tail_file.name)
         else:
             head_exact = _is_sha256(head) and head == tail_sha
-            crash_behind = encode_event(last_ev) == last_raw and (
+            crash_behind = tail_ok and (
                 (prev_raw is None and head is None and expected_seq == 1)
                 or (prev_raw is not None and _is_sha256(head) and head == line_sha(prev_raw)))
             if not (head_exact or crash_behind):
@@ -430,10 +436,9 @@ class Store:
                     os.fsync(pfh.fileno())
             pending_marker.unlink()
             tail_synced = (p_file == tail_file)
-        if tail_file is not None and (target != tail_file or crash_behind) and not tail_synced:
+        if tail_file is not None and crash_behind and not tail_synced:
             with open(tail_file, "ab") as pfh:
                 os.fsync(pfh.fileno())
-            tail_synced = True
         if crash_behind:
             self._locked_meta = dict(meta)
             try:
@@ -475,29 +480,30 @@ class Store:
                 raise StoreError("ts %s is older than latest day file %s"
                                  % (ts, files[-1].name))
             target = self.events_dir / (day + ".jsonl")
-            last, seq, meta = self._prepare_tail_under_lock(files, target)
+            last, seq, meta = self._prepare_tail_under_lock(files)
             event = {"v": 2, "ts": ts, "seq": seq + 1, "kind": kind, "actor": actor,
                      "session": session or "", "text": text, "refs": dict(refs or {}),
                      "prev": line_sha(last) if last is not None else ""}
             encoded = encode_event(event)
             # A crash after this line and before _write_head leaves store.json head stale:
             # verify reports it, and the next locked append rewrites head, so it self-repairs.
-            wrote = False
+            pending_marker, wrote = self.path / RECOVERY_MARKER, False
             try:
+                pending_marker.write_text("inflight:%s:%d\n" % (target.name, event["seq"]), encoding="utf-8")
                 with open(target, "ab") as fh:
                     wrote = True
                     fh.write(encoded + b"\n")
                     fh.flush()
                     os.fsync(fh.fileno())
+                pending_marker.unlink()
             except OSError as exc:
                 if not wrote:
+                    with contextlib.suppress(OSError): pending_marker.unlink()
                     raise
                 with contextlib.suppress(OSError):
-                    (self.path / UNCERTAIN_MARKER).write_text("%s:%d\n" % (target.name, event["seq"]), encoding="utf-8")
-                raise AppendSyncError(
-                    "event write/fsync failed after writing seq %d to %s "
-                    "(commit uncertain; do not retry): %s" % (event["seq"], target.name, exc)
-                ) from exc
+                    _replace_with_retry(pending_marker, self.path / UNCERTAIN_MARKER)
+                raise AppendSyncError("event write/fsync failed after writing seq %d to %s "
+                                      "(commit uncertain; do not retry): %s" % (event["seq"], target.name, exc)) from exc
             self._locked_meta = meta
             try:
                 self._write_head(line_sha(encoded))
