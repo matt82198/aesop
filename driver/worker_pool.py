@@ -8,6 +8,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Mapping, Optional
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "templates/transfer-v1"))
+try:
+    from inbox_wire import append_inbox_row, render_row
+finally:
+    sys.path.pop(0)
+
 AGY_STREAM_ARGV = ("agy", "--print", "--input-format", "text", "--output-format", "stream-json")
 _DEFAULT_SLOT_TTL_MS, _DEFAULT_LOCK_TTL_MS, _LOCK_TIMEOUT_S = 1_800_000, 30_000, 5.0
 _WIN_K32 = None
@@ -197,12 +203,7 @@ def _file_lease(lock_path: Path, *, timeout_s: float = _LOCK_TIMEOUT_S, probe=_p
 def _locked_append(dest: Path, raw: bytes, *, timeout_s: float = _LOCK_TIMEOUT_S) -> None:
     lock = dest.with_name(dest.name + ".lock")
     with _file_lease(lock, timeout_s=timeout_s):
-        with dest.open("a+b", buffering=0) as fh:
-            end = fh.seek(0, 2)
-            if end:
-                fh.seek(-1, 2)
-                if fh.read(1) != b"\n": raw = b"\n" + raw
-            fh.write(raw)
+        append_inbox_row(dest, raw.decode("utf-8"))
 
 
 def blob_path(sha: str, env: Mapping[str, str]) -> Path:
@@ -394,7 +395,7 @@ def dispatch(target: str, body: str, *, worktree: Optional[str] = None, branch: 
         leaf = (cond / "inbox-msgs" / f"{dt:%Y%m%dT%H%M%S.%fZ}-{sender}-{sha8}.md").resolve()
         _atomic_write(leaf, body.encode("utf-8"))
         subj = next((ln.strip() for ln in body.splitlines() if ln.strip()), "msg").replace("|", "/").encode("utf-8")[:72].decode("utf-8", errors="ignore")
-        row = f"- [{iso}] {sender}: to={rcp} [tui job={job_id}] {subj} | body={leaf} | {in_ptr.bytes} B | {in_ptr.lines} lines | {sha8}\n"
+        row = render_row(iso, f"{sender}: to={rcp} [tui job={job_id}] {subj} | body={leaf} | {in_ptr.bytes} B | {in_ptr.lines} lines | {sha8}")
         _locked_append(cond / "ui-inbox.md", row.encode("utf-8"))
         if ping_console and surface == "agy":
             with tempfile.TemporaryDirectory(prefix="aesop-ping-") as td:

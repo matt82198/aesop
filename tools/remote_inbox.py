@@ -50,6 +50,12 @@ from datetime import datetime, timezone
 from typing import Optional, Tuple, List, Dict, Any
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "templates/transfer-v1"))
+try:
+    from inbox_wire import append_inbox_row, render_row
+finally:
+    sys.path.pop(0)
+
 # Allowlisted commands that can be executed
 ALLOWED_COMMANDS = {
     "/runwave",
@@ -244,11 +250,8 @@ def append_inbox(command: Optional[str], text: str) -> None:
     else:
         entry_text = f"NOTE: {text[:100]}"  # Truncate notes to avoid huge entries
 
-    entry = f"- [{iso_ts}] {entry_text}\n"
-
     try:
-        with open(INBOX_PATH, "a", encoding="utf-8") as f:
-            f.write(entry)
+        append_inbox_row(INBOX_PATH, render_row(iso_ts, entry_text))
     except Exception as e:
         print(f"ERROR: Failed to append to inbox: {e}", file=sys.stderr)
         raise
