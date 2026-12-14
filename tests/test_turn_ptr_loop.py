@@ -275,7 +275,7 @@ class TurnPtrLoopTests(unittest.TestCase):
                 class R:
                     status = 200
                     def read(self, n=-1):
-                        time.sleep(0.03)
+                        time.sleep(0.1)
                         return b'{"message":{"content":"x"},"done":false}\n'
                 return R()
         entry = {"id": "ollama", "raw": {"type": "ollama", "base_url": "http://127.0.0.1:11434", "models": "any", "is_local": True, "timeout_ms": 60}}
