@@ -141,7 +141,7 @@ test('junction traversal with dot, duplicate slash, or nested parent segments re
   for (const Path of ['external/./../file.txt', 'external//../file.txt', 'external/sub/../../file.txt']) {
     assert.deepEqual(
       scopeFor({ toolName: 'write_file', cwd, args: { Path } }),
-      { queue: true, reason: 'unresolved-target-path' },
+      { queue: true, reason: process.platform === 'win32' ? 'unresolved-target-path' : 'outside-workspace-edit' },
       Path,
     );
   }

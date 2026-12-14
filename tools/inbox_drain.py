@@ -46,6 +46,9 @@ import sys
 from datetime import date
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "templates/transfer-v1"))
+from inbox_wire import inbox_lock, parse_row, wire_body
+
 
 def load_config():
     """Load aesop.config.json if present; return dict."""
@@ -112,27 +115,47 @@ def is_iso_stamp(value):
     return True
 
 
-def read_inbox():
-    """Read inbox.md and return list of (timestamp, text) tuples.
-
-    Returns:
-        List of (ts, text) tuples; empty list if file missing/empty.
-    """
+def _read_raw_lines():
     try:
-        try:
-            content = INBOX_PATH.read_text(encoding="utf-8")
-        except FileNotFoundError:
-            return []
-        except UnicodeDecodeError:
-            content = INBOX_PATH.read_text(encoding="latin-1")
+        with INBOX_PATH.open("rb") as source:
+            # Split all CR, LF, and CRLF boundaries before validating individual records.
+            return source.read().splitlines(keepends=True)
+    except FileNotFoundError:
+        return []
     except OSError as exc:
         raise SystemExit(f"Cannot read {INBOX_PATH.absolute()}: {exc}") from exc
 
+
+def read_inbox():
+    """Read inbox.md and return list of (timestamp, text) tuples."""
+    raw_lines = _read_raw_lines()
+    if raw_lines and not raw_lines[-1].endswith(b"\n"):
+        try:
+            with inbox_lock(INBOX_PATH):
+                raw_lines = _read_raw_lines()
+        except (OSError, TimeoutError, ValueError) as exc:
+            raise SystemExit(f"Cannot lock {INBOX_PATH.absolute()}: {exc}") from exc
+        # After the locked reread, a terminal CR is a complete legacy line ending.
+        if raw_lines and not raw_lines[-1].endswith((b"\r", b"\n")):
+            raise SystemExit(f"Unterminated inbox tail row in {INBOX_PATH.absolute()}:{len(raw_lines)}")
+
     items = []
-    for line in content.splitlines():
-        if line.startswith("- [") and "]" in line:
-            end_bracket = line.index("]")
-            items.append((line[3:end_bracket], line[end_bracket + 2:]))
+    for idx, raw in enumerate(raw_lines, 1):
+        raw = raw[:-1].removesuffix(b"\r")
+        try:
+            line = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            line = raw.decode("latin-1")
+        try:
+            row = parse_row(line)
+        except ValueError as exc:
+            raise SystemExit(f"Corrupt inbox row in {INBOX_PATH.absolute()}:{idx}: {exc}") from exc
+        if row is not None:
+            if line.startswith("+") and not is_iso_stamp(row[0]):
+                raise SystemExit(
+                    f"Corrupt inbox row in {INBOX_PATH.absolute()}:{idx}: invalid inbox timestamp {row[0]!r}"
+                )
+            items.append(row)
     return items
 
 
@@ -186,7 +209,7 @@ def cmd_pending(count=False):
         return
 
     for ts, text in pending:
-        print(f"[{ts}] {text}")
+        print(f"[{ts}] {wire_body(text)}")
 
 
 def cmd_mark(timestamp):
