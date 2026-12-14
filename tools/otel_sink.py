@@ -169,6 +169,54 @@ def _build_sdk_metrics_data(metrics: List[Metric]) -> Any:
         sdk_ms.append(SdkMetric(name=m.name, description="", unit="", data=data))
     return MetricsData(resource_metrics=[ResourceMetrics(resource=res, scope_metrics=[ScopeMetrics(scope=scope, metrics=sdk_ms, schema_url="")], schema_url="")])
 def _export_failed(result: Any) -> bool: return result is False or getattr(result, "name", None) == "FAILURE"
+def _check_grpc_partial_success(resp: Any, label: str) -> Optional[str]:
+    if resp is None:
+        return None
+    if isinstance(resp, dict):
+        if "partialSuccess" in resp and "partial_success" in resp:
+            return f"{label}: duplicate partial_success keys in OTLP gRPC response"
+        ps = resp.get("partialSuccess") if "partialSuccess" in resp else resp.get("partial_success")
+    elif hasattr(resp, "partial_success"):
+        ps = getattr(resp, "partial_success", None)
+    elif hasattr(resp, "partialSuccess"):
+        ps = getattr(resp, "partialSuccess", None)
+    else:
+        return None
+    if ps is None:
+        return None
+    if isinstance(ps, (bool, int, float, str, bytes, list, tuple)):
+        return f"{label}: invalid OTLP gRPC partial_success={ps!r}"
+    counts: List[int] = []
+    for key in ("rejected_spans", "rejectedSpans", "rejected_data_points", "rejectedDataPoints"):
+        val = ps.get(key) if isinstance(ps, dict) else getattr(ps, key, None)
+        if val is not None:
+            try:
+                counts.append(_nonneg_count(val, key))
+            except Exception as exc:
+                return f"{label}: {exc}"
+    err_msgs: List[str] = []
+    for key in ("error_message", "errorMessage"):
+        em = ps.get(key) if isinstance(ps, dict) else getattr(ps, key, None)
+        if em is not None:
+            if not isinstance(em, str):
+                return f"{label}: invalid OTLP gRPC partial_success.{key}={em!r}"
+            if em.strip():
+                err_msgs.append(em.strip())
+    total_rejected = sum(counts)
+    if total_rejected > 0 or err_msgs:
+        detail = "; ".join(err_msgs) if err_msgs else "rejected"
+        return f"{label}: OTLP gRPC partial_success rejected={total_rejected} ({detail})"
+    return None
+class _ObservedGrpcClient:
+    def __init__(self, inner: Any, responses: List[Any]):
+        self._inner = inner
+        self._responses = responses
+    def Export(self, *args: Any, **kwargs: Any) -> Any:
+        resp = self._inner.Export(*args, **kwargs)
+        self._responses.append(resp)
+        return resp
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
 def _metric_series_key(name: str, attrs: Optional[Dict[str, Any]]) -> tuple: return (name, tuple(sorted((str(k), str(v)) for k, v in (attrs or {}).items())))
 def _batch_items(batch: Any, label: str) -> int:
     if label == "metrics" and hasattr(batch, "resource_metrics"): return sum(len(getattr(sm, "metrics", None) or ()) for rm in (batch.resource_metrics or ()) for sm in (getattr(rm, "scope_metrics", None) or ()))
@@ -177,14 +225,43 @@ class _ObservedExporter:
     def __init__(self, inner: Any, failures: List[str], counts: Dict[str, int], label: str, calls: Optional[Dict[str, int]] = None, series: Optional[Dict[tuple, int]] = None, lock: Optional[Any] = None):
         self._inner, self._failures, self._counts, self._label, self._calls, self._series = inner, failures, counts, label, ({} if calls is None else calls), series
         self._lock, self._call_lock = (threading.Lock() if lock is None else lock), threading.Lock()
+        self._rpc_responses: List[Any] = []
+        self._uninspectable_grpc = False
+        client = getattr(inner, "_client", None)
+        is_grpc = getattr(type(inner), "__module__", "").startswith("opentelemetry.exporter.otlp.proto.grpc")
+        if client is not None and callable(getattr(client, "Export", None)):
+            if isinstance(client, _ObservedGrpcClient):
+                self._rpc_responses = client._responses
+            else:
+                try:
+                    inner._client = _ObservedGrpcClient(client, self._rpc_responses)
+                except Exception:
+                    if is_grpc:
+                        self._uninspectable_grpc = True
+        elif is_grpc:
+            self._uninspectable_grpc = True
     def export(self, batch: Any, *args: Any, **kwargs: Any) -> Any:
         with self._call_lock:
+            self._rpc_responses.clear()
             try: res = self._inner.export(batch, *args, **kwargs)
             except Exception as exc:
                 with self._lock: self._failures.append(f"{self._label}: {exc}")
                 raise
+            ps_errs: List[str] = []
+            if self._uninspectable_grpc:
+                ps_errs.append(f"{self._label}: OTLP gRPC exporter lacks inspectable _client.Export")
+            for candidate in (
+                *self._rpc_responses,
+                res,
+                getattr(self._inner, "_last_response", None),
+                getattr(self._inner, "last_response", None),
+            ):
+                err = _check_grpc_partial_success(candidate, self._label)
+                if err is not None:
+                    ps_errs.append(err)
             with self._lock:
                 if _export_failed(res): self._failures.append(f"{self._label}: {res}")
+                elif ps_errs: self._failures.extend(ps_errs)
                 else:
                     self._calls[self._label] = self._calls.get(self._label, 0) + 1; self._counts[self._label] = self._counts.get(self._label, 0) + _batch_items(batch, self._label)
                     if self._label == "spans": self._counts["events"] = self._counts.get("events", 0) + sum(len(ev) if (ev := getattr(x, "events", None)) is not None else 0 for x in (batch or ())); self._counts["dropped"] = self._counts.get("dropped", 0) + sum(max(int(getattr(x, "dropped_events", 0) or 0), int(getattr(getattr(x, "_events", None), "dropped", 0) or 0)) + max(int(getattr(x, "dropped_attributes", 0) or 0), int(getattr(getattr(x, "_attributes", None), "dropped", 0) or 0)) + sum(max(int(getattr(e, "dropped_attributes", 0) or 0), int(getattr(getattr(e, "_attributes", None), "dropped", 0) or 0), int(getattr(getattr(e, "attributes", None), "dropped", 0) or 0)) for e in (getattr(x, "events", None) or ())) for x in (batch or ()))
@@ -368,6 +445,7 @@ class OTelSink:
         endpoint: Optional[str] = None,
         dry_run: bool = False,
         exporter: Optional[Any] = None,
+        protocol: Optional[str] = None,
     ):
         """Initialize OTel sink.
 
@@ -376,6 +454,7 @@ class OTelSink:
             endpoint: OTLP endpoint (default: env OTEL_EXPORTER_OTLP_ENDPOINT)
             dry_run: If True, print preview span tree instead of exporting
             exporter: Optional exporter implementing export_spans/export_metrics/force_flush/shutdown
+            protocol: OTLP protocol ('grpc' or 'http/json'; default: env OTEL_EXPORTER_OTLP_PROTOCOL)
         """
         self.state_dir = Path(state_dir) if state_dir else get_state_dir()
         self.state_dir.mkdir(parents=True, exist_ok=True)
@@ -383,8 +462,10 @@ class OTelSink:
         # Initialize read API facade for state surfaces
         self.api = ReadAPI(self.state_dir)
 
-        # Get endpoint from parameter or env var
+        # Get endpoint and protocol from parameters or env vars
         self.endpoint = endpoint or os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT")
+        raw_protocol = protocol if protocol is not None else os.environ.get("OTEL_EXPORTER_OTLP_PROTOCOL")
+        self.protocol: Optional[str] = raw_protocol.strip().lower() if raw_protocol and raw_protocol.strip() else None
 
         self.dry_run = dry_run
         self._exporter, self.last_export_ok = exporter, False
@@ -399,6 +480,22 @@ class OTelSink:
     def _is_http_endpoint(self) -> bool:
         p = urllib_parse.urlparse(self.endpoint) if self.endpoint else None; return bool(p and p.scheme in ("http", "https") and p.netloc)
 
+    def _resolve_transport(self) -> str:
+        if self.protocol == "grpc":
+            return "grpc"
+        if self.protocol == "http/json":
+            if not self._is_http_endpoint():
+                raise ValueError(f"OTLP http/json protocol requires an http/https endpoint, got {self.endpoint!r}")
+            return "http/json"
+        if self.protocol is not None:
+            raise ValueError(f"Unsupported OTLP protocol {self.protocol!r}; expected 'grpc' or 'http/json'")
+        if self._is_http_endpoint():
+            p = urllib_parse.urlparse(self.endpoint)
+            if p.port == 4317 and p.path in ("", "/"):
+                return "grpc"
+            return "http/json"
+        return "grpc"
+
     def _check_sdk_availability(self):
         """Check if opentelemetry-sdk is available."""
         try:
@@ -406,8 +503,12 @@ class OTelSink:
             self._sdk_available = True
         except (ImportError, ModuleNotFoundError):
             self._sdk_available = False
-        if not self._sdk_available and not self.dry_run and self.endpoint and not self._is_http_endpoint():
-            print("WARNING: opentelemetry-sdk not installed for non-HTTP endpoint. Install opentelemetry-sdk or use an HTTP OTLP endpoint / --dry-run.", file=sys.stderr)
+        try:
+            needs_grpc = bool(self.endpoint) and self._resolve_transport() == "grpc"
+        except ValueError:
+            needs_grpc = False
+        if not self._sdk_available and not self.dry_run and needs_grpc:
+            print("WARNING: opentelemetry-sdk not installed for gRPC OTLP endpoint. Install opentelemetry-sdk or use an HTTP/JSON OTLP endpoint / --dry-run.", file=sys.stderr)
 
     def _init_exporter(self):
         """Initialize the real OTLP exporter (if SDK available)."""
@@ -720,7 +821,7 @@ class OTelSink:
                     if callable(getattr(self._exporter, "shutdown", None)) and _export_failed(self._exporter.shutdown()): shut_fail = True
                 if shut_fail: return "ERROR: Exporter shutdown failed"
                 self.last_export_ok = True; return f"VERIFIED: Exported {len(self.spans)} spans and {len(self.metrics)} metrics via exporter"
-            if self._is_http_endpoint():
+            if self._resolve_transport() == "http/json":
                 if self.spans or not self.metrics: _post_otlp_json(_otlp_signal_url(self.endpoint, "/v1/traces"), _build_otlp_traces_payload(self.spans))
                 if self.metrics: _post_otlp_json(_otlp_signal_url(self.endpoint, "/v1/metrics"), _build_otlp_metrics_payload(self.metrics))
                 self.last_export_ok = True; return f"VERIFIED: Exported {len(self.spans)} spans and {len(self.metrics)} metrics to {self.endpoint}"
@@ -780,6 +881,12 @@ def main():
     )
 
     parser.add_argument(
+        "--protocol",
+        default=None,
+        help="OTLP protocol: 'grpc' or 'http/json' (default: env OTEL_EXPORTER_OTLP_PROTOCOL)"
+    )
+
+    parser.add_argument(
         "--state-dir",
         default=None,
         help="State directory (default: AESOP_STATE_ROOT or ./state)"
@@ -792,7 +899,8 @@ def main():
     sink = OTelSink(
         state_dir=state_dir,
         endpoint=args.endpoint,
-        dry_run=args.dry_run
+        dry_run=args.dry_run,
+        protocol=args.protocol
     )
 
     # Ingest all available state

@@ -636,6 +636,456 @@ class TestOTLPRealDeliveryAndFailureModes(unittest.TestCase):
             self.assertFalse(s.last_export_ok, f"expected reject for {ct!r}, got {res!r}")
             self.assertTrue(res.startswith("ERROR:"), f"expected ERROR for {ct!r}, got {res!r}")
 
+    def _make_grpc_sdk_modules(self, span_exporter_factory, metric_exporter_factory):
+        import types
+
+        def _mk_tracer(resource=None):
+            processors = []
+            spans = []
+
+            def _start(name, **kw):
+                sp = types.SimpleNamespace(
+                    name=name,
+                    events=[],
+                    add_event=lambda *a, **k: None,
+                    end=lambda **k: None,
+                )
+                spans.append(sp)
+                return sp
+
+            def _flush():
+                for proc in processors:
+                    proc.exporter.export(list(spans))
+                return True
+
+            return types.SimpleNamespace(
+                add_span_processor=processors.append,
+                get_tracer=lambda _: types.SimpleNamespace(start_span=_start),
+                force_flush=_flush,
+                shutdown=lambda: True,
+            )
+
+        def _mk_meter(metric_readers, resource=None):
+            return types.SimpleNamespace(
+                get_meter=lambda _: types.SimpleNamespace(),
+                force_flush=lambda: True,
+                shutdown=lambda: True,
+            )
+
+        return {
+            **{
+                n: types.ModuleType(n)
+                for n in (
+                    "opentelemetry",
+                    "opentelemetry.sdk",
+                    "opentelemetry.exporter",
+                    "opentelemetry.exporter.otlp",
+                    "opentelemetry.exporter.otlp.proto",
+                    "opentelemetry.exporter.otlp.proto.grpc",
+                )
+            },
+            "opentelemetry.trace": types.SimpleNamespace(set_span_in_context=lambda sp: sp),
+            "opentelemetry.sdk.trace": types.SimpleNamespace(TracerProvider=_mk_tracer),
+            "opentelemetry.sdk.trace.export": types.SimpleNamespace(
+                BatchSpanProcessor=lambda e: types.SimpleNamespace(exporter=e)
+            ),
+            "opentelemetry.exporter.otlp.proto.grpc.trace_exporter": types.SimpleNamespace(
+                OTLPSpanExporter=span_exporter_factory
+            ),
+            "opentelemetry.sdk.metrics": types.SimpleNamespace(MeterProvider=_mk_meter),
+            "opentelemetry.sdk.metrics.export": types.SimpleNamespace(
+                PeriodicExportingMetricReader=lambda e: types.SimpleNamespace(exporter=e)
+            ),
+            "opentelemetry.exporter.otlp.proto.grpc.metric_exporter": types.SimpleNamespace(
+                OTLPMetricExporter=metric_exporter_factory
+            ),
+        }
+
+    def test_grpc_span_partial_success_rejected_fails_closed(self):
+        import types
+        from unittest.mock import patch
+
+        for ps in (
+            types.SimpleNamespace(rejected_spans=1, error_message=""),
+            types.SimpleNamespace(rejected_spans=0, error_message="quota exceeded"),
+        ):
+            class _FakeGrpcSpanExporter:
+                __module__ = "opentelemetry.exporter.otlp.proto.grpc.trace_exporter"
+
+                def __init__(self, endpoint=None):
+                    self._client = types.SimpleNamespace(
+                        Export=lambda req, *a, **kw: types.SimpleNamespace(partial_success=ps)
+                    )
+
+                def export(self, batch):
+                    self._client.Export(batch)
+                    return types.SimpleNamespace(name="SUCCESS")
+
+            class _FakeGrpcMetricExporter:
+                __module__ = "opentelemetry.exporter.otlp.proto.grpc.metric_exporter"
+
+                def __init__(self, endpoint=None):
+                    self._client = types.SimpleNamespace(
+                        Export=lambda req, *a, **kw: types.SimpleNamespace(
+                            partial_success=types.SimpleNamespace(
+                                rejected_data_points=0, error_message=""
+                            )
+                        )
+                    )
+
+                def export(self, batch):
+                    self._client.Export(batch)
+                    return types.SimpleNamespace(name="SUCCESS")
+
+            mods = self._make_grpc_sdk_modules(_FakeGrpcSpanExporter, _FakeGrpcMetricExporter)
+            with patch.dict(sys.modules, mods):
+                sink = OTelSink(
+                    state_dir=self.state_dir, endpoint="grpc://collector:4317", dry_run=False
+                )
+                sink.add_span(SpanContext("span.one", 1.0, 2.0))
+                out = sink.export()
+            self.assertFalse(sink.last_export_ok, f"expected fail for {ps!r}, got {out!r}")
+            self.assertTrue(out.startswith("ERROR:"), f"expected ERROR for {ps!r}, got {out!r}")
+
+    def test_grpc_metric_partial_success_rejected_fails_closed(self):
+        import types
+        from unittest.mock import patch
+
+        class _FakeGrpcSpanExporter:
+            __module__ = "opentelemetry.exporter.otlp.proto.grpc.trace_exporter"
+
+            def __init__(self, endpoint=None):
+                self._client = types.SimpleNamespace(
+                    Export=lambda req, *a, **kw: types.SimpleNamespace(
+                        partial_success=types.SimpleNamespace(rejected_spans=0, error_message="")
+                    )
+                )
+
+            def export(self, batch):
+                self._client.Export(batch)
+                return types.SimpleNamespace(name="SUCCESS")
+
+        class _FakeGrpcMetricExporter:
+            __module__ = "opentelemetry.exporter.otlp.proto.grpc.metric_exporter"
+
+            def __init__(self, endpoint=None):
+                self._client = types.SimpleNamespace(
+                    Export=lambda req, *a, **kw: types.SimpleNamespace(
+                        partial_success=types.SimpleNamespace(
+                            rejected_data_points=2, error_message=""
+                        )
+                    )
+                )
+
+            def export(self, batch):
+                self._client.Export(batch)
+                return types.SimpleNamespace(name="SUCCESS")
+
+        mods = self._make_grpc_sdk_modules(_FakeGrpcSpanExporter, _FakeGrpcMetricExporter)
+        with patch.dict(sys.modules, mods):
+            sink = OTelSink(
+                state_dir=self.state_dir, endpoint="grpc://collector:4317", dry_run=False
+            )
+            sink.add_metric(Metric("fleet.agents", 3, "gauge", 1700000000.0))
+            out = sink.export()
+        self.assertFalse(sink.last_export_ok, out)
+        self.assertTrue(out.startswith("ERROR:"), out)
+
+    def test_grpc_empty_proto3_partial_success_verifies(self):
+        import types
+        from unittest.mock import patch
+
+        class _FakeGrpcSpanExporter:
+            __module__ = "opentelemetry.exporter.otlp.proto.grpc.trace_exporter"
+
+            def __init__(self, endpoint=None):
+                self._client = types.SimpleNamespace(
+                    Export=lambda req, *a, **kw: types.SimpleNamespace(
+                        partial_success=types.SimpleNamespace(rejected_spans=0, error_message="")
+                    )
+                )
+
+            def export(self, batch):
+                self._client.Export(batch)
+                return types.SimpleNamespace(name="SUCCESS")
+
+        class _FakeGrpcMetricExporter:
+            __module__ = "opentelemetry.exporter.otlp.proto.grpc.metric_exporter"
+
+            def __init__(self, endpoint=None):
+                self._client = types.SimpleNamespace(
+                    Export=lambda req, *a, **kw: types.SimpleNamespace(
+                        partial_success=types.SimpleNamespace(
+                            rejected_data_points=0, error_message=""
+                        )
+                    )
+                )
+
+            def export(self, batch):
+                self._client.Export(batch)
+                return types.SimpleNamespace(name="SUCCESS")
+
+        mods = self._make_grpc_sdk_modules(_FakeGrpcSpanExporter, _FakeGrpcMetricExporter)
+        with patch.dict(sys.modules, mods):
+            sink = OTelSink(
+                state_dir=self.state_dir, endpoint="grpc://collector:4317", dry_run=False
+            )
+            sink.add_span(SpanContext("span.ok", 1.0, 2.0))
+            sink.add_metric(Metric("fleet.ok", 1, "gauge", 1700000000.0))
+            out = sink.export()
+        self.assertTrue(sink.last_export_ok, out)
+        self.assertTrue(out.startswith("VERIFIED:"), out)
+
+    def test_exporter_return_value_partial_success_fails_closed(self):
+        import types
+        from unittest.mock import patch
+
+        span_res = types.SimpleNamespace(
+            name="SUCCESS",
+            partial_success=types.SimpleNamespace(rejected_spans=1, error_message=""),
+        )
+        mods = self._make_grpc_sdk_modules(
+            lambda endpoint=None: types.SimpleNamespace(export=lambda b: span_res),
+            lambda endpoint=None: types.SimpleNamespace(
+                export=lambda b: types.SimpleNamespace(name="SUCCESS")
+            ),
+        )
+        with patch.dict(sys.modules, mods):
+            sink = OTelSink(
+                state_dir=self.state_dir, endpoint="grpc://collector:4317", dry_run=False
+            )
+            sink.add_span(SpanContext("span.ret", 1.0, 2.0))
+            out = sink.export()
+        self.assertFalse(sink.last_export_ok, out)
+        self.assertTrue(out.startswith("ERROR:"), out)
+
+    def test_grpc_exporter_without_inspectable_client_fails_closed(self):
+        import types
+        from unittest.mock import patch
+
+        class _OpaqueGrpcSpanExporter:
+            __module__ = "opentelemetry.exporter.otlp.proto.grpc.trace_exporter"
+
+            def __init__(self, endpoint=None):
+                pass
+
+            def export(self, batch):
+                return types.SimpleNamespace(name="SUCCESS")
+
+        class _OpaqueGrpcMetricExporter:
+            __module__ = "opentelemetry.exporter.otlp.proto.grpc.metric_exporter"
+
+            def __init__(self, endpoint=None):
+                pass
+
+            def export(self, batch):
+                return types.SimpleNamespace(name="SUCCESS")
+
+        mods = self._make_grpc_sdk_modules(_OpaqueGrpcSpanExporter, _OpaqueGrpcMetricExporter)
+        with patch.dict(sys.modules, mods):
+            sink = OTelSink(
+                state_dir=self.state_dir, endpoint="grpc://collector:4317", dry_run=False
+            )
+            sink.add_span(SpanContext("span.opaque", 1.0, 2.0))
+            out = sink.export()
+        self.assertFalse(sink.last_export_ok, out)
+        self.assertTrue(out.startswith("ERROR:"), out)
+
+    def _make_fake_grpc_sdk(self, captured):
+        import types
+        Result = types.SimpleNamespace(SUCCESS=types.SimpleNamespace(name="SUCCESS"))
+        procs = []
+
+        def _mk_tracer(resource=None):
+            def _start_span(name, **kw):
+                sp = types.SimpleNamespace(
+                    name=name,
+                    events=[],
+                    add_event=lambda n, **ek: sp.events.append(n),
+                    end=lambda **ek: None,
+                )
+                return sp
+
+            def _force_flush():
+                for p in procs:
+                    p.exporter.export([types.SimpleNamespace(events=[])])
+                return True
+
+            return types.SimpleNamespace(
+                add_span_processor=lambda p: procs.append(p),
+                get_tracer=lambda _: types.SimpleNamespace(start_span=_start_span),
+                force_flush=_force_flush,
+                shutdown=lambda: True,
+            )
+
+        def _mk_meter(metric_readers, resource=None):
+            return types.SimpleNamespace(
+                get_meter=lambda _: types.SimpleNamespace(),
+                force_flush=lambda: True,
+                shutdown=lambda: True,
+            )
+
+        def _mk_span_exporter(endpoint):
+            captured["span_endpoints"].append(endpoint)
+            return types.SimpleNamespace(export=lambda b: Result.SUCCESS, shutdown=lambda: True)
+
+        def _mk_metric_exporter(endpoint):
+            captured["metric_endpoints"].append(endpoint)
+            return types.SimpleNamespace(export=lambda b: Result.SUCCESS, shutdown=lambda: True)
+
+        return {
+            **{
+                n: types.ModuleType(n)
+                for n in (
+                    "opentelemetry",
+                    "opentelemetry.sdk",
+                    "opentelemetry.exporter",
+                    "opentelemetry.exporter.otlp",
+                    "opentelemetry.exporter.otlp.proto",
+                    "opentelemetry.exporter.otlp.proto.grpc",
+                )
+            },
+            "opentelemetry.trace": types.SimpleNamespace(set_span_in_context=lambda sp: sp),
+            "opentelemetry.sdk.trace": types.SimpleNamespace(TracerProvider=_mk_tracer),
+            "opentelemetry.sdk.trace.export": types.SimpleNamespace(
+                BatchSpanProcessor=lambda e: types.SimpleNamespace(exporter=e)
+            ),
+            "opentelemetry.exporter.otlp.proto.grpc.trace_exporter": types.SimpleNamespace(
+                OTLPSpanExporter=_mk_span_exporter
+            ),
+            "opentelemetry.sdk.metrics": types.SimpleNamespace(MeterProvider=_mk_meter),
+            "opentelemetry.sdk.metrics.export": types.SimpleNamespace(
+                PeriodicExportingMetricReader=lambda e: types.SimpleNamespace(exporter=e)
+            ),
+            "opentelemetry.exporter.otlp.proto.grpc.metric_exporter": types.SimpleNamespace(
+                OTLPMetricExporter=_mk_metric_exporter
+            ),
+        }
+
+    def test_grpc_http_scheme_routing_and_scheme_preservation(self):
+        """http://localhost:4317 routes to gRPC SDK preserving scheme verbatim."""
+        from unittest.mock import patch
+        from tools import otel_sink
+
+        cases = [
+            ("http://localhost:4317", {"OTEL_EXPORTER_OTLP_PROTOCOL": "grpc"}, None),
+            ("http://localhost:4317", {}, "grpc"),
+            ("http://localhost:4317", {}, None),
+            ("http://localhost:4317/", {}, None),
+        ]
+        for ep, env_patch, proto_arg in cases:
+            captured = {"span_endpoints": [], "metric_endpoints": []}
+            mods = self._make_fake_grpc_sdk(captured)
+            clean_env = {k: v for k, v in os.environ.items() if k != "OTEL_EXPORTER_OTLP_PROTOCOL"}
+            clean_env.update(env_patch)
+            with patch.dict(os.environ, clean_env, clear=True), patch.dict(sys.modules, mods), patch.object(
+                otel_sink, "_post_otlp_json", side_effect=AssertionError("unexpected HTTP JSON POST")
+            ):
+                kw = {"protocol": proto_arg} if proto_arg is not None else {}
+                s = OTelSink(state_dir=self.state_dir, endpoint=ep, dry_run=False, **kw)
+                s.add_span(SpanContext("grpc.span", 1.0, 2.0))
+                s.add_metric(Metric("grpc.metric", 1, "gauge", 2.0))
+                res = s.export()
+                self.assertTrue(s.last_export_ok, (ep, env_patch, proto_arg, res))
+                self.assertTrue(res.startswith("VERIFIED:"), (ep, env_patch, proto_arg, res))
+                self.assertEqual(captured["span_endpoints"], [ep])
+                self.assertEqual(captured["metric_endpoints"], [ep])
+
+    def test_grpc_protocol_overrides_local_http_collector(self):
+        """OTEL_EXPORTER_OTLP_PROTOCOL=grpc routes http://127.0.0.1:<port> to gRPC with 0 HTTP requests."""
+        from unittest.mock import patch
+
+        col = _LocalOTLPCollector(200)
+        self.addCleanup(col.close)
+        captured = {"span_endpoints": [], "metric_endpoints": []}
+        mods = self._make_fake_grpc_sdk(captured)
+        with patch.dict(os.environ, {"OTEL_EXPORTER_OTLP_PROTOCOL": "grpc"}), patch.dict(sys.modules, mods):
+            s = OTelSink(state_dir=self.state_dir, endpoint=col.url, dry_run=False)
+            s.add_span(SpanContext("grpc.local", 1.0, 2.0))
+            s.add_metric(Metric("grpc.local.m", 2, "counter", 2.0))
+            res = s.export()
+            self.assertTrue(s.last_export_ok, res)
+            self.assertTrue(res.startswith("VERIFIED:"), res)
+            self.assertEqual(captured["span_endpoints"], [col.url])
+            self.assertEqual(captured["metric_endpoints"], [col.url])
+            self.assertEqual(col.requests, [])
+
+    def test_explicit_http_json_protocol_overrides_port_4317(self):
+        """OTEL_EXPORTER_OTLP_PROTOCOL=http/json wins even on port 4317."""
+        from unittest.mock import patch
+        from tools import otel_sink
+
+        posted = []
+        with patch.dict(os.environ, {"OTEL_EXPORTER_OTLP_PROTOCOL": "http/json"}), patch.object(
+            otel_sink, "_post_otlp_json", side_effect=lambda url, payload: posted.append(url)
+        ):
+            s = OTelSink(state_dir=self.state_dir, endpoint="http://localhost:4317", dry_run=False)
+            s.add_span(SpanContext("http.span", 1.0, 2.0))
+            s.add_metric(Metric("http.metric", 3, "gauge", 2.0))
+            res = s.export()
+            self.assertTrue(s.last_export_ok, res)
+            self.assertTrue(res.startswith("VERIFIED:"), res)
+            self.assertEqual(
+                posted,
+                ["http://localhost:4317/v1/traces", "http://localhost:4317/v1/metrics"],
+            )
+
+    def test_unsupported_protocol_and_mismatched_endpoint_fail_closed(self):
+        """Unsupported protocol or http/json with non-HTTP endpoint fails closed in API and CLI."""
+        from unittest.mock import patch
+
+        col = _LocalOTLPCollector(200)
+        self.addCleanup(col.close)
+        captured = {"span_endpoints": [], "metric_endpoints": []}
+        mods = self._make_fake_grpc_sdk(captured)
+
+        bad_cases = [
+            (col.url, {"OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf"}, "Unsupported OTLP protocol"),
+            (col.url, {"OTEL_EXPORTER_OTLP_PROTOCOL": "bogus"}, "Unsupported OTLP protocol"),
+            ("grpc://collector:4317", {"OTEL_EXPORTER_OTLP_PROTOCOL": "http/json"}, "http/json"),
+        ]
+        for ep, env_patch, expected_msg in bad_cases:
+            with patch.dict(os.environ, env_patch), patch.dict(sys.modules, mods):
+                s = OTelSink(state_dir=self.state_dir, endpoint=ep, dry_run=False)
+                s.add_span(SpanContext("bad.proto", 1.0, 2.0))
+                res = s.export()
+                self.assertFalse(s.last_export_ok, (ep, env_patch, res))
+                self.assertTrue(res.startswith("ERROR:"), (ep, env_patch, res))
+                self.assertIn(expected_msg, res)
+
+            proc = self._run_cli(
+                ["--endpoint", ep, "--state-dir", str(self.state_dir)],
+                env_extra=env_patch,
+            )
+            self.assertNotEqual(proc.returncode, 0, (ep, env_patch, proc.stdout, proc.stderr))
+            self.assertIn("ERROR:", proc.stderr + proc.stdout)
+        self.assertEqual(col.requests, [])
+        self.assertEqual(captured["span_endpoints"], [])
+
+    def test_cli_protocol_flag_wired_to_otel_sink(self):
+        """CLI --protocol grpc is accepted and wired to OTelSink(protocol=...)."""
+        from unittest.mock import MagicMock, patch
+        from tools import otel_sink
+
+        fake_sink = MagicMock()
+        fake_sink.last_export_ok = True
+        fake_sink.export.return_value = "VERIFIED: ok"
+        with patch.object(otel_sink, "OTelSink", return_value=fake_sink) as mock_cls, patch.object(
+            sys,
+            "argv",
+            ["otel_sink.py", "--endpoint", "http://localhost:4317", "--protocol", "grpc", "--state-dir", str(self.state_dir)],
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                otel_sink.main()
+            self.assertEqual(ctx.exception.code, 0)
+            mock_cls.assert_called_once()
+            self.assertEqual(mock_cls.call_args.kwargs.get("protocol"), "grpc")
+
+        dry = self._run_cli(
+            ["--dry-run", "--protocol", "grpc", "--endpoint", "http://localhost:4317", "--state-dir", str(self.state_dir)]
+        )
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
