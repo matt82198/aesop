@@ -59,8 +59,14 @@ AUTODISCOVERY_TIMEOUT="${AUTODISCOVERY_TIMEOUT:-240}"
 # under `set -u` is always safe even if the trap fires before mktemp runs.
 temp_json=""
 temp_result=""
+saved_heartbeat=""; heartbeat_pending=0
 temp_diag=""; temp_push=""; temp_health=""; temp_sub=""
 cleanup_temp_files() {
+  if [ "$heartbeat_pending" = 1 ]; then
+    if [ -n "$saved_heartbeat" ]; then mv -f "$saved_heartbeat" "$HEARTBEAT"
+    else rm -f "$HEARTBEAT"; fi
+    heartbeat_pending=0
+  elif [ -n "$saved_heartbeat" ]; then rm -f "$saved_heartbeat"; fi
   rm -f "$temp_json" "$temp_result" "$temp_diag" "$temp_push" "$temp_health"; [ -n "$temp_sub" ] && rm -rf "$temp_sub"
 }
 trap cleanup_temp_files EXIT INT TERM
@@ -71,8 +77,7 @@ log() { echo "[$(ts)] $*" | tee -a "$LOG"; }
 # these go to the log file and stderr only (SEM-6).
 log_err() { echo "[$(ts)] $*" | tee -a "$LOG" >&2; }
 
-# Heartbeat = attestation that a cycle COMPLETED (exit 0 or the WARN exit 3).
-# Hard failure paths (exit 1/2) never call this, so their staleness stays visible.
+# A failed cycle rolls back its provisional heartbeat in cleanup_temp_files.
 write_heartbeat() {
   [ -z "$HEARTBEAT" ] && return 0
   mkdir -p "$(dirname "$HEARTBEAT")" 2>/dev/null && [ ! -d "$HEARTBEAT" ] && date +%s > "$HEARTBEAT" 2>/dev/null
@@ -117,7 +122,10 @@ is_touched() {
     cd "$repo" || return 1
     [ -n "$(git status --porcelain 2>/dev/null)" ] && return 0
     [ -n "$(git log @{u}.. --oneline 2>/dev/null)" ] && return 0
-    [ "$(git remote get-url --push --all origin 2>/dev/null | tr -d '\r')" != "$(git remote get-url origin 2>/dev/null | tr -d '\r')" ] && return 0
+    local urls fetch_url
+    fetch_url=$(git remote get-url origin 2>/dev/null) || return 1
+    urls=$(git remote get-url --push --all origin 2>/dev/null) || return 0
+    [[ -z "$urls" || "$urls" != "$fetch_url" ]] && return 0
     return 1
   )
 }
@@ -228,7 +236,7 @@ scan_unpushed_commits() {
 }
 
 scan_commit_for_push() {
-  if [ "$1" = "--resolve" ]; then local priv="refs/backup-fleet/probe-${BASHPID:-$$}-$(basename "$(mktemp -u)")" rsha=""; (cd "$2" && git fetch -q "$3" "+$4:$priv" >/dev/null 2>&1) && rsha=$(cd "$2" && git rev-parse --verify -q "$priv" 2>/dev/null || true); (cd "$2" && git update-ref -d "$priv" >/dev/null 2>&1 || true); printf '%s' "$rsha"; return 0; fi
+  if [ "$1" = "--resolve" ]; then local priv="refs/backup-fleet/probe-${BASHPID:-$$}-$(basename "$(mktemp -u)")" rsha=""; (cd "$2" && git fetch -q --no-tags --no-write-fetch-head "$3" "+$4:$priv" >/dev/null 2>&1) && rsha=$(cd "$2" && git rev-parse --verify -q "$priv" 2>/dev/null || true); (cd "$2" && git update-ref -d "$priv" >/dev/null 2>&1 || true); printf '%s' "$rsha"; return 0; fi
   local repo="$1" final_sha="$2" push_url="$3" target_ref="$4" dest_sha base_ref="$EMPTY_TREE_SHA"; dest_sha=$(scan_commit_for_push --resolve "$repo" "$push_url" "$target_ref")
   [ -n "$dest_sha" ] && (cd "$repo" && git merge-base --is-ancestor "$dest_sha" "$final_sha" 2>/dev/null) && base_ref="$dest_sha"; scan_unpushed_commits "$repo" "$final_sha" "$base_ref"
 }
@@ -281,8 +289,9 @@ scan_tracked_files() {
 }
 
 get_default_branch() {
-  local repo="$1"
-  (cd "$repo" && git symbolic-ref refs/remotes/origin/HEAD 2>/dev/null | sed 's/refs\/remotes\/origin\///' || echo "master")
+  local target
+  target=$(git -C "$1" symbolic-ref -q refs/remotes/origin/HEAD 2>/dev/null) || return 1
+  [[ "$target" == refs/remotes/origin/?* ]] && printf '%s' "${target#refs/remotes/origin/}"
 }
 
 discover_repos() {
@@ -326,10 +335,14 @@ process_repo() {
 
   (
     cd "$repo" || exit 0
-    local -a push_urls=(); local u
-    while IFS= read -r u; do [ -n "$u" ] && push_urls+=("$u"); done < <( { git remote get-url --push --all origin 2>/dev/null || git remote get-url --all origin 2>/dev/null || true; } | tr -d '\r' )
+    local -a push_urls=(); local u urls
+    urls=$(git remote get-url --push --all origin 2>/dev/null) || { _emit "FAILED" "" "push_url_lookup_failed"; exit 0; }
+    while IFS= read -r u; do
+      u="${u%$'\r'}"
+      [ -n "$u" ] && push_urls+=("$u")
+    done <<< "$urls"
     [ "${#push_urls[@]}" -eq 0 ] && { _emit "FAILED" "" "missing_push_url"; exit 0; }
-    git fetch -q origin >/dev/null 2>&1
+    git fetch -q --no-tags --no-write-fetch-head origin >/dev/null 2>&1
     local sym_ref=$(git symbolic-ref -q HEAD 2>/dev/null || echo "") branch sha
     if [ -n "$sym_ref" ]; then branch="${sym_ref#refs/heads/}"; sha=$(git rev-parse --verify -q "$sym_ref" 2>/dev/null || echo ""); else branch="$default"; sha=$(git rev-parse --verify -q HEAD 2>/dev/null || echo ""); fi
     [ -z "$sha" ] && { _emit "FAILED" "" "cannot_resolve_ref"; exit 0; }
@@ -382,7 +395,13 @@ process_repo() {
       # Normal case: count commits not yet pushed to upstream
       unpushed=$(git log "$upstream..$sha" --oneline 2>/dev/null | wc -l | tr -d ' ')
     fi
-    local -a refs=("refs/heads/$branch") dest_cov=(); [ "$branch" = "$default" ] && refs+=("refs/heads/backup/master-wip-*"); local ls_out="" rsha="" rref="" cov=0 need_push=0 i
+    local -a refs=("refs/heads/$branch") dest_cov=()
+    local ls_out="" rsha="" rref="" cov=0 need_push=0 i backup_only=0
+    # An unresolved default must never authorize an ordinary branch push.
+    if [[ -z "$default" || "$branch" == "$default" || "$branch" == main || "$branch" == master ]]; then
+      backup_only=1
+      refs+=("refs/heads/backup/master-wip-*")
+    fi
     for ((i=0; i<${#push_urls[@]}; i++)); do
       u="${push_urls[$i]}"; cov=0
       if ls_out=$(git ls-remote "$u" "${refs[@]}" 2>/dev/null); then while read -r rsha rref; do rref="${rref%$'\r'}"; [ -n "$rsha" ] || continue; [ "$rsha" != "$sha" ] && [ -n "$rref" ] && ! git cat-file -e "${rsha}^{commit}" 2>/dev/null && scan_commit_for_push --resolve "$repo" "$u" "$rref" >/dev/null; { [ "$rsha" = "$sha" ] || git merge-base --is-ancestor "$sha" "$rsha" 2>/dev/null; } && { cov=1; break; }; done <<< "$ls_out"; fi
@@ -391,7 +410,7 @@ process_repo() {
 
     if [ "$unpushed" -gt 0 ]; then
       # Any push failure is FAILED, never CLEAN or SNAPSHOTTED/PUSHED (SEM-7).
-      if [ "$branch" = "$default" ]; then
+      if [ "$backup_only" = 1 ]; then
         WIPREF="backup/master-wip-$(date +%Y%m%d)"
         local prev_mw=""
         for ((i=0; i<${#push_urls[@]}; i++)); do [ "${dest_cov[$i]:-0}" -eq 1 ] && continue; prev_mw=$(scan_commit_for_push --resolve "$repo" "${push_urls[$i]}" "refs/heads/$WIPREF"); [ -n "$prev_mw" ] && ! git merge-base --is-ancestor "$prev_mw" "$sha" 2>/dev/null && { WIPREF="$WIPREF-${sha:0:8}"; break; }; done
@@ -424,11 +443,6 @@ main() {
     exit 1
   }
   echo "[" > "$temp_json"
-  # Write heartbeat after pre-flight validation succeeds (mktemp) and before
-  # first repo is processed. This ensures: (a) failed cycles (exit 1) read as stale
-  # (no heartbeat written); (b) the heartbeat exists when the first repo's scanner
-  # is invoked, satisfying the "written at cycle start" test invariant.
-  write_heartbeat
   blocked_names=""
   first=1
   processed_paths=""
@@ -455,9 +469,16 @@ main() {
     local proc_exit=$? state="" name="" checkout="$real_dir" ref="" diag=""
     if [ "$proc_exit" -eq 124 ]; then log_err "TIMEOUT: $(basename "$dir") exceeded ${REPO_OPERATION_TIMEOUT}s timeout"; state="TIMEOUT"; name=$(basename "$dir"); diag="exceeded ${REPO_OPERATION_TIMEOUT}s timeout"
     else
-      { IFS= read -r -d '' state || true; IFS= read -r -d '' name || true; IFS= read -r -d '' checkout || true; IFS= read -r -d '' ref || true; IFS= read -r -d '' diag || true; } < "$temp_result"
-      [ -z "$name" ] && name=$(basename "$dir"); [ -z "$checkout" ] && checkout="$real_dir"
-      if ! is_valid_repo_state "$state"; then log_err "ERROR: invalid state from $real_dir (exit $proc_exit); coercing to FAILED"; diag="invalid_machine_state_exit_${proc_exit}"; state="FAILED"; ref=""; fi; fi
+      if ! {
+        [ "$proc_exit" = 0 ] && IFS= read -r -d '' state && IFS= read -r -d '' name &&
+          IFS= read -r -d '' checkout && IFS= read -r -d '' ref && IFS= read -r -d '' diag &&
+          [ -n "$name" ] && [ -n "$checkout" ] && is_valid_repo_state "$state" &&
+          [[ -n "$ref" || ( "$state" != PUSHED && "$state" != SNAPSHOTTED ) ]]
+      } < "$temp_result"; then
+        log_err "ERROR: invalid state from $real_dir (exit $proc_exit); coercing to FAILED"
+        state="FAILED"; name=$(basename "$dir"); checkout="$real_dir"; ref=""; diag="invalid_machine_state_exit_${proc_exit}"
+      fi
+    fi
     rm -f "$temp_result" "$temp_diag" "$temp_push"; rm -rf "$temp_sub"; temp_result=""; temp_diag=""; temp_push=""; temp_sub=""
     case "$state" in CLEAN) cnt_clean=$((cnt_clean + 1)) ;; PUSHED) cnt_pushed=$((cnt_pushed + 1)) ;; SNAPSHOTTED) cnt_snapshotted=$((cnt_snapshotted + 1)) ;; BLOCKED) cnt_blocked=$((cnt_blocked + 1)); any_blocked=1 ;; FAILED) cnt_failed=$((cnt_failed + 1)) ;; TIMEOUT) cnt_timeout=$((cnt_timeout + 1)) ;; esac
     row_states+=("$state"); row_names+=("$name"); row_checkouts+=("$checkout"); row_refs+=("$ref"); row_diags+=("$diag"); row_ages+=("$(date -u +%Y-%m-%dT%H:%M:%SZ)")
@@ -470,6 +491,18 @@ main() {
     payload=$(printf '{"cycle_completed":%s,"backup_health":"%s","total":%d,"clean":%d,"pushed":%d,"snapshotted":%d,"blocked":%d,"failed":%d,"timeout":%d,"unhealthy_checkouts":[%s],"completed_at":"%s"}' "$completed_json" "$health_enum" "${#row_states[@]}" "$cnt_clean" "$cnt_pushed" "$cnt_snapshotted" "$cnt_blocked" "$cnt_failed" "$cnt_timeout" "$unhealthy" "$now_iso")
     for target in "$HEALTH_STATUS" "$CONDUCTOR_HEALTH"; do [ -z "$target" ] && continue; tdir="$(dirname "$target")"; if mkdir -p "$tdir" 2>/dev/null && [ ! -d "$target" ] && temp_health=$(mktemp "$tdir/.watchdog-health.XXXXXX" 2>/dev/null) && printf '%s\n' "$payload" > "$temp_health" && mv -f "$temp_health" "$target"; then temp_health=""; else rm -f "$temp_health" 2>/dev/null; temp_health=""; rc=1; fi; done; return "$rc"
   }
+
+  # Keep the start-of-cycle liveness signal provisional until both health files land.
+  if [ -n "$HEARTBEAT" ]; then
+    if [ -f "$HEARTBEAT" ]; then
+      saved_heartbeat=$(mktemp "$HEARTBEAT.XXXXXX") && cp -p "$HEARTBEAT" "$saved_heartbeat" || {
+        write_health_status false FAILED || true
+        exit 1
+      }
+    fi
+    if [ ! -e "$HEARTBEAT" ] || [ -f "$HEARTBEAT" ]; then heartbeat_pending=1; fi
+    write_heartbeat || { write_health_status false FAILED || true; exit 1; }
+  fi
 
   # AUDIT FIX 1: Check if aesop.config.json exists and has repos array
   repos_to_scan=""
@@ -574,8 +607,9 @@ $real_dir"
 
   [ "$autodiscovery_failed" -eq 1 ] && { write_health_status "false" "FAILED" || true; log "=== cycle end (FAILED: autodiscovery exit $autodiscovery_exit; no end heartbeat) ==="; exit 1; }
   local cycle_health="HEALTHY" persist_ok=1; if [ "$cnt_failed" -gt 0 ] || [ "$cnt_timeout" -gt 0 ]; then cycle_health="DEGRADED"; elif [ "$cnt_blocked" -gt 0 ]; then cycle_health="BLOCKED"; fi
-  if [ "$any_blocked" -eq 1 ]; then write_blocked_marker "$blocked_names" && write_heartbeat || persist_ok=0; else clear_blocked_marker && write_heartbeat || persist_ok=0; fi
-  if [ "$persist_ok" -eq 0 ] || ! write_health_status "true" "$cycle_health"; then log "ERROR: cannot persist cycle marker/heartbeat/health; aborting (exit 1)"; write_health_status "false" "FAILED" || true; exit 1; fi
+  if [ "$any_blocked" -eq 1 ]; then write_blocked_marker "$blocked_names" || persist_ok=0; else clear_blocked_marker || persist_ok=0; fi
+  if [ "$persist_ok" -eq 0 ] || ! write_health_status "true" "$cycle_health" || ! write_heartbeat; then log "ERROR: cannot persist cycle marker/heartbeat/health; aborting (exit 1)"; write_health_status "false" "FAILED" || true; exit 1; fi
+  heartbeat_pending=0
   if [ "$any_blocked" -eq 1 ]; then log "=== cycle end (BLOCKED: >=1 repo blocked by secret-scan gate; exit 3) ==="; exit 3; fi
   log "=== cycle end (backup_health=$cycle_health) ==="; exit 0
 }

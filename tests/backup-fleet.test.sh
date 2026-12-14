@@ -1050,7 +1050,7 @@ EOFCONFIG
   rm -f "$AESOP_FIXTURE/state/.hb-scanner-check-done"
 
   # Run the cycle with CONDUCTOR_ROOT set to point to our fixture
-  AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$AESOP_FIXTURE" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/heartbeat-cycle.log" 2>&1
+  AESOP_STATE_ROOT="$STATE_DIR" AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$AESOP_FIXTURE" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/heartbeat-cycle.log" 2>&1
   local ec=$?
 
   # Check that the heartbeat file was created (it should be, at some point)
@@ -1220,7 +1220,51 @@ EOFCONFIG
 
 # ===== AUDIT #11 TABLE TESTS: Classes (a) allowlisted diag + push cleanup, (b) pinned tuple + push_url scan, (c) health last + blocked identity + local health =====
 _a11_py() { command -v python3 >/dev/null 2>&1 && echo python3 || echo python; }
-_a11_git_init() { mkdir -p "$1"; git -C "$1" init -q && git -C "$1" config user.email t@e && git -C "$1" config user.name T && git -C "$1" remote add origin "$2"; }
+_a11_git_init() { mkdir -p "$1"; git -C "$1" init -q && git -C "$1" config user.email t@e && git -C "$1" config user.name T && git -C "$1" remote add origin "$2" && git -C "$1" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main; }
+
+test_backup_boundaries() {
+  setup_fixture; setup_bare_origin; create_mock_scanner
+  local dest="$TEST_DIR/secondary.git" bin="$TEST_DIR/bin" status="$STATE_DIR/.watchdog-repos.json" branch record
+  git init -q --bare "$dest"; mkdir "$bin"
+  printf '{"repos":[{"path":"%s"}]}\n' "$REPO_DIR" > "$AESOP_FIXTURE/aesop.config.json"
+  run_fixture() { AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$TEST_DIR/cond" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/run.log" 2>&1; }
+  git remote set-url --push origin "$BARE_REMOTE"; git remote set-url --add --push origin "$dest"
+  for branch in main master release; do
+    git branch -M "$branch"; git commit -q --allow-empty -m "$branch"; git push -q "$BARE_REMOTE" "HEAD:refs/heads/$branch"
+    git fetch -q origin; git branch -qu "origin/$branch"; git symbolic-ref -d refs/remotes/origin/HEAD 2>/dev/null
+    if run_fixture && ! git -C "$dest" show-ref --verify --quiet "refs/heads/$branch" &&
+       [ "$(git -C "$dest" rev-parse "refs/heads/backup/master-wip-$(date +%Y%m%d)")" = "$(git rev-parse HEAD)" ]; then
+      pass "No origin/HEAD: $branch goes only to backup refs"
+    else fail "Unsafe secondary destination for $branch"; fi
+  done
+
+  git config --unset-all remote.origin.pushurl; git remote set-url --push origin "$dest"
+  echo dirty >> README.md
+  printf '#!/bin/bash\nif [[ "$*" == "remote get-url --push --all origin" ]]; then exit 1; fi\nexec "%s" "$@"\n' "$(command -v git)" > "$bin/git"
+  chmod +x "$bin/git"
+  if PATH="$bin:$PATH" run_fixture && [ -z "$(bare_backup_refs)" ] && grep -q '"state":"FAILED"' "$status"; then
+    pass "A failed push URL lookup cannot select a fetch URL"
+  else fail "Push URL lookup did not fail closed"; fi
+
+  rm -f "$bin/git"
+  cat > "$bin/timeout" <<'MOCK'
+#!/bin/bash
+case "$RECORD" in
+  partial) printf 'PUSHED\0' ;;
+  truncated) printf 'PUSHED\0repo\0/path\0ref\0' ;;
+  missing) printf 'SNAPSHOTTED\0repo\0/path\0\0\0' ;;
+  nonzero) printf 'PUSHED\0repo\0/path\0ref\0\0'; exit 1 ;;
+esac > "${@: -2:1}"
+MOCK
+  chmod +x "$bin/timeout"
+  for record in partial truncated missing nonzero; do
+    rm -f "$status" "$STATE_DIR/.watchdog-health.json"
+    if RECORD="$record" PATH="$bin:$PATH" run_fixture && grep -q '"state":"FAILED"' "$status" &&
+       grep -q '"backup_health":"DEGRADED"' "$STATE_DIR/.watchdog-health.json"; then
+      pass "Invalid worker result ($record) degrades health"
+    else fail "Accepted invalid worker result ($record)"; fi
+  done
+}
 
 test_audit11_class_a_allowlisted_diag_and_push_cleanup() {
   setup_fixture; setup_bare_origin; create_mock_scanner; echo "dirty" >> "$REPO_DIR/README.md"
@@ -1276,17 +1320,23 @@ test_audit11_class_c_health_last_blocked_id_and_local_mirror() {
   printf 'KEY=%s\n' "AK""IA1234567890FAKEKEY1" > "$TEST_DIR/p1/app/s.env"; echo ok > "$TEST_DIR/p2/app/ok.txt"; printf '{"repos":[{"path":"%s"},{"path":"%s"}]}\n' "$TEST_DIR/p1/app" "$TEST_DIR/p2/app" > "$AESOP_FIXTURE/aesop.config.json"
   AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$c2" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/c2.log" 2>&1; local ec2=$? blk=$(cat "$c2/state/.watchdog-blocked" 2>/dev/null)
   printf '{"cycle_completed":true,"backup_health":"HEALTHY"}\n' > "$AESOP_FIXTURE/state/.watchdog-health.json"; printf '{"repos":[{"path":"%s"}]}\n' "$REPO_DIR" > "$AESOP_FIXTURE/aesop.config.json"
+  echo 123 > "$c3/state/.watchdog-heartbeat"
   AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$c3" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/c3.log" 2>&1; local ec3=$?; cp "$AESOP_FIXTURE/state/.watchdog-health.json" "$TEST_DIR/c3-h.json"
   printf '#!/usr/bin/env bash\nexit 124\n' > "$fbin/timeout"; chmod +x "$fbin/timeout"; rm -f "$AESOP_FIXTURE/aesop.config.json"
   PATH="$fbin:$PATH" HOME="$fhome" AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$c2" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/c4.log" 2>&1; local ec4=$? blk_after=$(cat "$c2/state/.watchdog-blocked" 2>/dev/null)
+  if [ "$(cat "$c3/state/.watchdog-heartbeat")" = 123 ]; then pass "Mirror failure preserves prior heartbeat"; else fail "Mirror failure advanced heartbeat"; fi
   if [ "$ec1" -eq 1 ] && [ "$ec2" -eq 3 ] && [ "$ec3" -eq 1 ] && [ "$ec4" -eq 1 ] && [ "$blk" = "p1/app" ] && [ "$blk_after" = "p1/app" ] && "$(_a11_py)" -c 'import json,sys; assert all(json.load(open(p)).get("cycle_completed") is False and json.load(open(p)).get("backup_health")=="FAILED" for p in sys.argv[1:])' "$TEST_DIR/c1-h.json" "$c1/state/.watchdog-health.json" "$TEST_DIR/c3-h.json" "$AESOP_FIXTURE/state/.watchdog-health.json"; then pass "AUDIT #11 Class (c): heartbeat/mirror/autodiscovery fail closed with FAILED health + disambiguated blocked marker"
   else fail "AUDIT #11 Class (c): ec1=$ec1 ec2=$ec2 ec3=$ec3 ec4=$ec4 blk='$blk' blk_after='$blk_after'"; fi
 }
 test_wip_per_dest_isolation() {
   setup_fixture; create_mock_scanner; local d1="$TEST_DIR/d1.git" d2="$TEST_DIR/d2.git" dw="$TEST_DIR/dw" wip="backup/wip-$(date +%Y%m%d)"; git init -q --bare "$d1" && git init -q --bare "$d2" && git -C "$d1" config receive.denyNonFastForwards true && git -C "$d2" config receive.denyNonFastForwards true && mkdir -p "$TEST_DIR/cond-w/state" && _a11_git_init "$dw" "$d1" && echo base > "$dw/README.md" && git -C "$dw" add README.md && git -C "$dw" commit -q -m base && git -C "$dw" push -q -u origin HEAD:main && git -C "$dw" push -q "$d2" HEAD:refs/heads/main
   local h=$(git -C "$dw" rev-parse HEAD); for k in 1 2; do local dk="$TEST_DIR/d$k.git" ck="$TEST_DIR/dw$k"; git clone -q -b main "$dk" "$ck" && git -C "$ck" config user.email t@e && git -C "$ck" config user.name T && echo "p$k" > "$ck/dest$k-only.txt" && git -C "$ck" add "dest$k-only.txt" && git -C "$ck" commit -q -m "w$k" && git -C "$ck" push -q origin "HEAD:refs/heads/$wip"; done
+  echo preserved > "$dw/.git/FETCH_HEAD"; git -C "$d2" tag probe-only "refs/heads/$wip"
   local w1=$(git --git-dir="$d1" rev-parse "refs/heads/$wip") w2=$(git --git-dir="$d2" rev-parse "refs/heads/$wip"); git -C "$dw" remote set-url --push origin "$d1" && git -C "$dw" remote set-url --add --push origin "$d2" && echo wip > "$dw/wip.txt"; printf '{"repos":[{"path":"%s"}]}\n' "$dw" > "$AESOP_FIXTURE/aesop.config.json"
   AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$TEST_DIR/cond-w" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/dw.log" 2>&1; local ec=$? p1=$(git --git-dir="$d1" show -s --format=%P "refs/heads/$wip" 2>/dev/null) p2=$(git --git-dir="$d2" show -s --format=%P "refs/heads/$wip" 2>/dev/null)
+  if [ "$(cat "$dw/.git/FETCH_HEAD")" = preserved ] && ! git -C "$dw" show-ref --verify --quiet refs/tags/probe-only; then
+    pass "Private probes preserve FETCH_HEAD and local tags"
+  else fail "Private probe altered fetch metadata"; fi
   if [ "$ec" -eq 0 ] && [ "$p1" = "$h $w1" ] && [ "$p2" = "$h $w2" ] && ! git --git-dir="$d1" cat-file -e "$w2" 2>/dev/null && ! git --git-dir="$d2" cat-file -e "$w1" 2>/dev/null; then pass "R-AUDIT-BKP-3: per-dest WIP snapshots isolate divergent prior histories"; else fail "R-AUDIT-BKP-3: WIP history leaked (ec=$ec p1='$p1' want='$h $w1' p2='$p2' want='$h $w2')"; fi
 }
 test_secondary_push_retry_after_primary_advances() {
@@ -1405,6 +1455,7 @@ test_control_clean_work_still_snapshots
 echo ""
 
 log "Running AUDIT #11 table tests (Classes a, b, c)..."
+test_backup_boundaries
 test_audit11_class_a_allowlisted_diag_and_push_cleanup; test_audit11_class_b_pinned_tuple_and_push_url_scan; test_audit11_class_c_health_last_blocked_id_and_local_mirror; test_wip_per_dest_isolation; test_secondary_push_retry_after_primary_advances
 test_p1_add_delete_and_wip_secret_scan; test_p1_pushinsteadof_destination_parity; test_p1_ahead_primary_pushes_missing_secondary; test_p1_portable_nul_parse_no_gawk
 echo ""
