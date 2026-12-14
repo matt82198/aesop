@@ -721,6 +721,11 @@ def _norm_repo_keys(raw_repo: Any) -> Tuple[Optional[Set[str]], Optional[str]]:
     except (OSError, ValueError, RuntimeError) as exc: return None, f"invalid_repo_path:{exc}"
 
 
+def _sha_in_field(rec: Dict[str, Any], field: str, sha: str) -> bool:
+    vals = rec.get(field)
+    return isinstance(vals, (list, tuple, set)) and sha in vals
+
+
 def _match_item_repo_ship(
     item: Optional[Dict[str, Any]], built: Dict[str, Any], wave_result: Dict[str, Any],
 ) -> Tuple[bool, Optional[str]]:
@@ -735,12 +740,28 @@ def _match_item_repo_ship(
     slug = built.get("slug")
     shipped_slugs = {(s.get("slug") if isinstance(s, dict) else s) for s in (wave_result.get("shipped") or [])}
     is_pushed = built.get("delivery_state") in _PUSHED_STATES
-    if is_pushed and built.get("commit_sha") and isinstance(slug, str) and slug and slug in shipped_slugs and not wave_result.get("aborted"):
-        return True, None
+    commit_sha = built.get("commit_sha")
+    has_valid_pushed = (
+        is_pushed
+        and isinstance(commit_sha, str) and bool(commit_sha)
+        and isinstance(slug, str) and bool(slug) and slug in shipped_slugs
+        and not wave_result.get("aborted")
+    )
     err = next((str(rec["error"]) for rec in matches if rec.get("error")), None)
-    if err: return False, err
-    if any(rec.get("pushed") is False for rec in matches): return False, "repository_not_pushed"
-    if is_pushed: return False, "resumed_pushed_not_verified"
+    has_unpushed = any(rec.get("pushed") is False for rec in matches)
+    if err or has_unpushed:
+        if (
+            has_valid_pushed
+            and any(_sha_in_field(rec, "verified_shas", commit_sha) for rec in matches)
+            and not any(
+                _sha_in_field(rec, "failed_shas", commit_sha) or _sha_in_field(rec, "deferred_shas", commit_sha)
+                for rec in matches
+            )
+        ):
+            return True, None
+        return (False, err) if err else (False, "repository_not_pushed")
+    if is_pushed:
+        return (True, None) if has_valid_pushed else (False, "resumed_pushed_not_verified")
     return ((True, None) if all((rec.get("committed") is True) or (rec.get("no_changes") is True) for rec in matches) else (False, "repo_not_committed"))
 
 

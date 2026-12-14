@@ -1691,8 +1691,126 @@ class TestFinding2DeliveryStatesAndPushVerify(unittest.TestCase):
                         "error": "committed_recovery_deferred",
                     }],
                 }
-                self.assertEqual(ws._match_item_repo_ship(item_a, ba, wr_ok), (True, None))
+                # Seat run dfc0d05814c34f5a935dd966c5990492 / ruling ebd15cca:
+                # a repo failure without per-SHA verified_shas confirmation must not advance the item.
+                self.assertEqual(ws._match_item_repo_ship(item_a, ba, wr_ok), (False, "committed_recovery_deferred"))
                 self.assertEqual(ws._match_item_repo_ship(item_b, ba, wr_ok), (False, "missing_shipped_repo_result"))
+
+                wr_verified = {
+                    "preflight_ok": True,
+                    "aborted": False,
+                    "built": [ba],
+                    "shipped": shipped_val,
+                    "shipped_repos": [{
+                        "repo": str(repo_a),
+                        "committed": False,
+                        "pushed": False,
+                        "error": "committed_recovery_deferred",
+                        "verified_shas": [sha],
+                        "deferred_shas": ["b" * 40],
+                    }],
+                }
+                self.assertEqual(ws._match_item_repo_ship(item_a, ba, wr_verified), (True, None))
+                self.assertEqual(ws._match_item_repo_ship(item_b, ba, wr_verified), (False, "missing_shipped_repo_result"))
+
+    def test_pushed_build_cannot_bypass_repo_verification_failure(self):
+        tmp = Path(tempfile.mkdtemp(dir=_MODULE_TMP, prefix="pushed-bypass-p1-"))
+        repo_a = tmp / "repo_a"
+        repo_a.mkdir()
+        sha = "a" * 40
+        other_sha = "c" * 40
+        item_s1 = {"id": "id-s1", "slug": "s1", "repo": str(repo_a)}
+        b1 = {
+            "slug": "s1",
+            "verified": True,
+            "testExit": 0,
+            "delivery_state": "PUSHED",
+            "commit_sha": sha,
+        }
+
+        cases = [
+            ("no_verified_shas", {}),
+            ("other_verified_sha", {"verified_shas": [other_sha]}),
+            ("same_sha_failed", {"verified_shas": [sha], "failed_shas": [sha]}),
+            ("same_sha_deferred", {"verified_shas": [sha], "deferred_shas": [sha]}),
+        ]
+        for label, extra in cases:
+            with self.subTest(label):
+                repo_rec = {
+                    "repo": str(repo_a),
+                    "committed": False,
+                    "pushed": False,
+                    "error": "pushed_remote_verify_failed",
+                    **extra,
+                }
+                wr = {
+                    "preflight_ok": True,
+                    "aborted": False,
+                    "built": [b1],
+                    "shipped": ["s1"],
+                    "shipped_repos": [repo_rec],
+                }
+                self.assertEqual(ws._match_item_repo_ship(item_s1, b1, wr), (False, "pushed_remote_verify_failed"))
+                items_shipped, shipped_slugs = ws._build_items_shipped(wr, "fixture", selected_items=[item_s1])
+                self.assertEqual((items_shipped, shipped_slugs), ([], []))
+                self.assertIsNone(ws._shipped_sha(wr, shipped_slugs))
+                outcomes = ws._reconcile_selected_items([item_s1], {}, wr, shipped_slugs, [], None, [], False)
+                self.assertEqual(len(outcomes), 1)
+                self.assertEqual(outcomes[0]["outcome"], "FAILED")
+                self.assertFalse(outcomes[0]["shipped"])
+                self.assertEqual(outcomes[0]["tracker_status"], "todo")
+
+        with self.subTest("repo_pushed_false_without_error_or_verified_shas"):
+            wr_unpushed = {
+                "preflight_ok": True,
+                "aborted": False,
+                "built": [b1],
+                "shipped": ["s1"],
+                "shipped_repos": [{
+                    "repo": str(repo_a),
+                    "committed": True,
+                    "pushed": False,
+                }],
+            }
+            self.assertEqual(ws._match_item_repo_ship(item_s1, b1, wr_unpushed), (False, "repository_not_pushed"))
+
+    def test_ship_one_repo_emits_verified_failed_and_deferred_shas(self):
+        with self.subTest("partial_committed_recovery"):
+            _, repo, bare, sd, rr, remote_sha, branch = self._fixture("sha-part-rec-")
+            local_sha = self._commit(repo, "b.py", "b=1\n", "local-only")
+            ia, ib = self._it(repo, "a", ["README.md"]), self._it(repo, "b", ["b.py"])
+            self._wje(sd, rr, ia, "committed", "COMMITTED", remote_sha, "README.md", branch, eps=[str(bare)])
+            self._wje(sd, rr, ib, "committed", "COMMITTED", local_sha, "b.py", branch, eps=[str(bare)])
+            res = self._run(self._pfail(), [ia, ib], sd, repo)
+            sr = (res.get("shipped_repos") or [{}])[0]
+            self.assertEqual(res.get("shipped"), ["a"])
+            self.assertEqual(sr.get("error"), "committed_recovery_deferred")
+            self.assertEqual(sr.get("verified_shas"), [remote_sha])
+            self.assertEqual(sr.get("deferred_shas"), [local_sha])
+
+        with self.subTest("partial_resumed_pushed_verify"):
+            _, repo, bare, sd, rr, remote_sha, branch = self._fixture("sha-part-ver-")
+            local_sha = self._commit(repo, "u.py", "u=1\n", "unpushed")
+            ia, ib = self._it(repo, "pa", ["README.md"]), self._it(repo, "pb", ["u.py"])
+            self._wje(sd, rr, ia, "pushed", "PUSHED", remote_sha, "README.md", branch, eps=[str(bare)])
+            self._wje(sd, rr, ib, "pushed", "PUSHED", local_sha, "u.py", branch, eps=[str(bare)])
+            res = self._run(ClaudeCodeDriver(), [ia, ib], sd, repo)
+            sr = (res.get("shipped_repos") or [{}])[0]
+            self.assertEqual(res.get("shipped"), ["pa"])
+            self.assertEqual(sr.get("error"), "pushed_remote_verify_failed")
+            self.assertEqual(sr.get("verified_shas"), [remote_sha])
+            self.assertEqual(sr.get("failed_shas"), [local_sha])
+
+        with self.subTest("prior_pushed_then_fresh_push_fail"):
+            _, repo, bare, sd, rr, remote_sha, branch = self._fixture("sha-prior-fresh-")
+            ip = self._it(repo, "tp", ["README.md"])
+            iv = self._seed(sd, repo, rr, "tv", ["v.py"], "v=1\n")
+            self._wje(sd, rr, ip, "pushed", "PUSHED", remote_sha, "README.md", branch, eps=[str(bare)])
+            res = self._run(self._pfail(), [ip, iv], sd, repo)
+            sr = (res.get("shipped_repos") or [{}])[0]
+            self.assertEqual(res.get("shipped"), ["tp"])
+            self.assertEqual(sr.get("error"), "git_push_failed")
+            self.assertEqual(sr.get("verified_shas"), [remote_sha])
 
     def test_delivery_states_lifecycle_and_guards(self):
         self.assertEqual(wave_loop.DELIVERY_STATES, ("BUILT", "VERIFIED", "COMMITTED", "PUSHED", "PR_OPEN", "APPROVED", "MERGED", "LANDING_VERIFIED"))
@@ -1916,6 +2034,72 @@ class TestFinding2DeliveryStatesAndPushVerify(unittest.TestCase):
         self.assertIsNone(r_no_head.get("shipped"))
         self.assertEqual(self._err(r_no_head), "committed_recovery_deferred")
 
+    def test_malformed_push_endpoints_fail_closed_on_recovery(self):
+        tmp, repo_dir, bare_dir, sd, rr, _, branch = self._fixture("f2-malformed-eps-")
+        sha = self._commit(repo_dir, "a.py", "a=1\n", "feat")
+        self._git(repo_dir, "push", "origin", f"HEAD:refs/heads/{branch}")
+        other_dir = tmp / "other.git"
+        self._git(tmp, "init", "--bare", "-q", str(other_dir))
+        self._git(repo_dir, "push", str(other_dir), f"HEAD:refs/heads/{branch}")
+
+        def _seed_committed(slug, push_endpoints, *, include_eps=True):
+            it = self._it(repo_dir, slug, ["a.py"])
+            entry = {
+                "verified": True,
+                "testExit": 0,
+                "fingerprint": wave_loop._item_fingerprint(it),
+                "filesWritten": ["a.py"],
+                "delivery_state": "COMMITTED",
+                "commit_sha": sha,
+                "head_ref": f"refs/heads/{branch}",
+                "push_remote": "origin",
+                "remote_ref": f"refs/heads/{branch}",
+            }
+            if include_eps:
+                entry["push_endpoints"] = push_endpoints
+            wave_loop._write_journal_entry(str(sd), slug, "committed", entry, repo=rr)
+            return it
+
+        malformed_cases = [
+            ("empty_str_elem", [""]),
+            ("valid_plus_empty", [str(bare_dir), ""]),
+            ("whitespace_elem", ["   "]),
+            ("none_elem", [None]),
+            ("int_elem", [123]),
+            ("dash_elem", ["-bad"]),
+            ("bare_string", str(bare_dir)),
+            ("int_value", 123),
+            ("dict_value", {"url": str(bare_dir)}),
+        ]
+        for remote_label, target_url in (("same_origin", str(bare_dir)), ("switched_other", str(other_dir))):
+            self._git(repo_dir, "remote", "set-url", "origin", target_url)
+            for case_name, bad_eps in malformed_cases:
+                with self.subTest(remote=remote_label, case=case_name):
+                    slug = f"mal-{remote_label}-{case_name}"
+                    it = _seed_committed(slug, bad_eps)
+                    res = self._run(ClaudeCodeDriver(), [it], sd, repo_dir)
+                    self.assertIsNone(res.get("shipped"))
+                    self.assertEqual(self._err(res), "committed_recovery_deferred")
+                    j_entry = _load_journal_state(str(sd))[(rr, slug)]
+                    self.assertEqual(j_entry["delivery_state"], "COMMITTED")
+                    self.assertNotEqual(res["built"][0].get("delivery_state"), "PUSHED")
+
+        # Contrast: missing (key omitted or None) and empty ([]) with valid head_ref still reconcile.
+        self._git(repo_dir, "remote", "set-url", "origin", str(bare_dir))
+        for case_name, include_eps, ok_eps in (
+            ("omitted", False, None),
+            ("none", True, None),
+            ("empty_list", True, []),
+        ):
+            with self.subTest(contrast=case_name):
+                slug = f"ok-{case_name}"
+                it = _seed_committed(slug, ok_eps, include_eps=include_eps)
+                res = self._run(ClaudeCodeDriver(), [it], sd, repo_dir)
+                self.assertEqual(res.get("shipped"), [slug])
+                j_entry = _load_journal_state(str(sd))[(rr, slug)]
+                self.assertEqual(j_entry["delivery_state"], "PUSHED")
+                self.assertEqual(j_entry["push_endpoints"], [str(bare_dir)])
+
     def test_git_helper_scrubs_inherited_git_env(self):
         tmp, repo_dir, _, _, _, _, _ = self._fixture("f2-git-env-")
         decoy_dir = tmp / "decoy"
@@ -1933,6 +2117,82 @@ class TestFinding2DeliveryStatesAndPushVerify(unittest.TestCase):
         self.assertEqual(self._git(repo_dir, "rev-parse", "HEAD"), new_sha)
         self.assertEqual(self._git(decoy_dir, "rev-parse", "HEAD"), decoy_head)
         self.assertEqual(self._git(decoy_dir, "status", "--porcelain"), "")
+
+    def test_detached_head_commit_persists_recovery_record(self):
+        with self.subTest("detached_commit_and_resume_deferred"):
+            _, repo_dir, bare_dir, sd, rr, init_sha, branch = self._fixture("f2-detached-")
+            self._git(repo_dir, "checkout", "--detach", "HEAD")
+            item = self._seed(sd, repo_dir, rr, "det-item", ["det.py"], "det = 1\n")
+            cmds = []
+            res1 = self._run(self._drv(cmds.append), [item], sd, repo_dir)
+            detached_sha = self._git(repo_dir, "rev-parse", "HEAD")
+            self.assertNotEqual(detached_sha, init_sha)
+            self.assertTrue(any(c.strip().startswith("git commit ") for c in cmds))
+            self.assertFalse(any(c.strip().startswith("git push") for c in cmds))
+            self.assertIsNone(res1.get("shipped"))
+            sr1 = (res1.get("shipped_repos") or [{}])[0]
+            self.assertIs(sr1.get("committed"), True)
+            self.assertIs(sr1.get("pushed"), False)
+            self.assertEqual(sr1.get("delivery_state"), "COMMITTED")
+            self.assertEqual(sr1.get("sha"), detached_sha)
+            self.assertEqual(sr1.get("error"), "push_destination_unresolved")
+            b1 = res1["built"][0]
+            self.assertEqual(b1.get("delivery_state"), "COMMITTED")
+            self.assertEqual(b1.get("commit_sha"), detached_sha)
+            self.assertEqual(b1.get("ship_error"), "push_destination_unresolved")
+            j1 = _load_journal_state(str(sd))[(rr, "det-item")]
+            self.assertEqual(j1.get("delivery_state"), "COMMITTED")
+            self.assertEqual(j1.get("commit_sha"), detached_sha)
+            self.assertIsNone(j1.get("head_ref"))
+
+            # Switch HEAD back to the tracked branch and resume run_wave.
+            self._git(repo_dir, "checkout", branch)
+            cmds2 = []
+            drv2 = self._drv(cmds2.append)
+            drv2.dispatch_worker = mock.Mock(side_effect=AssertionError("unexpected worker dispatch"))
+            res2 = self._run(drv2, [self._it(repo_dir, "det-item", ["det.py"])], sd, repo_dir)
+            drv2.dispatch_worker.assert_not_called()
+            self.assertFalse(any(c.strip().startswith("git push") for c in cmds2))
+            self.assertIsNone(res2.get("shipped"))
+            sr2 = (res2.get("shipped_repos") or [{}])[0]
+            self.assertEqual(sr2.get("error"), "committed_recovery_deferred")
+            self.assertEqual(sr2.get("deferred_shas"), [detached_sha])
+            j2 = _load_journal_state(str(sd))[(rr, "det-item")]
+            self.assertEqual(j2.get("delivery_state"), "COMMITTED")
+            self.assertEqual(j2.get("commit_sha"), detached_sha)
+            self.assertEqual(self._git(bare_dir, "rev-parse", f"refs/heads/{branch}"), init_sha)
+
+        with self.subTest("detached_journal_write_failed"):
+            _, repo_dir, _, sd, rr, _, _ = self._fixture("f2-detached-jwf-")
+            self._git(repo_dir, "checkout", "--detach", "HEAD")
+            item = self._seed(sd, repo_dir, rr, "det-jwf", ["jwf.py"], "jwf = 1\n")
+            orig_w = wave_loop._write_journal_entry
+            with mock.patch.object(
+                wave_loop,
+                "_write_journal_entry",
+                side_effect=lambda s, sl, ph, d, repo=None: False if ph == "committed" else orig_w(s, sl, ph, d, repo=repo),
+            ):
+                res = self._run(ClaudeCodeDriver(), [item], sd, repo_dir)
+            detached_sha = self._git(repo_dir, "rev-parse", "HEAD")
+            sr = (res.get("shipped_repos") or [{}])[0]
+            self.assertIsNone(res.get("shipped"))
+            self.assertEqual(sr.get("error"), "journal_write_failed")
+            self.assertEqual(sr.get("sha"), detached_sha)
+
+        with self.subTest("head_sha_unresolved_contrast"):
+            _, repo_dir, _, sd, rr, _, _ = self._fixture("f2-head-unres-")
+            hit = [False]
+            drv = self._drv(
+                lambda c: (hit.__setitem__(0, True), CommandResult(exit_code=128, stderr="boom"))[1]
+                if c.strip() == "git rev-parse HEAD" and not hit[0]
+                else None
+            )
+            res = self._run(drv, [self._seed(sd, repo_dir, rr, "unres-item", ["u.py"], "u = 1\n")], sd, repo_dir)
+            sr = (res.get("shipped_repos") or [{}])[0]
+            self.assertIsNone(res.get("shipped"))
+            self.assertEqual(sr.get("error"), "head_sha_unresolved")
+            self.assertIsNone(sr.get("sha"))
+            self.assertIsNone(_load_journal_state(str(sd))[(rr, "unres-item")].get("delivery_state"))
 
 
 class TestResultToReportShipState(unittest.TestCase):

@@ -3069,33 +3069,62 @@ def _push_and_verify_remote(repo_path, repo_items, commit_sha, remote_name, push
     if err: _persist_delivery_state(state_dir, repo_path, repo_items, "COMMITTED", commit_sha, err, remote_name, remote_ref, head_ref=head_ref, push_endpoints=eps); return _ship_fail(repo_path, len(repo_items), commit_sha, err)
     if auto_track and head_ref and head_ref.startswith("refs/heads/"): driver.run_command(f"git config {_quote_arg(f'branch.{head_ref[11:]}.remote')} {_quote_arg(remote_name)}", cwd=repo_path); driver.run_command(f"git config {_quote_arg(f'branch.{head_ref[11:]}.merge')} {_quote_arg(remote_ref)}", cwd=repo_path)
     return _mark_pushed_record(state_dir, repo_path, repo_items, commit_sha, remote_name, remote_ref, head_ref=head_ref, push_endpoints=eps, no_changes=no_changes)
+def _parse_eps(raw) -> Tuple[Tuple[str, ...], bool]:
+    if raw is None or (isinstance(raw, (list, tuple)) and len(raw) == 0):
+        return (), True
+    if isinstance(raw, (list, tuple)) and all(isinstance(x, str) and bool(x.strip()) and not x.startswith("-") for x in raw):
+        return tuple(raw), True
+    return (), False
 def _valid_eps(raw) -> Tuple[str, ...]:
-    return tuple(raw) if isinstance(raw, (list, tuple)) and raw and all(isinstance(x, str) and x for x in raw) else ()
+    return _parse_eps(raw)[0]
 def _verify_resumed_pushed_items(repo_path, pushed_items, driver, total_count):
     groups: Dict[Tuple[Any, ...], List[Tuple[int, Dict[str, Any], Dict[str, Any]]]] = {}; verified, failed, last_sha = [], [], None
-    for e in pushed_items: groups.setdefault((e[2].get("commit_sha"), e[2].get("push_remote"), e[2].get("remote_ref"), _valid_eps(e[2].get("push_endpoints"))), []).append(e)
+    verified_shas = set()
+    for e in pushed_items:
+        rec_eps, eps_ok = _parse_eps(e[2].get("push_endpoints"))
+        if not eps_ok: failed.append(e)
+        else: groups.setdefault((e[2].get("commit_sha"), e[2].get("push_remote"), e[2].get("remote_ref"), rec_eps), []).append(e)
     for (sha, rem, ref, rec_eps), grp in groups.items():
         urls = _resolve_remote_push_urls(repo_path, rem, driver) if isinstance(sha, str) and _OID_RE.match(sha) and rem and ref and rec_eps else ()
         if urls and _scrub_push_urls(urls) == rec_eps and _verify_remote_contains_sha(repo_path, urls, ref, sha, driver):
             for _, _, ir in grp: ir["ship_no_changes"] = True; verified.append(ir["slug"])
             last_sha = sha
+            if isinstance(sha, str) and sha:
+                verified_shas.add(sha)
         else: failed.extend(grp)
-    if not failed: return {"repo": repo_path, "committed": False, "pushed": True, "no_changes": True, "delivery_state": "PUSHED", "sha": last_sha, "files_count": total_count}, verified, True
+    if not failed:
+        ok_rec = {"repo": repo_path, "committed": False, "pushed": True, "no_changes": True, "delivery_state": "PUSHED", "sha": last_sha, "files_count": total_count}
+        if verified_shas:
+            ok_rec["verified_shas"] = sorted(verified_shas)
+        return ok_rec, verified, True
     for _, _, ir in failed: ir["ship_error"] = "pushed_remote_verify_failed"
-    return _ship_fail(repo_path, total_count, None, "pushed_remote_verify_failed", committed=False, state="PUSHED")[0], verified, False
+    fail_rec = _ship_fail(repo_path, total_count, None, "pushed_remote_verify_failed", committed=False, state="PUSHED")[0]
+    if verified_shas:
+        fail_rec["verified_shas"] = sorted(verified_shas)
+    failed_shas = sorted({ir["commit_sha"] for _, _, ir in failed if isinstance(ir.get("commit_sha"), str) and ir["commit_sha"]})
+    if failed_shas:
+        fail_rec["failed_shas"] = failed_shas
+    return fail_rec, verified, False
 def _recover_committed_items(repo_path, committed_items, driver, state_dir=None, total_count=None):
     groups: Dict[Tuple[Any, ...], List[Tuple[int, Dict[str, Any], Dict[str, Any]]]] = {}; deferred: List[Tuple[int, Dict[str, Any], Dict[str, Any]]] = []; recovered, last_sha, cnt = [], None, total_count or len(committed_items)
+    verified_shas = set()
     for e in committed_items:
-        sha, rec_head, rec_eps = e[2].get("commit_sha"), e[2].get("head_ref"), _valid_eps(e[2].get("push_endpoints"))
-        can_reconcile = isinstance(sha, str) and bool(_OID_RE.match(sha)) and (bool(rec_eps) or (isinstance(rec_head, str) and rec_head.startswith("refs/heads/") and bool(rec_head[11:])))
+        sha, rec_head = e[2].get("commit_sha"), e[2].get("head_ref")
+        rec_eps, eps_ok = _parse_eps(e[2].get("push_endpoints"))
+        can_reconcile = eps_ok and isinstance(sha, str) and bool(_OID_RE.match(sha)) and (bool(rec_eps) or (isinstance(rec_head, str) and rec_head.startswith("refs/heads/") and bool(rec_head[11:])))
         (groups.setdefault((sha, rec_head, e[2].get("push_remote"), e[2].get("remote_ref"), rec_eps), []) if can_reconcile else deferred).append(e)
     for (rec_sha, rec_head, rec_remote, rec_ref, rec_eps), grp in groups.items():
         if rec_eps:
             urls = _resolve_remote_push_urls(repo_path, rec_remote, driver) if rec_remote and rec_ref else ()
             if urls and _scrub_push_urls(urls) == rec_eps and _verify_remote_contains_sha(repo_path, urls, rec_ref, rec_sha, driver):
                 rec, slugs = _mark_pushed_record(state_dir, repo_path, grp, rec_sha, rec_remote, rec_ref, head_ref=rec_head, push_endpoints=list(rec_eps), no_changes=True, total_count=cnt)
-                if not slugs: return rec, list(recovered)
+                if not slugs:
+                    if verified_shas:
+                        rec["verified_shas"] = sorted(verified_shas)
+                    return rec, list(recovered)
                 recovered.extend(slugs); last_sha = rec_sha
+                if isinstance(rec_sha, str) and rec_sha:
+                    verified_shas.add(rec_sha)
             else: deferred.extend(grp)
         else:
             res_remote, res_urls, res_ref, _ = _resolve_push_destination_for_head(repo_path, rec_head, driver)
@@ -3107,12 +3136,23 @@ def _recover_committed_items(repo_path, committed_items, driver, state_dir=None,
                 and _verify_remote_contains_sha(repo_path, res_urls, res_ref, rec_sha, driver)
             ):
                 rec, slugs = _mark_pushed_record(state_dir, repo_path, grp, rec_sha, res_remote, res_ref, head_ref=rec_head, push_endpoints=list(res_eps), no_changes=True, total_count=cnt)
-                if not slugs: return rec, list(recovered)
+                if not slugs:
+                    if verified_shas:
+                        rec["verified_shas"] = sorted(verified_shas)
+                    return rec, list(recovered)
                 recovered.extend(slugs); last_sha = rec_sha
+                if isinstance(rec_sha, str) and rec_sha:
+                    verified_shas.add(rec_sha)
             else: deferred.extend(grp)
-    if not deferred: return {"repo": repo_path, "committed": False, "pushed": True, "no_changes": True, "delivery_state": "PUSHED", "sha": last_sha, "files_count": cnt}, recovered
+    if not deferred:
+        ok_rec = {"repo": repo_path, "committed": False, "pushed": True, "no_changes": True, "delivery_state": "PUSHED", "sha": last_sha, "files_count": cnt}
+        if verified_shas:
+            ok_rec["verified_shas"] = sorted(verified_shas)
+        return ok_rec, recovered
     _persist_delivery_state(state_dir, repo_path, deferred, "COMMITTED", ship_error="committed_recovery_deferred")
     failure, _ = _ship_fail(repo_path, cnt, None, "committed_recovery_deferred")
+    if verified_shas:
+        failure["verified_shas"] = sorted(verified_shas)
     failure["deferred_shas"] = sorted({ir["commit_sha"] for _, _, ir in deferred
                                        if isinstance(ir.get("commit_sha"), str)})
     return failure, recovered
@@ -3163,9 +3203,13 @@ def _ship_commit_and_push(
         }, shipped_slugs
 
     commit_sha, head_ref, remote_name, push_urls, remote_ref, auto_track = _resolve_push_destination(repo_path, driver)
-    if not commit_sha or not head_ref:
+    if not commit_sha:
         for _, _, ir in repo_items: ir["ship_error"] = "head_sha_unresolved"
         return _ship_fail(repo_path, len(repo_items), None, "head_sha_unresolved")
+    if not head_ref:
+        if not _persist_delivery_state(state_dir, repo_path, repo_items, "COMMITTED", commit_sha, "push_destination_unresolved", None, None, head_ref=None, push_endpoints=[]):
+            return _ship_fail(repo_path, len(repo_items), commit_sha, "journal_write_failed")
+        return _ship_fail(repo_path, len(repo_items), commit_sha, "push_destination_unresolved")
     if not _persist_delivery_state(state_dir, repo_path, repo_items, "COMMITTED", commit_sha, None, remote_name, remote_ref, head_ref=head_ref, push_endpoints=list(_scrub_push_urls(push_urls))):
         return _ship_fail(repo_path, len(repo_items), commit_sha, "journal_write_failed")
     return _push_and_verify_remote(repo_path, repo_items, commit_sha, remote_name, push_urls, remote_ref, driver, state_dir, head_ref=head_ref, auto_track=auto_track)
@@ -3192,14 +3236,34 @@ def _ship_one_repo(
     c_res, c_shipped = _recover_committed_items(repo_path, committed_items, driver, state_dir, total_count=total_items) if committed_items else (None, [])
     p_res, p_shipped, p_ok = _verify_resumed_pushed_items(repo_path, pushed_items, driver, total_items) if pushed_items else (None, [], True)
     c_ok, prior_shipped = len(c_shipped) == len(committed_items), p_shipped + c_shipped
+    prior_verified = set()
+    for src in (c_res, p_res):
+        if isinstance(src, dict) and isinstance(src.get("verified_shas"), (list, tuple, set)):
+            prior_verified.update(s for s in src["verified_shas"] if isinstance(s, str) and s)
     if not c_ok or not p_ok:
-        err_res = c_res if not c_ok else p_res
+        err_res = dict(c_res if not c_ok else p_res)
+        if prior_verified:
+            err_res["verified_shas"] = sorted(prior_verified)
+        if not c_ok and not p_ok and isinstance(p_res, dict) and isinstance(p_res.get("failed_shas"), (list, tuple, set)):
+            merged_failed = sorted({
+                s for s in list(err_res.get("failed_shas") or []) + list(p_res["failed_shas"])
+                if isinstance(s, str) and s
+            })
+            if merged_failed:
+                err_res["failed_shas"] = merged_failed
         for _, _, ir in repo_items: ir["ship_error"] = err_res.get("error", "committed_recovery_deferred")
         return err_res, prior_shipped
-    if not repo_items: return (c_res or p_res), prior_shipped
+    if not repo_items:
+        out_res = dict(c_res or p_res)
+        if prior_verified:
+            out_res["verified_shas"] = sorted(prior_verified)
+        return out_res, prior_shipped
 
     files_to_add, add_error = _ship_add_files(repo_path, repo_items, driver)
     if add_error is not None:
+        if prior_verified:
+            add_error = dict(add_error)
+            add_error["verified_shas"] = sorted(prior_verified)
         return add_error, prior_shipped
 
     if not files_to_add:
@@ -3212,14 +3276,29 @@ def _ship_one_repo(
         for _, _, item_result in repo_items:
             item_result["ship_no_changes"] = True
             shipped_slugs.append(item_result["slug"])
-        return {
+        no_changes_res = {
             "repo": repo_path,
             "committed": False,
             "no_changes": True,
             "files_count": total_items,
-        }, shipped_slugs
+        }
+        if prior_verified:
+            no_changes_res["verified_shas"] = sorted(prior_verified)
+        return no_changes_res, shipped_slugs
 
     f_res, f_shipped = _ship_commit_and_push(repo_path, repo_items, driver, state_dir)
+    merged_verified = set(prior_verified)
+    if (
+        isinstance(f_res, dict)
+        and f_res.get("pushed") is True
+        and not f_res.get("error")
+        and isinstance(f_res.get("sha"), str)
+        and f_res["sha"]
+    ):
+        merged_verified.add(f_res["sha"])
+    if merged_verified and isinstance(f_res, dict):
+        f_res = dict(f_res)
+        f_res["verified_shas"] = sorted(merged_verified)
     return f_res, prior_shipped + f_shipped
 
 
