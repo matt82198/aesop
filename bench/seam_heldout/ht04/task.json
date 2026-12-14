@@ -1,0 +1,17 @@
+{
+  "task_id": "ht04",
+  "band": "long",
+  "split": "held",
+  "difficulty": "hard",
+  "statement": "A topological build scheduler loads target manifests into a dependency graph and groups targets into deterministic parallel waves before execution. Two failures appear in real manifests: (1) when a target repeats a dependency in its list (for example app depending on ['core', 'core', 'util']), the target is scheduled too early (before 'util' completes) and then executed a second time; and (2) when a manifest contains both an independent root target (like 'lint') and a dependency cycle elsewhere ('a' <-> 'b'), the planner silently returns only the root wave instead of raising CycleError. Fix the dependency graph construction and wave planner so every target runs once after all its dependencies and any cycle raises CycleError.",
+  "context_files": [
+    "conftest.py",
+    "graph.py",
+    "manifest.py",
+    "planner.py",
+    "executor.py",
+    "test_repro.py"
+  ],
+  "oracle_cmd": "python -m pytest oracle -q",
+  "visible_test_cmd": "python -m pytest test_repro.py -q"
+}

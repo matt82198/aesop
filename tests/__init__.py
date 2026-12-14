@@ -43,3 +43,9 @@ apply_test_isolation_env()
 if not os.environ.get("AESOP_TEST_CONDUCTOR_ROOT_PINNED"):
     os.environ["CONDUCTOR_ROOT"] = tempfile.mkdtemp(prefix="aesop-test-conductor-")
     os.environ["AESOP_TEST_CONDUCTOR_ROOT_PINNED"] = "1"
+
+# Offline packs use a deterministic excerpt and keep archived fixtures in the test root.
+os.environ.setdefault("AESOP_CONTEXT_EXCERPT", "source")
+if not os.environ.get("AESOP_TEST_CAS_ROOT_PINNED") or not os.environ.get("AESOP_CAS_ROOT", "").strip():
+    os.environ["AESOP_CAS_ROOT"] = str(Path(os.environ["CONDUCTOR_ROOT"]) / "test-cas")
+    os.environ["AESOP_TEST_CAS_ROOT_PINNED"] = "1"

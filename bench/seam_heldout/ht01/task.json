@@ -1,0 +1,15 @@
+{
+  "task_id": "ht01",
+  "band": "short",
+  "split": "held",
+  "difficulty": "easy",
+  "statement": "A Markdown table-of-contents slug generator normalizes headings to lowercase hyphenated anchors and appends -1, -2, and so on for duplicate anchors. Identical repeated headings get unique suffixes, but headings that differ in capitalization or punctuation yet normalize to the same slug (such as 'Overview' and 'overview', or 'API: Auth' and 'API - Auth') collide and return the same anchor without a suffix. Fix the tracker so deduplication operates on the normalized slug.",
+  "context_files": [
+    "__init__.py",
+    "conftest.py",
+    "slugifier.py",
+    "test_repro.py"
+  ],
+  "oracle_cmd": "python -m pytest oracle -q",
+  "visible_test_cmd": "python -m pytest test_repro.py -q"
+}

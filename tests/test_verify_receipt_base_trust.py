@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -72,6 +73,8 @@ _GIT_ENV = {
     "GIT_COMMITTER_EMAIL": "t@x", "GIT_CONFIG_NOSYSTEM": "1",
 }
 REQUIRED = ["py-shard-0", "py-shard-1"]
+# Schema v3 receipts must name a valid actor (kind, id) and a lane. Applied only around build_receipt calls.
+ACTOR_ENV = {"AESOP_RECEIPT_ACTOR": "1", "AESOP_ACTOR_KIND": "haiku", "AESOP_ACTOR_ID": "base-trust-test-worker", "AESOP_LANE": "base-trust-test"}
 
 
 def _git(cwd, *args):
@@ -141,7 +144,8 @@ class TestBaseKeyringRejectsHeadOnlyKey(unittest.TestCase):
         self.env_file = root / "receipt.json"
         parts = _good_parts()
         # profile="full": these fixtures test key trust and the empty-required refusal, not shard scoping
-        receipt = emit.build_receipt(self.repo, parts, skipped=[], slug="o/r", profile="full")
+        with unittest.mock.patch.dict(os.environ, ACTOR_ENV):
+            receipt = emit.build_receipt(self.repo, parts, skipped=[], slug="o/r", profile="full")
         sig = rc.sign(rc.canonical_json(receipt), scheme="ed25519", private_key_path=self.key_b)
         self.env_file.write_text(json.dumps({"receipt": receipt, "sig": sig}), encoding="utf-8")
 
@@ -197,7 +201,8 @@ class TestEmptyRequiredRefused(unittest.TestCase):
         self.secret = _secret()
         self.env_file = Path(self.tmp.name) / "receipt.json"
         # profile="full": these fixtures test key trust and the empty-required refusal, not shard scoping
-        receipt = emit.build_receipt(self.repo, _good_parts(), skipped=[], slug="o/r", profile="full")
+        with unittest.mock.patch.dict(os.environ, ACTOR_ENV):
+            receipt = emit.build_receipt(self.repo, _good_parts(), skipped=[], slug="o/r", profile="full")
         sig = rc.sign(rc.canonical_json(receipt), scheme="hmac-sha256", hmac_secret=self.secret)
         self.env_file.write_text(json.dumps({"receipt": receipt, "sig": sig}), encoding="utf-8")
 
