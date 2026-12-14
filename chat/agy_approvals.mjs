@@ -59,24 +59,38 @@ export function isFullyAbsolute(p, platform = process.platform) {
   return isAbsolute(p);
 }
 
+export function isDriveRelative(p, platform = process.platform) {
+  return platform === 'win32' && /^[A-Za-z]:(?![\\/])/.test(p);
+}
+
 /**
  * Shared machine-wide directory for agy approval requests and answers.
  * Relative AESOP_AGY_APPROVAL_DIR overrides resolve under ~/.aesop/state so different cwds share one queue.
  */
-export function approvalDir(env = process.env) {
+export function approvalDir(env = process.env, platform = process.platform) {
   const sharedBase = join(homeOf(env), '.aesop', 'state');
   const raw = env && typeof env.AESOP_AGY_APPROVAL_DIR === 'string' ? env.AESOP_AGY_APPROVAL_DIR.trim() : '';
-  if (raw) return isFullyAbsolute(raw) ? raw : resolve(sharedBase, raw);
+  if (raw) {
+    if (isDriveRelative(raw, platform)) {
+      throw new Error('Drive-relative Windows path is not allowed for AESOP_AGY_APPROVAL_DIR: ' + raw);
+    }
+    return isFullyAbsolute(raw, platform) ? raw : resolve(sharedBase, raw);
+  }
   return join(sharedBase, 'agy-approvals');
 }
 
 /**
  * Append-only JSONL audit log path.
  */
-export function approvalLogPath(env = process.env) {
+export function approvalLogPath(env = process.env, platform = process.platform) {
   const raw = env && typeof env.AESOP_AGY_APPROVAL_LOG === 'string' ? env.AESOP_AGY_APPROVAL_LOG.trim() : '';
-  if (raw) return isFullyAbsolute(raw) ? raw : resolve(approvalDir(env), raw);
-  return join(approvalDir(env), 'audit.jsonl');
+  if (raw) {
+    if (isDriveRelative(raw, platform)) {
+      throw new Error('Drive-relative Windows path is not allowed for AESOP_AGY_APPROVAL_LOG: ' + raw);
+    }
+    return isFullyAbsolute(raw, platform) ? raw : resolve(approvalDir(env, platform), raw);
+  }
+  return join(approvalDir(env, platform), 'audit.jsonl');
 }
 
 export function pendingDirOf(dir) {
