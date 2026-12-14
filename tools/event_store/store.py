@@ -55,7 +55,7 @@ V2_KEYS = ("v", "ts", "seq", "kind", "actor", "session", "text", "refs", "prev")
 LOCK_NAME = ".append.lock"
 UNCERTAIN_MARKER = ".append-uncertain"
 RECOVERY_MARKER = ".recovery-sync-pending"
-INFLIGHT_RE = re.compile(r"^inflight:([0-9]{4}-[0-9]{2}-[0-9]{2}\.jsonl):([1-9][0-9]*)$")
+INFLIGHT_RE = re.compile(r"^inflight:([0-9]{4}-[0-9]{2}-[0-9]{2}\.jsonl):([1-9][0-9]{0,18})$")
 LOCK_TIMEOUT_SECONDS = 60.0
 LOCK_POLL_SECONDS = 0.01
 
@@ -374,12 +374,13 @@ class Store:
 
     def _uncertain_marker(self, state=None, pending_text=None):
         """Lockless check for active uncertain marker (.append-uncertain or unresolved inflight)."""
-        if (self.path / UNCERTAIN_MARKER).exists(): return UNCERTAIN_MARKER
+        uc = lambda: UNCERTAIN_MARKER if (self.path / UNCERTAIN_MARKER).exists() else ""
+        if uc(): return UNCERTAIN_MARKER
         if pending_text is None:
             try: pending_text = (self.path / RECOVERY_MARKER).read_text(encoding="utf-8", errors="replace")
-            except FileNotFoundError: return ""
+            except FileNotFoundError: return uc()
             except OSError: return RECOVERY_MARKER
-        if not pending_text.startswith("inflight:"): return ""
+        if not pending_text.startswith("inflight:"): return uc()
         m = INFLIGHT_RE.match(pending_text.strip())
         if not m or self.schema != 2: return RECOVERY_MARKER
         day_name, attempt_seq = m.group(1), int(m.group(2))
@@ -395,7 +396,7 @@ class Store:
         expected_seq, tail_unterminated, head_ok, tail_name = state
         if not tail_unterminated and head_ok and (
                 (attempt_seq == expected_seq + 1 and (tail_name is None or day_name >= tail_name))
-                or (attempt_seq == expected_seq and expected_seq > 0 and tail_name == day_name)): return ""
+                or (attempt_seq == expected_seq and expected_seq > 0 and tail_name == day_name)): return uc()
         return RECOVERY_MARKER
 
     def load(self):
@@ -406,6 +407,7 @@ class Store:
             lines, unterminated = self._framed_lines(f)
             if unterminated: raise StoreError("missing trailing newline in %s" % f.name)
             for n, raw in enumerate(lines, 1): out.append(self._parse_record(raw, f.name, n))
+        if (uncertain := self._uncertain_marker()): raise StoreError("uncertain append in %s (%s present)" % (self.path, uncertain))
         return out
 
     def _prepare_tail_under_lock(self, files):
@@ -521,7 +523,9 @@ class Store:
                 with contextlib.suppress(OSError): _replace_with_retry(pending_marker, self.path / UNCERTAIN_MARKER)
                 raise AppendSyncError("event write/fsync failed after writing seq %d to %s "
                                       "(commit uncertain; do not retry): %s" % (event["seq"], target.name, exc)) from exc
-            with contextlib.suppress(OSError): _unlink_with_retry(pending_marker)
+            try: _unlink_with_retry(pending_marker)
+            except OSError:
+                with contextlib.suppress(OSError): pending_marker.write_text(target.name + "\n", encoding="utf-8")
             self._locked_meta = meta
             try:
                 self._write_head(line_sha(encoded))

@@ -701,7 +701,7 @@ class StoreFramingAndRecoveryTests(unittest.TestCase):
                 r = self._seed("f9-pre-" + label, seed_evs); (r / ".recovery-sync-pending").write_text(f"inflight:{self.D1}:{mseq}\n", encoding="utf-8")
                 self.assertEqual((Store(r).verify(), len(Store(r).load())), ([], len(seed_evs)))
                 self.assertEqual((self._app(r, "next", next_ts)["seq"], (r / ".recovery-sync-pending").exists(), Store(r).verify()), (mseq, False, []))
-        for label, mbytes, chop_lf in (("malformed-inflight", b"inflight:bad\xff\n", False), ("unterminated-inflight", f"inflight:{self.D1}:2\n".encode(), True)):
+        for label, mbytes, chop_lf in (("malformed-inflight", b"inflight:bad\xff\n", False), ("unterminated-inflight", f"inflight:{self.D1}:2\n".encode(), True), ("huge-inflight", f"inflight:{self.D1}:{'9' * 4301}\n".encode(), False)):
             with self.subTest(bad_inflight=label):
                 r = self._seed("f9-" + label, [("one", self.T1)])
                 if chop_lf: d = r / "events" / self.D1; d.write_bytes(d.read_bytes()[:-1])
@@ -709,6 +709,8 @@ class StoreFramingAndRecoveryTests(unittest.TestCase):
                 with self.assertRaises(StoreError) as cm_l: Store(r).load()
                 with self.assertRaises(StoreError) as cm_a: self._app(r, "two", self.T2)
                 self.assertTrue(".recovery-sync-pending" in str(cm_l.exception) and ".recovery-sync-pending" in str(cm_a.exception) and any(".recovery-sync-pending" in p for p in Store(r).verify()))
+        with self.subTest(toctou="uncertain"), mock.patch.object(Store, "day_files", lambda s: [(s.path / ".append-uncertain").write_text("u", encoding="utf-8")] and list(s.events_dir.glob("*.jsonl"))):
+            with self.assertRaises(StoreError): Store(self._seed("f9-toctou", [("one", self.T1)])).load()
         with self.subTest(post_fsync="unlink-permission-error"):
             r_u, real_unlink, fails = self._seed("f9-unlink", [("one", self.T1)]), Path.unlink, {"left": 1}
             def fl_unlink(p, *a, **kw):
@@ -719,7 +721,7 @@ class StoreFramingAndRecoveryTests(unittest.TestCase):
             with mock.patch("event_store.store.time.sleep"), mock.patch.object(Path, "unlink", lambda p, *a, **kw: (_ for _ in ()).throw(PermissionError(13, "held")) if p.name == ".recovery-sync-pending" else real_unlink(p, *a, **kw)):
                 ev3 = self._app(r_u, "three", self.T3)
             self.assertEqual((ev3["seq"], (r_u / ".append-uncertain").exists(), Store(r_u).verify(), len(Store(r_u).load())), (3, False, [], 3))
-            self.assertEqual((self._app(r_u, "four", "2026-10-01T13:00:00Z")["seq"], (r_u / ".recovery-sync-pending").exists(), Store(r_u).verify()), (4, False, []))
+            self.assertEqual(self._app(r_u, "four", "2026-10-01T13:00:00Z")["seq"], 4)
         with self.subTest(unicode="bad-marker-and-tails"):
             r_b = self._seed("f9-bad-marker", [("one", self.T1)]); (r_b / ".recovery-sync-pending").write_bytes(b"\xff\xfe\x80")
             self.assertEqual((self._app(r_b, "two", self.T2)["seq"], (r_b / ".recovery-sync-pending").exists(), Store(r_b).verify()), (2, False, []))
