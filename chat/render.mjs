@@ -514,12 +514,17 @@ function frameLayout(state, opts = {}) {
   const agy = state.chrome === 'claude-agy';
   const footer = agy ? [] : classicLayout(state, columns, color, unicode);
   const banner = agy ? [] : block('', '', `aesop ${VERSION} - chat (type /help for commands)`, columns, painter('bold', color));
-  // The agy composer has three fixed rows plus input, hint and up to six boxed completions.
+  const hasTranscript = (Array.isArray(state.transcript) && state.transcript.length > 0)
+    || (agy && Array.isArray(state.busThreads) && state.busThreads.length > 0);
+  const drawerOpen = state.drawerMode === 'open' || state.drawerMode === 'roster';
+  // When stream lines exist, reserve the 2-row presence ribbon and drawer header/stack
+  // rows so renderClaudeAgyFrame keeps bodyRoom > 0; with an empty stream, approvals
+  // can still reclaim the clipped top chrome without shrinking below selectable rows.
+  const agyTopRows = hasTranscript ? 2 + (drawerOpen ? (columns < 110 ? 9 : 3) : 0) : 0;
   const baseReserved = agy
-    ? 3 + (state.inputBuffer ?? '').split('\n').length + Number(!!state.hint) + (state.popup ? 8 : 0)
+    ? 3 + agyTopRows + String(state.inputBuffer ?? '').split('\n').length + Number(!!state.hint) + (state.popup ? 8 : 0)
     : footer.length + banner.length;
   const available = Math.max(0, rows - baseReserved);
-  const hasTranscript = Array.isArray(state.transcript) && state.transcript.length > 0;
   const transcriptReserve = available > 3
     ? Math.min(Math.max(2, Math.floor(available / 4)), available - 3)
     : (hasTranscript ? Math.min(1, available) : 0);
