@@ -992,7 +992,7 @@ class TestRecordAcrVerdict(unittest.TestCase):
             vf.write_text(json.dumps(vdata, indent=2) + "\n", encoding="utf-8")
             (_FIXTURE_STATE_DIR / "verdict-attestations" / vdata["review_run_id"]).write_text(
                 hashlib.sha256(json.dumps(vdata, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest(),
-                encoding="ascii",
+                encoding="utf-8",
             )
             ledger = tmp_path / "recorded.jsonl"
             self.assertEqual(mod.main(["--verdict-file", str(vf), "--ledger", str(ledger)]), 0)
@@ -1010,13 +1010,18 @@ class TestRecordAcrVerdict(unittest.TestCase):
                 {"kind": "review_run", "actor": "aesop-review", "payload": {**pl, "trusted": False}}, {"kind": "review_run", "actor": "aesop-review", "payload": {k: v for k, v in pl.items() if k != "trusted"}},
                 {"kind": "review_run", "actor": "aesop-review", "payload": {**pl, "trusted": "true"}}, {"kind": "review_run", "actor": "aesop-review", "payload": {**pl, "schema_version": 2}},
                 {"kind": "review_run", "actor": "aesop-review", "payload": {**pl, "schema_version": None}}, {"kind": "review_run", "actor": "aesop-review", "payload": {**pl, "trust_level": "untrusted"}},
-                {"kind": "review_run", "actor": "aesop-review", "payload": {**pl, "provenance": {"trusted": False}}}, {"kind": "review_run", "actor": "reconcile-pr", "payload": {**pl}},
+                {"kind": "review_run", "actor": "aesop-review", "payload": {**pl, "trust_level": ["untrusted"]}}, {"kind": "review_run", "actor": "aesop-review", "payload": {**pl, "grade_source": ["external_s5"]}},
+                {"kind": "review_run", "actor": "aesop-review", "payload": {**pl, "grade_source": "EXTERNAL_S5"}}, {"kind": "review_run", "actor": "aesop-review", "payload": {**pl, "defect_id": "S5:123"}},
+                {"kind": "review_run", "actor": "aesop-review", "payload": {**pl, "defect_id": 123}}, {"kind": "review_run", "actor": "Reconcile-PR", "payload": {**pl}},
+                {"kind": "review_run", "actor": ["reconcile-pr"], "payload": {**pl}}, {"kind": "review_run", "actor": "reconcile-pr", "payload": {**pl}},
+                {"kind": "review_run", "actor": "aesop-review", "payload": {**pl, "provenance": {"trusted": False}}}, {"kind": "review_run", "actor": "aesop-review", "payload": {**pl, "provenance": {"trusted": None}}},
+                {"kind": "review_run", "actor": "aesop-review", "payload": {**pl, "provenance": {"trusted": 0}}}, {"kind": "review_run", "actor": "aesop-review", "payload": {**pl, "provenance": {"trusted": "false"}}},
             ):
                 self.assertEqual(mod.evaluate_review_run_verdict(bad_row)[1], "UNTRUSTED")
 
             rid8 = uuid.uuid4().hex
             _write_verdict(_FIXTURE_STATE_DIR / "runs" / rid8 / "verdict.json", pr_number=1568, run_id=rid8)
-            vf_neg = {n: str(_write_verdict(tmp_path / f"rn{n}" / "verdict.json", pr_number=n)) for n in (1567, 1569, 1571, 1572, 1573, 1574)}
+            vf_neg = {n: str(_write_verdict(tmp_path / f"rn{n}" / "verdict.json", pr_number=n)) for n in (1567, 1569, 1571, 1572, 1573, 1574, 1575)}
             base_leg = {"verdict": "APPROVED", "stage": "pr_review", "repo_slug": "matt82198/aesop", "base_sha": BASE_A1, "head_sha": HEAD_A, "diff_sha256": DIFF_1}
             mig, prev, out_lines = tmp_path / "legacy.jsonl", "0" * 64, []
             seeded = [
@@ -1028,8 +1033,9 @@ class TestRecordAcrVerdict(unittest.TestCase):
                 ("aesop-review", {**base_leg, "pr_number": 1572, "verdict_paths": [vf_neg[1572]], "grade_source": "external_s5"}),
                 ("aesop-review", {**base_leg, "pr_number": 1573, "verdict_paths": [vf_neg[1573]], "diff_sha256": "f" * 64}),
                 ("aesop-review", {**base_leg, "pr_number": 1574, "verdict_paths": [vf_neg[1574]], "diff_sha256s": ["f" * 64]}),
+                ("aesop-review", {**base_leg, "pr_number": 1575, "verdict_paths": [vf_neg[1575]], "p0_count": False, "p1_count": 0.0}),
                 ("aesop-review", {**base_leg, "pr_number": 1567, "verdict_paths": [vf_neg[1567]]}),
-                ("aesop-review", {**base_leg, "pr_number": 1567, "verdict": "CHANGES_REQUESTED", "trusted": True}),
+                ("aesop-review", {**base_leg, "pr_number": 1567.0, "verdict": "CHANGES_REQUESTED", "trusted": True}),
             ]
             for seq, (act, pay) in enumerate(seeded, 1):
                 ts = "2026-12-12T00:00:%02dZ" % seq
@@ -1040,16 +1046,17 @@ class TestRecordAcrVerdict(unittest.TestCase):
 
             pre_rows, _ = pr_sweep.load_review_rows(mig)
             self.assertFalse(pr_sweep.head_has_approving_verdict(pre_rows, "matt82198/aesop", 1565, HEAD_A))
+            self.assertEqual(mod.main(["--migrate-legacy", "--actor", "Reconcile-PR", "--ledger", str(mig)]), 1)
             self.assertEqual(mod.main(["--migrate-legacy", "--chunk-diff", "x.diff", "--ledger", str(mig)]), 1)
             self.assertEqual(mod.main(["--migrate-legacy", "--ledger", str(mig), "--repo-root", str(_FIXTURE_REPO)]), 0)
             post_rows, _ = pr_sweep.load_review_rows(mig)
-            self.assertEqual(len(post_rows), 12)
+            self.assertEqual(len(post_rows), 13)
             for ok_pr in (1565, 1568):
                 self.assertTrue(pr_sweep.head_has_approving_verdict(post_rows, "matt82198/aesop", ok_pr, HEAD_A))
-            for bad_pr in (1566, 1567, 1569, 1571, 1572, 1573, 1574):
+            for bad_pr in (1566, 1567, 1569, 1571, 1572, 1573, 1574, 1575):
                 self.assertFalse(pr_sweep.head_has_approving_verdict(post_rows, "matt82198/aesop", bad_pr, HEAD_A))
             self.assertEqual(mod.main(["--migrate-legacy", "--ledger", str(mig), "--repo-root", str(_FIXTURE_REPO)]), 0)
-            self.assertEqual(len(pr_sweep.load_review_rows(mig)[0]), 12)
+            self.assertEqual(len(pr_sweep.load_review_rows(mig)[0]), 13)
 
 
 if __name__ == "__main__":
