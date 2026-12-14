@@ -207,8 +207,16 @@ class _PostRedirectHandler(urllib_request.HTTPRedirectHandler):
         src_s, dst_s = urllib_parse.urlparse(req.full_url).scheme.lower(), urllib_parse.urlparse(newurl).scheme.lower()
         if code not in (307, 308) or req.get_method() != "POST" or dst_s not in ("http", "https") or (src_s == "https" and dst_s != "https"):
             raise urllib_error.HTTPError(req.full_url, code, f"OTLP POST redirect {code} refused", headers, fp)
-        hdrs = {k: v for k, v in req.headers.items() if k.lower() not in ("host", "content-length", "authorization", "cookie")}
-        return urllib_request.Request(newurl, data=req.data, headers=hdrs, origin_req_host=req.origin_req_host, unverifiable=True, method="POST")
+        return urllib_request.Request(newurl, data=req.data, headers={k: v for k, v in req.headers.items() if k.lower() not in ("host", "content-length", "authorization", "cookie")}, origin_req_host=req.origin_req_host, unverifiable=True, method="POST")
+    def http_error_302(self, req, fp, code, msg, headers):
+        if not (loc := headers.get("location") if headers else None): raise urllib_error.HTTPError(req.full_url, code, msg, headers, fp)
+        if (hops := getattr(req, "_otlp_hops", 0) + 1) <= 5: new_req = self.redirect_request(req, fp, code, msg, headers, (newurl := urllib_parse.urljoin(req.full_url, loc)))
+        try: fp.close()
+        except Exception: pass
+        if hops > 5: raise urllib_error.HTTPError(req.full_url, code, "OTLP redirect loop", headers, None)
+        if (rem := (dl - time.monotonic()) if (dl := getattr(req, "_otlp_deadline", None)) is not None else (t if isinstance(t := getattr(req, "timeout", 10.0), (int, float)) else 10.0)) <= 0: raise TimeoutError(f"OTLP redirect timeout for {newurl}")
+        new_req._otlp_hops, new_req._otlp_deadline = hops, dl; return self.parent.open(new_req, timeout=rem)
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 _OTLP_OPENER = urllib_request.build_opener(_PostRedirectHandler())
 _PS_PAIRS = (("rejectedSpans", "rejected_spans"), ("rejectedDataPoints", "rejected_data_points"), ("errorMessage", "error_message"))
 _PS_KEYS, _MAX_OTLP_RESP = {k for pair in _PS_PAIRS for k in pair}, 65536
@@ -225,23 +233,22 @@ def _nonneg_count(val: Any, key: str) -> int:
     if val is None: return 0
     if (isinstance(val, int) and not isinstance(val, bool) and val >= 0) or (isinstance(val, str) and val.isascii() and val.isdigit()): return int(val)
     raise RuntimeError(f"Invalid OTLP partialSuccess.{key}: {val!r}")
-def _read_bounded(resp: Any, timeout: float, url: str) -> bytes:
-    deadline, chunks, total, raw_sock = time.monotonic() + timeout, [], 0, getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
-    while True:
-        rem = deadline - time.monotonic()
-        if rem <= 0: raise TimeoutError(f"OTLP response timeout for {url}")
-        if raw_sock is not None and hasattr(raw_sock, "settimeout"): raw_sock.settimeout(rem)
-        chunk = resp.read(min(8192, _MAX_OTLP_RESP + 1 - total))
-        if not chunk: return b"".join(chunks)
-        total += len(chunk)
-        if total > _MAX_OTLP_RESP: raise RuntimeError(f"OTLP response exceeded {_MAX_OTLP_RESP} bytes for {url}")
+def _read_bounded(resp: Any, deadline: float, url: str) -> bytes:
+    chunks, total, rd = [], 0, getattr(resp, "read1", None) or resp.read
+    while not (callable(getattr(resp, "isclosed", None)) and resp.isclosed()):
+        if (rem := deadline - time.monotonic()) <= 0: raise TimeoutError(f"OTLP response timeout for {url}")
+        if (sock := getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)) is not None and hasattr(sock, "settimeout"):
+            if hasattr(sock, "fileno") and sock.fileno() < 0: break
+            sock.settimeout(rem)
+        if not (chunk := rd(min(8192, _MAX_OTLP_RESP + 1 - total))): break
+        if (total := total + len(chunk)) > _MAX_OTLP_RESP: raise RuntimeError(f"OTLP response exceeded {_MAX_OTLP_RESP} bytes for {url}")
         chunks.append(chunk)
+    return b"".join(chunks)
 def _post_otlp_json(url: str, payload: Dict[str, Any], timeout: float = 10.0) -> None:
-    req = urllib_request.Request(url, data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
-    with _OTLP_OPENER.open(req, timeout=timeout) as resp:
-        status = getattr(resp, "status", 200)
-        if status != 200: raise RuntimeError(f"OTLP collector returned HTTP {status} for {url}")
-        raw = _read_bounded(resp, timeout, url)
+    req = urllib_request.Request(url, data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST"); req._otlp_deadline = (deadline := time.monotonic() + timeout)
+    with _OTLP_OPENER.open(req, timeout=max(0.001, deadline - time.monotonic())) as resp:
+        if (status := getattr(resp, "status", 200)) != 200: raise RuntimeError(f"OTLP collector returned HTTP {status} for {url}")
+        raw = _read_bounded(resp, deadline, url)
         if not raw or not raw.strip(): raise RuntimeError(f"OTLP collector returned empty response body for {url}")
         data = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_dup_pairs)
         if not isinstance(data, dict) or (set(data) - {"partialSuccess", "partial_success"}) or ("partialSuccess" in data and "partial_success" in data): raise RuntimeError(f"Unexpected OTLP response {data!r} for {url}")
