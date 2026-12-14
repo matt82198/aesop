@@ -3,11 +3,92 @@
 // so it cannot be executed here — these assert its load-bearing structure as text.
 import test from 'node:test';
 import assert from 'node:assert';
-import { readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { renderWavePrompts } from './helpers/render-wave-prompts.mjs';
 
 const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'skills', 'buildsystem', 'wave-flat-dispatch.template.mjs'), 'utf8');
+
+test('prepared evidence reaches the actual build and repair workers', async () => {
+  const item = { slug: 'sample', ownsFiles: ['a.js'], prompt: 'fix', initialFailedTestOutput: 'build-view',
+    lastTestOutput: 'repair-view', ownsFilesDiff: 'diff-view' };
+  const manifest = { workDir: '/repo', testCmd: 'test', requireAdversarialReview: false, items: [item] };
+  const { prompts, result } = await renderWavePrompts(JSON.stringify({ format: 'aesop.wave-evidence.v1', manifest }), item.slug);
+  assert.equal(result.mergeReady, true);
+  assert.match(prompts.Build, /build-view/);
+  assert.match(prompts.Repair, /repair-view/);
+  assert.match(prompts.Repair, /diff-view/);
+  assert.doesNotMatch(prompts.Repair, /git -C .* diff/);
+  assert.match(prompts.Repair, /git diff --output=<local-file> -- <owned paths>/);
+  assert.match(prompts.Repair, /aesop wave evidence diff <local-file> --failure-log <saved-log>/);
+  assert.match(prompts.Repair, /supplemental initial evidence/i);
+});
+
+test('slice-1 contract: CLI wave evidence prepare output feeds flat-dispatch Build/Repair prompts and recovers exact bytes', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'aesop-wave-ev-'));
+  try {
+    const noise = 'noise\r\n'.repeat(800);
+    const log = noise + 'AssertionError: parse_header normalize_name\r\n# fail 1\r\n';
+    const diff = (
+      'diff --git a/private.py b/private.py\r\n' +
+      '@@ -1 +1 @@\r\n-old\r\n+parse_header()\r\n' +
+      '@@ -8 +8 @@\r\n-before\r\n+normalize_name(parse_header())\r\n' +
+      ' unchanged\r\n'.repeat(600)
+    );
+    const item = {
+      slug: 'sample',
+      ownsFiles: ['private.py'],
+      prompt: 'fix',
+      initialFailedTestOutput: log,
+      lastTestOutput: log,
+      ownsFilesDiff: diff,
+    };
+    const rawManifest = JSON.stringify({
+      workDir: '/repo',
+      testCmd: 'test',
+      requireAdversarialReview: false,
+      items: [item],
+    });
+    const cliPath = join(dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'cli.js');
+    const stdout = execFileSync(process.execPath, [cliPath, 'wave', 'evidence', 'prepare', '-'], {
+      input: rawManifest,
+      env: { ...process.env, AESOP_CAS_ROOT: tmpDir },
+      encoding: 'utf8',
+      timeout: 30000,
+    });
+    const envelope = JSON.parse(stdout);
+    assert.equal(envelope.format, 'aesop.wave-evidence.v1');
+    assert.equal(envelope.selections.length, 3);
+
+    const { prompts, result } = await renderWavePrompts(stdout, item.slug);
+    assert.equal(result.mergeReady, true);
+
+    const initialSel = envelope.selections.find(s => s.field === 'initialFailedTestOutput');
+    assert.ok(initialSel, 'expected selection for initialFailedTestOutput');
+    assert.match(prompts.Build, /AssertionError: parse_header normalize_name/);
+    assert.match(prompts.Build, /# fail 1/);
+    assert.ok(prompts.Build.includes(`aesop wave evidence recover ${initialSel.source.sha256}`));
+    assert.ok(!prompts.Build.includes(noise), 'Build prompt must not include full repeated noise');
+
+    assert.match(prompts.Repair, /AssertionError: parse_header normalize_name/);
+    assert.match(prompts.Repair, /# fail 1/);
+    assert.ok(prompts.Repair.includes('+normalize_name(parse_header())'));
+    assert.ok(!prompts.Repair.includes('+parse_header()'));
+
+    for (const sel of envelope.selections) {
+      const recovered = execFileSync(process.execPath, [cliPath, 'wave', 'evidence', 'recover', sel.source.sha256], {
+        env: { ...process.env, AESOP_CAS_ROOT: tmpDir },
+        timeout: 30000,
+      });
+      assert.deepStrictEqual(recovered, Buffer.from(item[sel.field], 'utf8'));
+    }
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
 
 test('meta block is a pure literal export', () => {
   assert.match(src, /export const meta = \{/);
@@ -65,8 +146,24 @@ test('postBuild pipeline action support present', () => {
   assert.ok(src.includes('afterItems'), 'postBuild afterItems missing');
 });
 
-test('tail-cap output requirement in verify agents', () => {
-  assert.ok(src.includes('tail -n 40'), 'output tail-cap instruction missing');
+test('raw manifests route newly captured verification logs and repair diffs through evidence selection', async () => {
+  const item = { slug: 'sample', ownsFiles: ['a.js'], prompt: 'fix' };
+  const manifest = { workDir: '/repo', testCmd: 'run-test', requireAdversarialReview: false, items: [item] };
+  const savedLog = '/logs/verify-1.log';
+  for (const options of [{}, { testCmds: ['run-test', 'check-types'] }]) {
+    const { prompts } = await renderWavePrompts({ ...manifest, ...options }, item.slug, undefined, savedLog);
+    assert.match(prompts.Verify[0], /run-test/);
+    if (options.testCmds) assert.match(prompts.Verify[1], /check-types/);
+    for (const prompt of prompts.Verify) {
+      assert.match(prompt, /aesop wave evidence log/);
+      assert.match(prompt, /Green only on exit 0 with no failures/);
+      assert.match(prompt, /From the full log report exact passed\/failed counts/);
+      assert.match(prompt, /map every failing test to its owning slug \(sample\)/);
+      assert.match(prompt, /log path in detail/);
+    }
+    assert.ok(prompts.Repair.includes(savedLog));
+    assert.match(prompts.Repair, /aesop wave evidence diff .*--failure-log/);
+  }
 });
 
 test('pipefail / EXIT CODE handling documented', () => {
@@ -115,11 +212,13 @@ test('FIX 1: repair prompt contains targeted-tests directive (latency fix #1)', 
   assert.ok(src.includes('never the full union suite'), 'full suite prohibition missing');
 });
 
-test('FIX 1: repair prompt contains run-once-to-file directive (latency fix #1)', () => {
-  assert.ok(src.includes('RUN-ONCE-TO-FILE'), 'RUN-ONCE-TO-FILE directive missing');
-  assert.ok(src.includes('/tmp/repair-output.log'), 'output file name missing');
-  assert.ok(src.includes('never re-run the suite'), 'no-rerun guidance missing');
-  assert.ok(src.includes('Read the file to see results'), 'read file instead of rerun missing');
+test('repair workers run the test once and reuse a unique saved log', async () => {
+  const item = { slug: 'sample', ownsFiles: ['a.js'], prompt: 'fix' };
+  const { prompts } = await renderWavePrompts({ workDir: '/repo', testCmd: 'test', requireAdversarialReview: false, items: [item] }, item.slug);
+  assert.match(prompts.Repair, /Run it ONCE/);
+  assert.match(prompts.Repair, /unique local log/);
+  assert.match(prompts.Repair, /exit code separately/);
+  assert.match(prompts.Repair, /aesop wave evidence log <saved-log>/);
 });
 
 // ============================================================================
@@ -258,7 +357,7 @@ test('LEVER 1: repair prompt has SCOPED REPAIR CONTEXT (cache-read tax fix)', ()
 });
 
 test('LEVER 1: repair prompt directs worker to diff ONLY its owned files', () => {
-  assert.ok(src.includes('git -C ${WORK} diff --'), 'git diff of owned files command missing');
+  assert.ok(src.includes('git diff --output=<local-file> -- <owned paths>'), 'git diff of owned files command missing');
   assert.ok(src.includes('(your owned files only)'), 'owned-files-only qualifier missing');
 });
 

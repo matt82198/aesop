@@ -34,35 +34,58 @@ class ContextEvidenceUnitTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "integrity"):
             context_evidence.recover(ref["sha256"])
 
-    def test_excerpt_selector_gets_counts_only_and_copies_source_bytes(self):
-        raw = b"private-name\r\n" * 100 + b"ERROR: expected result\n" * 10 + b"# pass 10\r\n# fail 1\r\n"
+    def test_select_index_counts_only_and_unavailable_fallback(self):
+        counts = [{"errors": 0}, {"errors": 2}]
 
         def select(argv, **kwargs):
-            choices = json.loads(kwargs["input"])
-            self.assertGreater(len(choices), 1)
-            self.assertNotIn("private-name", kwargs["input"])
-            self.assertNotIn("expected result", kwargs["input"])
+            self.assertEqual(json.loads(kwargs["input"]), counts)
+            self.assertEqual(argv[-2], "transcript-error")
             self.assertEqual(argv[-1], "qwen-haiku")
             return subprocess.CompletedProcess(
                 argv, 0, json.dumps({"backend": "haiku", "status": "selected", "index": 1}),
             )
 
         with patch.object(context_evidence.subprocess, "run", side_effect=select):
-            view, meta = context_evidence.excerpt(raw, 180, "qwen-haiku")
-        self.assertEqual(meta["backend"], "haiku")
-        self.assertEqual(meta["status"], "selected")
-        self.assertEqual(view, "\n...\n".join(raw[a:b].decode() for a, b in meta["ranges"]))
-        self.assertIn("# fail 1", view)
-        self.assertLessEqual(len(view.encode("utf-8")), 180)
-
-    def test_unavailable_selector_and_tiny_caps_keep_utf8_budget(self):
+            self.assertEqual(
+                context_evidence.select_index(counts, "qwen-haiku"),
+                (1, "haiku", "selected"),
+            )
         with patch.object(context_evidence.subprocess, "run", side_effect=FileNotFoundError):
-            view, meta = context_evidence.excerpt(self.raw, 150, "qwen")
-        self.assertEqual(meta["backend"], "source")
-        self.assertEqual(meta["status"], "unavailable")
-        self.assertIn("FINAL RESULT: 3 FAILED", view)
-        self.assertIn("ERROR:", view)
-        self.assertLessEqual(len(view.encode("utf-8")), 150)
+            self.assertEqual(
+                context_evidence.select_index(counts, "qwen", "transcript-error"),
+                (None, "source", "unavailable"),
+            )
+        bridge = Path(__file__).resolve().parents[1] / "chat" / "context_excerpt.mjs"
+        proc = subprocess.run(
+            ["node", str(bridge), "transcript-error", "qwen-haiku"],
+            input="[]", capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(
+            json.loads(proc.stdout),
+            {"backend": "source", "status": "no-options", "index": -1},
+        )
+        self.assertEqual(
+            context_evidence.select_index(counts, "qwen-haiku", "unknown-operation"),
+            (None, "source", "unavailable"),
+        )
+
+    def test_legacy_selector_settings_stay_local_and_tiny_caps_keep_utf8_budget(self):
+        raw = b"private-name\r\n" * 100 + b"ERROR: expected result\n" * 10 + b"# pass 10\r\n# fail 1\r\n"
+        with patch.object(context_evidence.subprocess, "run", side_effect=AssertionError("unexpected inference")):
+            view, meta = context_evidence.excerpt(raw, 180, "qwen-haiku")
+            self.assertEqual(meta["backend"], "source")
+            self.assertEqual(meta["status"], "deterministic")
+            self.assertEqual(view, "\n...\n".join(raw[a:b].decode() for a, b in meta["ranges"]))
+            self.assertIn("# fail 1", view)
+            self.assertLessEqual(len(view.encode("utf-8")), 180)
+
+            view2, meta2 = context_evidence.excerpt(self.raw, 150, "qwen")
+            self.assertEqual(meta2["backend"], "source")
+            self.assertEqual(meta2["status"], "deterministic")
+            self.assertIn("FINAL RESULT: 3 FAILED", view2)
+            self.assertIn("ERROR:", view2)
+            self.assertLessEqual(len(view2.encode("utf-8")), 150)
         for cap in (0, 1, 2, 3, 47, 48, 95):
             bounded, _ = context_evidence.excerpt(self.raw, cap, "source")
             self.assertLessEqual(len(bounded.encode("utf-8")), cap)
