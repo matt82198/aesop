@@ -128,6 +128,7 @@ def run_available(pw, failures):
 
         # (c) Agent rows render with data
         try:
+            page.wait_for_selector("[data-testid='dispatch-agent-row']", timeout=SEL_TIMEOUT_MS)
             rows = page.locator("[data-testid='dispatch-agent-row']").count()
             assert rows >= 3, f"expected >=3 agent rows, got {rows}"
             # Check first agent id
