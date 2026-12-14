@@ -127,9 +127,13 @@ def _manifest_owners(manifest):
     return rows
 
 
+def _check_shard_cmd(command, shard_mode):
+    _req(shard_mode is not None or SHARD_COMMAND.fullmatch(command.strip()) or not SHARD_REF.search(command), "ambiguous ci_shard_runner.py invocation requires explicit integrationShardMode")
+
+
 def grade_suite(process, command, manifest):
     shard_mode = manifest.get("integrationShardMode") if isinstance(manifest, dict) else None
-    _req(shard_mode is not None or SHARD_COMMAND.fullmatch(command.strip()) or not SHARD_REF.search(command), "ambiguous ci_shard_runner.py invocation requires explicit integrationShardMode")
+    _check_shard_cmd(command, shard_mode)
     if shard_mode is not None or SHARD_COMMAND.fullmatch(command.strip()):
         mode = shard_mode if shard_mode is not None else ("pytest" if "PYTEST_TIMEOUT" in os.environ else "unittest")
         suite = shard_facts(process.stdout, process.exit_code, mode)
@@ -152,6 +156,8 @@ def batch_self_checks(manifest, bash=None):
         _req(all(isinstance(cmd, str) and cmd.strip() for cmd in commands), "integrationCmds entries must be nonempty strings")
         _req(isinstance(manifest.get("owners"), list), "integrationCmds requires an owners array")
     _req("integrationCmd" not in manifest or (isinstance(manifest["integrationCmd"], str) and manifest["integrationCmd"].strip()), "integrationCmd must be a nonempty string")
+    for cmd in (commands if commands is not None else ([manifest["integrationCmd"]] if "integrationCmd" in manifest else [])):
+        _check_shard_cmd(cmd, manifest.get("integrationShardMode"))
     workdir, items = manifest.get("workDir"), manifest.get("items")
     _req(isinstance(workdir, str) and workdir.strip(), "workDir must be a nonempty string")
     _req(isinstance(items, list) and all(isinstance(i, dict) for i in items), "items must be an array of objects")

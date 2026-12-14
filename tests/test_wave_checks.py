@@ -3,14 +3,11 @@ import json, os, subprocess, sys, tempfile, unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
-
 from driver.proc_util import run_shell_bounded
 from driver.wave_checks import SHARD_COMMAND, batch_self_checks, git_facts, owner_paths, repo_head, run_item_gate, shard_facts
-
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WAVE_CHECKS_SCRIPT = str(REPO_ROOT / "driver" / "wave_checks.py")
-
-
+PY, SHARD_PY = f'"{sys.executable}"', (f'"{sys.executable}"' if " " not in sys.executable else Path(sys.executable).name)
 class WaveChecksTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -51,8 +48,8 @@ class WaveChecksTests(unittest.TestCase):
         self.assertEqual((later["fileCount"], later["newCommitCount"], later["oneCommit"]), (0, 2, False))
     def test_singular_integration_cmd_failure_without_owners_returns_exit_1_not_keyerror(self):
         manifest = {"workDir": str(self.repo),
-                    "items": [{"slug": "one", "selfCheckCmd": 'python -c "pass"', "filesWritten": [], "ownsFiles": ["tests/test_ex.py"]}],
-                    "integrationCmd": "python -c \"import sys; print('FAILED tests/test_ex.py::test_a'); sys.exit(1)\""}
+                    "items": [{"slug": "one", "selfCheckCmd": f'{PY} -c "pass"', "filesWritten": [], "ownsFiles": ["tests/test_ex.py"]}],
+                    "integrationCmd": f"{PY} -c \"import sys; print('FAILED tests/test_ex.py::test_a'); sys.exit(1)\""}
         res = batch_self_checks(manifest)
         self.assertFalse(res["integration"]["green"])
         self.assertEqual((res["integration"]["exitCode"], res["integration"]["failingItems"]), (1, ["one"]))
@@ -62,15 +59,15 @@ class WaveChecksTests(unittest.TestCase):
     def test_batch_keeps_shard_and_item_receipts_independent(self):
         (self.repo / "tools").mkdir()
         runner = self.repo / "tools" / "ci_shard_runner.py"
-        packet = {"workDir": str(self.repo), "items": [{"slug": "one", "selfCheckCmd": 'python -c "pass"', "filesWritten": []}],
-                  "owners": [{"slug": "another", "ownsFiles": ["tests/test_example.py"]}], "integrationCmd": "python tools/ci_shard_runner.py 0 1"}
+        packet = {"workDir": str(self.repo), "items": [{"slug": "one", "selfCheckCmd": f'{PY} -c "pass"', "filesWritten": []}],
+                  "owners": [{"slug": "another", "ownsFiles": ["tests/test_example.py"]}], "integrationCmd": f"{SHARD_PY} tools/ci_shard_runner.py 0 1"}
         for expected, green in [(2, True), (3, False)]:
             runner.write_text(f"print('FAILED tests/test_example.py::test_example')\nprint('AESOP_SHARD_COUNT mode=unittest expected={expected} ran=1 skipped=1')\n", encoding="utf-8")
             with patch.dict(os.environ):
                 os.environ.pop("PYTEST_TIMEOUT", None)
                 batch = batch_self_checks(packet)
                 multi = {k: v for k, v in packet.items() if k != "integrationCmd"}
-                multi["integrationCmds"] = ['python -c "pass"', packet["integrationCmd"]]
+                multi["integrationCmds"] = [f'{PY} -c "pass"', packet["integrationCmd"]]
                 rows = batch_self_checks(multi)["integrations"]
             self.assertEqual(rows[1], {"index": 1, "command": packet["integrationCmd"], **batch["integration"]})
             self.assertEqual((rows[0]["green"], rows[0]["passed"], rows[0]["failed"]), (True, None, None))
@@ -88,13 +85,13 @@ class WaveChecksTests(unittest.TestCase):
         items = [{"slug": "a", "ownsFiles": ["src/lib.py", "tests/common.py"]}, {"slug": "b", "ownsFiles": ["tests/common.py"]}]
         self.assertEqual((owner_paths(log, items), owner_paths(log.splitlines()[-1], items), owner_paths(log + "\nFAILED tests/other.py::test_two", items)), (["a"], [], []))
     def test_postbuild_validation_exit_blank_integration_and_owners_cli(self):
-        base = {"workDir": str(self.repo), "items": [{"slug": "one", "selfCheckCmd": 'python -c "pass"', "filesWritten": []}]}
+        base = {"workDir": str(self.repo), "items": [{"slug": "one", "selfCheckCmd": f'{PY} -c "pass"', "filesWritten": []}]}
         for bad in ({"integrationCmd": ""}, {"integrationCmd": "   "}, {"integrationCmd": None},
-                    {"postBuild": {"cmd": 'python -c "pass"', "afterItems": ["typo"]}},
-                    {"postBuild": {"cmd": "", "afterItems": ["one"]}}, {"postBuild": {"cmd": 'python -c "pass"', "afterItems": []}}):
+                    {"postBuild": {"cmd": f'{PY} -c "pass"', "afterItems": ["typo"]}},
+                    {"postBuild": {"cmd": "", "afterItems": ["one"]}}, {"postBuild": {"cmd": f'{PY} -c "pass"', "afterItems": []}}):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 batch_self_checks({**base, **bad})
-        proc = self._cli("self", "--manifest", str(self._json("pb.json", {**base, "postBuild": {"cmd": 'python -c "import sys; sys.exit(3)"', "afterItems": ["one"]}})))
+        proc = self._cli("self", "--manifest", str(self._json("pb.json", {**base, "postBuild": {"cmd": f'{PY} -c "import sys; sys.exit(3)"', "afterItems": ["one"]}})))
         self.assertEqual((proc.returncode, json.loads(proc.stdout)["postBuildExit"]), (1, 3), proc.stderr)
         lp = self.root / "f.log"
         lp.write_text("FAILED tests/x.py::test_a\n", encoding="utf-8")
@@ -105,13 +102,13 @@ class WaveChecksTests(unittest.TestCase):
         self.assertEqual(run_shell_bounded([sys.executable, "-c", "import sys; sys.exit(2)"], shell=False).exit_code, 2)
         for bad_bash in ("", "   ", 123):
             with self.subTest(bad_bash=bad_bash), self.assertRaises(ValueError):
-                batch_self_checks({"workDir": str(self.repo), "items": [{"slug": "one", "selfCheckCmd": 'python -c "pass"', "filesWritten": []}]}, bash=bad_bash)
+                batch_self_checks({"workDir": str(self.repo), "items": [{"slug": "one", "selfCheckCmd": f'{PY} -c "pass"', "filesWritten": []}]}, bash=bad_bash)
         m = {"workDir": str(self.repo), "items": [{"slug": "fail", "selfCheckCmd": "import sys; sys.exit(2)", "filesWritten": []}, {"slug": "ok", "selfCheckCmd": 'import sys; sys.exit(0 if "a b" == "a b" else 1)', "filesWritten": []}]}
         with patch("driver.wave_checks.run_shell_bounded", wraps=run_shell_bounded) as spy:
             res = batch_self_checks(m, bash=sys.executable)
         self.assertEqual((res["checks"]["fail"]["exitCode"], res["checks"]["ok"]["exitCode"]), (2, 0))
         self.assertTrue(all(call.kwargs.get("shell") is False for call in spy.call_args_list))
-        m_env1 = {"workDir": str(self.repo), "items": [{"slug": "env", "selfCheckCmd": 'python -c "import os, sys; sys.exit(0 if not os.environ.get(\'GIT_DIR\') and not os.environ.get(\'GIT_INDEX_FILE\') else 1)"', "filesWritten": []}]}
+        m_env1 = {"workDir": str(self.repo), "items": [{"slug": "env", "selfCheckCmd": f'{PY} -c "import os, sys; sys.exit(0 if not os.environ.get(\'GIT_DIR\') and not os.environ.get(\'GIT_INDEX_FILE\') else 1)"', "filesWritten": []}]}
         m_env2 = {"workDir": str(self.repo), "items": [{"slug": "env", "selfCheckCmd": "import os, sys; sys.exit(0 if not os.environ.get('GIT_DIR') and not os.environ.get('GIT_INDEX_FILE') else 1)", "filesWritten": []}]}
         with patch.dict(os.environ, {"GIT_DIR": str(self.root / "decoy.git"), "GIT_INDEX_FILE": str(self.root / "decoy.idx")}), patch("driver.wave_checks.run_shell_bounded", wraps=run_shell_bounded) as spy:
             self.assertEqual(batch_self_checks(m_env1, bash=None)["checks"]["env"]["exitCode"], 0)
@@ -124,15 +121,18 @@ class WaveChecksTests(unittest.TestCase):
             self.assertIsNone(SHARD_COMMAND.fullmatch(bad_cmd))
         (self.repo / "tools").mkdir(exist_ok=True)
         (self.repo / "tools" / "ci_shard_runner.py").write_text("print('no receipt')\n", encoding="utf-8")
-        base = {"workDir": str(self.repo), "items": [{"slug": "one", "selfCheckCmd": 'python -c "pass"', "filesWritten": []}]}
-        for extra in ({"integrationCmd": 'python "tools/ci_shard_runner.py" 0 1'}, {"integrationCmd": 'python -c "print(1)"', "integrationShardMode": "unittest"}, {"integrationCmd": "python -u tools/ci_shard_runner.py 0 1"}):
+        base = {"workDir": str(self.repo), "items": [{"slug": "one", "selfCheckCmd": f'{PY} -c "pass"', "filesWritten": []}]}
+        for extra in ({"integrationCmd": f'{SHARD_PY} "tools/ci_shard_runner.py" 0 1'}, {"integrationCmd": f'{PY} -c "print(1)"', "integrationShardMode": "unittest"}, {"integrationCmd": f"{SHARD_PY} -u tools/ci_shard_runner.py 0 1"}):
             self.assertFalse(batch_self_checks({**base, **extra})["integration"]["green"])
         with self.assertRaises(ValueError):
-            batch_self_checks({**base, "integrationCmd": 'python -c "pass"', "integrationShardMode": "bad"})
+            batch_self_checks({**base, "integrationCmd": f'{PY} -c "pass"', "integrationShardMode": "bad"})
+        ambig = f'{SHARD_PY} "tools/ci_shard_runner.py" 0 1 && echo ok'
+        with patch("driver.wave_checks.run_shell_bounded") as spy:
+            for extra in ({"integrationCmd": ambig}, {"owners": [], "integrationCmds": [f'{PY} -c "pass"', ambig]}):
+                with self.assertRaises(ValueError): batch_self_checks({**base, **extra})
+            spy.assert_not_called()
         with self.assertRaises(ValueError):
-            batch_self_checks({**base, "integrationCmd": 'python "tools/ci_shard_runner.py" 0 1 && echo ok'})
-        with self.assertRaises(ValueError):
-            run_item_gate(SimpleNamespace(run_command=lambda c, cwd=None: SimpleNamespace(stdout="", exit_code=0)), {"testCmd": 'python "tools/ci_shard_runner.py" 0 1 && echo ok'}, str(self.repo))
+            run_item_gate(SimpleNamespace(run_command=lambda c, cwd=None: SimpleNamespace(stdout="", exit_code=0)), {"testCmd": ambig}, str(self.repo))
     def test_malformed_manifests_and_parametrized_pytest_nodes(self):
         for bad in ({"workDir": None, "items": []}, {"workDir": "", "items": []}, {"workDir": str(self.repo), "items": {}},
                     {"workDir": str(self.repo), "items": ""}, {"workDir": str(self.repo), "items": []},
@@ -141,7 +141,7 @@ class WaveChecksTests(unittest.TestCase):
                     {"workDir": str(self.repo), "items": [{"slug": "a", "selfCheckCmd": "pass", "workDir": "  "}]}):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 batch_self_checks(bad)
-        self.assertTrue(batch_self_checks({"workDir": str(self.repo), "items": [], "integrationCmd": 'python -c "pass"'})["integration"]["green"])
+        self.assertTrue(batch_self_checks({"workDir": str(self.repo), "items": [], "integrationCmd": f'{PY} -c "pass"'})["integration"]["green"])
         for bad_owners in ("bad", ["bad"], [{"slug": "a", "ownsFiles": "not-list"}]):
             with self.subTest(bad_owners=bad_owners), self.assertRaises(ValueError):
                 owner_paths("FAILED tests/x.py::test_a", bad_owners)
@@ -149,7 +149,4 @@ class WaveChecksTests(unittest.TestCase):
         items = [{"slug": "a", "ownsFiles": ["src/lib.py", "tests/common.py"]}, {"slug": "b", "ownsFiles": ["tests/common.py"]}]
         two = "src/lib.py:7: ValueError\nFAILED tests/common.py::test_value[case - one] - AssertionError: [1] != [2]\nFAILED tests/common.py::test_value[case - two] - AssertionError: [1] != [2]"
         self.assertEqual((owner_paths(two, items), owner_paths("src/lib.py:7: ValueError\nFAILED tests/common.py::test_value[case one] - AssertionError", items)), ([], ["a"]))
-
-
-if __name__ == "__main__":
-    unittest.main()
+if __name__ == "__main__": unittest.main()
