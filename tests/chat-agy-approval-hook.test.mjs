@@ -42,7 +42,7 @@ for (const [platform, interactive] of [['linux', false], ['darwin', false], ['li
       import cp from 'node:child_process';
       import { syncBuiltinESMExports } from 'node:module';
       Object.defineProperty(process, 'platform', { value: '${platform}' });
-      Object.defineProperty(process, 'ppid', { value: 555 });
+      Object.defineProperty(process, 'ppid', { get: () => 555, configurable: true });
       const read = fs.readFileSync;
       fs.readFileSync = (path, ...args) => {
         if (path === '/proc/555/cmdline') {
