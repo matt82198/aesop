@@ -2908,17 +2908,23 @@ def _resolve_configured_push_ref(head_ref: str, push_specs: List[str]) -> Option
         if not (target := _qualify_branch_ref(head_ref if not dst else (dst.replace("*", mid, 1) if "*" in src and dst.count("*") == 1 else ("" if "*" in src else dst)))): return None
         if target not in matched: matched.append(target)
     return matched[0] if len(matched) == 1 else None
+def _is_local_push_url(u: str) -> bool:
+    return bool(u) and not re.match(r"^[A-Za-z][A-Za-z0-9+.-]*(?://|::)", u) and ((len(u) >= 2 and u[0].isalpha() and u[1] == ":") or ":" not in re.split(r"[/\\]", u, 1)[0])
 def _scrub_push_url(raw: str) -> str:
-    s = (raw or "").strip()
-    if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", s): p = urlsplit(s); return urlunsplit((p.scheme, p.netloc.rsplit("@", 1)[-1], p.path, "", ""))
-    if (m := re.match(r"^[^/\\]+@([^/\\:@]+):(.*)$", s)): return f"{m.group(1)}:{re.split(r'[?#]', m.group(2), 1)[0]}"
-    return re.split(r"[?#]", s, 1)[0] if s and not (len(s) >= 2 and s[0].isalpha() and s[1] == ":") and ":" in s.split("/", 1)[0] and "\\" not in s.split(":", 1)[0] else s
+    if not (s := (raw or "").strip()) or _is_local_push_url(s): return s
+    if (m := re.match(r"^([A-Za-z][A-Za-z0-9+.-]*)::(.*)$", s)): return f"{m.group(1)}::{inner}" if "::" not in m.group(2) and (inner := _scrub_push_url(m.group(2))) else ""
+    if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", s):
+        p = urlsplit(s); ui, hp = p.netloc.rsplit("@", 1) if "@" in p.netloc else ("", p.netloc); u = ui.split(":", 1)[0] if p.scheme.lower() in ("ssh", "git+ssh", "ssh+git", "sftp") else ""
+        return urlunsplit((p.scheme, f"{u}@{hp}" if u else hp, p.path, "", "")) if hp or (p.scheme.lower() == "file" and p.path) else ""
+    if (m := re.match(r"^(?:([^/\\]*)@)?(\[[^\]/\\]+\]|[^/\\:@]+):(.*)$", s)):
+        u = (m.group(1) or "").split(":", 1)[0]; return f"{f'{u}@' if u else ''}{m.group(2)}:{re.split(r'[?#]', m.group(3), 1)[0]}"
+    return ""
 def _scrub_push_urls(urls: Tuple[str, ...]) -> Tuple[str, ...]:
     eps = tuple(_scrub_push_url(u) for u in urls); return eps if eps and all(eps) else ()
 def _resolve_remote_push_urls(repo_path: str, remote_name: Optional[str], driver: AgentDriver) -> Tuple[str, ...]:
     res = driver.run_command(f"git remote get-url --push --all {_quote_arg(remote_name)}", cwd=repo_path) if remote_name and not remote_name.startswith("-") else None
     urls = tuple(u.strip() for u in (res.stdout or "").splitlines() if u.strip()) if res and res.exit_code == 0 else ()
-    return urls if urls and not any(u.startswith("-") for u in urls) else ()
+    return tuple(os.path.abspath(os.path.join(repo_path, u)) if _is_local_push_url(u) else u for u in urls) if urls and not any(u.startswith("-") for u in urls) else ()
 def _remote_ref_oids(repo_path: str, push_urls: Tuple[str, ...], remote_ref: Optional[str], driver: AgentDriver) -> Optional[Tuple[str, ...]]:
     if not (push_urls and remote_ref) or remote_ref.startswith("-") or any(not u or u.startswith("-") for u in push_urls): return None
     found: List[str] = []
@@ -2943,10 +2949,11 @@ def _resolve_push_destination(repo_path: str, driver: AgentDriver) -> Tuple[Opti
         if "\n" in entry: k, v = (p.strip() for p in entry.split("\n", 1)); cfg[k] = v; cfg_multi.setdefault(k, []).append(v)
     branch = head_ref[11:]; push_remote, branch_remote = cfg.get(f"branch.{branch}.pushremote") or cfg.get("remote.pushdefault"), cfg.get(f"branch.{branch}.remote")
     remote_name = push_remote or branch_remote or "origin"; push_specs = cfg_multi.get(f"remote.{remote_name}.push", [])
-    mode, merge_ref, same, auto_setup, push_urls = (cfg.get("push.default") or "simple").lower(), cfg.get(f"branch.{branch}.merge") or "", (not push_remote or push_remote == branch_remote), (cfg.get("push.autosetupremote") or "").lower() in ("true", "1", "yes", "on"), ()
+    merges, fetch_remote = cfg_multi.get(f"branch.{branch}.merge", []), branch_remote or ("origin" if any(k.startswith("remote.origin.") for k in cfg) else None)
+    mode, merge_ref, same, auto_setup, push_urls = (cfg.get("push.default") or "simple").lower(), (merges[0] if len(merges) == 1 else ""), (not fetch_remote or fetch_remote == remote_name), (cfg.get("push.autosetupremote") or "").lower() in ("true", "1", "yes", "on"), ()
     if push_specs: remote_ref = _resolve_configured_push_ref(head_ref, push_specs)
-    elif mode in ("upstream", "tracking"): remote_ref = merge_ref if same and branch_remote == remote_name and merge_ref.startswith("refs/heads/") and _qualify_branch_ref(merge_ref) == merge_ref else None
-    elif mode == "simple": remote_ref = head_ref if (not same or (branch_remote == remote_name and merge_ref == head_ref) or (auto_setup and not merge_ref)) else None
+    elif mode in ("upstream", "tracking"): remote_ref = merge_ref if same and branch_remote == remote_name and len(merges) == 1 and merge_ref.startswith("refs/heads/") and _qualify_branch_ref(merge_ref) == merge_ref else None
+    elif mode == "simple": remote_ref = head_ref if (not same or (len(merges) == 1 and branch_remote == remote_name and merge_ref == head_ref) or (auto_setup and not merges)) else None
     elif mode == "matching": push_urls = _resolve_remote_push_urls(repo_path, remote_name, driver); remote_ref = head_ref if _remote_ref_oids(repo_path, push_urls, head_ref, driver) is not None else None
     else: remote_ref = head_ref if mode == "current" else None
     return (commit_sha, head_ref, remote_name, push_urls or _resolve_remote_push_urls(repo_path, remote_name, driver), remote_ref) if (remote_name and not remote_name.startswith("-") and remote_ref and not remote_ref.startswith("-")) else (commit_sha, head_ref, None, (), None)
