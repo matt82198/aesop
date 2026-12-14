@@ -413,33 +413,79 @@ process_repo() {
       # Normal case: count commits not yet pushed to upstream
       unpushed=$(git log "$upstream..$sha" --oneline 2>/dev/null | wc -l | tr -d ' ')
     fi
-    local -a refs=("refs/heads/$branch") dest_cov=()
-    local ls_out="" rsha="" rref="" cov=0 need_push=0 i backup_only=0
-    # An unresolved default must never authorize an ordinary branch push.
-    if [[ -z "$default" || "$branch" == "$default" || "$branch" == main || "$branch" == master ]]; then
-      backup_only=1
-      refs+=("refs/heads/backup/master-wip-*")
-    fi
+    local -a dest_cov=() dest_backup_only=() dest_refs=() dest_ref=()
+    local ls_out="" sym_out="" sym_line="" dest_def="" rsha="" rref="" cov=0 need_push=0 i b_only=0
     for ((i=0; i<${#push_urls[@]}; i++)); do
-      u="${push_urls[$i]}"; cov=0
-      if ls_out=$(git ls-remote "$u" "${refs[@]}" 2>/dev/null); then while read -r rsha rref; do rref="${rref%$'\r'}"; [ -n "$rsha" ] || continue; [ "$rsha" != "$sha" ] && [ -n "$rref" ] && ! git cat-file -e "${rsha}^{commit}" 2>/dev/null && scan_commit_for_push --resolve "$repo" "$u" "$rref" >/dev/null; { [ "$rsha" = "$sha" ] || git merge-base --is-ancestor "$sha" "$rsha" 2>/dev/null; } && { cov=1; break; }; done <<< "$ls_out"; fi
+      u="${push_urls[$i]}"; cov=0; dest_def=""; b_only=0
+      if sym_out=$(git ls-remote --symref "$u" HEAD 2>/dev/null); then
+        while IFS= read -r sym_line; do
+          sym_line="${sym_line%$'\r'}"
+          case "$sym_line" in
+            "ref: refs/heads/"?*$'\t'HEAD)
+              dest_def="${sym_line#ref: refs/heads/}"
+              dest_def="${dest_def%$'\t'HEAD}"
+              break
+              ;;
+          esac
+        done <<< "$sym_out"
+      fi
+      # An unresolved local or destination default, or a match against any protected default,
+      # must never authorize an ordinary branch push (fail closed to backup ref).
+      if [[ -z "$default" || -z "$sym_ref" || "$branch" == "$default" || "$branch" == main || "$branch" == master || -z "$dest_def" || "$branch" == "$dest_def" ]]; then
+        b_only=1
+      fi
+      dest_backup_only+=("$b_only")
+      dest_refs=("refs/heads/$branch")
+      [ "$b_only" -eq 1 ] && dest_refs+=("refs/heads/backup/master-wip-*")
+      if ls_out=$(git ls-remote "$u" "${dest_refs[@]}" 2>/dev/null); then while read -r rsha rref; do rref="${rref%$'\r'}"; [ -n "$rsha" ] || continue; [ "$rsha" != "$sha" ] && [ -n "$rref" ] && ! git cat-file -e "${rsha}^{commit}" 2>/dev/null && scan_commit_for_push --resolve "$repo" "$u" "$rref" >/dev/null; { [ "$rsha" = "$sha" ] || git merge-base --is-ancestor "$sha" "$rsha" 2>/dev/null; } && { cov=1; break; }; done <<< "$ls_out"; fi
       dest_cov+=("$cov"); [ "$cov" -eq 0 ] && need_push=1
     done; unpushed="$need_push"
 
     if [ "$unpushed" -gt 0 ]; then
       # Any push failure is FAILED, never CLEAN or SNAPSHOTTED/PUSHED (SEM-7).
-      if [ "$backup_only" = 1 ]; then
+      local any_backup=0 WIPREF="" prev_mw=""
+      for ((i=0; i<${#push_urls[@]}; i++)); do
+        [ "${dest_cov[$i]:-0}" -eq 1 ] && continue
+        [ "${dest_backup_only[$i]:-1}" -eq 1 ] && { any_backup=1; break; }
+      done
+      if [ "$any_backup" -eq 1 ]; then
         WIPREF="backup/master-wip-$(date +%Y%m%d)"
-        local prev_mw=""
-        for ((i=0; i<${#push_urls[@]}; i++)); do [ "${dest_cov[$i]:-0}" -eq 1 ] && continue; prev_mw=$(scan_commit_for_push --resolve "$repo" "${push_urls[$i]}" "refs/heads/$WIPREF"); [ -n "$prev_mw" ] && ! git merge-base --is-ancestor "$prev_mw" "$sha" 2>/dev/null && { WIPREF="$WIPREF-${sha:0:8}"; break; }; done
-        if ! _scan_all "$sha" "refs/heads/$WIPREF"; then _emit "BLOCKED" "" "blocked by secret-scan gate"; exit 0; fi
-        _push_ref "SNAPSHOTTED" "refs/heads/$WIPREF@$sha" "$sha:refs/heads/$WIPREF"
-        exit 0
-      else
-        if ! _scan_all "$sha" "refs/heads/$branch"; then _emit "BLOCKED" "" "blocked by secret-scan gate"; exit 0; fi
-        _push_ref "PUSHED" "refs/heads/$branch@$sha" "$sha:refs/heads/$branch"
-        exit 0
+        for ((i=0; i<${#push_urls[@]}; i++)); do
+          [ "${dest_cov[$i]:-0}" -eq 1 ] && continue
+          [ "${dest_backup_only[$i]:-1}" -eq 1 ] || continue
+          prev_mw=$(scan_commit_for_push --resolve "$repo" "${push_urls[$i]}" "refs/heads/$WIPREF")
+          [ -n "$prev_mw" ] && ! git merge-base --is-ancestor "$prev_mw" "$sha" 2>/dev/null && { WIPREF="$WIPREF-${sha:0:8}"; break; }
+        done
       fi
+      for ((i=0; i<${#push_urls[@]}; i++)); do
+        if [ "${dest_cov[$i]:-0}" -eq 1 ]; then
+          dest_ref+=("")
+          continue
+        fi
+        if [ "${dest_backup_only[$i]:-1}" -eq 1 ]; then
+          dest_ref+=("refs/heads/$WIPREF")
+        else
+          dest_ref+=("refs/heads/$branch")
+        fi
+      done
+      for ((i=0; i<${#push_urls[@]}; i++)); do
+        [ "${dest_cov[$i]:-0}" -eq 1 ] && continue
+        if ! scan_commit_for_push "$repo" "$sha" "${push_urls[$i]}" "${dest_ref[$i]}"; then
+          _emit "BLOCKED" "" "blocked by secret-scan gate"
+          exit 0
+        fi
+      done
+      for ((i=0; i<${#push_urls[@]}; i++)); do
+        [ "${dest_cov[$i]:-0}" -eq 1 ] && continue
+        _push_one "${push_urls[$i]}" "$sha:${dest_ref[$i]}" || exit 0
+      done
+      [ -n "$push_out" ] && : > "$push_out"
+      if [ "$any_backup" -eq 1 ]; then
+        _emit "SNAPSHOTTED" "refs/heads/$WIPREF@$sha" ""
+      else
+        _emit "PUSHED" "refs/heads/$branch@$sha" ""
+      fi
+      exit 0
     fi
 
     _emit "CLEAN" "" ""

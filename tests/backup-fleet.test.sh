@@ -1291,7 +1291,7 @@ test_audit11_class_b_pinned_tuple_and_push_url_scan() {
   local h2=$(git -C "$r2" rev-parse HEAD); echo d1 > "$r2/d.txt" && printf '{"repos":[{"path":"%s"}]}\n' "$r2" > "$AESOP_FIXTURE/aesop.config.json"; AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$TEST_DIR/cond-b" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/b2.log" 2>&1
   local p2p=$(git --git-dir="$p_o2" show -s --format=%P "refs/heads/$wip" 2>/dev/null) p2s=$(git --git-dir="$p_o2" log --all -S"$sec" --format=%H 2>/dev/null)
   echo d2 >> "$r2/d.txt" && AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$TEST_DIR/cond-b" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/b2b.log" 2>&1
-  _a11_git_init "$rr" "$or" && echo i > "$rr/f" && git -C "$rr" add f && git -C "$rr" commit -q -m i && git -C "$rr" push -q -u origin HEAD:main && git -C "$rr" checkout -q -b feat/b && git -C "$rr" push -q -u origin feat/b
+  _a11_git_init "$rr" "$or" && echo i > "$rr/f" && git -C "$rr" add f && git -C "$rr" commit -q -m i && git -C "$rr" push -q -u origin HEAD:main && git -C "$or" symbolic-ref HEAD refs/heads/main && git -C "$rr" checkout -q -b feat/b && git -C "$rr" push -q -u origin feat/b
   local b0=$(git -C "$or" rev-parse refs/heads/feat/b); git -C "$rr" checkout -q -b feat/a && git -C "$rr" push -q -u origin feat/a && echo a2 > "$rr/f" && git -C "$rr" commit -q -am a2; local sa=$(git -C "$rr" rev-parse refs/heads/feat/a)
   printf '#!/usr/bin/env bash\nif [ ! -e "%s" ] && { [ "$*" = "symbolic-ref -q HEAD" ] || [ "$*" = "rev-parse --verify -q HEAD" ]; }; then out=$("%s" "$@"); rc=$?; [ -n "$out" ] && printf "%%s\\n" "$out"; touch "%s"; "%s" symbolic-ref HEAD refs/heads/feat/b >/dev/null 2>&1; exit $rc; fi\nexec "%s" "$@"\n' "$rflag" "$rgit" "$rflag" "$rgit" "$rgit" > "$rbin/git"; chmod +x "$rbin/git"
   printf '{"repos":[{"path":"%s"}]}\n' "$rr" > "$AESOP_FIXTURE/aesop.config.json"; PATH="$rbin:$PATH" AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$TEST_DIR/cond-b" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/br.log" 2>&1
@@ -1303,7 +1303,7 @@ test_audit11_class_b_pinned_tuple_and_push_url_scan() {
   local s1=$(git -C "$fhrepo" rev-parse HEAD); git -C "$fhrepo" rm -q s.txt && echo clean > "$fhrepo/c.txt" && git -C "$fhrepo" add c.txt && git -C "$fhrepo" commit -q -m c2 && git -C "$fhrepo" remote set-url --push origin "$fho"
   printf '#!/usr/bin/env bash\n"%s" "$@"; rc=$?; if [ "$1" = "fetch" ]; then printf "%s\\t\\tbranch\\n" > .git/FETCH_HEAD; fi; exit $rc\n' "$rgit" "$s1" > "$fhbin/git"; chmod +x "$fhbin/git"
   printf '{"repos":[{"path":"%s"}]}\n' "$fhrepo" > "$AESOP_FIXTURE/aesop.config.json"; PATH="$fhbin:$PATH" AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$TEST_DIR/cond-b" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/bfh.log" 2>&1; local ecfh=$? fhrefs=$(git --git-dir="$fho" rev-parse --verify -q refs/heads/feat/fh 2>/dev/null || true)
-  _a11_git_init "$mr" "$m1" && git -C "$mr" checkout -q -b feat/m && echo m0 > "$mr/f" && git -C "$mr" add f && git -C "$mr" commit -q -m m0 && git -C "$mr" push -q -u origin feat/m && git -C "$mr" remote set-url --push origin "$m1" && git -C "$mr" remote set-url --add --push origin "$m2" && echo m1 >> "$mr/f" && git -C "$mr" commit -q -am m1
+  _a11_git_init "$mr" "$m1" && git -C "$mr" checkout -q -b feat/m && echo m0 > "$mr/f" && git -C "$mr" add f && git -C "$mr" commit -q -m m0 && git -C "$mr" push -q "$m1" HEAD:refs/heads/main && git -C "$m1" symbolic-ref HEAD refs/heads/main && git -C "$mr" push -q "$m2" HEAD:refs/heads/main && git -C "$m2" symbolic-ref HEAD refs/heads/main && git -C "$mr" push -q -u origin feat/m && git -C "$mr" remote set-url --push origin "$m1" && git -C "$mr" remote set-url --add --push origin "$m2" && echo m1 >> "$mr/f" && git -C "$mr" commit -q -am m1
   local sm=$(git -C "$mr" rev-parse HEAD); printf '{"repos":[{"path":"%s"}]}\n' "$mr" > "$AESOP_FIXTURE/aesop.config.json"; AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$TEST_DIR/cond-b" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/bm1.log" 2>&1
   local rm1=$(git --git-dir="$m1" rev-parse --verify -q refs/heads/feat/m 2>/dev/null || true) rm2=$(git --git-dir="$m2" rev-parse --verify -q refs/heads/feat/m 2>/dev/null || true)
   printf '#!/usr/bin/env bash\nexit 1\n' > "$m2/hooks/pre-receive"; chmod +x "$m2/hooks/pre-receive"; echo m2 >> "$mr/f" && git -C "$mr" commit -q -am m2; AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$TEST_DIR/cond-b" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/bm2.log" 2>&1
@@ -1341,7 +1341,7 @@ test_wip_per_dest_isolation() {
 }
 test_secondary_push_retry_after_primary_advances() {
   setup_fixture; create_mock_scanner; local s1="$TEST_DIR/s1.git" s2="$TEST_DIR/s2.git" sr="$TEST_DIR/sr" py="$(_a11_py)" gs='import json,sys;r=json.load(open(sys.argv[1]));print(r[0]["state"] if r else "SKIP")'
-  git init -q --bare "$s1" && git init -q --bare "$s2" && mkdir -p "$TEST_DIR/cond-s/state" && _a11_git_init "$sr" "$s1" && git -C "$sr" checkout -q -b feat/s && echo s0 > "$sr/f" && git -C "$sr" add f && git -C "$sr" commit -q -m s0 && git -C "$sr" push -q -u origin feat/s && git -C "$sr" remote set-url --push origin "$s1" && git -C "$sr" remote set-url --add --push origin "$s2"
+  git init -q --bare "$s1" && git init -q --bare "$s2" && mkdir -p "$TEST_DIR/cond-s/state" && _a11_git_init "$sr" "$s1" && git -C "$sr" checkout -q -b feat/s && echo s0 > "$sr/f" && git -C "$sr" add f && git -C "$sr" commit -q -m s0 && git -C "$sr" push -q "$s1" HEAD:refs/heads/main && git -C "$s1" symbolic-ref HEAD refs/heads/main && git -C "$sr" push -q "$s2" HEAD:refs/heads/main && git -C "$s2" symbolic-ref HEAD refs/heads/main && git -C "$sr" push -q -u origin feat/s && git -C "$sr" remote set-url --push origin "$s1" && git -C "$sr" remote set-url --add --push origin "$s2"
   printf '#!/usr/bin/env bash\nexit 1\n' > "$s2/hooks/pre-receive"; chmod +x "$s2/hooks/pre-receive"; echo s1 >> "$sr/f" && git -C "$sr" commit -q -am s1; local h1=$(git -C "$sr" rev-parse HEAD); printf '{"repos":[{"path":"%s"}]}\n' "$sr" > "$AESOP_FIXTURE/aesop.config.json"
   AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$TEST_DIR/cond-s" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/s1.log" 2>&1; local st1=$("$py" -c "$gs" "$AESOP_FIXTURE/state/.watchdog-repos.json"); AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$TEST_DIR/cond-s" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/s2.log" 2>&1; local st2=$("$py" -c "$gs" "$AESOP_FIXTURE/state/.watchdog-repos.json"); rm -f "$s2/hooks/pre-receive"
   AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$TEST_DIR/cond-s" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/s3.log" 2>&1; local st3=$("$py" -c "$gs" "$AESOP_FIXTURE/state/.watchdog-repos.json") r2=$(git --git-dir="$s2" rev-parse --verify -q refs/heads/feat/s 2>/dev/null || true); AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$TEST_DIR/cond-s" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/s4.log" 2>&1; local st4=$("$py" -c "$gs" "$AESOP_FIXTURE/state/.watchdog-repos.json")
@@ -1355,20 +1355,92 @@ test_p1_add_delete_and_wip_secret_scan() {
 }
 test_p1_pushinsteadof_destination_parity() {
   setup_fixture; cp "$SCRIPT_DIR/tools/secret_scan.py" "$TOOLS_DIR/secret_scan.py"; local fo="$TEST_DIR/pio-f.git" da="$TEST_DIR/pio-a.git" db="$TEST_DIR/pio-b.git" rp="$TEST_DIR/pio-r" sec="AK""IAIOSFODNN7EXAMPLE"
-  git init -q --bare "$fo" && git init -q --bare "$da" && git init -q --bare "$db" && mkdir -p "$TEST_DIR/cond-pio/state" && _a11_git_init "$rp" "$fo" && git -C "$rp" checkout -q -b feat/pio && echo 0 > "$rp/a.txt" && git -C "$rp" add a.txt && git -C "$rp" commit -q -m c0 && git -C "$rp" push -q -u origin feat/pio && printf 'k=%s\n' "$sec" > "$rp/s.txt" && git -C "$rp" add s.txt && git -C "$rp" commit -q -m c1 && git -C "$rp" push -q "$da" HEAD:refs/heads/feat/pio && echo 2 > "$rp/b.txt" && git -C "$rp" add b.txt && git -C "$rp" commit -q -m c2; local c2=$(git -C "$rp" rev-parse HEAD); git -C "$rp" remote set-url --push origin "$da" && git -C "$rp" config "url.${db}.pushInsteadOf" "$da"; printf '{"repos":[{"path":"%s"}]}\n' "$rp" > "$AESOP_FIXTURE/aesop.config.json"; AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$TEST_DIR/cond-pio" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/pio.log" 2>&1; local ec=$? ra=$(git --git-dir="$da" rev-parse --verify -q refs/heads/feat/pio 2>/dev/null || true) rb=$(git --git-dir="$db" for-each-ref --format='%(refname)')
+  git init -q --bare "$fo" && git init -q --bare "$da" && git init -q --bare "$db" && mkdir -p "$TEST_DIR/cond-pio/state" && _a11_git_init "$rp" "$fo" && git -C "$rp" checkout -q -b feat/pio && echo 0 > "$rp/a.txt" && git -C "$rp" add a.txt && git -C "$rp" commit -q -m c0 && git -C "$rp" push -q "$da" HEAD:refs/heads/main && git -C "$da" symbolic-ref HEAD refs/heads/main && git -C "$rp" push -q -u origin feat/pio && printf 'k=%s\n' "$sec" > "$rp/s.txt" && git -C "$rp" add s.txt && git -C "$rp" commit -q -m c1 && git -C "$rp" push -q "$da" HEAD:refs/heads/feat/pio && echo 2 > "$rp/b.txt" && git -C "$rp" add b.txt && git -C "$rp" commit -q -m c2; local c2=$(git -C "$rp" rev-parse HEAD); git -C "$rp" remote set-url --push origin "$da" && git -C "$rp" config "url.${db}.pushInsteadOf" "$da"; printf '{"repos":[{"path":"%s"}]}\n' "$rp" > "$AESOP_FIXTURE/aesop.config.json"; AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$TEST_DIR/cond-pio" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/pio.log" 2>&1; local ec=$? ra=$(git --git-dir="$da" rev-parse --verify -q refs/heads/feat/pio 2>/dev/null || true) rb=$(git --git-dir="$db" for-each-ref --format='%(refname)')
   if [ "$ec" -eq 0 ] && [ "$ra" = "$c2" ] && [ -z "$rb" ]; then pass "P1 #2: pushInsteadOf does not divert push away from probed pushurl"; else fail "P1 #2: ec=$ec ra='$ra' c2='$c2' rb='$rb'"; fi
 }
 test_p1_ahead_primary_pushes_missing_secondary() {
   setup_fixture; create_mock_scanner; local p1="$TEST_DIR/ah1.git" p2="$TEST_DIR/ah2.git" ra="$TEST_DIR/ahr" rb="$TEST_DIR/ahb" py="$(_a11_py)" gs='import json,sys;r=json.load(open(sys.argv[1]));print(r[0]["state"] if r else "SKIP")'
-  git init -q --bare "$p1" && git init -q --bare "$p2" && mkdir -p "$TEST_DIR/cond-ah/state" && _a11_git_init "$ra" "$p1" && git -C "$ra" checkout -q -b feat/ah && echo 0 > "$ra/f" && git -C "$ra" add f && git -C "$ra" commit -q -m c0 && git -C "$ra" push -q -u origin feat/ah && git -C "$ra" push -q "$p2" HEAD:refs/heads/feat/ah && echo 1 > "$ra/f" && git -C "$ra" commit -q -am c1; local c1=$(git -C "$ra" rev-parse HEAD); git -C "$ra" push -q "$p1" HEAD:refs/heads/feat/ah && git clone -q -b feat/ah "$p1" "$rb" && git -C "$rb" config user.email t@e && git -C "$rb" config user.name T && echo 2 > "$rb/f" && git -C "$rb" commit -q -am c2 && git -C "$rb" push -q origin feat/ah; local c2=$(git --git-dir="$p1" rev-parse refs/heads/feat/ah)
+  git init -q --bare "$p1" && git init -q --bare "$p2" && mkdir -p "$TEST_DIR/cond-ah/state" && _a11_git_init "$ra" "$p1" && git -C "$ra" checkout -q -b feat/ah && echo 0 > "$ra/f" && git -C "$ra" add f && git -C "$ra" commit -q -m c0 && git -C "$ra" push -q "$p1" HEAD:refs/heads/main && git -C "$p1" symbolic-ref HEAD refs/heads/main && git -C "$ra" push -q "$p2" HEAD:refs/heads/main && git -C "$p2" symbolic-ref HEAD refs/heads/main && git -C "$ra" push -q -u origin feat/ah && git -C "$ra" push -q "$p2" HEAD:refs/heads/feat/ah && echo 1 > "$ra/f" && git -C "$ra" commit -q -am c1; local c1=$(git -C "$ra" rev-parse HEAD); git -C "$ra" push -q "$p1" HEAD:refs/heads/feat/ah && git clone -q -b feat/ah "$p1" "$rb" && git -C "$rb" config user.email t@e && git -C "$rb" config user.name T && echo 2 > "$rb/f" && git -C "$rb" commit -q -am c2 && git -C "$rb" push -q origin feat/ah; local c2=$(git --git-dir="$p1" rev-parse refs/heads/feat/ah)
   git -C "$ra" remote set-url --push origin "$p1" && git -C "$ra" remote set-url --add --push origin "$p2"; printf '{"repos":[{"path":"%s"}]}\n' "$ra" > "$AESOP_FIXTURE/aesop.config.json"; AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$TEST_DIR/cond-ah" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/ah1.log" 2>&1; local st1=$("$py" -c "$gs" "$AESOP_FIXTURE/state/.watchdog-repos.json") r1=$(git --git-dir="$p1" rev-parse refs/heads/feat/ah) r2=$(git --git-dir="$p2" rev-parse refs/heads/feat/ah); AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$TEST_DIR/cond-ah" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/ah2.log" 2>&1; local st2=$("$py" -c "$gs" "$AESOP_FIXTURE/state/.watchdog-repos.json")
   if [ "$st1" = "PUSHED" ] && [ "$r1" = "$c2" ] && [ "$r2" = "$c1" ] && [ "$st2" = "CLEAN" ]; then pass "P1 #3: ahead primary skipped while missing secondary still receives push"; else fail "P1 #3: st1=$st1 st2=$st2 r1='$r1' c2='$c2' r2='$r2' c1='$c1'"; fi
 }
 test_p1_portable_nul_parse_no_gawk() {
   setup_fixture; create_mock_scanner; local o1="$TEST_DIR/n1.git" o2="$TEST_DIR/n2.git" r1="$TEST_DIR/nr1" r2="$TEST_DIR/nr2" bawk="$TEST_DIR/badawk" rawk="$(command -v awk)" py="$(_a11_py)" nl_f="$TEST_DIR/nl.rec"; git init -q --bare "$o1" && git init -q --bare "$o2" && mkdir -p "$TEST_DIR/cond-n/state" "$bawk"
-  _a11_git_init "$r1" "$o1" && git -C "$r1" checkout -q -b feat/n && echo 0 > "$r1/f" && git -C "$r1" add f && git -C "$r1" commit -q -m c0 && git -C "$r1" push -q -u origin feat/n && echo 1 > "$r1/f" && git -C "$r1" commit -q -am c1; local s1=$(git -C "$r1" rev-parse HEAD); _a11_git_init "$r2" "$o2" && git -C "$r2" checkout -q -b feat/f && echo 0 > "$r2/f" && git -C "$r2" add f && git -C "$r2" commit -q -m c0 && git -C "$r2" push -q -u origin feat/f && echo 1 > "$r2/f" && git -C "$r2" commit -q -am c1 && mkdir -p "$r2/.git/hooks" && printf '#!/usr/bin/env bash\necho "remote rejected"; exit 1\n' > "$r2/.git/hooks/pre-push" && chmod +x "$r2/.git/hooks/pre-push"
+  _a11_git_init "$r1" "$o1" && git -C "$r1" checkout -q -b feat/n && echo 0 > "$r1/f" && git -C "$r1" add f && git -C "$r1" commit -q -m c0 && git -C "$r1" push -q "$o1" HEAD:refs/heads/main && git -C "$o1" symbolic-ref HEAD refs/heads/main && git -C "$r1" push -q -u origin feat/n && echo 1 > "$r1/f" && git -C "$r1" commit -q -am c1; local s1=$(git -C "$r1" rev-parse HEAD); _a11_git_init "$r2" "$o2" && git -C "$r2" checkout -q -b feat/f && echo 0 > "$r2/f" && git -C "$r2" add f && git -C "$r2" commit -q -m c0 && git -C "$r2" push -q "$o2" HEAD:refs/heads/main && git -C "$o2" symbolic-ref HEAD refs/heads/main && git -C "$r2" push -q -u origin feat/f && echo 1 > "$r2/f" && git -C "$r2" commit -q -am c1 && mkdir -p "$r2/.git/hooks" && printf '#!/usr/bin/env bash\necho "remote rejected"; exit 1\n' > "$r2/.git/hooks/pre-push" && chmod +x "$r2/.git/hooks/pre-push"
   printf '#!/usr/bin/env bash\ncase "$*" in *RS=*0*) case "$*" in *NR==1*) tr "\\000" "\\n" < "${@: -1}" | head -n1;; esac; exit 0;; esac\nexec "%s" "$@"\n' "$rawk" > "$bawk/awk"; chmod +x "$bawk/awk"; printf '{"repos":[{"path":"%s"},{"path":"%s"}]}\n' "$r1" "$r2" > "$AESOP_FIXTURE/aesop.config.json"; PATH="$bawk:$PATH" AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$TEST_DIR/cond-n" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/n.log" 2>&1; printf 'FAILED\0nm\0/a\nb/nm\0refs/heads/x@1\0remote_rejected\0' > "$nl_f"; local ns="" nn="" nc="" nr="" nd=""; { IFS= read -r -d '' ns || true; IFS= read -r -d '' nn || true; IFS= read -r -d '' nc || true; IFS= read -r -d '' nr || true; IFS= read -r -d '' nd || true; } < "$nl_f"
   if ! grep -q 'RS="\\0"' "$BACKUP_FLEET_SCRIPT" && [ "$nc" = $'/a\nb/nm' ] && "$py" -c 'import json,sys; d={r["repo"]:r for r in json.load(open(sys.argv[1]))}; assert d["nr1"]["state"]=="PUSHED" and d["nr1"]["recovery_ref"]=="refs/heads/feat/n@"+sys.argv[2] and d["nr2"]["state"]=="FAILED" and d["nr2"]["diagnostic"]=="remote_rejected"' "$AESOP_FIXTURE/state/.watchdog-repos.json" "$s1"; then pass "P1 #4: portable bash NUL read preserves recovery_ref, diagnostic, and newlines without gawk"; else fail "P1 #4: portable NUL parse failed (nc='$nc')"; fi
+}
+test_p1_push_dest_default_branch_protection() {
+  setup_fixture; create_mock_scanner
+  local f_bare="$TEST_DIR/pdef-fetch.git" p_bare="$TEST_DIR/pdef-push.git" rp="$TEST_DIR/pdef-repo" py="$(_a11_py)"
+  git init -q --bare "$f_bare" && git init -q --bare "$p_bare" && mkdir -p "$TEST_DIR/cond-pdef/state"
+  _a11_git_init "$rp" "$f_bare"
+  echo init > "$rp/f" && git -C "$rp" add f && git -C "$rp" commit -q -m init
+  git -C "$rp" push -q -u origin HEAD:refs/heads/main && git -C "$f_bare" symbolic-ref HEAD refs/heads/main
+  git -C "$rp" push -q "$p_bare" HEAD:refs/heads/develop && git -C "$p_bare" symbolic-ref HEAD refs/heads/develop
+  local dev0=$(git --git-dir="$p_bare" rev-parse refs/heads/develop)
+  git -C "$rp" checkout -q -b develop && echo d1 > "$rp/d.txt" && git -C "$rp" add d.txt && git -C "$rp" commit -q -m d1
+  local sha=$(git -C "$rp" rev-parse HEAD)
+  git -C "$rp" remote set-url --push origin "$p_bare"
+  printf '{"repos":[{"path":"%s"}]}\n' "$rp" > "$AESOP_FIXTURE/aesop.config.json"
+  AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$TEST_DIR/cond-pdef" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/pdef.log" 2>&1
+  local ec=$? dev_after=$(git --git-dir="$p_bare" rev-parse refs/heads/develop 2>/dev/null || true)
+  local wip_shas=$(git --git-dir="$p_bare" for-each-ref --format='%(objectname)' 'refs/heads/backup/master-wip-*' 2>/dev/null || true)
+  local st=$("$py" -c 'import json,sys;print(json.load(open(sys.argv[1]))[0]["state"])' "$AESOP_FIXTURE/state/.watchdog-repos.json" 2>/dev/null)
+  local rref=$("$py" -c 'import json,sys;print(json.load(open(sys.argv[1]))[0]["recovery_ref"])' "$AESOP_FIXTURE/state/.watchdog-repos.json" 2>/dev/null)
+  if [ "$ec" -eq 0 ] && [ "$st" = "SNAPSHOTTED" ] && [ "$dev_after" = "$dev0" ] && printf '%s\n' "$wip_shas" | grep -Fxq "$sha" && [[ "$rref" == refs/heads/backup/master-wip-*"@$sha" ]]; then
+    pass "R-AUDIT-BKP-3: push dest default branch (develop) protected even when origin/HEAD is main"
+  else
+    fail "R-AUDIT-BKP-3: push dest default branch not protected (ec=$ec st='$st' rref='$rref' dev_after='$dev_after' dev0='$dev0' wip_shas='$wip_shas' sha='$sha')"
+  fi
+}
+test_p1_multi_push_dest_mixed_default_branches() {
+  setup_fixture; create_mock_scanner
+  local p1="$TEST_DIR/mp-p1.git" p2="$TEST_DIR/mp-p2.git" rp="$TEST_DIR/mp-repo" py="$(_a11_py)"
+  git init -q --bare "$p1" && git init -q --bare "$p2" && mkdir -p "$TEST_DIR/cond-mp/state"
+  _a11_git_init "$rp" "$p1"
+  echo init > "$rp/f" && git -C "$rp" add f && git -C "$rp" commit -q -m init
+  git -C "$rp" push -q -u origin HEAD:refs/heads/main && git -C "$p1" symbolic-ref HEAD refs/heads/main
+  git -C "$rp" push -q "$p2" HEAD:refs/heads/develop && git -C "$p2" symbolic-ref HEAD refs/heads/develop
+  local p2_dev0=$(git --git-dir="$p2" rev-parse refs/heads/develop)
+  git -C "$rp" checkout -q -b develop && echo d1 > "$rp/d.txt" && git -C "$rp" add d.txt && git -C "$rp" commit -q -m d1
+  local sha=$(git -C "$rp" rev-parse HEAD)
+  git -C "$rp" remote set-url --push origin "$p1" && git -C "$rp" remote set-url --add --push origin "$p2"
+  printf '{"repos":[{"path":"%s"}]}\n' "$rp" > "$AESOP_FIXTURE/aesop.config.json"
+  AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$TEST_DIR/cond-mp" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/mp.log" 2>&1
+  local ec=$? p1_dev=$(git --git-dir="$p1" rev-parse --verify -q refs/heads/develop 2>/dev/null || true)
+  local p2_dev=$(git --git-dir="$p2" rev-parse --verify -q refs/heads/develop 2>/dev/null || true)
+  local p2_wips=$(git --git-dir="$p2" for-each-ref --format='%(objectname)' 'refs/heads/backup/master-wip-*' 2>/dev/null || true)
+  local st=$("$py" -c 'import json,sys;print(json.load(open(sys.argv[1]))[0]["state"])' "$AESOP_FIXTURE/state/.watchdog-repos.json" 2>/dev/null)
+  if [ "$ec" -eq 0 ] && [ "$st" = "SNAPSHOTTED" ] && [ "$p1_dev" = "$sha" ] && [ "$p2_dev" = "$p2_dev0" ] && printf '%s\n' "$p2_wips" | grep -Fxq "$sha"; then
+    pass "R-AUDIT-BKP-3: multi-push-URL routes develop to branch on main-default dest and backup ref on develop-default dest"
+  else
+    fail "R-AUDIT-BKP-3: multi-push-URL mixed defaults failed (ec=$ec st='$st' p1_dev='$p1_dev' p2_dev='$p2_dev' p2_dev0='$p2_dev0' p2_wips='$p2_wips' sha='$sha')"
+  fi
+}
+test_p1_unresolved_detached_head_push_dest_fails_closed() {
+  setup_fixture; create_mock_scanner
+  local f_bare="$TEST_DIR/dh-fetch.git" p_bare="$TEST_DIR/dh-push.git" rp="$TEST_DIR/dh-repo" py="$(_a11_py)"
+  git init -q --bare "$f_bare" && git init -q --bare "$p_bare" && mkdir -p "$TEST_DIR/cond-dh/state"
+  _a11_git_init "$rp" "$f_bare"
+  echo init > "$rp/f" && git -C "$rp" add f && git -C "$rp" commit -q -m init
+  local init_sha=$(git -C "$rp" rev-parse HEAD)
+  git -C "$rp" push -q -u origin HEAD:refs/heads/main && git -C "$f_bare" symbolic-ref HEAD refs/heads/main
+  git -C "$rp" push -q "$p_bare" HEAD:refs/heads/main
+  printf '%s\n' "$init_sha" > "$p_bare/HEAD"
+  git -C "$rp" checkout -q -b feature-x && echo fx > "$rp/fx.txt" && git -C "$rp" add fx.txt && git -C "$rp" commit -q -m fx
+  local sha=$(git -C "$rp" rev-parse HEAD)
+  git -C "$rp" remote set-url --push origin "$p_bare"
+  printf '{"repos":[{"path":"%s"}]}\n' "$rp" > "$AESOP_FIXTURE/aesop.config.json"
+  AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$TEST_DIR/cond-dh" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/dh.log" 2>&1
+  local ec=$? fx_ref=$(git --git-dir="$p_bare" rev-parse --verify -q refs/heads/feature-x 2>/dev/null || true)
+  local wip_shas=$(git --git-dir="$p_bare" for-each-ref --format='%(objectname)' 'refs/heads/backup/master-wip-*' 2>/dev/null || true)
+  local st=$("$py" -c 'import json,sys;print(json.load(open(sys.argv[1]))[0]["state"])' "$AESOP_FIXTURE/state/.watchdog-repos.json" 2>/dev/null)
+  if [ "$ec" -eq 0 ] && [ "$st" = "SNAPSHOTTED" ] && [ -z "$fx_ref" ] && printf '%s\n' "$wip_shas" | grep -Fxq "$sha"; then
+    pass "R-AUDIT-BKP-3: push dest with detached/unresolved HEAD fails closed to backup ref"
+  else
+    fail "R-AUDIT-BKP-3: detached/unresolved HEAD push dest did not fail closed (ec=$ec st='$st' fx_ref='$fx_ref' wip_shas='$wip_shas' sha='$sha')"
+  fi
 }
 
 # ===== Run all tests =====
@@ -1458,6 +1530,7 @@ log "Running AUDIT #11 table tests (Classes a, b, c)..."
 test_backup_boundaries
 test_audit11_class_a_allowlisted_diag_and_push_cleanup; test_audit11_class_b_pinned_tuple_and_push_url_scan; test_audit11_class_c_health_last_blocked_id_and_local_mirror; test_wip_per_dest_isolation; test_secondary_push_retry_after_primary_advances
 test_p1_add_delete_and_wip_secret_scan; test_p1_pushinsteadof_destination_parity; test_p1_ahead_primary_pushes_missing_secondary; test_p1_portable_nul_parse_no_gawk
+test_p1_push_dest_default_branch_protection; test_p1_multi_push_dest_mixed_default_branches; test_p1_unresolved_detached_head_push_dest_fails_closed
 echo ""
 
 echo "=================================================="
