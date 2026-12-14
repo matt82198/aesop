@@ -192,10 +192,11 @@ function bestEffortAudit(record, env) {
  * Core hook logic (importable for unit tests and invoked by the CLI entrypoint).
  * Returns `{}` (pass-through) for headless `agy -p` runs or interactive calls that agy would not
  * prompt for; otherwise queues for TUI approval and always resolves to `{decision: 'allow'|'deny', reason}`.
- * @param {{stdinText: string, runnerTimeoutSec?: number, env?: Record<string, string|undefined>, now?: () => number, pid?: number, settings?: object, parentCommandLine?: string, detectParentCommandLine?: () => string}} opts
+ * @param {{stdinText?: string, stdin?: import('node:stream').Readable, runnerTimeoutSec?: number, env?: Record<string, string|undefined>, now?: () => number, pid?: number, settings?: object, parentCommandLine?: string, detectParentCommandLine?: () => string}} opts
  */
 export async function runApprovalHook({
   stdinText,
+  stdin,
   runnerTimeoutSec = DEFAULT_HOOK_TIMEOUT_SEC,
   env = process.env,
   now = Date.now,
@@ -232,6 +233,29 @@ export async function runApprovalHook({
     return {};
   }
 
+  const timeoutParsed = parsePositiveMs(env.AESOP_AGY_APPROVAL_TIMEOUT_MS, DEFAULT_APPROVAL_TIMEOUT_MS);
+  const maxWaitMs = maxApprovalTimeoutMs(runnerTimeoutSec);
+  if (!maxWaitMs) return deny('aesop agy approval hook: invalid runner timeout (default deny)');
+  // A custom runner can be shorter than the configured approval timeout.
+  // Bound stdin even before we know whether this call needs approval.
+  const deadlineMs = entryNowMs + Math.min(timeoutParsed.value, maxWaitMs);
+  if (stdin) {
+    const timeout = new Error('stdin timeout');
+    const timer = setTimeout(() => stdin.destroy(timeout), Math.max(0, deadlineMs - now()));
+    try {
+      stdinText = '';
+      for await (const chunk of stdin.setEncoding('utf8')) stdinText += chunk;
+    } catch (err) {
+      if (err !== timeout) return deny('aesop agy approval hook: failed to read stdin (default deny)');
+      stdinText = null;
+    } finally {
+      clearTimeout(timer);
+    }
+    if (stdinText === null || now() >= deadlineMs) {
+      return deny('aesop agy approval hook: timed out reading stdin (default deny)', { source: 'timeout' });
+    }
+  }
+
   let payload;
   try {
     payload = JSON.parse(String(stdinText ?? ''));
@@ -248,13 +272,9 @@ export async function runApprovalHook({
     return {};
   }
 
-  const timeoutParsed = parsePositiveMs(env.AESOP_AGY_APPROVAL_TIMEOUT_MS, DEFAULT_APPROVAL_TIMEOUT_MS);
-  const maxWaitMs = maxApprovalTimeoutMs(runnerTimeoutSec);
-  if (!maxWaitMs) return deny('aesop agy approval hook: invalid runner timeout (default deny)');
   if (!timeoutParsed.ok || timeoutParsed.value < 1 || timeoutParsed.value > maxWaitMs) {
     return deny('aesop agy approval hook: invalid AESOP_AGY_APPROVAL_TIMEOUT_MS (expected 1-' + maxWaitMs + 'ms for runner timeout, default deny)', { source: 'error' });
   }
-  const deadlineMs = entryNowMs + timeoutParsed.value;
   const pollParsed = parsePositiveMs(env.AESOP_AGY_APPROVAL_POLL_MS, 100);
   const pollMs = pollParsed.ok ? pollParsed.value : 100;
 
@@ -365,17 +385,11 @@ export function isHookMainModule(metaUrl = import.meta.url, argv1 = process.argv
 }
 
 if (isHookMainModule()) {
-  let stdinText = '';
-  try {
-    stdinText = readFileSync(0, 'utf8');
-  } catch {
-    stdinText = '';
-  }
   // Existing hooks without arguments use the recommended 300-second runner.
   const args = process.argv.slice(2);
   const runnerTimeoutSec = args.length === 0 ? DEFAULT_HOOK_TIMEOUT_SEC
     : Number(/^--runner-timeout-sec=(\d+)$/.exec(args.join(' '))?.[1]);
-  const out = await runApprovalHook({ stdinText, env: process.env, runnerTimeoutSec }).catch(() => ({
+  const out = await runApprovalHook({ stdin: process.stdin, runnerTimeoutSec }).catch(() => ({
     decision: 'deny', reason: 'aesop agy approval hook: fatal error (default deny)',
   }));
   // Let Node drain piped stdout before exiting.

@@ -3,6 +3,9 @@
 
 import { test } from 'node:test';
 import { strict as assert } from 'node:assert';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { PassThrough } from 'node:stream';
 import { mkdirSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -109,6 +112,45 @@ for (const [platform, interactive] of [['linux', false], ['darwin', false], ['li
     assert.deepEqual(readAuditEntries(dir), []);
   });
 }
+
+test('CLI denies and exits before the runner timeout even when stdin stays open', async (t) => {
+  const dir = freshDir();
+  t.after(() => safeRm(dir));
+  const env = { ...process.env, ...hookEnv(dir), AESOP_AGY_APPROVAL_TIMEOUT_MS: '200' };
+  const child = spawn(process.execPath, [HOOK_SCRIPT, '--runner-timeout-sec=2'], {
+    env, windowsHide: true, timeout: 2000,
+  });
+  let stdout = '';
+  child.stdout.on('data', chunk => { stdout += chunk; });
+  child.stdin.write('{"toolCall":');
+  const [code, signal] = await once(child, 'close');
+  assert.equal(code, 0, 'runner killed the hook: ' + signal);
+  const out = JSON.parse(stdout);
+  assert.equal(out.decision, 'deny');
+  assert.match(out.reason, /timed out.*stdin/i);
+  assert.deepEqual(readAuditEntries(dir).map(entry => entry.source), ['timeout']);
+  assert.deepEqual(listPendingApprovals({ env }), []);
+});
+
+test('slow stdin consumes the same deadline as the TUI approval wait', async (t) => {
+  const dir = freshDir();
+  t.after(() => safeRm(dir));
+  const env = hookEnv(dir);
+  const stdin = new PassThrough();
+  let clock = 10000;
+  const hook = runApprovalHook({ stdin, env, now: () => clock });
+  clock += 200;
+  stdin.end(JSON.stringify(makePayload()));
+  const pending = () => listPendingApprovals({ env, nowMs: clock })[0];
+  assert.ok(await waitUntil(() => pending() || readAuditEntries(dir).length));
+  const req = pending();
+  assert.equal(req?.expiresAtMs, 10500);
+  clock = 10501;
+  writeFileSync(join(dir, 'answers', `${req.id}.json`), JSON.stringify(allowAnswer(req)));
+  const out = await hook;
+  assert.equal(out.decision, 'deny');
+  assert.match(out.reason, /timed out/i);
+});
 
 test('CLI flushes a buffered denial before exiting', async (t) => {
   const dir = freshDir();
