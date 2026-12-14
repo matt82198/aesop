@@ -30,6 +30,7 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { escapeApprovalText, renderApprovalLines } from './render.mjs';
 export { renderApprovalLines };
 export {
+  DEFAULT_HOOK_MATCHER,
   agySettingsPath,
   classifyApprovalScope,
   isHeadlessAgyCommandLine,
@@ -45,7 +46,6 @@ export {
 export const APPROVAL_SCHEMA_VERSION = 1;
 export const DEFAULT_APPROVAL_TIMEOUT_MS = 270000;
 export const DEFAULT_HOOK_TIMEOUT_SEC = 300;
-export const DEFAULT_HOOK_MATCHER = 'run_command|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content';
 
 const VALID_ID = /^[a-zA-Z0-9_-]{4,128}$/;
 const ANSI_ESCAPE = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/g;

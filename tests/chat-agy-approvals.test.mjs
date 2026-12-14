@@ -192,6 +192,33 @@ test('selectable approval frames distinguish quoted spaces at a hard wrap', () =
   assert.equal(new Set(frames).size, frames.length);
 });
 
+test('generated matcher lists every command alias and path tool', () => {
+  const cfg = recommendedHooksConfig({ hookScriptPath: HOOK_SCRIPT });
+  const names = cfg['aesop-tui-approvals'].PreToolUse[0].matcher.split('|');
+  assert.deepEqual(names.sort(), ['run_command', 'run_shell_command', 'bash', 'shell', 'write_file',
+    'edit_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content'].sort());
+});
+
+test('an oversized row leaves later complete requests selectable by their original number', () => {
+  for (const chrome of ['classic', 'claude-agy']) {
+    const state = { chrome, pendingApprovals: [
+      { id: 'large', session: 'first', request: 'x'.repeat(3000) },
+      { id: 'small', session: 'second', request: 'echo ready' },
+      { id: 'huge', session: 'third', request: 'z'.repeat(3000) },
+    ] };
+    const opts = { columns: 80, rows: 24 };
+    const frame = renderFrame(state, opts);
+    assert.match(frame, /\[1\].*2 hidden/);
+    assert.match(frame, /\[2\].*echo ready/);
+    assert.deepEqual([...displayedApprovalRows(state, opts).keys()], [2]);
+  }
+});
+
+test('a clipped wide glyph never counts as a displayed request', () => {
+  const state = { chrome: 'claude-agy', pendingApprovals: [{ id: 'wide', session: 's', cwd: '/a', request: 'echo 一' }] };
+  assert.equal(displayedApprovalRows(state, { columns: 7, rows: 60 }).size, 0);
+});
+
 test('displayed approvals exclude wrapped commands hidden by the claude-agy popup', () => {
   const state = {
     chrome: 'claude-agy', inputBuffer: 'first\n/', hint: 'choose a command',

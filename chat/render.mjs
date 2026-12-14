@@ -435,6 +435,8 @@ function approvalPanel(pendingApprovals, columns, color, unicode, budget) {
   const heading = block('', '', headerText, columns, painter('yellow', color));
   if (heading.length < budget) lines.push(...heading);
   else if (budget > 1) lines.push(painter('yellow', color)(title.slice(0, columns)));
+  let hidden = 0;
+  let firstHidden = '';
   for (let i = 0; i < pendingApprovals.length; i += 1) {
     const req = pendingApprovals[i] ?? {};
     const rowNum = Number.isInteger(req.rowNum) && req.rowNum > 0 ? req.rowNum : i + 1;
@@ -451,23 +453,29 @@ function approvalPanel(pendingApprovals, columns, color, unicode, budget) {
     const indent = ' '.repeat(prefix.length);
     const paint = painter('cyan', color);
     let offset = 0;
-    const wrapped = wrapText(text, Math.max(1, columns - prefix.length)).map((part, index) => {
+    const parts = wrapText(text, Math.max(1, columns - prefix.length));
+    const wrapped = parts.map((part, index) => {
       const boundary = index > 0 && text[offset] === ' ';
       if (boundary) offset += 1;
       offset += part.length;
       return paint((index === 0 ? prefix : boundary ? indent : '  +'.padEnd(prefix.length)) + part);
     });
-    const remaining = pendingApprovals.length - i;
-    // Reserve an overflow line if more requests follow. Never show just a command tail.
-    if (columns <= 2 + num.length || lines.length + wrapped.length + Number(remaining > 1) > budget) {
-      const warning = `${num}${session} | ${remaining} hidden - enlarge terminal`;
-      const compact = `${num}${remaining} hidden`;
-      lines.push(painter('yellow', color)((displayWidth(warning) <= columns ? warning : compact).slice(0, columns)));
-      break;
+    // Reserve one summary line and keep the original labels even when a row cannot fit.
+    const reserve = Number(hidden > 0 || i + 1 < pendingApprovals.length);
+    if (lines.length + wrapped.length + reserve > budget ||
+        parts.some((part) => prefix.length + displayWidth(part) > columns)) {
+      if (!hidden) firstHidden = num + session;
+      hidden += 1;
+      continue;
     }
     lines.push(...wrapped);
     const { rowNum: label, ...record } = req;
     visible.set(rowNum, record);
+  }
+  if (hidden) {
+    const warning = firstHidden + ' | ' + hidden + ' hidden - enlarge terminal';
+    const compact = firstHidden.split(' ')[0] + ' ' + hidden + ' hidden';
+    lines.push(painter('yellow', color)((displayWidth(warning) <= columns ? warning : compact).slice(0, columns)));
   }
   return { lines, visible };
 }

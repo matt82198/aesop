@@ -19,6 +19,7 @@ const PATH_APPROVAL_TOOLS = new Set([
   'multi_replace_file_content',
 ]);
 const CMD_APPROVAL_TOOLS = new Set(['run_command', 'run_shell_command', 'shell', 'bash']);
+export const DEFAULT_HOOK_MATCHER = [...CMD_APPROVAL_TOOLS, ...PATH_APPROVAL_TOOLS].join('|');
 const SHELL_CHAIN_RE = /[&;|`\r\n><]|\$\(/;
 const AGY_VALUE_FLAGS = new Set([
   '--add-dir', '--agent', '--conversation', '-r', '--resume', '--effort',
