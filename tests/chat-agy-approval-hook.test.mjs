@@ -6,7 +6,7 @@ import { strict as assert } from 'node:assert';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { mkdirSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -21,7 +21,7 @@ import {
 import { displayedApprovalRows, renderFrame } from '../chat/render.mjs';
 import { isHookMainModule, runApprovalHook } from '../chat/agy_approval_hook.mjs';
 import {
-  HOOK_SCRIPT, isolatedHookEnv,
+  HOOK_SCRIPT, isolatedHookEnv, signer, otherSigner, verifier,
   freshDir,
   makePayload,
   readAuditEntries,
@@ -51,10 +51,10 @@ test('file approvals retain the full target for overflow refusal and audit', (t)
   const state = { pendingApprovals: listPendingApprovals({ dir }) };
   const small = displayedApprovalRows(state, { columns: 80, rows: 16 });
   assert.equal(small.size, 0);
-  assert.equal(resolveApprovalRequest({ dir, displayedRowMap: small, decision: 'allow' }).ok, false);
+  assert.equal(resolveApprovalRequest({ dir, env: signer, displayedRowMap: small, decision: 'allow' }).ok, false);
   const large = displayedApprovalRows(state, { columns: 80, rows: 32 });
   assert.equal(large.size, 1);
-  assert.equal(resolveApprovalRequest({ dir, displayedRowMap: large, decision: 'deny' }).ok, true);
+  assert.equal(resolveApprovalRequest({ dir, env: signer, displayedRowMap: large, decision: 'deny' }).ok, true);
   const [entry] = readAuditEntries(dir);
   assert.equal(entry.request, state.pendingApprovals[0].request);
   assert.equal(JSON.parse(entry.request.slice('write_file: '.length)), path);
@@ -63,6 +63,7 @@ test('file approvals retain the full target for overflow refusal and audit', (t)
 // Keep process and built-in overrides confined to the hook subprocess.
 function hookEnv(dir, preload = '') {
   return {
+    ...verifier,
     AESOP_AGY_APPROVAL_DIR: dir,
     AESOP_AGY_APPROVAL_LOG: join(dir, 'audit.jsonl'),
     AESOP_AGY_APPROVAL_TIMEOUT_MS: '500',
@@ -171,6 +172,60 @@ function allowAnswer(req) {
   return { id: req.id, session: req.session, requestDigest: approvalRequestDigest(req), decision: 'allow' };
 }
 
+for (const problem of ['unsigned', 'other signer', 'flipped denial', 'changed reason', 'replay', 'corrupt signature']) {
+  test('queue writer cannot authorize a request via ' + problem, async (t) => {
+    const dir = freshDir();
+    t.after(() => safeRm(dir));
+    const env = hookEnv(dir);
+    const hook = runApprovalHook({ stdinText: JSON.stringify(makePayload()), env });
+    const [req] = listPendingApprovals({ env });
+    if (problem === 'replay') enqueueApprovalRequest({ ...req, id: 'different-request' }, { dir });
+    const result = resolveApprovalRequest({
+      dir, env: problem === 'other signer' ? otherSigner : signer,
+      idOrIndex: problem === 'replay' ? 'different-request' : req.id,
+      decision: problem === 'flipped denial' ? 'deny' : 'allow',
+    });
+    assert.equal(result.ok, true);
+    const answer = JSON.parse(readFileSync(result.answerPath, 'utf8'));
+    if (problem === 'unsigned') delete answer.signature;
+    if (problem === 'corrupt signature') answer.signature += '!';
+    if (problem === 'changed reason') answer.reason = 'modified';
+    Object.assign(answer, allowAnswer(req));
+    writeFileSync(join(dir, 'answers', req.id + '.json'), JSON.stringify(answer));
+    const out = await hook;
+    assert.equal(out.decision, 'deny');
+    assert.match(out.reason, /signature/);
+    assert.equal(readAuditEntries(dir).at(-1).answer, 'deny');
+  });
+}
+
+test('missing or malformed public pin denies before publishing a request', async (t) => {
+  const dir = freshDir();
+  t.after(() => safeRm(dir));
+  for (const pin of [undefined, 'bad', verifier.AESOP_AGY_APPROVAL_PUBLIC_KEY + '!']) {
+    const env = { ...hookEnv(dir), AESOP_AGY_APPROVAL_PUBLIC_KEY: pin };
+    const hook = runApprovalHook({ stdinText: JSON.stringify(makePayload()), env });
+    assert.deepEqual(listPendingApprovals({ env }), []);
+    assert.equal((await hook).decision, 'deny');
+  }
+});
+
+test('missing, malformed or in-queue signing key leaves the request pending', (t) => {
+  const dir = freshDir();
+  t.after(() => safeRm(dir));
+  enqueueApprovalRequest(normalizeHookPayload(makePayload()), { dir });
+  const inside = join(dir, 'key.pem');
+  writeFileSync(inside, readFileSync(signer.AESOP_AGY_APPROVAL_SIGNING_KEY_FILE));
+  for (const file of [undefined, HOOK_SCRIPT, inside]) {
+    const env = { AESOP_AGY_APPROVAL_SIGNING_KEY_FILE: file };
+    const result = resolveApprovalRequest({ dir, env, decision: 'allow' });
+    assert.equal(result.ok, false);
+    assert.match(result.error, /signing key/);
+    assert.equal(listPendingApprovals({ dir }).length, 1);
+    assert.deepEqual(readAuditEntries(dir), []);
+  }
+});
+
 for (const persistent of [false, true]) {
   test(`answer lock ${persistent ? 'denies at deadline' : 'retries on a later poll'}`, async (t) => {
     const dir = freshDir();
@@ -193,9 +248,7 @@ for (const persistent of [false, true]) {
     env.AESOP_AGY_APPROVAL_TIMEOUT_MS = '1500';
     const hook = spawnHook(JSON.stringify(makePayload()), env);
     assert.ok(await waitUntil(() => listPendingApprovals({ env }).length === 1));
-    const [req] = listPendingApprovals({ env });
-    mkdirSync(join(dir, 'answers'), { recursive: true });
-    writeFileSync(join(dir, 'answers', `${req.id}.json`), JSON.stringify(allowAnswer(req)));
+    assert.equal(resolveApprovalRequest({ dir, env: signer, decision: 'allow' }).ok, true);
     const result = await hook;
     assert.equal(result.code, 0, result.stderr);
     assert.equal(result.json?.decision, persistent ? 'deny' : 'allow');
@@ -215,7 +268,7 @@ for (const field of ['session', 'command']) {
       : { ...req, command: 'pwd', request: 'run_command [BypassSandbox]: pwd' };
     enqueueApprovalRequest(replacement, { env });
     const displayedRowMap = displayedApprovalRows({ pendingApprovals: listPendingApprovals({ env }) }, { columns: 140, rows: 24 });
-    assert.equal(resolveApprovalRequest({ env, displayedRowMap, decision: 'allow' }).ok, true);
+    assert.equal(resolveApprovalRequest({ env: { ...env, ...signer }, displayedRowMap, decision: 'allow' }).ok, true);
     assert.equal((await hook).decision, 'deny');
     const denial = readAuditEntries(dir).at(-1);
     assert.equal(denial.answer, 'deny');
@@ -276,7 +329,7 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
 test('timeout_and_malformed_input_default_to_deny_with_exit_0_and_audit_log', async () => {
   const dir = freshDir();
   try {
-    const env = { AESOP_AGY_APPROVAL_DIR: dir, AESOP_AGY_APPROVAL_TIMEOUT_MS: '150', AESOP_AGY_APPROVAL_POLL_MS: '25' };
+    const env = { ...verifier, AESOP_AGY_APPROVAL_DIR: dir, AESOP_AGY_APPROVAL_TIMEOUT_MS: '150', AESOP_AGY_APPROVAL_POLL_MS: '25' };
     const timedOut = await spawnHook(JSON.stringify(makePayload({
       conversationId: 'sess-timeout-03',
       cwd: 'C:/work/timeout-dir',
@@ -293,7 +346,7 @@ test('timeout_and_malformed_input_default_to_deny_with_exit_0_and_audit_log', as
 
     const dir2 = freshDir();
     try {
-      const env2 = { AESOP_AGY_APPROVAL_DIR: dir2, AESOP_AGY_APPROVAL_TIMEOUT_MS: '2000', AESOP_AGY_APPROVAL_POLL_MS: '20' };
+      const env2 = { ...verifier, AESOP_AGY_APPROVAL_DIR: dir2, AESOP_AGY_APPROVAL_TIMEOUT_MS: '2000', AESOP_AGY_APPROVAL_POLL_MS: '20' };
       const hookRun = runApprovalHook({
         stdinText: JSON.stringify(makePayload({ conversationId: 'sess-badans', cwd: '/bad' })),
         env: env2,
@@ -323,7 +376,7 @@ test('timeout_and_malformed_input_default_to_deny_with_exit_0_and_audit_log', as
 test('deadline_expiry_rejects_late_allow_answer_file', async () => {
   const dir = freshDir();
   try {
-    const env = { AESOP_AGY_APPROVAL_DIR: dir, AESOP_AGY_APPROVAL_TIMEOUT_MS: '60', AESOP_AGY_APPROVAL_POLL_MS: '15' };
+    const env = { ...verifier, AESOP_AGY_APPROVAL_DIR: dir, AESOP_AGY_APPROVAL_TIMEOUT_MS: '60', AESOP_AGY_APPROVAL_POLL_MS: '15' };
     let tick = 1000;
     const hookPromise = runApprovalHook({
       stdinText: JSON.stringify(makePayload({ conversationId: 'sess-late', cwd: '/work/late' })),
@@ -349,7 +402,7 @@ test('deadline_expiry_rejects_late_allow_answer_file', async () => {
 test('p1_hook_deducts_ancestor_detection_time_from_approval_deadline', async () => {
   const dir = freshDir();
   try {
-    const env = { AESOP_AGY_APPROVAL_DIR: dir, AESOP_AGY_APPROVAL_TIMEOUT_MS: '100', AESOP_AGY_APPROVAL_POLL_MS: '15' };
+    const env = { ...verifier, AESOP_AGY_APPROVAL_DIR: dir, AESOP_AGY_APPROVAL_TIMEOUT_MS: '100', AESOP_AGY_APPROVAL_POLL_MS: '15' };
     let clock = 5000;
     let enqueuedDuringExhaustedDetect = false;
     const resExhausted = await runApprovalHook({

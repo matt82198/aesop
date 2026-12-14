@@ -54,7 +54,7 @@ function homeOf(env = process.env) {
   return env.HOME || env.USERPROFILE || homedir();
 }
 
-function isFullyAbsolute(p, platform = process.platform) {
+export function isFullyAbsolute(p, platform = process.platform) {
   if (platform === 'win32') return /^(?:[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)/.test(p);
   return isAbsolute(p);
 }
@@ -94,7 +94,7 @@ export function isValidApprovalId(id) {
 
 /** Generates a collision-resistant approval request id. */
 export function generateApprovalId(nowMs = Date.now(), pid = process.pid) {
-  return `${Math.max(0, Math.trunc(nowMs)).toString(36)}-${Math.max(0, Math.trunc(pid)).toString(36)}-${randomBytes(4).toString('hex')}`;
+  return `${Math.max(0, Math.trunc(nowMs)).toString(36)}-${Math.max(0, Math.trunc(pid)).toString(36)}-${randomBytes(16).toString('hex')}`;
 }
 
 /** Strips ANSI escapes and control characters for single-line safe display. */
@@ -203,6 +203,12 @@ export function normalizeHookPayload(payload, {
 /** Bind the answer to the entire normalized record as serialized in the queue. */
 export function approvalRequestDigest(request) {
   return createHash('sha256').update(JSON.stringify(request)).digest('hex');
+}
+
+// Domain separate the complete decision, including the digest of the hook's
+// fresh 128-bit request ID, original record and deadline. Keep wire key order.
+export function approvalAnswerBytes(answer) {
+  return Buffer.from(JSON.stringify(['aesop/agy-approval/v1', answer]));
 }
 
 export function atomicWriteJson(targetPath, data) {

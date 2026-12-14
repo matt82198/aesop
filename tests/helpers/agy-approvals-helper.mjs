@@ -1,6 +1,8 @@
+import { after } from 'node:test';
+import { generateKeyPairSync } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -21,6 +23,21 @@ export function freshDir(prefix = 'aesop-agy-appr-') {
 export function safeRm(dir) {
   rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 });
 }
+
+// The TUI can read the signer. The hook only receives the pinned public key.
+const keys = freshDir('aesop-agy-keys-');
+after(() => safeRm(keys));
+function fixturePair(name) {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const path = join(keys, name);
+  writeFileSync(path, privateKey.export({ format: 'pem', type: 'pkcs8' }), { mode: 0o600 });
+  return {
+    signer: { AESOP_AGY_APPROVAL_SIGNING_KEY_FILE: path },
+    verifier: { AESOP_AGY_APPROVAL_PUBLIC_KEY: publicKey.export({ format: 'der', type: 'spki' }).toString('base64') },
+  };
+}
+export const { signer, verifier } = fixturePair('tui.pem');
+export const otherSigner = fixturePair('other.pem').signer;
 
 export function makePayload({
   conversationId = 'sess-aaaa-1111',
@@ -48,7 +65,7 @@ export function isolatedHookEnv(env) {
   if (!dir) throw new Error('hook tests require a temporary approval directory');
   const inherited = Object.fromEntries(Object.entries(process.env).filter(([k]) =>
     !/^(?:AESOP_AGY_|AGY_HEADLESS$|ANTIGRAVITY_HEADLESS$)/i.test(k)));
-  return { ...inherited, ...env, AESOP_AGY_APPROVAL_LOG: join(dir, 'audit.jsonl') };
+  return { ...inherited, ...verifier, ...env, AESOP_AGY_APPROVAL_LOG: join(dir, 'audit.jsonl') };
 }
 
 export function spawnHook(payloadText, env, scriptPath = HOOK_SCRIPT) {
@@ -105,7 +122,7 @@ export async function waitUntil(pred, timeoutMs = 4000) {
   return true;
 }
 
-export async function startTui({ dir, columns = 110, rows = 28 } = {}) {
+export async function startTui({ dir, columns = 110, rows = 28, config } = {}) {
   const stdin = Object.assign(new EventEmitter(), { isTTY: true, setRawMode() {}, resume() {}, pause() {} });
   const writes = [];
   const stdout = Object.assign(new EventEmitter(), {
@@ -118,7 +135,9 @@ export async function startTui({ dir, columns = 110, rows = 28 } = {}) {
     },
   });
   const env = {
+    ...signer,
     NO_COLOR: '1',
+    ...(config && { AESOP_CHAT_BACKEND: 'harness', AESOP_CHAT_CONFIG: config, AESOP_STATE_ROOT: dir }),
     LANG: 'en_US.UTF-8',
     AESOP_AGY_APPROVAL_DIR: dir,
     AESOP_CHAT_HISTORY: join(dir, 'chat-history.json'),

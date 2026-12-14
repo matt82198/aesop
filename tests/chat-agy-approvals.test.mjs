@@ -24,7 +24,7 @@ import {
 import { displayedApprovalRows, displayWidth, renderFrame } from '../chat/render.mjs';
 import { runChat } from '../chat/cli.mjs';
 import {
-  HOOK_SCRIPT, isolatedHookEnv,
+  HOOK_SCRIPT, isolatedHookEnv, signer, verifier,
   cleanupHooks,
   freshDir,
   makePayload,
@@ -177,6 +177,21 @@ test('render_pending_approvals_and_claude_agy_forwarding_are_bounded_and_clockle
   }
 });
 
+test('selectable approval frames distinguish quoted spaces at a hard wrap', () => {
+  const opts = { columns: 80, rows: 24 };
+  const frames = ['', ' ', '  ', '\\u0020'].map((suffix) => {
+    const CommandLine = "echo '" + 'x'.repeat(73) + suffix + "test'";
+    const request = formatRequestSummary('run_command', { CommandLine, BypassSandbox: true });
+    const state = { pendingApprovals: [{ session: 'test', cwd: '/work', request }] };
+    assert.equal(displayedApprovalRows(state, opts).get(1)?.request, request);
+    const frame = renderFrame(state, opts);
+    assert.match(frame, /test'/);
+    assert.ok(frame.split('\n').every((line) => displayWidth(line) <= opts.columns));
+    return frame;
+  });
+  assert.equal(new Set(frames).size, frames.length);
+});
+
 test('displayed approvals exclude wrapped commands hidden by the claude-agy popup', () => {
   const state = {
     chrome: 'claude-agy', inputBuffer: 'first\n/', hint: 'choose a command',
@@ -213,7 +228,7 @@ test('approval deadline reserves time for denial before the runner timeout', asy
   for (const timeout of ['310000', '300000', '270001', undefined]) {
     const dir = freshDir();
     t.after(() => safeRm(dir));
-    const env = { AESOP_AGY_APPROVAL_DIR: dir, AESOP_AGY_APPROVAL_TIMEOUT_MS: timeout };
+    const env = { ...verifier, AESOP_AGY_APPROVAL_DIR: dir, AESOP_AGY_APPROVAL_TIMEOUT_MS: timeout };
     let tick = 1000;
     const hook = runApprovalHook({
       stdinText: JSON.stringify(makePayload()), env, now: () => tick, parentCommandLine: 'agy', settings: {},
@@ -447,7 +462,7 @@ for (const [name, idOrIndex, snapshot] of [
 ]) {
   test('reject unseen request by ' + name, (t) => {
     const { dir, answer, pending } = pendingFixture(t);
-    const result = resolveApprovalRequest({ dir, decision: 'allow', idOrIndex, ...snapshot });
+    const result = resolveApprovalRequest({ dir, env: signer, decision: 'allow', idOrIndex, ...snapshot });
     assert.equal(result.ok, false);
     assert.equal(existsSync(answer), false);
     assert.equal(existsSync(pending), true);
@@ -457,7 +472,7 @@ for (const [name, idOrIndex, snapshot] of [
 
 test('bare approval refuses a second pending request outside the displayed snapshot', (t) => {
   const { dir, req, answer } = pendingFixture(t);
-  const options = { dir, decision: 'allow', displayedRowMap: { 7: req } };
+  const options = { dir, env: signer, decision: 'allow', displayedRowMap: { 7: req } };
   enqueueApprovalRequest({ ...req, id: 'req-other' }, { dir });
   const result = resolveApprovalRequest(options);
   assert.equal(result.ok, false);
@@ -470,7 +485,7 @@ test('bare approval refuses a second pending request outside the displayed snaps
 for (const key of ['req-visible', 'req-vis']) {
   test('report stable displayed row for ' + key, (t) => {
     const { dir, req } = pendingFixture(t);
-    const result = resolveApprovalRequest({ dir, decision: 'allow', idOrIndex: key, displayedRowMap: { 7: req.id } });
+    const result = resolveApprovalRequest({ dir, env: signer, decision: 'allow', idOrIndex: key, displayedRowMap: { 7: req.id } });
     assert.equal(result.rowIndex, 7);
   });
 }
@@ -478,7 +493,7 @@ for (const key of ['req-visible', 'req-vis']) {
 for (const consumed of [false, true]) {
   test('only one resolver wins even when answer consumed = ' + consumed, (t) => {
     const { dir, answer, req } = pendingFixture(t);
-    const options = { dir, displayedIds: [req.id] };
+    const options = { dir, env: signer, displayedIds: [req.id] };
     // Interleave deterministically after selection, while the outer resolver formats its reason.
     const reason = {
       toString() {
@@ -573,7 +588,7 @@ test('literal backslash n is distinct from a shell newline', () => {
 
 test('callers without a snapshot can still resolve the only pending request', (t) => {
   const { dir, req } = pendingFixture(t);
-  const result = resolveApprovalRequest({ dir, decision: 'deny' });
+  const result = resolveApprovalRequest({ dir, env: signer, decision: 'deny' });
   assert.equal(result.ok, true);
   assert.equal(result.entry.id, req.id);
 });
@@ -581,7 +596,7 @@ test('callers without a snapshot can still resolve the only pending request', (t
 
 test('a second resolver cannot publish while the first is committing its answer', (t) => {
   const { dir, answer, req } = pendingFixture(t);
-  const options = { dir, displayedIds: [req.id] };
+  const options = { dir, env: signer, displayedIds: [req.id] };
   const rename = fs.renameSync;
   let competing;
   try {
@@ -607,13 +622,35 @@ test('a second resolver cannot publish while the first is committing its answer'
 test('a prefix cannot become unambiguous because one displayed request disappeared', (t) => {
   const { dir, req, answer } = pendingFixture(t);
   const result = resolveApprovalRequest({
-    dir, decision: 'allow', idOrIndex: 'req-', displayedRowMap: { 1: 'req-gone', 2: req.id },
+    dir, env: signer, decision: 'allow', idOrIndex: 'req-', displayedRowMap: { 1: 'req-gone', 2: req.id },
   });
   assert.equal(result.ok, false);
   assert.equal(existsSync(answer), false);
   assert.deepEqual(readAuditEntries(dir), []);
 });
 
+
+test('chat prints the hook configuration without starting a TUI', async () => {
+  let output = '';
+  const code = await runChat({ argv: ['--agy-hooks-config'], stdout: { write: text => { output += text; } } });
+  assert.equal(code, 0);
+  assert.deepEqual(JSON.parse(output), recommendedHooksConfig({ hookScriptPath: HOOK_SCRIPT }));
+});
+
+test('approval commands take precedence over harness routes', async (t) => {
+  const { dir, answer } = pendingFixture(t);
+  const config = join(dir, 'registry.json');
+  writeFileSync(config, JSON.stringify({
+    providers: { A: { type: 'openai-compatible', base_url: 'http://127.0.0.1:1', is_local: true, models: ['m'] } },
+    default: 'A/m', routes: { deny: 'A/m' },
+  }));
+  const fetch = t.mock.method(globalThis, 'fetch', async () => { throw new Error('unexpected model call'); });
+  const tui = await startTui({ dir, config });
+  t.after(() => tui.quit());
+  await tui.submit('/deny 1 private reason');
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.equal(JSON.parse(readFileSync(answer, 'utf8')).reason, 'private reason');
+});
 
 test('chat_help_lists_approval_commands', async () => {
   const chunks = [];

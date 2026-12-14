@@ -20,7 +20,7 @@ import {
 } from '../chat/agy_approvals.mjs';
 import { runApprovalHook } from '../chat/agy_approval_hook.mjs';
 import {
-  freshDir,
+  freshDir, signer, verifier,
   makePayload,
   readAuditEntries,
   safeRm,
@@ -45,7 +45,7 @@ test('p2_fixes_cmd_alias_missing_session_audit_log_path_and_posix_hook_quoting',
   const dir = freshDir();
   try {
     const fakeLog = join(dir, 'custom-audit', 'events.jsonl');
-    const env = { AESOP_AGY_APPROVAL_DIR: join(dir, 'queue'), AESOP_AGY_APPROVAL_LOG: fakeLog };
+    const env = { ...signer, AESOP_AGY_APPROVAL_DIR: join(dir, 'queue'), AESOP_AGY_APPROVAL_LOG: fakeLog };
 
     const nowMs = Date.now();
     const rec = normalizeHookPayload(makePayload({ args: { cmd: 'echo via-cmd', BypassSandbox: true } }), { id: 'req-cmd-1', nowMs, timeoutMs: 60000 });
@@ -231,6 +231,25 @@ test('ordinary POSIX and Windows workspace edits still pass through', () => {
   }
 });
 
+test('multiline interactive prompt text is not another process', () => {
+  assert.equal(isHeadlessAgyCommandLine('agy --prompt-interactive "print help for\nagy -p example"'), false);
+});
+
+test('nearest agy invocation determines whether to prompt', () => {
+  assert.equal(isHeadlessAgyCommandLine(['sh', 'agy -p inner', 'agy']), true);
+  assert.equal(isHeadlessAgyCommandLine(['sh', 'agy', 'agy -p outer']), false);
+});
+
+test('short runner preserves detected headless pass-through', async (t) => {
+  const dir = freshDir();
+  t.after(() => safeRm(dir));
+  const result = await runApprovalHook({
+    stdinText: JSON.stringify(makePayload()), settings: {}, runnerTimeoutSec: 30,
+    env: { AESOP_AGY_APPROVAL_DIR: dir }, detectParentCommandLine: () => ['sh', 'agy -p task'],
+  });
+  assert.deepEqual(result, {});
+});
+
 test('scope_narrowing_headless_agy_print_passes_through_untouched', async () => {
   for (const cmdline of [
     'agy.exe -p "do work"',
@@ -248,7 +267,7 @@ test('scope_narrowing_headless_agy_print_passes_through_untouched', async () => 
 
   const dir = freshDir();
   try {
-    const baseEnv = { AESOP_AGY_APPROVAL_DIR: dir, AESOP_AGY_APPROVAL_TIMEOUT_MS: '500', AESOP_AGY_APPROVAL_POLL_MS: '20' };
+    const baseEnv = { ...verifier, AESOP_AGY_APPROVAL_DIR: dir, AESOP_AGY_APPROVAL_TIMEOUT_MS: '500', AESOP_AGY_APPROVAL_POLL_MS: '20' };
     for (const c of [
       { env: baseEnv, extra: {}, parentCommandLine: 'agy.exe -p "run turn"' },
       { env: { ...baseEnv, AESOP_AGY_HEADLESS: '1' }, extra: {}, parentCommandLine: 'agy' },
@@ -282,7 +301,7 @@ test('scope_narrowing_headless_agy_print_passes_through_untouched', async () => 
 test('scope_narrowing_interactive_non_prompting_calls_pass_through_and_elevated_queue', async () => {
   const dir = freshDir();
   try {
-    const env = { AESOP_AGY_APPROVAL_DIR: dir, AESOP_AGY_APPROVAL_TIMEOUT_MS: '80', AESOP_AGY_APPROVAL_POLL_MS: '20' };
+    const env = { ...verifier, AESOP_AGY_APPROVAL_DIR: dir, AESOP_AGY_APPROVAL_TIMEOUT_MS: '80', AESOP_AGY_APPROVAL_POLL_MS: '20' };
     const settings = {
       allowNonWorkspaceAccess: false,
       permissions: { allow: ['command(git status)', 'command(npm test:*)'] },

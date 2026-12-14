@@ -5,22 +5,37 @@
  * @module chat/agy_approval_resolver
  */
 
-import { existsSync, mkdirSync, rmdirSync, watch } from 'node:fs';
-import { join } from 'node:path';
+import { createPrivateKey, sign } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmdirSync, watch } from 'node:fs';
+import { isAbsolute, join, relative, sep } from 'node:path';
 import {
   APPROVAL_SCHEMA_VERSION,
   DEFAULT_HOOK_MATCHER,
   DEFAULT_HOOK_TIMEOUT_SEC,
   answersDirOf,
   appendAuditEntry,
+  approvalAnswerBytes,
   approvalDir,
   approvalRequestDigest,
   atomicWriteJson,
+  isFullyAbsolute,
   listPendingApprovals,
   pendingDirOf,
   removePendingRequest,
   sanitizeApprovalText,
 } from './agy_approvals.mjs';
+
+// Only the TUI opens this operator-provisioned key. The queue is untrusted.
+// A process with unrestricted same-UID access needs separate OS isolation.
+function signAnswer(answer, root, file) {
+  if (!file || !isFullyAbsolute(file)) return null;
+  const path = realpathSync(file);
+  const rel = relative(realpathSync(root), path);
+  if (!isAbsolute(rel) && !rel.startsWith('..' + sep)) return null;
+  const key = createPrivateKey(readFileSync(path));
+  if (key.asymmetricKeyType !== 'ed25519') return null;
+  return sign(null, approvalAnswerBytes(answer), key).toString('base64');
+}
 
 const VALID_DECISIONS = new Set(['allow', 'deny']);
 
@@ -129,7 +144,7 @@ export function resolveApprovalRequest({
       return { ok: false, error: 'approvals: request changed or no longer pending' };
     }
     ts = new Date(answeredAtMs).toISOString();
-    atomicWriteJson(answerPath, {
+    const answer = {
       version: APPROVAL_SCHEMA_VERSION,
       id: target.id,
       session: target.session,
@@ -138,7 +153,12 @@ export function resolveApprovalRequest({
       reason: finalReason,
       ts,
       answeredAtMs,
-    });
+    };
+    try {
+      answer.signature = signAnswer(answer, root, env.AESOP_AGY_APPROVAL_SIGNING_KEY_FILE);
+    } catch { /* Never forward key material or filesystem errors to the UI. */ }
+    if (!answer.signature) return { ok: false, error: 'approvals: missing or invalid Ed25519 signing key outside queue' };
+    atomicWriteJson(answerPath, answer);
     removePendingRequest(target.id, { dir: root });
   } finally {
     try { rmdirSync(claim); } catch { /* stale claim fails closed */ }

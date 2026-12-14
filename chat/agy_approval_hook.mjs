@@ -16,6 +16,7 @@
  * @module chat/agy_approval_hook
  */
 
+import { createPublicKey, verify } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, realpathSync, rmSync, watch } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -23,6 +24,7 @@ import { fileURLToPath } from 'node:url';
 import {
   answersDirOf,
   appendAuditEntry,
+  approvalAnswerBytes,
   approvalDir,
   approvalRequestDigest,
   classifyApprovalScope,
@@ -35,6 +37,24 @@ import {
   sanitizeApprovalText,
 } from './agy_approvals.mjs';
 import { maxApprovalTimeoutMs } from './agy_approval_resolver.mjs';
+
+// Pin the operator's literal SPKI before publishing. Never discover a
+// verifier in pending/, answers/, or a file selected by the queue writer.
+function pinnedKey(pin) {
+  try {
+    const format = { format: 'der', type: 'spki' };
+    const key = createPublicKey({ ...format, key: Buffer.from(pin, 'base64') });
+    if (key.asymmetricKeyType === 'ed25519' && key.export(format).toString('base64') === pin) return key;
+  } catch { /* Deny below. */ }
+  return null;
+}
+
+function validSignature({ signature, ...answer }, key) {
+  if (typeof signature !== 'string' || signature.length !== 88) return false;
+  const bytes = Buffer.from(signature, 'base64');
+  return bytes.length === 64 && bytes.toString('base64') === signature
+    && verify(null, approvalAnswerBytes(answer), key, bytes);
+}
 
 function parsePositiveMs(raw, fallback) {
   if (raw === undefined || raw === null || raw === '') return { ok: true, value: fallback };
@@ -166,18 +186,20 @@ function defaultDetectParentCommandLine(remainingMs) {
         '  if ($pr.ParentProcessId -eq $p) { break };',
         '  $p = $pr.ParentProcessId',
         '};',
-        '$out -join "`n"',
+        'ConvertTo-Json -InputObject $out -Compress',
       ].join(' ');
-      return execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+      const result = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
         encoding: 'utf8',
         timeout,
         windowsHide: true,
       }).trim();
+      const ancestors = JSON.parse(result);
+      return Array.isArray(ancestors) ? ancestors : [];
     }
   } catch {
     // An older ancestor may have exited. Keep the command lines already read.
   }
-  return lines.join('\n');
+  return lines;
 }
 
 function bestEffortAudit(record, env) {
@@ -272,6 +294,15 @@ export async function runApprovalHook({
     return {};
   }
 
+  if (parentCommandLine === undefined && !env.AESOP_AGY_PARENT_CMDLINE) {
+    const ancestorCmds = detectParentCommandLine === undefined
+      ? defaultDetectParentCommandLine(deadlineMs - now())
+      : detectParentCommandLine();
+    if (ancestorCmds && isHeadlessAgyCommandLine(ancestorCmds)) {
+      return {};
+    }
+  }
+
   if (!timeoutParsed.ok || timeoutParsed.value < 1 || timeoutParsed.value > maxWaitMs) {
     return deny('aesop agy approval hook: invalid AESOP_AGY_APPROVAL_TIMEOUT_MS (expected 1-' + maxWaitMs + 'ms for runner timeout, default deny)', { source: 'error' });
   }
@@ -285,21 +316,14 @@ export async function runApprovalHook({
     return deny(`aesop agy approval hook: ${err && err.message ? err.message : 'invalid payload'} (default deny)`, { source: 'error' });
   }
 
-  if (parentCommandLine === undefined && !env.AESOP_AGY_PARENT_CMDLINE) {
-    const ancestorCmds = detectParentCommandLine === undefined
-      ? defaultDetectParentCommandLine(deadlineMs - now())
-      : detectParentCommandLine();
-    if (ancestorCmds && isHeadlessAgyCommandLine(ancestorCmds)) {
-      return {};
-    }
-  }
-
   if (deadlineMs - now() <= 0) {
     return deny(`aesop agy approval hook: timed out after ${timeoutParsed.value}ms waiting for TUI approval (default deny)`, {
       id: req.id, session: req.session, cwd: req.cwd, tool: req.tool, request: req.request, source: 'timeout',
     });
   }
 
+  const key = pinnedKey(env.AESOP_AGY_APPROVAL_PUBLIC_KEY);
+  if (!key) return deny('aesop agy approval hook: invalid or missing AESOP_AGY_APPROVAL_PUBLIC_KEY (default deny)', req);
   const root = approvalDir(env);
   const answersDir = answersDirOf(root);
   const answerFile = join(answersDir, `${req.id}.json`);
@@ -352,6 +376,9 @@ export async function runApprovalHook({
       return deny(`aesop agy approval hook: invalid decision "${String(decision)}" (default deny)`, {
         id: req.id, session: req.session, cwd: req.cwd, tool: req.tool, request: req.request, source: 'error',
       });
+    }
+    if (!validSignature(result.data, key)) {
+      return deny('aesop agy approval hook: invalid approval signature (default deny)', req);
     }
     const reason = sanitizeApprovalText(
       result.data.reason || (decision === 'allow' ? 'approved in aesop chat TUI' : 'denied in aesop chat TUI'),
