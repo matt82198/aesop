@@ -981,6 +981,181 @@ class TestRecordAcrVerdict(unittest.TestCase):
             self.assertEqual(list(hijack_objs.iterdir()), [])
             self.assertEqual(list(hijack_alt.iterdir()), [])
 
+    def _seed_legacy_approvals(self, mod, folder, count=1):
+        ledger = folder / "legacy.jsonl"
+        prev = "0" * 64
+        rows = []
+        for seq in range(1, count + 1):
+            vf = _write_verdict(folder / str(seq) / "verdict.json", pr_number=seq)
+            payload = {
+                "verdict": "APPROVED", "stage": "pr_review", "repo_slug": "matt82198/aesop",
+                "pr_number": seq, "base_sha": BASE_A1, "head_sha": HEAD_A,
+                "diff_sha256": DIFF_1, "verdict_paths": [str(vf)],
+            }
+            row = {
+                "seq": seq, "timestamp": "2026-12-12T00:00:00Z", "kind": "review_run",
+                "actor": "aesop-review", "payload": payload, "prev_sha256": prev,
+            }
+            prev = row["sha256"] = mod._compute_ledger_row_sha256(**row)
+            rows.append(json.dumps(row) + "\n")
+        ledger.write_text("".join(rows), encoding="utf-8")
+        return ledger, vf
+
+    def test_both_writers_refuse_reserved_or_blank_actor_without_appending(self):
+        mod = _load_tool()
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger, vf = self._seed_legacy_approvals(mod, Path(tmp))
+            original = ledger.read_bytes()
+            for args in (["--verdict-file", str(vf)], ["--migrate-legacy"]):
+                for actor in (" Reconcile-PR ", "\ufeffReconcile-PR", "\x85", "\ufeff\x85\ufeff"):
+                    with self.subTest(mode=args[0], actor=actor):
+                        ledger.write_bytes(original)
+                        with patch("sys.stderr", new_callable=io.StringIO) as err:
+                            rc = mod.main([*args, "--actor", actor, "--ledger", str(ledger)])
+                        self.assertEqual(rc, 1)
+                        self.assertIn("actor", err.getvalue())
+                        self.assertEqual(ledger.read_bytes(), original)
+            migrated, skipped = mod.migrate_legacy_verdict_rows(ledger, actor=" reviewer ")
+            self.assertEqual(skipped, [])
+            self.assertEqual(migrated[0]["actor"], "reviewer")
+            self.assertEqual(mod._read_verified_ledger_rows(ledger)[2][-1], migrated[0])
+
+    def test_recorder_rejects_approval_with_unrepresentable_sweep_key(self):
+        mod = _load_tool()
+        with tempfile.TemporaryDirectory() as tmp:
+            vf = _write_verdict(Path(tmp) / "run" / "verdict.json", pr_number=2**53)
+            ledger = Path(tmp) / "ledger.jsonl"
+            with self.assertRaisesRegex(mod.VerdictRecordError, "approval"):
+                mod.append_review_run([vf], ledger)
+            self.assertFalse(ledger.exists())
+
+    def test_migration_git_timeout_on_second_row_aborts_entire_batch(self):
+        mod = _load_tool()
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger, _ = self._seed_legacy_approvals(mod, Path(tmp), count=2)
+            original = ledger.read_bytes()
+            run = subprocess.run
+            def timeout_second_base(cmd, **kwargs):
+                if "rev-parse" in cmd and cmd[-1] == BASE_A1 + "^{commit}":
+                    if timeout_second_base.seen:
+                        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+                    timeout_second_base.seen = True
+                return run(cmd, **kwargs)
+            timeout_second_base.seen = False
+            with patch.object(mod.subprocess, "run", timeout_second_base), \
+                    patch("sys.stderr", new_callable=io.StringIO) as err:
+                rc = mod.main(["--migrate-legacy", "--ledger", str(ledger)])
+            self.assertEqual(rc, 1)
+            self.assertIn("git rev-parse", err.getvalue())
+            self.assertIn("timed out", err.getvalue())
+            self.assertEqual(ledger.read_bytes(), original)
+
+    def test_migration_distinguishes_git_failures_from_negative_results(self):
+        mod = _load_tool()
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger, _ = self._seed_legacy_approvals(mod, Path(tmp))
+            original = ledger.read_bytes()
+            run = subprocess.run
+            for flag, code, expected in (
+                ("rev-parse", 1, 0), ("merge-base", 1, 0),
+                ("rev-parse", 128, 1), ("merge-base", 128, 1),
+                ("--name-only", 1, 1), ("--binary", 1, 1),
+            ):
+                def git_result(cmd, **kwargs):
+                    if flag in cmd:
+                        return subprocess.CompletedProcess(cmd, code, stdout="", stderr="")
+                    return run(cmd, **kwargs)
+                with self.subTest(flag=flag, code=code), patch.object(mod.subprocess, "run", git_result), \
+                        patch("sys.stderr", new_callable=io.StringIO) as err, \
+                        patch("sys.stdout", new_callable=io.StringIO) as out:
+                    rc = mod.main(["--migrate-legacy", "--ledger", str(ledger)])
+                    self.assertEqual(rc, expected)
+                    if expected:
+                        self.assertIn("git ", err.getvalue())
+                        self.assertNotIn("MIGRATED", out.getvalue())
+                    else:
+                        self.assertIn("MIGRATED count=0 skipped=1", out.getvalue())
+                    self.assertEqual(ledger.read_bytes(), original)
+
+    def test_finding5_versioned_trust_head_verdict_fields_and_legacy_migration(self):
+        mod = _load_tool()
+        pr_sweep = _load_pr_sweep()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            vf = _write_verdict(tmp_path / "r1" / "verdict.json", pr_number=1565, head_sha=HEAD_A, diff_sha256=DIFF_1)
+            vdata = json.loads(vf.read_text(encoding="utf-8"))
+            vdata["producer_family"] = "agy"
+            vf.write_text(json.dumps(vdata, indent=2) + "\n", encoding="utf-8")
+            (_FIXTURE_STATE_DIR / "verdict-attestations" / vdata["review_run_id"]).write_text(hashlib.sha256(json.dumps(vdata, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest(), encoding="utf-8")
+            ledger = tmp_path / "recorded.jsonl"
+            self.assertEqual(mod.main(["--verdict-file", str(vf), "--ledger", str(ledger)]), 0)
+            rows, err = pr_sweep.load_review_rows(ledger)
+            self.assertIsNone(err)
+            pl = rows[0]["payload"]
+            self.assertEqual((pl.get("schema_version"), pl.get("trusted"), pl.get("layer1_passed"), pl.get("seat_ids"), pl.get("producer_family"), pl.get("review_run_ids")), (1, True, True, ["review-codex"], "agy", [vdata["review_run_id"]]))
+            self.assertTrue(pr_sweep.head_has_approving_verdict(rows, "MATT82198/AESOP", 1565, HEAD_A.upper()))
+            self.assertFalse(pr_sweep.head_has_approving_verdict([*rows, {"kind": "review_run", "actor": "aesop-review", "payload": {**pl, "pr_number": 1565.0, "verdict": "CHANGES_REQUESTED"}}], "matt82198/aesop", 1565, HEAD_A))
+            self.assertEqual(mod.evaluate_review_run_verdict({"kind": "review_run", "actor": "aesop-review", "payload": {**pl, "pr_number": 1565.5}}), (None, None))
+            self.assertEqual(mod.evaluate_review_run_verdict({"kind": "review_run", "actor": "aesop-review", "payload": {**pl, "verdict": "CHANGES_REQUESTED", "p0_count": 1, "layer1_passed": False}})[1], "CHANGES_REQUESTED")
+            for act, ov in (("aesop-review", {"trusted": False}), ("aesop-review", {"trusted": "true"}), ("aesop-review", {"schema_version": 2}), ("aesop-review", {"schema_version": None}), ("aesop-review", {"trust_level": "untrusted"}), ("aesop-review", {"trust_level": ["untrusted"]}), ("aesop-review", {"grade_source": ["external_s5"]}), ("aesop-review", {"grade_source": "EXTERNAL_S5"}), ("aesop-review", {"defect_id": "S5:123"}), ("aesop-review", {"defect_id": 123}), ("Reconcile-PR", {}), (["reconcile-pr"], {}), ("reconcile-pr", {}), ("\ufeffreconcile-pr", {}), ("aesop-review", {"layer1_passed": False}), ("aesop-review", {"p0_count": 1}), ("aesop-review", {"p1_count": False}), ("aesop-review", {"provenance": {"trusted": False}}), ("aesop-review", {"provenance": {"trusted": None}}), ("aesop-review", {"provenance": {"trusted": 0}}), ("aesop-review", {"provenance": {"trusted": "false"}})):
+                self.assertEqual(mod.evaluate_review_run_verdict({"kind": "review_run", "actor": act, "payload": {**pl, **ov}})[1], "UNTRUSTED")
+            self.assertEqual(mod.evaluate_review_run_verdict({"kind": "review_run", "actor": "aesop-review", "payload": {k: v for k, v in pl.items() if k != "trusted"}})[1], "UNTRUSTED")
+            rid8 = uuid.uuid4().hex
+            _write_verdict(_FIXTURE_STATE_DIR / "runs" / rid8 / "verdict.json", pr_number=1568, run_id=rid8)
+            vf_neg = {n: str(_write_verdict(tmp_path / f"rn{n}" / "verdict.json", pr_number=n)) for n in (1567, 1569, 1571, 1572, 1573, 1574, 1575, 1576)}
+            base_leg = {"verdict": "APPROVED", "stage": "pr_review", "repo_slug": "matt82198/aesop", "base_sha": BASE_A1, "head_sha": HEAD_A, "diff_sha256": DIFF_1}
+            mig, prev, out_lines = tmp_path / "legacy.jsonl", "0" * 64, []
+            seeded = [
+                ("aesop-review", {**base_leg, "pr_number": 1565, "verdict_paths": [str(vf)]}),
+                ("aesop-review", {**base_leg, "pr_number": 1568, "review_run_ids": [rid8]}),
+                ("aesop-review", {**base_leg, "pr_number": 1566, "layer1_passed": True, "p0_count": 0, "p1_count": 0, "seat_ids": ["review-codex"]}),
+                ("aesop-review", {**base_leg, "pr_number": 1569, "verdict_paths": [vf_neg[1569]], "provenance": {"trusted": False}}),
+                ("aesop-review", {**base_leg, "pr_number": 1571, "verdict_paths": [vf_neg[1571]], "schema_version": 2}),
+                ("aesop-review", {**base_leg, "pr_number": 1572, "verdict_paths": [vf_neg[1572]], "grade_source": "external_s5"}),
+                ("aesop-review", {**base_leg, "pr_number": 1573, "verdict_paths": [vf_neg[1573]], "diff_sha256": "f" * 64}),
+                ("aesop-review", {**base_leg, "pr_number": 1574, "verdict_paths": [vf_neg[1574]], "diff_sha256s": ["f" * 64]}),
+                ("aesop-review", {**base_leg, "pr_number": 1575, "verdict_paths": [vf_neg[1575]], "p0_count": False, "p1_count": 0.0}),
+                ("aesop-review", {**base_leg, "pr_number": 1567, "verdict_paths": [vf_neg[1567]]}),
+                ("aesop-review", {**base_leg, "pr_number": 1567.0, "verdict": "CHANGES_REQUESTED", "trusted": True}),
+                ("aesop-review", {**base_leg, "pr_number": 1576, "repo_slug": "matt82198/aesop\x85", "verdict_paths": [vf_neg[1576]]}),
+                ("aesop-review", {**base_leg, "pr_number": 1576, "verdict": "CHANGES_REQUESTED", "trusted": True}),
+            ]
+            for seq, (act, pay) in enumerate(seeded, 1):
+                ts = "2026-12-12T00:00:%02dZ" % seq
+                rh = mod._compute_ledger_row_sha256(seq=seq, timestamp=ts, kind="review_run", actor=act, payload=pay, prev_sha256=prev)
+                out_lines.append(json.dumps({"seq": seq, "timestamp": ts, "kind": "review_run", "actor": act, "payload": pay, "prev_sha256": prev, "sha256": rh}))
+                prev = rh
+            mig.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+            pre_rows, _ = pr_sweep.load_review_rows(mig)
+            self.assertFalse(pr_sweep.head_has_approving_verdict(pre_rows, "matt82198/aesop", 1565, HEAD_A))
+            for args in (["--actor", "Reconcile-PR", "--ledger", str(mig)], ["--actor", "\ufeffreconcile-pr", "--ledger", str(mig)], ["--chunk-diff", "x.diff", "--ledger", str(mig)], ["--ledger", str(tmp_path / "missing.jsonl")]):
+                self.assertEqual(mod.main(["--migrate-legacy", *args]), 1)
+            sym = tmp_path / "sym.jsonl"
+            try:
+                os.symlink(mig, sym)
+                self.assertEqual((mod.main(["--migrate-legacy", "--ledger", str(sym)]), mod.main(["--verdict-file", str(vf), "--ledger", str(sym)])), (1, 1))
+            except OSError:
+                with patch.object(Path, "is_symlink", return_value=True):
+                    self.assertEqual((mod.main(["--migrate-legacy", "--ledger", str(mig)]), mod.main(["--verdict-file", str(vf), "--ledger", str(mig)])), (1, 1))
+            original = mig.read_bytes()
+            mig.write_bytes(original.rstrip(b"\r\n"))
+            with self.assertRaisesRegex(mod.VerdictRecordError, "newline"):
+                mod.migrate_legacy_verdict_rows(mig, repo_root=_FIXTURE_REPO)
+            mig.write_bytes(original)
+            decoy = tmp_path / "decoy.jsonl"
+            decoy.write_bytes(original)
+            lstat = Path.lstat
+            def swap_after_verification(path):
+                return lstat(decoy if path == mig and verify.called else path)
+            with patch.object(mod, "_verify_legacy_row_provenance", wraps=mod._verify_legacy_row_provenance) as verify:
+                with patch.object(Path, "lstat", swap_after_verification), self.assertRaisesRegex(mod.VerdictRecordError, "changed"):
+                    mod.migrate_legacy_verdict_rows(mig, repo_root=_FIXTURE_REPO)
+            self.assertEqual(mig.read_bytes(), original)
+            self.assertEqual(mod.main(["--migrate-legacy", "--ledger", str(mig), "--repo-root", str(_FIXTURE_REPO)]), 0)
+            post_rows, _ = pr_sweep.load_review_rows(mig)
+            self.assertEqual((len(post_rows), [pr_sweep.head_has_approving_verdict(post_rows, "matt82198/aesop", n, HEAD_A) for n in (1565, 1568, 1566, 1567, 1569, 1571, 1572, 1573, 1574, 1575, 1576)]), (15, [True] * 2 + [False] * 9))
+            self.assertEqual((mod.main(["--migrate-legacy", "--ledger", str(mig), "--repo-root", str(_FIXTURE_REPO)]), len(pr_sweep.load_review_rows(mig)[0])), (0, 15))
+
 
 if __name__ == "__main__":
     unittest.main()
