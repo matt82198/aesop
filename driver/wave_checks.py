@@ -14,10 +14,12 @@ else:
 
 # Only recognize a direct runner invocation (optionally quoted tokens, no shell chains/pipes).
 SHARD_COMMAND = re.compile(
-    r"(?:([\"']?)(?:(?:[A-Za-z0-9_.:/\\-]*[/\\])?python(?:3(?:\.\d+)?)?(?:\.exe)?|py)\1(?:[ \t]+([\"']?)-3\2)?)"
-    r"[ \t]+([\"']?)(?:\.[/\\])?tools[/\\]ci_shard_runner\.py\3[ \t]+([\"']?)\d+\4[ \t]+([\"']?)\d+\5"
-    r"(?:[ \t]+([\"']?)[A-Za-z0-9_.:/\\=-]+\6)*"
+    r"(?:([\"']?)(?:(?:[A-Za-z0-9_.:/\\-]*[/\\])?python(?:3(?:\.\d+)?)?(?:\.exe)?|py)\1"
+    r"(?:[ \t]+(?:([\"']?)-(?:3(?:\.\d+)?(?:-\d+)?|[BbEdIiOqSsUuVv]+|--check-hash-based-pycs=[A-Za-z]+)\2|([\"']?)-[WX][A-Za-z0-9_.:=-]+\3|(?:-[WX]|--check-hash-based-pycs)[ \t]+([\"']?)[A-Za-z0-9_.:=-]+\4))*)"
+    r"[ \t]+([\"']?)(?:[A-Za-z0-9_.:/\\-]*[/\\])?tools[/\\]ci_shard_runner\.py\5[ \t]+([\"']?)\d+\6[ \t]+([\"']?)\d+\7"
+    r"(?:[ \t]+([\"']?)[A-Za-z0-9_.:/\\=-]+\8)*"
 )
+SHARD_REF = re.compile(r"(?<![A-Za-z0-9_])ci_shard_runner\.py(?![A-Za-z0-9_])")
 OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 _SCRUBBED_GIT_ENV = frozenset({"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
                                "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX"})
@@ -42,9 +44,8 @@ def shard_facts(stdout, exit_code, mode, expected=None):
 
 def run_item_gate(driver, item, cwd):
     command = item["testCmd"]
+    _req("shardMode" in item or SHARD_COMMAND.fullmatch(command.strip()) or not SHARD_REF.search(command), "ambiguous ci_shard_runner.py invocation requires explicit shardMode")
     result = driver.run_command(command, cwd=cwd)
-    if "shardMode" not in item and not SHARD_COMMAND.fullmatch(command.strip()):
-        return result, None
     mode = item.get("shardMode", "pytest" if "PYTEST_TIMEOUT" in os.environ else "unittest")
     return result, shard_facts(result.stdout, result.exit_code, mode, item.get("expectedTests"))
 
@@ -59,7 +60,7 @@ def owner_paths(log, items):
         for path in owns:
             owners.setdefault(path.replace("\\", "/"), set()).add(item["slug"])
     # Bound attribution to one failing node, the scope proved by the replay.
-    nodes = re.findall(r"^FAILED ([^\r\n]+?\.py)::([^\r\n]+?)(?:[ \t]+-[ \t]+[^\r\n]*)?\r?$", log, re.M)
+    nodes = re.findall(r"^FAILED ([^\r\n]+?\.py)::([^\r\n\[]+?(?:\[(?:[^\[\]\r\n]|\[[^\[\]\r\n]*\])*\])?)(?:[ \t]+-[ \t]+[^\r\n]*)?\r?$", log, re.M)
     if len(set(nodes)) != 1:
         return []
     paths = [nodes[0][0], *re.findall(r"^([A-Za-z0-9_./\\-]+\.py):\d+:", log, re.M)]
@@ -96,7 +97,7 @@ def git_facts(repo, base, head):
 
 
 def item_self_check(item, root, run_command=run_shell_bounded):
-    """Execute the manifest command and verify the build report against the write root."""
+    _req("workDir" not in item or (isinstance(item["workDir"], str) and item["workDir"].strip()), "item workDir must be a nonempty string")
     cwd, files, missing, error = root / item.get("workDir", "."), item.get("filesWritten"), [], None
     try:
         code = run_command(item["selfCheckCmd"], cwd=str(cwd)).exit_code
@@ -127,8 +128,8 @@ def _manifest_owners(manifest):
 
 
 def grade_suite(process, command, manifest):
-    """Grade one command independently of other commands in the batch."""
     shard_mode = manifest.get("integrationShardMode") if isinstance(manifest, dict) else None
+    _req(shard_mode is not None or SHARD_COMMAND.fullmatch(command.strip()) or not SHARD_REF.search(command), "ambiguous ci_shard_runner.py invocation requires explicit integrationShardMode")
     if shard_mode is not None or SHARD_COMMAND.fullmatch(command.strip()):
         mode = shard_mode if shard_mode is not None else ("pytest" if "PYTEST_TIMEOUT" in os.environ else "unittest")
         suite = shard_facts(process.stdout, process.exit_code, mode)
@@ -158,7 +159,7 @@ def batch_self_checks(manifest, bash=None):
     root = Path(workdir).resolve(strict=True)
     slugs = [i.get("slug") for i in items]
     _req(not any(not isinstance(s, str) or not s for s in slugs) and len(set(slugs)) == len(items)
-         and not any(not isinstance(i.get("selfCheckCmd"), str) or not i["selfCheckCmd"].strip() for i in items),
+         and not any(not isinstance(i.get("selfCheckCmd"), str) or not i["selfCheckCmd"].strip() or ("workDir" in i and (not isinstance(i["workDir"], str) or not i["workDir"].strip())) for i in items),
          "self-checks require unique manifest slugs and nonempty commands")
     post = manifest.get("postBuild")
     _req("postBuild" not in manifest or (isinstance(post, dict) and isinstance(post.get("cmd"), str) and post["cmd"].strip()

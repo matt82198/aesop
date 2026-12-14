@@ -123,22 +123,28 @@ class WaveChecksTests(unittest.TestCase):
         self.assertTrue(all(call.kwargs.get("shell") is False for call in spy.call_args_list))
 
     def test_quoted_shard_commands_and_integration_shard_mode(self):
-        for ok_cmd in ('python "tools/ci_shard_runner.py" 0 1', "python 'tools/ci_shard_runner.py' 0 1"):
+        for ok_cmd in ('python "tools/ci_shard_runner.py" 0 1', "python 'tools/ci_shard_runner.py' 0 1", 'python -u tools/ci_shard_runner.py 0 1', 'python -X utf8 -B "tools/ci_shard_runner.py" 0 1'):
             self.assertIsNotNone(SHARD_COMMAND.fullmatch(ok_cmd))
         for bad_cmd in ('python "tools/ci_shard_runner.py" 0 1 && echo ok', 'python "tools/ci_shard_runner.py" 0 1 | cat', 'python "tools/ci_shard_runner.py" 0 1\necho ok'):
             self.assertIsNone(SHARD_COMMAND.fullmatch(bad_cmd))
         (self.repo / "tools").mkdir(exist_ok=True)
         (self.repo / "tools" / "ci_shard_runner.py").write_text("print('no receipt')\n", encoding="utf-8")
         base = {"workDir": str(self.repo), "items": [{"slug": "one", "selfCheckCmd": 'python -c "pass"', "filesWritten": []}]}
-        for extra in ({"integrationCmd": 'python "tools/ci_shard_runner.py" 0 1'}, {"integrationCmd": 'python -c "print(1)"', "integrationShardMode": "unittest"}):
+        for extra in ({"integrationCmd": 'python "tools/ci_shard_runner.py" 0 1'}, {"integrationCmd": 'python -c "print(1)"', "integrationShardMode": "unittest"}, {"integrationCmd": "python -u tools/ci_shard_runner.py 0 1"}):
             self.assertFalse(batch_self_checks({**base, **extra})["integration"]["green"])
         with self.assertRaises(ValueError):
             batch_self_checks({**base, "integrationCmd": 'python -c "pass"', "integrationShardMode": "bad"})
+        with self.assertRaises(ValueError):
+            batch_self_checks({**base, "integrationCmd": 'python "tools/ci_shard_runner.py" 0 1 && echo ok'})
+        with self.assertRaises(ValueError):
+            run_item_gate(SimpleNamespace(run_command=lambda c, cwd=None: SimpleNamespace(stdout="", exit_code=0)), {"testCmd": 'python "tools/ci_shard_runner.py" 0 1 && echo ok'}, str(self.repo))
 
     def test_malformed_manifests_and_parametrized_pytest_nodes(self):
         for bad in ({"workDir": None, "items": []}, {"workDir": "", "items": []}, {"workDir": str(self.repo), "items": {}},
                     {"workDir": str(self.repo), "items": ""}, {"workDir": str(self.repo), "items": []},
-                    {"workDir": str(self.repo), "items": ["bad"]}, {"workDir": str(self.repo), "items": [{"slug": "a"}]}):
+                    {"workDir": str(self.repo), "items": ["bad"]}, {"workDir": str(self.repo), "items": [{"slug": "a"}]},
+                    {"workDir": str(self.repo), "items": [{"slug": "a", "selfCheckCmd": "pass", "workDir": None}]},
+                    {"workDir": str(self.repo), "items": [{"slug": "a", "selfCheckCmd": "pass", "workDir": "  "}]}):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 batch_self_checks(bad)
         self.assertTrue(batch_self_checks({"workDir": str(self.repo), "items": [], "integrationCmd": 'python -c "pass"'})["integration"]["green"])
@@ -147,7 +153,7 @@ class WaveChecksTests(unittest.TestCase):
                 owner_paths("FAILED tests/x.py::test_a", bad_owners)
         self.assertEqual(self._cli("self", "--manifest", str(self._json("bad.json", {"workDir": None, "items": []}))).returncode, 2)
         items = [{"slug": "a", "ownsFiles": ["src/lib.py", "tests/common.py"]}, {"slug": "b", "ownsFiles": ["tests/common.py"]}]
-        two = "src/lib.py:7: ValueError\nFAILED tests/common.py::test_value[case one] - AssertionError\nFAILED tests/common.py::test_value[case two] - AssertionError"
+        two = "src/lib.py:7: ValueError\nFAILED tests/common.py::test_value[case - one] - AssertionError: [1] != [2]\nFAILED tests/common.py::test_value[case - two] - AssertionError: [1] != [2]"
         self.assertEqual((owner_paths(two, items), owner_paths("src/lib.py:7: ValueError\nFAILED tests/common.py::test_value[case one] - AssertionError", items)), ([], ["a"]))
 
 
