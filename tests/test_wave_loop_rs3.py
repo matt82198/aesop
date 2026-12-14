@@ -1423,7 +1423,7 @@ class TestPreTestGateJournal(unittest.TestCase):
 
 class TestFinding2DeliveryStatesAndPushVerify(unittest.TestCase):
     """Finding #2 + ACR P1s: COMMITTED/PUSHED separation, destination parity, journal fail-closed, resume SHA/endpoint/ancestry verification."""
-    def _git(self, cwd: Path, *args: str) -> str: return subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, encoding="utf-8", errors="replace", check=True).stdout.strip()
+    def _git(self, cwd: Path, *args: str) -> str: return subprocess.run(["git", *args], cwd=str(cwd), env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")}, capture_output=True, encoding="utf-8", errors="replace", check=True).stdout.strip()
     def _commit(self, repo_dir: Path, fn: str, text: str, msg: str) -> str:
         (repo_dir / fn).write_text(text, encoding="utf-8"); self._git(repo_dir, "add", fn); self._git(repo_dir, "commit", "-m", msg); return self._git(repo_dir, "rev-parse", "HEAD")
     def _fixture(self, prefix: str):
@@ -1486,6 +1486,45 @@ class TestFinding2DeliveryStatesAndPushVerify(unittest.TestCase):
                 self.assertEqual(self._err(result), "push_destination_unresolved")
                 self.assertFalse(any(c.startswith("git push ") for c in calls))
                 self.assertEqual(self._git(bare, "for-each-ref", "refs/heads/release"), "")
+
+    def test_short_source_refspec_requires_unambiguous_branch(self):
+        _, repo, bare, sd, rr, _, _ = self._fixture("push-src-ambig-")
+        self._git(repo, "checkout", "-b", "release")
+        self._git(repo, "config", "remote.origin.push", "release:refs/heads/publish")
+        self._git(repo, "tag", "release")
+
+        with self.subTest("ambiguous_positive"):
+            calls = []
+            item = self._seed(sd, repo, rr, "src-ambig", ["a.py"], "a=1\n")
+            result = self._run(self._drv(calls.append), [item], sd, repo)
+            self.assertIsNone(result.get("shipped"))
+            self.assertEqual(self._err(result), "push_destination_unresolved")
+            self.assertFalse(any(c.strip().startswith("git push ") for c in calls))
+            self.assertEqual(self._git(bare, "for-each-ref", "refs/heads/publish"), "")
+
+        with self.subTest("ambiguous_negative"):
+            self._git(repo, "config", "--replace-all", "remote.origin.push", "^release")
+            self._git(repo, "config", "--add", "remote.origin.push", "HEAD:refs/heads/publish")
+            calls = []
+            item = self._seed(sd, repo, rr, "src-ambig-neg", ["b.py"], "b=1\n")
+            result = self._run(self._drv(calls.append), [item], sd, repo)
+            self.assertIsNone(result.get("shipped"))
+            self.assertEqual(self._err(result), "push_destination_unresolved")
+            self.assertFalse(any(c.strip().startswith("git push ") for c in calls))
+            self.assertEqual(self._git(bare, "for-each-ref", "refs/heads/publish"), "")
+
+        with self.subTest("unambiguous_positive"):
+            self._git(repo, "tag", "-d", "release")
+            self._git(repo, "config", "--replace-all", "remote.origin.push", "release:refs/heads/publish")
+            item = self._seed(sd, repo, rr, "src-unambig", ["c.py"], "c=1\n")
+            result = self._run(ClaudeCodeDriver(), [item], sd, repo)
+            self.assertEqual(result.get("shipped"), ["src-unambig"])
+            self.assertEqual(self._git(bare, "rev-parse", "refs/heads/publish"), self._git(repo, "rev-parse", "HEAD"))
+            self.assertIsNone(
+                wave_loop._resolve_configured_push_ref(
+                    "refs/heads/release", ["release:refs/heads/publish"], str(repo), (str(bare),), None
+                )
+            )
 
     def _schedule_fixture(self, repo, sd, items, review=False, tracker_ok=True):
         manifest = {"items": items, "adversarial_review": {"enabled": review, "sample_frac": 1}}
@@ -1727,13 +1766,13 @@ class TestFinding2DeliveryStatesAndPushVerify(unittest.TestCase):
             self.assertEqual((r.get("shipped"), sr.get("error"), sr.get("committed"), sr.get("pushed"), any(c.strip().startswith("git push") for c in cmds), self._git(bare_dir, "rev-parse", f"refs/heads/{branch}")), (None, "unverified_local_head", False, False, False, init_sha))
         def _c2986():
             tmp, repo_dir, bare_dir, sd, rr, init_sha, branch = self._fixture("f2-t17-"); other = tmp / "other.git"; self._git(tmp, "init", "--bare", "-q", str(other)); cmds = []; r0 = self._run(self._pfail(), [self._seed(sd, repo_dir, rr, "t2986c", ["c.py"], "c=1\n")], sd, repo_dir); self._git(repo_dir, "push", str(other), f"HEAD:refs/heads/{branch}"); self._git(repo_dir, "remote", "set-url", "origin", str(other)); rc = self._run(self._drv(lambda c: cmds.append(c)), [self._it(repo_dir, "t2986c", ["c.py"])], sd, repo_dir)
-            ip = self._it(repo_dir, "t2986p", ["README.md"]); self._wje(sd, rr, ip, "pushed", "PUSHED", init_sha, "README.md", branch, eps=[str(bare_dir)]); rp = self._run(ClaudeCodeDriver(), [ip], sd, repo_dir); sr = (rp.get("shipped_repos") or [{}])[0]; self.assertEqual((r0.get("shipped"), rc.get("shipped"), self._err(rc), any(c.strip().startswith("git push") for c in cmds), rp.get("shipped"), sr.get("error"), sr.get("committed"), wave_loop._scrub_push_url(wave_loop.urlunsplit(("https", "@".join((":".join(("u", "p")), "h.test")), "/a/b.git", "t=1", "f"))), wave_loop._scrub_push_url("git@h.test:a/b.git?q=1#f")), (None, None, "committed_recovery_deferred", False, None, "pushed_remote_verify_failed", False, "https://h.test/a/b.git", "git@h.test:a/b.git"))
+            ip = self._it(repo_dir, "t2986p", ["README.md"]); self._wje(sd, rr, ip, "pushed", "PUSHED", init_sha, "README.md", branch, eps=[str(bare_dir)]); rp = self._run(ClaudeCodeDriver(), [ip], sd, repo_dir); sr = (rp.get("shipped_repos") or [{}])[0]; self.assertEqual((r0.get("shipped"), rc.get("shipped"), self._err(rc), any(c.strip().startswith("git push") for c in cmds), rp.get("shipped"), sr.get("error"), sr.get("committed"), wave_loop._scrub_push_url(wave_loop.urlunsplit(("https", "@".join((":".join(("u", "p")), "h.test")), "/a/b.git", "t=1", "f"))), wave_loop._scrub_push_url("git@h.test:a/b.git?q=1#f")), (None, None, "committed_recovery_deferred", False, None, "pushed_remote_verify_failed", False, "https://h.test/a/b.git", "git@h.test:a/b.git?q=1#f"))
         def _c3072():
             tmp, repo_dir, bare_dir, sd, rr, sha_a, branch = self._fixture("f2-t18-"); sha_b = self._commit(repo_dir, "b.py", "b=1\n", "b"); self._git(repo_dir, "push", "origin", f"HEAD:refs/heads/{branch}"); cmds = []; ia, ib = self._it(repo_dir, "ta", ["README.md"]), self._it(repo_dir, "tb", ["b.py"]); self._wje(sd, rr, ia, "pushed", "PUSHED", sha_a, "README.md", branch, eps=[str(bare_dir)]); self._wje(sd, rr, ib, "committed", "COMMITTED", sha_b, "b.py", branch, eps=[str(bare_dir)]); r = self._run(self._drv(lambda c: cmds.append(c)), [ia, ib], sd, repo_dir)
             ic, id_ = self._it(repo_dir, "tc", ["README.md"]), self._it(repo_dir, "td", ["b.py"]); self._wje(sd, rr, ic, "pushed", "PUSHED", sha_a, "README.md", branch, eps=[str(tmp / "wrong.git")]); self._wje(sd, rr, id_, "committed", "COMMITTED", sha_b, "b.py", branch, eps=[str(bare_dir)]); r2 = self._run(ClaudeCodeDriver(), [ic, id_], sd, repo_dir); self.assertEqual((set(r.get("shipped") or []), _load_journal_state(str(sd))[(rr, "tb")]["delivery_state"], any(c.strip().startswith("git push") for c in cmds), r2.get("shipped"), self._err(r2), _load_journal_state(str(sd))[(rr, "td")]["delivery_state"]), ({"ta", "tb"}, "PUSHED", False, ["td"], "pushed_remote_verify_failed", "PUSHED"))
         def _c2914_ssh():
             _, repo_dir, _, sd, rr, init_sha, branch = self._fixture("f2-t19-"); it = self._it(repo_dir, "t19", ["README.md"]); self._wje(sd, rr, it, "committed", "COMMITTED", init_sha, "README.md", branch, eps=list(wave_loop._scrub_push_urls(("alice@h.test:repo.git",)))); self._git(repo_dir, "remote", "set-url", "origin", "bob@h.test:repo.git"); res = self._run(self._drv(lambda c: CommandResult(exit_code=0, stdout=f"{init_sha}\trefs/heads/{branch}\n") if c.strip().startswith("git ls-remote ") else None), [it], sd, repo_dir)
-            self.assertEqual((wave_loop._scrub_push_url("alice@h.test:repo.git?q=1#f"), wave_loop._scrub_push_url("bob@h.test:repo.git"), wave_loop._scrub_push_url("@".join((":".join(("alice", "pw")), "h.test:repo.git"))), wave_loop._scrub_push_url(wave_loop.urlunsplit(("ssh", "@".join((":".join(("alice", "pw")), "h.test:22")), "/r.git", "q=1", "f"))), wave_loop._scrub_push_url(wave_loop.urlunsplit(("https", "@".join(("ghp_tok", "h.test")), "/r.git", "", ""))), res.get("shipped"), self._err(res)), ("alice@h.test:repo.git", "bob@h.test:repo.git", "alice@h.test:repo.git", "ssh://alice@h.test:22/r.git", "https://h.test/r.git", None, "committed_recovery_deferred"))
+            self.assertEqual((wave_loop._scrub_push_url("alice@h.test:repo.git?q=1#f"), wave_loop._scrub_push_url("bob@h.test:repo.git"), wave_loop._scrub_push_url("@".join((":".join(("alice", "pw")), "h.test:repo.git"))), wave_loop._scrub_push_url(wave_loop.urlunsplit(("ssh", "@".join((":".join(("alice", "pw")), "h.test:22")), "/r.git", "q=1", "f"))), wave_loop._scrub_push_url(wave_loop.urlunsplit(("https", "@".join(("ghp_tok", "h.test")), "/r.git", "", ""))), res.get("shipped"), self._err(res)), ("alice@h.test:repo.git?q=1#f", "bob@h.test:repo.git", "alice@h.test:repo.git", "ssh://alice@h.test:22/r.git", "https://h.test/r.git", None, "committed_recovery_deferred"))
         def _c2926_rel():
             tmp, repo_dir, bare_dir, sd, rr, _, branch = self._fixture("f2-t20-"); local_mir = repo_dir / "mirror"; self._git(tmp, "init", "--bare", "-q", str(local_mir)); sha2 = self._commit(repo_dir, "rel.py", "r=1\n", "rel"); self._git(repo_dir, "push", str(bare_dir), f"HEAD:refs/heads/{branch}"); self._git(repo_dir, "remote", "add", "mirror", str(bare_dir)); self._git(repo_dir, "remote", "set-url", "origin", "mirror")
             it = self._it(repo_dir, "t20", ["rel.py"]); self._wje(sd, rr, it, "committed", "COMMITTED", sha2, "rel.py", branch, eps=list(wave_loop._scrub_push_urls(wave_loop._resolve_remote_push_urls(str(repo_dir), "origin", ClaudeCodeDriver())))); r_bad = self._run(ClaudeCodeDriver(), [it], sd, repo_dir); self._git(repo_dir, "push", str(local_mir), f"HEAD:refs/heads/{branch}"); self.assertEqual((r_bad.get("shipped"), self._err(r_bad), self._run(ClaudeCodeDriver(), [it], sd, repo_dir).get("shipped")), (None, "committed_recovery_deferred", ["t20"]))
@@ -1746,13 +1785,154 @@ class TestFinding2DeliveryStatesAndPushVerify(unittest.TestCase):
         def _c2912_2917():
             with mock.patch.object(wave_loop.os, "name", "posix"): pos_v = (wave_loop._is_local_push_url("h:repo.git"), wave_loop._scrub_push_url("@".join((":".join(("u", "p")), "h:repo.git?q=1"))), wave_loop._resolve_remote_push_urls("/tmp/repo", "origin", self._drv(lambda c: CommandResult(exit_code=0, stdout="h:repo.git\n") if "remote get-url" in c else None)))
             with mock.patch.object(wave_loop.os, "name", "nt"): nt_v = (wave_loop._is_local_push_url(r"C:\repo.git"), wave_loop._is_local_push_url("C:/repo.git"))
-            _, repo_dir, _, sd, rr, _, _ = self._fixture("f2-t23-"); self._git(repo_dir, "remote", "set-url", "origin", "https://[::1/repo.git"); r_bad = self._run(ClaudeCodeDriver(), [self._seed(sd, repo_dir, rr, "t23", ["badurl.py"], "x=1\n")], sd, repo_dir); j = _load_journal_state(str(sd))[(rr, "t23")]; self.assertEqual((pos_v, nt_v, r_bad.get("shipped"), self._err(r_bad), (r_bad.get("shipped_repos") or [{}])[0].get("committed"), j.get("delivery_state"), j.get("commit_sha")), ((False, "u@h:repo.git", ("h:repo.git",)), (True, True), None, "push_destination_unresolved", True, "COMMITTED", self._git(repo_dir, "rev-parse", "HEAD")))
+            _, repo_dir, _, sd, rr, _, _ = self._fixture("f2-t23-"); self._git(repo_dir, "remote", "set-url", "origin", "https://[::1/repo.git"); r_bad = self._run(ClaudeCodeDriver(), [self._seed(sd, repo_dir, rr, "t23", ["badurl.py"], "x=1\n")], sd, repo_dir); j = _load_journal_state(str(sd))[(rr, "t23")]; self.assertEqual((pos_v, nt_v, r_bad.get("shipped"), self._err(r_bad), (r_bad.get("shipped_repos") or [{}])[0].get("committed"), j.get("delivery_state"), j.get("commit_sha")), ((False, "u@h:repo.git?q=1", ("h:repo.git",)), (True, True), None, "push_destination_unresolved", True, "COMMITTED", self._git(repo_dir, "rev-parse", "HEAD")))
         def _c2940_adv():
             tmp, repo_dir, bare_dir, sd, rr, _, branch = self._fixture("f2-t24-"); sha_i = self._commit(repo_dir, "adv.py", "a=1\n", "item"); self._git(repo_dir, "push", "origin", f"HEAD:refs/heads/{branch}"); c2 = tmp / "c2"; self._git(tmp, "clone", "-q", str(bare_dir), str(c2)); self._git(c2, "config", "user.name", "T"); self._git(c2, "config", "user.email", "t@t"); self._commit(c2, "c2.py", "c=2\n", "adv"); self._git(c2, "push", "origin", f"HEAD:refs/heads/{branch}")
             it_c = self._it(repo_dir, "t24c", ["adv.py"]); self._wje(sd, rr, it_c, "committed", "COMMITTED", sha_i, "adv.py", branch, eps=[str(bare_dir)]); r_ok = self._run(ClaudeCodeDriver(), [it_c], sd, repo_dir); self._git(c2, "checkout", "--orphan", "un"); self._git(c2, "rm", "-rf", "-q", "."); self._commit(c2, "un.py", "u=1\n", "unrel"); self._git(c2, "push", "-f", "origin", f"HEAD:refs/heads/{branch}"); it_f = self._it(repo_dir, "t24f", ["adv.py"]); self._wje(sd, rr, it_f, "committed", "COMMITTED", sha_i, "adv.py", branch, eps=[str(bare_dir)]); r_unrel = self._run(ClaudeCodeDriver(), [it_f], sd, repo_dir)
             self._git(repo_dir, "remote", "rename", "origin", "upstream"); self._git(repo_dir, "checkout", "-b", "sole-cur"); self._git(repo_dir, "config", "push.default", "current"); r_s = self._run(ClaudeCodeDriver(), [self._seed(sd, repo_dir, rr, "t24s", ["s.py"], "s=1\n")], sd, repo_dir); self._git(repo_dir, "checkout", "-b", "up-auto"); self._git(repo_dir, "config", "push.default", "upstream"); self._git(repo_dir, "config", "push.autoSetupRemote", "true"); r_u = self._run(ClaudeCodeDriver(), [self._seed(sd, repo_dir, rr, "t24u", ["u.py"], "u=1\n")], sd, repo_dir); self.assertEqual((r_ok.get("shipped"), _load_journal_state(str(sd))[(rr, "t24c")]["delivery_state"], r_unrel.get("shipped"), self._err(r_unrel), r_s.get("shipped"), r_u.get("shipped"), self._git(repo_dir, "config", "branch.up-auto.remote"), self._git(repo_dir, "config", "branch.up-auto.merge")), (["t24c"], "PUSHED", None, "committed_recovery_deferred", ["t24s"], ["t24u"], "upstream", "refs/heads/up-auto"))
         for case_id, fn in (("2919", _c2919), ("2939", _c2939), ("2958", _c2958), ("2982", _c2982), ("2988", _c2988), ("3064", _c3064), ("3067", _c3067), ("2974", _c2974), ("3004", _c3004), ("3088", _c3088), ("2907", _c2907), ("3034", _c3034), ("3102_3026", _c3102_3026), ("2035", _c2035), ("2929", _c2929), ("2955", _c2955), ("2986", _c2986), ("3072", _c3072), ("2914_ssh", _c2914_ssh), ("2926_rel", _c2926_rel), ("2946_pdef", _c2946_pdef), ("2948_mmrg", _c2948_mmrg), ("2912_2917", _c2912_2917), ("2940_adv", _c2940_adv)):
             with self.subTest(case=case_id): fn()
+
+    def test_local_replace_ref_cannot_falsify_remote_ancestry(self):
+        _, repo, bare, sd, _, init_sha, branch = self._fixture("replace-graft-")
+        unpushed_sha = self._commit(repo, "unpushed.py", "u = 1\n", "unpushed local")
+        self._git(repo, "reset", "--hard", init_sha)
+        remote_tip = self._commit(repo, "remote.py", "r = 1\n", "diverged remote tip")
+        self._git(repo, "push", "origin", f"HEAD:refs/heads/{branch}")
+
+        # Install a local replacement grafting remote_tip onto unpushed_sha.
+        self._git(repo, "replace", "--graft", remote_tip, unpushed_sha)
+        clean_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        plain_rc = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", unpushed_sha, remote_tip],
+            cwd=str(repo), env=clean_env, capture_output=True,
+        ).returncode
+        no_replace_rc = subprocess.run(
+            ["git", "--no-replace-objects", "merge-base", "--is-ancestor", unpushed_sha, remote_tip],
+            cwd=str(repo), env=clean_env, capture_output=True,
+        ).returncode
+        self.assertEqual(plain_rc, 0)
+        self.assertEqual(no_replace_rc, 1)
+
+        driver = ClaudeCodeDriver()
+        remote_ref = f"refs/heads/{branch}"
+        self.assertFalse(
+            wave_loop._verify_remote_contains_sha(
+                str(repo), (str(bare),), remote_ref, unpushed_sha, driver
+            )
+        )
+
+        it_c = self._it(repo, "rec-c", ["unpushed.py"])
+        ir_c = {
+            "slug": "rec-c",
+            "commit_sha": unpushed_sha,
+            "head_ref": remote_ref,
+            "push_remote": "origin",
+            "remote_ref": remote_ref,
+            "push_endpoints": [str(bare)],
+        }
+        rec_res, recovered = wave_loop._recover_committed_items(
+            str(repo), [(0, it_c, ir_c)], driver, state_dir=str(sd)
+        )
+        self.assertEqual(recovered, [])
+        self.assertEqual(rec_res["error"], "committed_recovery_deferred")
+        self.assertEqual(rec_res["delivery_state"], "COMMITTED")
+        self.assertFalse(rec_res["pushed"])
+        self.assertEqual(rec_res["deferred_shas"], [unpushed_sha])
+
+        it_p = self._it(repo, "rec-p", ["unpushed.py"])
+        ir_p = {
+            "slug": "rec-p",
+            "commit_sha": unpushed_sha,
+            "push_remote": "origin",
+            "remote_ref": remote_ref,
+            "push_endpoints": [str(bare)],
+        }
+        ver_res, verified, all_ok = wave_loop._verify_resumed_pushed_items(
+            str(repo), [(0, it_p, ir_p)], driver, total_count=1
+        )
+        self.assertFalse(all_ok)
+        self.assertEqual(verified, [])
+        self.assertEqual(ver_res["error"], "pushed_remote_verify_failed")
+        self.assertEqual(ir_p["ship_error"], "pushed_remote_verify_failed")
+
+    def test_scrub_push_url_preserves_scp_path_hash_and_query(self):
+        self.assertEqual(wave_loop._scrub_push_url("git@host:project#one.git"), "git@host:project#one.git")
+        self.assertNotEqual(
+            wave_loop._scrub_push_url("git@host:project#one.git"),
+            wave_loop._scrub_push_url("git@host:project#two.git"),
+        )
+        self.assertEqual(wave_loop._scrub_push_url("git@host:project?one.git"), "git@host:project?one.git")
+        self.assertNotEqual(
+            wave_loop._scrub_push_url("git@host:project?one.git"),
+            wave_loop._scrub_push_url("git@host:project?two.git"),
+        )
+        scp_with_pw = "@".join((":".join(("user", "secret")), "host:project#one.git"))
+        self.assertEqual(wave_loop._scrub_push_url(scp_with_pw), "user@host:project#one.git")
+        https_url = wave_loop.urlunsplit(("https", "@".join((":".join(("u", "p")), "h.test")), "/a/b.git", "t=1", "f"))
+        self.assertEqual(wave_loop._scrub_push_url(https_url), "https://h.test/a/b.git")
+
+    def test_committed_empty_endpoints_reconciles_after_manual_push(self):
+        _, repo_dir, bare_dir, sd, rr, init_sha, branch = self._fixture("f2-reconcile-empty-eps-")
+        self._git(repo_dir, "config", "push.default", "nothing")
+        it1 = self._seed(sd, repo_dir, rr, "rec-1", ["a.py"], "a=1\n")
+        r_fail = self._run(ClaudeCodeDriver(), [it1], sd, repo_dir)
+        sha1 = self._git(repo_dir, "rev-parse", "HEAD")
+        j1 = _load_journal_state(str(sd))[(rr, "rec-1")]
+        self.assertIsNone(r_fail.get("shipped"))
+        self.assertEqual(self._err(r_fail), "push_destination_unresolved")
+        self.assertEqual(j1["delivery_state"], "COMMITTED")
+        self.assertEqual(j1["commit_sha"], sha1)
+        self.assertEqual(j1.get("push_endpoints"), [])
+        self.assertEqual(j1.get("head_ref"), f"refs/heads/{branch}")
+
+        # Repair config WITHOUT manually pushing -> must stay fail-closed and NOT auto-push.
+        self._git(repo_dir, "config", "push.default", "simple")
+        cmds_before = []
+        r_def = self._run(self._drv(cmds_before.append), [self._it(repo_dir, "rec-1", ["a.py"])], sd, repo_dir)
+        self.assertIsNone(r_def.get("shipped"))
+        self.assertEqual(self._err(r_def), "committed_recovery_deferred")
+        self.assertFalse(any(c.strip().startswith("git push") for c in cmds_before))
+        self.assertEqual(self._git(bare_dir, "rev-parse", f"refs/heads/{branch}"), init_sha)
+
+        # Manually push the commit, then resume alongside a fresh item in the same repo.
+        self._git(repo_dir, "push", "origin", f"HEAD:refs/heads/{branch}")
+        it2 = self._seed(sd, repo_dir, rr, "rec-2", ["b.py"], "b=2\n")
+        r_ok = self._run(ClaudeCodeDriver(), [self._it(repo_dir, "rec-1", ["a.py"]), it2], sd, repo_dir)
+        sha2 = self._git(repo_dir, "rev-parse", "HEAD")
+        j_after = _load_journal_state(str(sd))
+        self.assertEqual(set(r_ok.get("shipped") or []), {"rec-1", "rec-2"})
+        self.assertEqual(j_after[(rr, "rec-1")]["delivery_state"], "PUSHED")
+        self.assertEqual(j_after[(rr, "rec-1")]["push_remote"], "origin")
+        self.assertEqual(j_after[(rr, "rec-1")]["remote_ref"], f"refs/heads/{branch}")
+        self.assertEqual(j_after[(rr, "rec-1")]["push_endpoints"], [str(bare_dir)])
+        self.assertEqual(j_after[(rr, "rec-2")]["delivery_state"], "PUSHED")
+        self.assertEqual(self._git(bare_dir, "rev-parse", f"refs/heads/{branch}"), sha2)
+
+        # Missing head_ref with empty push_endpoints must still fail closed.
+        it_no_head = self._it(repo_dir, "rec-no-head", ["a.py"])
+        self._wje(sd, rr, it_no_head, "committed", "COMMITTED", sha1, "a.py", branch, head=False, eps=[])
+        r_no_head = self._run(ClaudeCodeDriver(), [it_no_head], sd, repo_dir)
+        self.assertIsNone(r_no_head.get("shipped"))
+        self.assertEqual(self._err(r_no_head), "committed_recovery_deferred")
+
+    def test_git_helper_scrubs_inherited_git_env(self):
+        tmp, repo_dir, _, _, _, _, _ = self._fixture("f2-git-env-")
+        decoy_dir = tmp / "decoy"
+        decoy_dir.mkdir()
+        _init_repo(decoy_dir)
+        decoy_head = self._commit(decoy_dir, "decoy.txt", "baseline\n", "decoy baseline")
+        poisoned_env = {
+            "GIT_DIR": str(decoy_dir / ".git"),
+            "GIT_WORK_TREE": str(decoy_dir),
+            "GIT_INDEX_FILE": str(decoy_dir / ".git" / "index"),
+        }
+        with mock.patch.dict(os.environ, poisoned_env):
+            new_sha = self._commit(repo_dir, "hook-safe.txt", "ok\n", "hook safe")
+        self.assertNotEqual(new_sha, decoy_head)
+        self.assertEqual(self._git(repo_dir, "rev-parse", "HEAD"), new_sha)
+        self.assertEqual(self._git(decoy_dir, "rev-parse", "HEAD"), decoy_head)
+        self.assertEqual(self._git(decoy_dir, "status", "--porcelain"), "")
 
 
 class TestResultToReportShipState(unittest.TestCase):
