@@ -5,8 +5,10 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 PKG_PARENT = REPO / "tools"
@@ -536,32 +538,23 @@ class AppendFailureModeTests(unittest.TestCase):
 class StoreFramingAndRecoveryTests(unittest.TestCase):
     D1, D2 = "2026-10-01.jsonl", "2026-10-02.jsonl"
     T1, T2, T3, T4 = "2026-10-01T10:00:00Z", "2026-10-01T11:00:00Z", "2026-10-01T12:00:00Z", "2026-10-02T09:00:00Z"
-
     def setUp(self): self._td = tempfile.TemporaryDirectory(); self.addCleanup(self._td.cleanup); self.tmp = Path(self._td.name)
-
     def _seed(self, name, events):
         root = make_store(self.tmp / name, "keyrun"); s = Store(root)
         for text, ts in events: s.append("note", "o", text, ts=ts)
         return root
-
     def _app(self, root, text="two", ts=None): return Store(root).append("note", "o", text, ts=ts or self.T2)
-
     def _set_meta(self, root, head=None):
         (root / "store.json").write_text(json.dumps({"project": "keyrun", "schema": 2, **({"head": head} if head is not None else {})}), encoding="utf-8")
-
     def _assert_refused(self, root, day, *, expect_prefix="", check_verify=True, check_load=True, next_ts="2026-10-02T10:00:00Z", label=""):
         b_day, b_meta = (day.read_bytes() if day is not None else None), (root / "store.json").read_bytes()
-        if check_verify:
-            probs = Store(root).verify()
-            self.assertTrue(any(p.startswith(expect_prefix) for p in probs) if expect_prefix else bool(probs), "%s: %r" % (label, probs))
+        if check_verify: probs = Store(root).verify(); self.assertTrue(any(p.startswith(expect_prefix) for p in probs) if expect_prefix else bool(probs), "%s: %r" % (label, probs))
         if check_load:
             with self.assertRaises(StoreError): Store(root).load()
         with self.assertRaises(StoreError): self._app(root, "next", next_ts)
         if day is not None: self.assertEqual(day.read_bytes(), b_day)
         self.assertEqual((root / "store.json").read_bytes(), b_meta)
-
     def test_f1_missing_final_newline_and_delimiter_recovery(self):
-        from unittest import mock
         d3 = [("one", self.T1), ("two", self.T2), ("three", self.T4)]
         for label, events, day_name, expect_line in [("single-event", d3[:1], self.D1, 1), ("multi-day", d3, self.D2, 1)]:
             with self.subTest(f1=label):
@@ -575,11 +568,9 @@ class StoreFramingAndRecoveryTests(unittest.TestCase):
                 self.assertEqual((ev2["seq"], ev2["prev"], day1.read_bytes().endswith(b"\n"), Store(root).verify(), [e["seq"] for e in Store(root).load()]), (2, sha(rec1), True, [], [1, 2]))
         root = self._seed("f6-fsync", d3[:1]); day1, day2 = root / "events" / self.D1, root / "events" / self.D2
         day1.write_bytes(day1.read_bytes()[:-1]); real_fsync, observed = os.fsync, []
-        def spy_fsync(fd):
-            observed.append((os.path.samestat(os.fstat(fd), day1.stat()), day1.read_bytes().endswith(b"\n"), day2.exists())); return real_fsync(fd)
+        def spy_fsync(fd): observed.append((os.path.samestat(os.fstat(fd), day1.stat()), day1.read_bytes().endswith(b"\n"), day2.exists())); return real_fsync(fd)
         with mock.patch("event_store.store.os.fsync", side_effect=spy_fsync): ev2 = self._app(root, "two", self.T4)
         self.assertEqual((ev2["seq"], observed, Store(root).verify()), (2, [(True, True, False), (False, True, True)], []))
-
     def test_f3_ambiguous_tails_and_record_boundaries_refused(self):
         from event_store.store import encode_event
         _mk = lambda prev: encode_event({"v": 2, "ts": self.T2, "seq": 2, "kind": "note", "actor": "o", "session": "", "text": "two", "refs": {}, "prev": prev})
@@ -597,16 +588,12 @@ class StoreFramingAndRecoveryTests(unittest.TestCase):
             with self.subTest(f4=label):
                 root = self._seed("f4-" + label, base); day = root / "events" / day_name; day.write_bytes(fn(day.read_bytes()))
                 self._assert_refused(root, day, expect_prefix=prefix, label=label)
-
     def test_f7_full_chain_lost_record_joined_line_missing_lf_and_failed_fsync_table(self):
-        from unittest import mock
         from event_store.store import encode_event
         d1_only, two_day = [("one", self.T1), ("two", self.T2), ("three", self.T3)], [("one", self.T1), ("two", self.T2), ("three", self.T4)]
         _mut = lambda fn, lf=True: (lambda r: ((d := r / "events" / self.D1).write_bytes(fn(d.read_bytes().split(b"\n")[:-1])), (d, lf))[1])
         def _drop_d1_lf(r): (r / "events" / self.D1).unlink(); d2 = r / "events" / self.D2; d2.write_bytes(d2.read_bytes()[:-1]); return d2, True
-        def _uncomm(r):
-            d = r / "events" / self.D1; r1 = d.read_bytes()[:-1]
-            d.write_bytes(r1 + b"\n" + encode_event({"v": 2, "ts": self.T2, "seq": 2, "kind": "note", "actor": "o", "session": "", "text": "two", "refs": {}, "prev": sha(r1)})); return d, True
+        def _uncomm(r): d = r / "events" / self.D1; r1 = d.read_bytes()[:-1]; d.write_bytes(r1 + b"\n" + encode_event({"v": 2, "ts": self.T2, "seq": 2, "kind": "note", "actor": "o", "session": "", "text": "two", "refs": {}, "prev": sha(r1)})); return d, True
         for label, events, mutate in [
             ("lost-first-event-plus-missing-lf", d1_only, _mut(lambda ls: ls[1] + b"\n" + ls[2])), ("lost-first-day-plus-missing-lf", two_day, _drop_d1_lf),
             ("lost-all-day-files-stale-head", d1_only[:2], lambda r: ((r / "events" / self.D1).unlink(), (None, False))[1]),
@@ -635,11 +622,9 @@ class StoreFramingAndRecoveryTests(unittest.TestCase):
                         if check_day2: self.assertFalse(day2.exists())
                     ev4 = self._app(root, "four", next_ts)
                 self.assertEqual((ev4["seq"], calls["synced"], Store(root).verify(), (root / ".recovery-sync-pending").exists()), (4, True, [], False))
-
     def test_f8_consecutive_head_failures_uncertain_fsync_and_float_seq(self):
-        from unittest import mock
         from event_store import init as es_init
-        from event_store.store import AppendSyncError, HeadWriteError, _replace_with_retry, encode_event
+        from event_store.store import AppendSyncError, HeadWriteError, _append_lock, _replace_with_retry, encode_event
         root, n_rep = self._seed("f8-head", [("one", self.T1)]), {"i": 0}
         def fail_post(src, dst):
             n_rep["i"] += 1
@@ -655,12 +640,20 @@ class StoreFramingAndRecoveryTests(unittest.TestCase):
             with self.assertRaises(StoreError): self._app(r2, "three", self.T3)
         self.assertEqual((count_events(r2), self._app(r2, "three", self.T3)["seq"], Store(r2).verify()), (2, 3, []))
         r3, seen_during, real_fsync = self._seed("f8-fsync-uncertain", [("one", self.T1)]), [], os.fsync
+        s_reader, ev, res, errs, main_th, th_box = Store(r3), threading.Event(), [], [], threading.current_thread(), []
+        def wrap_lock(*a, **kw):
+            if threading.current_thread() is not main_th: ev.set()
+            return _append_lock(*a, **kw)
+        def reader():
+            try: res.append((len(s_reader.load()), Store(r3).verify()))
+            except BaseException as exc: errs.append(exc)
+            finally: ev.set()
         def check_no_marker(fd):
-            seen_during.append(((r3 / ".append-uncertain").exists(), any(".append-uncertain" in p for p in Store(r3).verify()))); return real_fsync(fd)
-        with mock.patch("event_store.store.os.fsync", side_effect=check_no_marker): self._app(r3, "ok", "2026-10-01T10:30:00Z")
-        self.assertTrue(seen_during and all(not ex and not u_err for ex, u_err in seen_during))
-        with mock.patch("event_store.store.os.fsync", side_effect=OSError(5, "disk io")):
-            with self.assertRaises(AppendSyncError) as cm: self._app(r3, "two", self.T2)
+            seen_during.append((r3 / ".append-uncertain").exists()); th = threading.Thread(target=reader); th_box.append(th); th.start(); ev.wait(2.0); return real_fsync(fd)
+        with mock.patch("event_store.store.os.fsync", side_effect=check_no_marker), mock.patch("event_store.store._append_lock", side_effect=wrap_lock): self._app(r3, "ok", "2026-10-01T10:30:00Z")
+        for th in th_box: th.join(5.0)
+        self.assertEqual((errs, res, any(seen_during)), ([], [(2, [])], False))
+        with mock.patch("event_store.store.os.fsync", side_effect=OSError(5, "disk io")), self.assertRaises(AppendSyncError) as cm: self._app(r3, "two", self.T2)
         self.assertNotIsInstance(cm.exception, HeadWriteError)
         with self.assertRaises(StoreError): self._app(r3, "two", self.T2)
         self.assertTrue(any(".append-uncertain" in p for p in Store(r3).verify()))
@@ -668,15 +661,15 @@ class StoreFramingAndRecoveryTests(unittest.TestCase):
         r3m, real_wt = self._seed("f8-marker-fail", [("one", self.T1)]), Path.write_text
         meta_before = (r3m / "store.json").read_bytes()
         with mock.patch("event_store.store.os.fsync", side_effect=OSError(5, "disk io")), mock.patch("event_store.store._replace_with_retry", side_effect=OSError(28, "no space")), \
-                mock.patch.object(Path, "write_text", lambda p, *a, **kw: (_ for _ in ()).throw(OSError(28, "no space")) if p.name == ".append-uncertain" else real_wt(p, *a, **kw)):
-            with self.assertRaises(AppendSyncError): self._app(r3m, "two", self.T2)
+                mock.patch.object(Path, "write_text", lambda p, *a, **kw: (_ for _ in ()).throw(OSError(28, "no space")) if p.name == ".append-uncertain" else real_wt(p, *a, **kw)), self.assertRaises(AppendSyncError):
+            self._app(r3m, "two", self.T2)
         with self.assertRaises(StoreError) as cm_l: Store(r3m).load()
         with self.assertRaises(StoreError) as cm_a: self._app(r3m, "three", self.T3)
         self.assertTrue(".recovery-sync-pending" in str(cm_l.exception) and ".recovery-sync-pending" in str(cm_a.exception) and any(".recovery-sync-pending" in p for p in Store(r3m).verify()))
         self.assertEqual(((r3m / ".append-uncertain").exists(), (r3m / ".recovery-sync-pending").exists(), count_events(r3m), (r3m / "store.json").read_bytes()), (False, True, 2, meta_before))
         r4, real_open = self._seed("f8-open-fail", [("one", self.T1)]), open
-        with mock.patch("builtins.open", side_effect=lambda p, m="r", *a, **kw: (_ for _ in ()).throw(PermissionError(13, "denied")) if m == "ab" and str(p).endswith(self.D1) else real_open(p, m, *a, **kw)):
-            with self.assertRaises(PermissionError): self._app(r4, "two", self.T2)
+        with mock.patch("builtins.open", side_effect=lambda p, m="r", *a, **kw: (_ for _ in ()).throw(PermissionError(13, "denied")) if m == "ab" and str(p).endswith(self.D1) else real_open(p, m, *a, **kw)), self.assertRaises(PermissionError):
+            self._app(r4, "two", self.T2)
         self.assertEqual(((r4 / ".append-uncertain").exists(), self._app(r4, "two", self.T2)["seq"], Store(r4).verify()), (False, 2, []))
         for label, bad_fields, needle in (("float-seq", {"v": 2, "seq": 1.0}, "seq 1.0, expected 1"), ("float-v", {"v": 2.0, "seq": 1}, "v is not 2")):
             r5 = make_store(self.tmp / f"f8-{label}", "keyrun")
@@ -693,9 +686,7 @@ class StoreFramingAndRecoveryTests(unittest.TestCase):
                 d6.write_bytes(r1 + b"\n" + bad + (b"\n" if mode == "crash-behind" else b""))
                 if mode == "unterminated": self._set_meta(r6, sha(bad))
                 self._assert_refused(r6, d6, check_verify=False, check_load=False, next_ts=self.T3, label=f"{label}-{mode}")
-
     def test_f9_inflight_reconciliation_post_fsync_unlink_and_unicode_guards(self):
-        from unittest import mock
         for label, seed_evs, mseq, next_ts in (("nonempty", [("one", self.T1)], 2, self.T2), ("empty", [], 1, self.T1)):
             with self.subTest(prewrite=label):
                 r = self._seed("f9-pre-" + label, seed_evs); (r / ".recovery-sync-pending").write_text(f"inflight:{self.D1}:{mseq}\n", encoding="utf-8")

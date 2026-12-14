@@ -373,7 +373,7 @@ class Store:
         return prev_raw, last_raw, last_ev, tail_file, tail_lno, expected_seq, tail_unterminated
 
     def _uncertain_marker(self, state=None, pending_text=None):
-        """Lockless check for active uncertain marker (.append-uncertain or unresolved inflight)."""
+        """Check for active uncertain marker; serialize inflight reads with _append_lock."""
         uc = lambda: UNCERTAIN_MARKER if (self.path / UNCERTAIN_MARKER).exists() else ""
         if uc(): return UNCERTAIN_MARKER
         if pending_text is None:
@@ -381,18 +381,23 @@ class Store:
             except FileNotFoundError: return uc()
             except OSError: return RECOVERY_MARKER
         if not pending_text.startswith("inflight:"): return uc()
-        m = INFLIGHT_RE.match(pending_text.strip())
-        if not m or self.schema != 2: return RECOVERY_MARKER
-        day_name, attempt_seq = m.group(1), int(m.group(2))
         if state is None:
             try:
-                meta = json.loads(_read_meta_with_retry(self.path / "store.json", limit=UNLOCKED_READ_SECONDS))
-                if not isinstance(meta, dict): return RECOVERY_MARKER
-                _, last_raw, _, tail_file, _, expected_seq, tail_unterminated = self._scan_v2_chain(self.day_files())
+                with _append_lock(self.path, allow_unlocked=True):
+                    if uc(): return UNCERTAIN_MARKER
+                    try: pending_text = (self.path / RECOVERY_MARKER).read_text(encoding="utf-8", errors="replace")
+                    except FileNotFoundError: return uc()
+                    if not pending_text.startswith("inflight:"): return uc()
+                    meta = json.loads(_read_meta_with_retry(self.path / "store.json", limit=UNLOCKED_READ_SECONDS))
+                    if not isinstance(meta, dict): return RECOVERY_MARKER
+                    _, last_raw, _, tail_file, _, expected_seq, tail_unterminated = self._scan_v2_chain(self.day_files())
             except (OSError, ValueError, StoreError): return RECOVERY_MARKER
             head = meta.get("head")
             head_ok = (head is None) if last_raw is None else (_is_sha256(head) and head == line_sha(last_raw))
             state = (expected_seq, tail_unterminated, head_ok, tail_file.name if tail_file else None)
+        m = INFLIGHT_RE.match(pending_text.strip())
+        if not m or self.schema != 2: return RECOVERY_MARKER
+        day_name, attempt_seq = m.group(1), int(m.group(2))
         expected_seq, tail_unterminated, head_ok, tail_name = state
         if not tail_unterminated and head_ok and (
                 (attempt_seq == expected_seq + 1 and (tail_name is None or day_name >= tail_name))
