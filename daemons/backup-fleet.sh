@@ -77,7 +77,9 @@ log() { echo "[$(ts)] $*" | tee -a "$LOG"; }
 # these go to the log file and stderr only (SEM-6).
 log_err() { echo "[$(ts)] $*" | tee -a "$LOG" >&2; }
 
-# A failed cycle rolls back its provisional heartbeat in cleanup_temp_files.
+# Signal liveness before the first repo scan and again on completion (0 or 3).
+# A failed cycle rolls back its provisional heartbeat in cleanup_temp_files, and
+# a failed discovery leaves the previous heartbeat untouched.
 write_heartbeat() {
   [ -z "$HEARTBEAT" ] && return 0
   mkdir -p "$(dirname "$HEARTBEAT")" 2>/dev/null && [ ! -d "$HEARTBEAT" ] && date +%s > "$HEARTBEAT" 2>/dev/null
@@ -294,6 +296,22 @@ get_default_branch() {
   [[ "$target" == refs/remotes/origin/?* ]] && printf '%s' "${target#refs/remotes/origin/}"
 }
 
+# A zombie still answers kill -0. Only stop polling early when the entire
+# discovery group is defunct; a live descendant may still need SIGKILL.
+discovery_group_active() {
+  local target="$1" snapshot
+  kill -0 -- -"$target" 2>/dev/null || kill -0 "$target" 2>/dev/null || return 1
+  # Keep the bounded signal probe on systems without this ps format.
+  snapshot=$(ps -eo pid=,pgid=,stat= 2>/dev/null) || return 0
+  ! awk -v target="$target" '
+    $1 == target || $2 == target {
+      if ($3 ~ /^Z/) zombie = 1
+      else live = 1
+    }
+    END { exit !(zombie && !live) }
+  ' <<< "$snapshot"
+}
+
 discover_repos() {
   local processed_paths="$1"
   local discovery_file="$2"
@@ -493,7 +511,8 @@ main() {
   }
 
   # Keep the start-of-cycle liveness signal provisional until both health files land.
-  if [ -n "$HEARTBEAT" ]; then
+  begin_provisional_heartbeat() {
+    [ -z "$HEARTBEAT" ] && return 0
     if [ -f "$HEARTBEAT" ]; then
       saved_heartbeat=$(mktemp "$HEARTBEAT.XXXXXX") && cp -p "$HEARTBEAT" "$saved_heartbeat" || {
         write_health_status false FAILED || true
@@ -502,7 +521,7 @@ main() {
     fi
     if [ ! -e "$HEARTBEAT" ] || [ -f "$HEARTBEAT" ]; then heartbeat_pending=1; fi
     write_heartbeat || { write_health_status false FAILED || true; exit 1; }
-  fi
+  }
 
   # AUDIT FIX 1: Check if aesop.config.json exists and has repos array
   repos_to_scan=""
@@ -536,6 +555,7 @@ except Exception:
   if [ -n "$repos_to_scan" ]; then
     # AUDIT FIX 1: Use explicit repos from config
     log "Loading repos from config file"
+    begin_provisional_heartbeat
     while IFS= read -r dir; do
       [ -z "$dir" ] && continue
       # Validate repo path exists
@@ -562,13 +582,61 @@ $real_dir"
     local discovery_file
     discovery_file=$(mktemp) || {
       log "ERROR: cannot create autodiscovery scratch file; failing closed"
-      echo "]" >> "$temp_json"
-      mv "$temp_json" "$REPOS_STATUS" || rm -f "$temp_json"
+      # No discovery ran. Leave the last snapshot and blocked marker intact.
       write_health_status "false" "FAILED" || true
+      log "=== cycle end (FAILED: autodiscovery scratch file creation failed) ==="
       exit 1
     }
-    local timeout_cmd=(timeout "$AUTODISCOVERY_TIMEOUT"); timeout -k 1 1 true >/dev/null 2>&1 && timeout_cmd=(timeout -k 5 "$AUTODISCOVERY_TIMEOUT")
-    "${timeout_cmd[@]}" bash -c "$(declare -f discover_repos is_touched); discover_repos \"\$1\" \"\$2\"" _ "$processed_paths" "$discovery_file" 2>&1 || {
+    local kill_after="${AUTODISCOVERY_KILL_AFTER:-5}"
+    case "$kill_after" in ''|*[!0-9]*) kill_after=5 ;; esac
+    kill_after=$((10#$kill_after))
+    if [ "$kill_after" -le 0 ]; then kill_after=5; fi
+    local outer_kill_after=$((kill_after + 2))
+    local timeout_cmd=(timeout "$AUTODISCOVERY_TIMEOUT")
+    if timeout -k 1 1 true >/dev/null 2>&1; then
+      timeout_cmd=(timeout -k "$outer_kill_after" "$AUTODISCOVERY_TIMEOUT")
+    fi
+    if "${timeout_cmd[@]}" bash -c "$(declare -f discover_repos is_touched discovery_group_active);
+      child_pid=\"\"
+      interrupted=0
+      kill_pg_and_wait() {
+        local grace=\"\$1\"
+        local target=\"\${child_pid:-\$!}\"
+        [ -n \"\$target\" ] || return 0
+        kill -TERM -- -\"\$target\" 2>/dev/null || kill -TERM \"\$target\" 2>/dev/null || true
+        local deadline=\$((SECONDS + grace))
+        while discovery_group_active \"\$target\"; do
+          if [ \"\$SECONDS\" -ge \"\$deadline\" ]; then
+            kill -KILL -- -\"\$target\" 2>/dev/null || kill -KILL \"\$target\" 2>/dev/null || true
+            break
+          fi
+          sleep 0.1
+        done
+        # Reserve a second before timeout -k can kill the wrapper.
+        local reap_deadline=\$((SECONDS + 1))
+        while discovery_group_active \"\$target\"; do
+          [ \"\$SECONDS\" -lt \"\$reap_deadline\" ] || return 0
+          sleep 0.05
+        done
+        wait \"\$target\" 2>/dev/null || true
+      }
+      trap 'interrupted=1; [ -n \"\${child_pid:-\$!}\" ] && kill_pg_and_wait \"\$3\"; exit 124' TERM INT
+      set -m
+      discover_repos \"\$1\" \"\$2\" &
+      child_pid=\$!
+      if [ \"\$interrupted\" -eq 1 ]; then
+        kill_pg_and_wait \"\$3\"
+        exit 124
+      fi
+      wait \"\$child_pid\"
+      rc=\$?
+      if kill -0 -- -\"\$child_pid\" 2>/dev/null; then
+        kill_pg_and_wait \"\$3\"
+      fi
+      exit \"\$rc\"
+    " _ "$processed_paths" "$discovery_file" "$kill_after" 2>&1; then
+      begin_provisional_heartbeat
+    else
       local disc_exit=$?
       autodiscovery_failed=1
       autodiscovery_exit=$disc_exit
@@ -577,7 +645,7 @@ $real_dir"
       else
         log "WARN: autodiscovery failed (exit $disc_exit)"
       fi
-    }
+    fi
     while IFS= read -r dir; do
       [ -z "$dir" ] && continue
       real_dir=$(cd "$dir" && pwd 2>/dev/null)
@@ -600,12 +668,20 @@ $real_dir"
   echo "" >> "$temp_json"
   echo "]" >> "$temp_json"
   if ! mv "$temp_json" "$REPOS_STATUS"; then
-    log "ERROR: cannot persist $REPOS_STATUS; cycle aborted (exit 1, no heartbeat)"
+    log "ERROR: cannot persist $REPOS_STATUS; cycle aborted (exit 1, no completion heartbeat)"
     write_health_status "false" "FAILED" || true
     exit 1
   fi
 
-  [ "$autodiscovery_failed" -eq 1 ] && { write_health_status "false" "FAILED" || true; log "=== cycle end (FAILED: autodiscovery exit $autodiscovery_exit; no end heartbeat) ==="; exit 1; }
+  if [ "$autodiscovery_failed" -eq 1 ]; then
+    if [ "$any_blocked" -eq 1 ]; then
+      write_blocked_marker "$blocked_names" || true
+    fi
+    write_health_status "false" "FAILED" || true
+    log "=== cycle end (FAILED: autodiscovery exit $autodiscovery_exit; no end heartbeat) ==="
+    exit 1
+  fi
+
   local cycle_health="HEALTHY" persist_ok=1; if [ "$cnt_failed" -gt 0 ] || [ "$cnt_timeout" -gt 0 ]; then cycle_health="DEGRADED"; elif [ "$cnt_blocked" -gt 0 ]; then cycle_health="BLOCKED"; fi
   if [ "$any_blocked" -eq 1 ]; then write_blocked_marker "$blocked_names" || persist_ok=0; else clear_blocked_marker || persist_ok=0; fi
   if [ "$persist_ok" -eq 0 ] || ! write_health_status "true" "$cycle_health" || ! write_heartbeat; then log "ERROR: cannot persist cycle marker/heartbeat/health; aborting (exit 1)"; write_health_status "false" "FAILED" || true; exit 1; fi
