@@ -546,8 +546,10 @@ test('queue preserves the full command and visibly escapes separators in summari
   assert.equal(stored.command, command);
   assert.equal(stored.request, 'run_command: echo ready\\npwd\\r\\n' + 'x'.repeat(550) + '\\techo END');
   const panel = renderApprovalLines([stored], 100, false, false).map((line) => line.trimStart()).join(' ');
-  assert.match(panel, /echo ready\\npwd\\r\\n/);
-  assert.match(panel, /\\techo END/);
+  assert.match(panel, /echo ready\\\\npwd\\\\r\\\\n/);
+  assert.match(panel, /\\\\techo END/);
+  const literalPanel = renderApprovalLines([{ ...stored, request: formatRequestSummary('run_command', { CommandLine: 'echo ready\\npwd' }) }], 100, false, false).map((line) => line.trimStart()).join(' ');
+  assert.notEqual(panel, literalPanel);
 });
 
 test('panel distinguishes line breaks from spaces in raw approval requests', () => {

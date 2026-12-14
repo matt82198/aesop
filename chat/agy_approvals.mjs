@@ -131,8 +131,8 @@ export function formatRequestSummary(toolName, args = {}) {
   if (lower === 'run_command' || lower === 'run_shell_command' || lower === 'shell' || lower === 'bash') {
     const cmd = a.CommandLine ?? a.command ?? a.cmd ?? '';
     const bypass = a.BypassSandbox === true ? ' [BypassSandbox]' : '';
-    // Escape literal backslashes first so a typed "\n" differs from a line break.
-    const cleanCmd = escapeApprovalText(String(cmd).replaceAll('\\', '\\\\'));
+    // escapeApprovalText escapes literal backslashes first so a typed "\n" differs from a line break.
+    const cleanCmd = escapeApprovalText(cmd);
     return cleanCmd ? `${name}${bypass}: ${cleanCmd}` : `${name}${bypass}`;
   }
   const pathArg = a.Path ?? a.TargetFile ?? a.AbsolutePath ?? a.path ?? a.file_path ?? a.url ?? a.Url;

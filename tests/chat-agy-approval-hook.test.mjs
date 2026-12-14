@@ -19,7 +19,7 @@ import {
   normalizeHookPayload,
   resolveApprovalRequest,
 } from '../chat/agy_approvals.mjs';
-import { displayedApprovalRows, renderFrame } from '../chat/render.mjs';
+import { displayedApprovalRows, escapeApprovalText, renderFrame } from '../chat/render.mjs';
 import {
   defaultDetectParentCommandLine,
   isHookMainModule,
@@ -39,12 +39,16 @@ test('file approvals distinguish whitespace, controls and literal escapes in the
   const paths = ['file', ' file ', '   ', 'a\nb', 'a\\nb', 'a\tb', 'a\x1b[31mb', '"\u202e\u200b\u0085'];
   const requests = paths.map((TargetFile) => formatRequestSummary('edit_file', { TargetFile }));
   assert.notEqual(requests[0], requests[1]);
+  const frames = [];
   for (const [i, request] of requests.entries()) {
     const encoded = request.slice('edit_file: '.length);
     assert.match(encoded, /^"[\x21-\x7e]*"$/);
     assert.equal(JSON.parse(encoded), paths[i]);
-    assert.ok(renderFrame({ pendingApprovals: [{ request }] }, { columns: 140, rows: 12 }).includes(request));
+    const frame = renderFrame({ pendingApprovals: [{ request }] }, { columns: 140, rows: 12 });
+    assert.ok(frame.includes(escapeApprovalText(request)));
+    frames.push(frame);
   }
+  assert.equal(new Set(frames).size, paths.length);
 });
 
 test('file approvals retain the full target for overflow refusal and audit', (t) => {

@@ -513,12 +513,19 @@ function frameLayout(state, opts = {}) {
   const unicode = opts.unicode === true;
   const agy = state.chrome === 'claude-agy';
   const footer = agy ? [] : classicLayout(state, columns, color, unicode);
+  const banner = agy ? [] : block('', '', `aesop ${VERSION} - chat (type /help for commands)`, columns, painter('bold', color));
   // The agy composer has three fixed rows plus input, hint and up to six boxed completions.
-  const reserved = agy
+  const baseReserved = agy
     ? 3 + (state.inputBuffer ?? '').split('\n').length + Number(!!state.hint) + (state.popup ? 8 : 0)
-    : footer.length;
-  const panel = approvalPanel(state.pendingApprovals, columns, color, unicode, rows - reserved);
-  return { columns, rows, color, unicode, agy, footer, panel };
+    : footer.length + banner.length;
+  const available = Math.max(0, rows - baseReserved);
+  const hasTranscript = Array.isArray(state.transcript) && state.transcript.length > 0;
+  const transcriptReserve = available > 3
+    ? Math.min(Math.max(2, Math.floor(available / 4)), available - 3)
+    : (hasTranscript ? Math.min(1, available) : 0);
+  const panelBudget = Math.max(0, available - transcriptReserve);
+  const panel = approvalPanel(state.pendingApprovals, columns, color, unicode, panelBudget);
+  return { columns, rows, color, unicode, agy, footer, banner, panel };
 }
 
 /** Same layout as the CLI frame. Hidden or partially visible requests are never selectable. */
@@ -537,12 +544,11 @@ export function displayedApprovalRows(state, opts) {
  * @returns {string}
  */
 export function renderFrame(state, opts) {
-  const { columns, rows, color, unicode, agy, footer, panel } = frameLayout(state, opts);
+  const { columns, rows, color, unicode, agy, footer, banner, panel } = frameLayout(state, opts);
   const approvals = panel.lines;
   if (agy) {
     return renderClaudeAgyFrame(state, { columns, rows, color, unicode, version: VERSION, approvalRows: approvals });
   }
-  const banner = block('', '', `aesop ${VERSION} - chat (type /help for commands)`, columns, painter('bold', color));
   const spinner = spinnerGlyph(state.status?.spinnerTick ?? 0);
   const header = [...banner, ...approvals];
   const room = rows - header.length - footer.length;

@@ -473,3 +473,80 @@ test('escape_approval_text_escapes_literal_backslashes_before_control_chars', as
     renderApprovalLines([{ request: 'echo a\\u0020\\u0020b' }], 100, false, false),
   );
 });
+
+function makePendingApprovals(count) {
+  return Array.from({ length: count }, (_, i) => ({
+    id: `req-${i + 1}`,
+    session: `sess-${i + 1}`,
+    cwd: '/w',
+    request: `run step ${i + 1}`,
+  }));
+}
+
+test('render_classic_frame_reserves_transcript_space_under_many_pending_approvals', async () => {
+  const { renderFrame, displayedApprovalRows } = await loadRender();
+  const state = makeState({
+    pendingApprovals: makePendingApprovals(25),
+    transcript: [{ role: 'system', text: 'approvals: could not publish answer (EACCES)' }],
+  });
+  const opts = { columns: 80, rows: 24, color: false };
+  const frame = renderFrame(state, opts);
+  const plain = stripAnsi(frame);
+
+  assert.ok(
+    plain.includes('approvals: could not publish answer'),
+    `expected transcript error to remain visible in 24x80 classic frame:\n${plain}`,
+  );
+  assert.ok(
+    plain.includes('Pending agy approvals (25)'),
+    `expected pending approvals header in frame:\n${plain}`,
+  );
+  assert.ok(
+    plain.includes('hidden'),
+    `expected overflow hidden marker for 25 approvals:\n${plain}`,
+  );
+
+  const visibleInFrame = plain
+    .split('\n')
+    .map((line) => line.match(/^  \[(\d+)\] /)?.[1])
+    .filter(Boolean)
+    .map(Number);
+  const displayed = Array.from(displayedApprovalRows(state, opts).keys());
+  assert.ok(visibleInFrame.length > 0, 'expected at least one visible approval row');
+  assert.deepEqual(displayed, visibleInFrame);
+});
+
+test('render_compact_classic_frame_reserves_transcript_space_under_many_pending_approvals', async () => {
+  const { renderFrame } = await loadRender();
+  const state = makeState({
+    pendingApprovals: makePendingApprovals(15),
+    transcript: [{ role: 'system', text: 'failed approval' }],
+  });
+  const frame = renderFrame(state, { columns: 80, rows: 10, color: false });
+  const plain = stripAnsi(frame);
+
+  assert.ok(
+    plain.includes('failed approval'),
+    `expected transcript line to remain visible in compact 10x80 classic frame:\n${plain}`,
+  );
+});
+
+test('render_claude_agy_frame_reserves_transcript_space_under_many_pending_approvals', async () => {
+  const { renderFrame } = await loadRender();
+  const state = makeState({
+    chrome: 'claude-agy',
+    pendingApprovals: makePendingApprovals(25),
+    transcript: [{ role: 'system', text: 'failed approval' }],
+  });
+  const frame = renderFrame(state, { columns: 80, rows: 24, color: false });
+  const plain = stripAnsi(frame);
+
+  assert.ok(
+    plain.includes('failed approval'),
+    `expected transcript line to remain visible in 24x80 claude-agy frame:\n${plain}`,
+  );
+  assert.ok(
+    plain.includes('Pending agy approvals (25)'),
+    `expected pending approvals alongside transcript in claude-agy frame:\n${plain}`,
+  );
+});
