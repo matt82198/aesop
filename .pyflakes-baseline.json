@@ -157,7 +157,6 @@
     "tools/multi_dispatch.py@FStringMissingPlaceholders": 2,
     "tools/otel_sink.py@UnusedImport": 1,
     "tools/remote_inbox.py@FStringMissingPlaceholders": 1,
-    "tools/remote_inbox.py@UndefinedName": 2,
     "tools/seated_shadow_adjudication.py@FStringMissingPlaceholders": 10,
     "tools/secret_scan.py@FStringMissingPlaceholders": 1,
     "tools/self_stats.py@FStringMissingPlaceholders": 2,

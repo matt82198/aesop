@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 r"""Poll GitHub issue comments for remote command dispatch (phone-to-orchestrator).
-INDEX: Poll GitHub issue comments for remote command dispatch (phone-to-orchestrator, outbound polling only); verifies repo-owner authorship via GitHub API; strict allowlist of 8 skill commands (/runwave, /power, /afk, etc.); idempotent tracking to prevent replay; appends to the orchestrator state inbox (state/ui-inbox.md) for pickup; posts reply comments for acknowledgment; audit log to state/REMOTE-DISPATCH.log; CLI: `--issue N [--dry-run] [--once]`; exit 0=success / 1=gh failure; designed for scheduled task execution (Windows task scheduler calling --once every 5-10 minutes); documented in docs/REMOTE-ACCESS.md
+INDEX: Poll owner comments on a GitHub issue for eight allowed commands. Validate AESOP_FLEET_STATE_DIR (default ./state) before polling. Append framed rows to ui-inbox.md under the shared lock, track processed IDs and log actions in that directory. Run with `--issue N [--dry-run] [--once]`. See docs/REMOTE-ACCESS.md.
 
 **SECURITY: Non-negotiable constraints**
 - Only comments from the repo owner are accepted; author verified from the API.
@@ -18,7 +18,7 @@ Behavior:
     - Polls the GitHub issue for new comments (outbound only, no inbound ports).
     - Verifies author from gh api (author_association == OWNER or user login matches owner).
     - Extracts commands: `/runwave`, `/power`, etc., or free text.
-    - Appends to $AESOP_FLEET_STATE_DIR/ui-inbox.md in format: "- [ISO-TS] text".
+    - Appends to $AESOP_FLEET_STATE_DIR/ui-inbox.md using the shared inbox row format.
     - Posts reply comment to acknowledge (executor command or rejected reason).
     - Logs all actions (accepted/rejected) to $AESOP_FLEET_STATE_DIR/REMOTE-DISPATCH.log.
     - Tracks last-seen comment ID to prevent replay on restart.
@@ -383,9 +383,9 @@ def main():
     args = parser.parse_args()
 
     # Validate state directory exists
-    if not CONDUCTOR3_STATE.exists():
+    if not FLEET_STATE.exists():
         print(
-            f"ERROR: State directory not found: {CONDUCTOR3_STATE}",
+            f"ERROR: State directory not found: {FLEET_STATE}",
             file=sys.stderr,
         )
         return 1

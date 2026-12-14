@@ -369,6 +369,15 @@ class TestSubmitInboxWire(unittest.TestCase):
             stack.enter_context(patch.object(mod, attr, val))
         return stack, inbox, seen, submit, inbox_drain
 
+    def test_remote_inbox_cli_polls_configured_state(self):
+        from unittest.mock import patch
+        from tools import remote_inbox
+        with patch.object(remote_inbox, "FLEET_STATE", self.tmp_path), patch.object(
+                remote_inbox, "process_comments", return_value=True) as poll, patch.object(
+                sys, "argv", ["remote_inbox.py", "--issue", "7", "--dry-run"]):
+            self.assertEqual(remote_inbox.main(), 0)
+            poll.assert_called_once_with(7, dry_run=True)
+
     def test_shared_lock_is_held_through_fsync_by_every_python_writer(self):
         from unittest.mock import patch
         from driver import worker_pool
