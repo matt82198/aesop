@@ -3,6 +3,7 @@
  *
  * Behaviour:
  *  - --help / -h prints the slash commands and returns 0 (no TTY needed);
+ *  - --agy-hooks-config prints the PreToolUse configuration as JSON;
  *  - any other flag (except --no-color) is a usage error (exit 2);
  *  - when stdin or stdout is not a terminal, nothing goes to stdout, exactly one line goes to
  *    stderr naming `aesop pipe`, and the exit code is 2. The decision comes from stdio/tty.mjs;
@@ -20,13 +21,14 @@
 
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
+import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import readline from 'node:readline';
 import { detectMode } from '../stdio/tty.mjs';
 import { PASTE_IDLE_MS, applyKey, createInputState, parseSlash } from './input.mjs';
 import { driverSource } from './driver_source.mjs';
 import { applyFeedEvent, feedPath, lastJobs, tailFeed } from './activity_feed.mjs';
-import { approvalDir, approvalLogPath, listPendingApprovals, resolveApprovalRequest, watchPendingApprovals } from './agy_approvals.mjs';
+import { approvalDir, approvalLogPath, listPendingApprovals, recommendedHooksConfig, resolveApprovalRequest, watchPendingApprovals } from './agy_approvals.mjs';
 import { PEER_COMMANDS, runPeerCommand, useReceiptLine } from './peer_bus.mjs';
 import { applyDefaultProvider, authLines, detectLines, harnessSource, listModelLines, loadRegistry, matchRoute, probeProvider, resolveSelection } from './harness.mjs';
 // Stdlib-only history store. A missing, unreadable or malformed file starts with empty history.
@@ -115,6 +117,8 @@ import { selectBackend } from './backends/orchestrator_source.mjs';
 const HELP_TEXT = [
   'aesop chat - interactive chat TUI (needs a terminal on stdin and stdout)',
   '',
+  '  --agy-hooks-config     print agy PreToolUse configuration as JSON',
+  '',
   'Slash commands:',
   '  /help                  list these commands',
   '  /status [all]          show the status board (first 40 rows, or all)',
@@ -186,6 +190,11 @@ export async function runChat({
     stdout.write(`${HELP_TEXT}\n`);
     return 0;
   }
+  if (argv.length === 1 && argv[0] === '--agy-hooks-config') {
+    const hookScriptPath = fileURLToPath(new URL('./agy_approval_hook.mjs', import.meta.url));
+    stdout.write(JSON.stringify(recommendedHooksConfig({ hookScriptPath }), null, 2) + '\n');
+    return 0;
+  }
   const unknown = argv.find((arg) => arg.startsWith('-') && arg !== '--no-color');
   if (unknown !== undefined) {
     stderr.write(`aesop chat: unknown option ${unknown} (try aesop chat --help)\n`);
@@ -195,7 +204,15 @@ export async function runChat({
     stderr.write('aesop chat needs an interactive terminal; use `aesop pipe` for piped streams\n');
     return 2;
   }
-  return runInteractive({ argv, stdin, stdout, env, source });
+  // Keep signing configuration out of backend options and spawned processes.
+  const { AESOP_AGY_APPROVAL_SIGNING_KEY_FILE: signingKey, ...chatEnv } = env;
+  const inherited = process.env.AESOP_AGY_APPROVAL_SIGNING_KEY_FILE;
+  if (inherited !== undefined) delete process.env.AESOP_AGY_APPROVAL_SIGNING_KEY_FILE;
+  try {
+    return await runInteractive({ argv, stdin, stdout, env: chatEnv, source, signingKey });
+  } finally {
+    if (inherited !== undefined) process.env.AESOP_AGY_APPROVAL_SIGNING_KEY_FILE = inherited;
+  }
 }
 
 /**
@@ -210,7 +227,7 @@ export function shouldEnterChat({ interactive, args = [], env = {} } = {}) {
   return args.includes('--chat-default') || env.AESOP_DEFAULT === 'chat';
 }
 
-function runInteractive({ argv, stdin, stdout, env, source }) {
+function runInteractive({ argv, stdin, stdout, env, source, signingKey }) {
   // Unset (or empty) AESOP_CHAT_HISTORY falls back to ~/.aesop/chat-history.json.
   const historyFile = env.AESOP_CHAT_HISTORY || join(os.homedir(), '.aesop', 'chat-history.json');
   const history = loadHistory(historyFile);
@@ -388,7 +405,15 @@ function runInteractive({ argv, stdin, stdout, env, source }) {
       const idOrIndex = sp === -1 ? rawArg : rawArg.slice(0, sp);
       const reason = sp === -1 ? '' : rawArg.slice(sp + 1).trim();
       const decision = slash.command === 'approve' ? 'allow' : 'deny';
-      const res = resolveApprovalRequest({ idOrIndex, decision, reason, displayedRowMap: currentApprovalRowMap, env });
+      let res;
+      try {
+        res = resolveApprovalRequest({
+          idOrIndex, decision, reason, displayedRowMap: currentApprovalRowMap,
+          env: { ...env, AESOP_AGY_APPROVAL_SIGNING_KEY_FILE: signingKey },
+        });
+      } catch (error) {
+        res = { ok: false, error: 'approvals: could not publish answer (' + (error.code || 'write error') + ')' };
+      }
       syncApprovals(listPendingApprovals({ env }));
       if (!res.ok) {
         sys(res.error);
@@ -479,7 +504,9 @@ function runInteractive({ argv, stdin, stdout, env, source }) {
     // the request (H-R21); the pipe backend keeps the hint-then-quit behaviour.
     let turnAbort = null;
     const submit = (line) => {
-      const slash = harness && matchRoute(registry, line) ? null : parseSlash(line);
+      const parsed = parseSlash(line);
+      const localApproval = ['approvals', 'approve', 'deny'].includes(parsed?.command);
+      const slash = !localApproval && harness && matchRoute(registry, line) ? null : parsed;
       if (
         slash &&
         !slash.error &&
@@ -499,7 +526,7 @@ function runInteractive({ argv, stdin, stdout, env, source }) {
         if (failure) notice = `history not saved: ${failure}`;
       }
       // Agy approval commands run immediately (never queued behind a slow LLM turn or sent to backend.source).
-      if (slash && !slash.error && (slash.command === 'approvals' || slash.command === 'approve' || slash.command === 'deny')) {
+      if (localApproval) {
         approvalCommand(slash);
         if (notice) {
           session.state.transcript.push({ role: 'system', text: notice });

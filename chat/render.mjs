@@ -443,7 +443,20 @@ function approvalPanel(pendingApprovals, columns, color, unicode, budget) {
     const dir = escapeApprovalText(req.cwd || '?');
     const cmd = escapeApprovalText(req.request || req.tool || '?');
     const row = `session=${session} dir=${dir} ${sep} ${cmd}`;
-    const wrapped = block(`  ${num}`, ' '.repeat(2 + num.length), row, columns, painter('cyan', color));
+    // The word wrapper can drop runs of spaces. Spell those and trailing
+    // spaces explicitly, then mark hard continuations in the reserved gutter
+    // so only an unmarked line break stands for a single space.
+    const text = row.replace(/ {2,}| $/g, (spaces) => '\\u0020'.repeat(spaces.length));
+    const prefix = '  ' + num;
+    const indent = ' '.repeat(prefix.length);
+    const paint = painter('cyan', color);
+    let offset = 0;
+    const wrapped = wrapText(text, Math.max(1, columns - prefix.length)).map((part, index) => {
+      const boundary = index > 0 && text[offset] === ' ';
+      if (boundary) offset += 1;
+      offset += part.length;
+      return paint((index === 0 ? prefix : boundary ? indent : '  +'.padEnd(prefix.length)) + part);
+    });
     const remaining = pendingApprovals.length - i;
     // Reserve an overflow line if more requests follow. Never show just a command tail.
     if (columns <= 2 + num.length || lines.length + wrapped.length + Number(remaining > 1) > budget) {

@@ -94,8 +94,8 @@ export function tokenizeCommandLine(cmdline) {
 
 function isHeadlessAgySingleLine(cmdline) {
   const tokens = tokenizeCommandLine(cmdline);
-  if (tokens.length === 0) return false;
-  if (!/^(?:.*[\\/])?agy(?:\.exe)?$/i.test(tokens[0])) return false;
+  if (tokens.length === 0) return null;
+  if (!/^(?:.*[\\/])?agy(?:\.exe)?$/i.test(tokens[0])) return null;
   let seenFirstPositional = false;
   for (let i = 1; i < tokens.length; i += 1) {
     const tok = tokens[i];
@@ -128,13 +128,17 @@ function isHeadlessAgySingleLine(cmdline) {
 }
 
 /**
- * Returns true when an ancestor command line indicates non-interactive / headless agy execution
+ * Returns true when the nearest agy command line indicates non-interactive / headless agy execution
  * (`agy -p`, `--print`, `--prompt`, `--dangerously-skip-permissions`, `--mode auto`, or `agy acp`).
  */
 export function isHeadlessAgyCommandLine(cmdline) {
-  return String(cmdline ?? '')
-    .split(/\r?\n/)
-    .some((line) => isHeadlessAgySingleLine(line.trim()));
+  // Only the platform probe knows process boundaries. A quoted argument
+  // may contain a newline followed by what looks like a new invocation.
+  for (const line of Array.isArray(cmdline) ? cmdline : [cmdline]) {
+    const headless = isHeadlessAgySingleLine(line);
+    if (headless !== null) return headless;
+  }
+  return false;
 }
 
 function absoluteScopePath(rawPath, cwd = '') {
