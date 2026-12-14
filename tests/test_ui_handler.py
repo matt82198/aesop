@@ -372,7 +372,7 @@ class TestSubmitInboxWire(unittest.TestCase):
     def test_shared_lock_is_held_through_fsync_by_every_python_writer(self):
         from unittest.mock import patch
         from driver import worker_pool
-        from event_store import store
+        from tools.event_store import store
         from tools import remote_inbox
         stack, inbox, _, submit, _ = self._wire_env()
         env = {key: str(self.tmp_path) for key in ("HOME", "USERPROFILE", "AESOP_CONDUCTOR_HOME")}

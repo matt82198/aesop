@@ -4,9 +4,9 @@ from datetime import date
 from contextlib import contextmanager
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 try:
-    from event_store.store import LOCK_NAME, StoreError, _append_lock
+    from tools.event_store.store import LOCK_NAME, StoreError, _append_lock
 finally:
     sys.path.pop(0)
 
