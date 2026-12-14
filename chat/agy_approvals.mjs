@@ -14,7 +14,7 @@
  * @module chat/agy_approvals
  */
 
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import {
   appendFileSync,
   existsSync,
@@ -198,6 +198,11 @@ export function normalizeHookPayload(payload, {
     bypassSandbox: args.BypassSandbox === true,
     request: formatRequestSummary(tool, args),
   };
+}
+
+/** Bind the answer to the entire normalized record as serialized in the queue. */
+export function approvalRequestDigest(request) {
+  return createHash('sha256').update(JSON.stringify(request)).digest('hex');
 }
 
 export function atomicWriteJson(targetPath, data) {

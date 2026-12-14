@@ -14,6 +14,7 @@ import {
   answersDirOf,
   appendAuditEntry,
   approvalDir,
+  approvalRequestDigest,
   atomicWriteJson,
   listPendingApprovals,
   pendingDirOf,
@@ -55,10 +56,11 @@ function selectApproval(key, pending, rows, decision) {
   }
   let rowIndex;
   if (!key) {
-    if (rows.size !== 1) {
+    if (pending.length !== 1) {
       const verb = decision === 'allow' ? '/approve' : '/deny';
-      return { ok: false, error: `approvals: multiple pending requests (${rows.size}); specify ${verb} <#|id>` };
+      return { ok: false, error: `approvals: multiple pending requests (${pending.length}); specify ${verb} <#|id>` };
     }
+    if (rows.size !== 1) return stale;
     rowIndex = rows.keys().next().value;
   } else if (/^\d+$/.test(key)) {
     rowIndex = Number(key);
@@ -131,6 +133,7 @@ export function resolveApprovalRequest({
       version: APPROVAL_SCHEMA_VERSION,
       id: target.id,
       session: target.session,
+      requestDigest: approvalRequestDigest(target),
       decision,
       reason: finalReason,
       ts,

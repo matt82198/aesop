@@ -24,6 +24,7 @@ import {
   answersDirOf,
   appendAuditEntry,
   approvalDir,
+  approvalRequestDigest,
   classifyApprovalScope,
   DEFAULT_APPROVAL_TIMEOUT_MS,
   DEFAULT_HOOK_TIMEOUT_SEC,
@@ -132,11 +133,15 @@ function defaultDetectParentCommandLine(remainingMs) {
       }
     }
     if (process.platform === 'darwin') {
+      // Share half the remaining budget across all ancestors, leaving time to queue.
+      const lookupDeadline = Date.now() + Math.floor(remainingMs / 2);
       let pid = process.ppid;
       for (let i = 0; i < 6 && pid > 1; i += 1) {
+        const timeout = Math.min(1500, lookupDeadline - Date.now());
+        if (timeout <= 0) break;
         const out = execFileSync('ps', ['-o', 'ppid=,args=', '-p', String(pid)], {
           encoding: 'utf8',
-          timeout: 1500,
+          timeout,
         }).trim();
         const m = out.match(/^(\d+)\s+(.*)$/s);
         if (!m) break;
@@ -314,6 +319,11 @@ export async function runApprovalHook({
     }
     if (result.data.id !== req.id) {
       return deny('aesop agy approval hook: answer id mismatch (default deny)', {
+        id: req.id, session: req.session, cwd: req.cwd, tool: req.tool, request: req.request, source: 'error',
+      });
+    }
+    if (result.data.session !== req.session || result.data.requestDigest !== approvalRequestDigest(req)) {
+      return deny('aesop agy approval hook: answer does not match original request (default deny)', {
         id: req.id, session: req.session, cwd: req.cwd, tool: req.tool, request: req.request, source: 'error',
       });
     }

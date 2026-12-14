@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import {
+  approvalRequestDigest,
   enqueueApprovalRequest,
   formatRequestSummary,
   listPendingApprovals,
@@ -124,6 +125,10 @@ test('CLI flushes a buffered denial before exiting', async (t) => {
   assert.equal(result.json?.decision, 'deny');
 });
 
+function allowAnswer(req) {
+  return { id: req.id, session: req.session, requestDigest: approvalRequestDigest(req), decision: 'allow' };
+}
+
 for (const persistent of [false, true]) {
   test(`answer lock ${persistent ? 'denies at deadline' : 'retries on a later poll'}`, async (t) => {
     const dir = freshDir();
@@ -148,7 +153,7 @@ for (const persistent of [false, true]) {
     assert.ok(await waitUntil(() => listPendingApprovals({ env }).length === 1));
     const [req] = listPendingApprovals({ env });
     mkdirSync(join(dir, 'answers'), { recursive: true });
-    writeFileSync(join(dir, 'answers', `${req.id}.json`), JSON.stringify({ id: req.id, decision: 'allow' }));
+    writeFileSync(join(dir, 'answers', `${req.id}.json`), JSON.stringify(allowAnswer(req)));
     const result = await hook;
     assert.equal(result.code, 0, result.stderr);
     assert.equal(result.json?.decision, persistent ? 'deny' : 'allow');
@@ -156,17 +161,40 @@ for (const persistent of [false, true]) {
   });
 }
 
-for (const problem of ['invalid UTF-8', 'missing id']) {
+for (const field of ['session', 'command']) {
+  test(`a refreshed approval for a replaced ${field} cannot authorize the waiting hook`, async (t) => {
+    const dir = freshDir();
+    t.after(() => safeRm(dir));
+    const env = hookEnv(dir);
+    const hook = runApprovalHook({ stdinText: JSON.stringify(makePayload()), env });
+    const [req] = listPendingApprovals({ env });
+    const replacement = field === 'session'
+      ? { ...req, session: 'other-session' }
+      : { ...req, command: 'pwd', request: 'run_command [BypassSandbox]: pwd' };
+    enqueueApprovalRequest(replacement, { env });
+    const displayedRowMap = displayedApprovalRows({ pendingApprovals: listPendingApprovals({ env }) }, { columns: 140, rows: 24 });
+    assert.equal(resolveApprovalRequest({ env, displayedRowMap, decision: 'allow' }).ok, true);
+    assert.equal((await hook).decision, 'deny');
+    const denial = readAuditEntries(dir).at(-1);
+    assert.equal(denial.answer, 'deny');
+    assert.equal(denial.session, req.session);
+    assert.equal(denial.request, req.request);
+  });
+}
+
+for (const problem of ['invalid UTF-8', 'missing id', 'wrong session', 'missing digest']) {
   test(`an allow answer with ${problem} is denied`, async (t) => {
     const dir = freshDir();
     t.after(() => safeRm(dir));
     const env = hookEnv(dir);
     const hook = runApprovalHook({ stdinText: JSON.stringify(makePayload()), env });
     const [req] = listPendingApprovals({ env });
-    const answer = problem === 'missing id'
-      ? '{"decision":"allow"}'
-      : Buffer.from(`{"id":"${req.id}","decision":"allow","reason":"\xff"}`, 'latin1');
-    writeFileSync(join(dir, 'answers', `${req.id}.json`), answer);
+    const answer = allowAnswer(req);
+    if (problem === 'missing id') delete answer.id;
+    if (problem === 'wrong session') answer.session = 'other-session';
+    if (problem === 'missing digest') delete answer.requestDigest;
+    if (problem === 'invalid UTF-8') answer.reason = '\xff';
+    writeFileSync(join(dir, 'answers', `${req.id}.json`), JSON.stringify(answer), 'latin1');
     assert.equal((await hook).decision, 'deny');
     assert.equal(readAuditEntries(dir)[0]?.answer, 'deny');
   });
@@ -231,7 +259,7 @@ test('timeout_and_malformed_input_default_to_deny_with_exit_0_and_audit_log', as
       assert.equal(await waitUntil(() => listPendingApprovals({ env: env2 }).length === 1), true);
       const [req] = listPendingApprovals({ env: env2 });
       mkdirSync(join(dir2, 'answers'), { recursive: true });
-      writeFileSync(join(dir2, 'answers', `${req.id}.json`), JSON.stringify({ id: req.id, decision: 'bogus' }), 'utf8');
+      writeFileSync(join(dir2, 'answers', `${req.id}.json`), JSON.stringify({ id: req.id, session: req.session, requestDigest: approvalRequestDigest(req), decision: 'bogus' }), 'utf8');
       const res = await hookRun;
       assert.equal(res.decision, 'deny');
     } finally {
@@ -266,7 +294,7 @@ test('deadline_expiry_rejects_late_allow_answer_file', async () => {
     assert.equal(await waitUntil(() => listPendingApprovals({ env, nowMs: 1000 }).length === 1), true);
     const [req] = listPendingApprovals({ env, nowMs: 1000 });
     mkdirSync(join(dir, 'answers'), { recursive: true });
-    writeFileSync(join(dir, 'answers', `${req.id}.json`), JSON.stringify({ id: req.id, decision: 'allow', reason: 'too late' }), 'utf8');
+    writeFileSync(join(dir, 'answers', `${req.id}.json`), JSON.stringify({ id: req.id, session: req.session, requestDigest: approvalRequestDigest(req), decision: 'allow', reason: 'too late' }), 'utf8');
     tick = req.expiresAtMs + 50;
     const res = await hookPromise;
     assert.equal(res.decision, 'deny');
@@ -368,4 +396,31 @@ test('a slow Windows ancestor lookup leaves time to queue before the approval de
   assert.equal(result.json?.decision, 'deny');
   assert.match(result.json.reason, /timed out/i);
   assert.deepEqual(listPendingApprovals({ env }), []);
+});
+
+test('Darwin ps calls share one deadline and stop before consuming the approval budget', async (t) => {
+  const dir = freshDir();
+  t.after(() => safeRm(dir));
+  const env = hookEnv(dir, `
+    import cp from 'node:child_process';
+    import { syncBuiltinESMExports } from 'node:module';
+    process.argv.push('--runner-timeout-sec=2');
+    Object.defineProperty(process, 'platform', { value: 'darwin' });
+    Object.defineProperty(process, 'ppid', { value: 555 });
+    let clock = Date.now();
+    Date.now = () => clock;
+    cp.execFileSync = (cmd, args, { timeout }) => {
+      process.stderr.write(cmd + ':' + timeout + '\\n');
+      clock += Math.min(300, timeout);
+      return (Number(args.at(-1)) - 1) + ' sh';
+    };
+    syncBuiltinESMExports();
+  `);
+  env.AESOP_AGY_PARENT_CMDLINE = '';
+  env.AESOP_AGY_APPROVAL_TIMEOUT_MS = '1000';
+  const result = await spawnHook(JSON.stringify(makePayload()), env);
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(result.stderr.match(/ps:\d+/g), ['ps:500', 'ps:200']);
+  assert.equal(result.json?.decision, 'deny');
+  assert.equal(readAuditEntries(dir)[0]?.source, 'timeout');
 });

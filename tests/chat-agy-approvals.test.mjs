@@ -439,6 +439,8 @@ for (const [name, idOrIndex, snapshot] of [
   ['bare approval with empty IDs', '', { displayedIds: [] }],
   ['bare approval with empty object', '', { displayedRowMap: {} }],
   ['bare approval with empty Map', '', { displayedRowMap: new Map() }],
+  ['bare approval with a stale row', '', { displayedRowMap: { 7: 'req-gone' } }],
+  ['bare approval with duplicate rows', '', { displayedRowMap: { 7: 'req-visible', 8: 'req-visible' } }],
   ['exact ID outside snapshot', 'req-visible', { displayedRowMap: {} }],
   ['ID prefix outside snapshot', 'req-vis', { displayedIds: ['req-gone'] }],
   ['session prefix outside snapshot', 'sess-aaaa', { displayedRowMap: { 1: 'req-gone' } }],
@@ -452,6 +454,18 @@ for (const [name, idOrIndex, snapshot] of [
     assert.deepEqual(readAuditEntries(dir), []);
   });
 }
+
+test('bare approval refuses a second pending request outside the displayed snapshot', (t) => {
+  const { dir, req, answer } = pendingFixture(t);
+  const options = { dir, decision: 'allow', displayedRowMap: { 7: req } };
+  enqueueApprovalRequest({ ...req, id: 'req-other' }, { dir });
+  const result = resolveApprovalRequest(options);
+  assert.equal(result.ok, false);
+  assert.match(result.error, /multiple pending requests \(2\)/);
+  assert.equal(existsSync(answer), false);
+  assert.equal(listPendingApprovals({ dir }).length, 2);
+  assert.equal(resolveApprovalRequest({ ...options, idOrIndex: '7' }).entry.id, req.id);
+});
 
 for (const key of ['req-visible', 'req-vis']) {
   test('report stable displayed row for ' + key, (t) => {
