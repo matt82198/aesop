@@ -432,8 +432,7 @@ def _ingest_locked(jsonl_path, state_dir: Path, max_bytes: int = 0, max_events: 
                     _append_lifecycle(api, record, event_id, seen_lifecycle, result)
             if contiguous:
                 cursor = end
-        if cand_quarantine:
-            result["quarantined"] = _quarantine_locked(quarantine_path, fid, prev_fid, str(jsonl_path), cand_quarantine)
+        result["quarantined"] = _quarantine_locked(quarantine_path, fid, prev_fid, str(jsonl_path), cand_quarantine)
         result["cursor"] = cursor
         if (cursor != cur_doc.get("offset")) or (fid != prev_fid) or ("offset" not in cur_doc):
             _write_cursor(cursor_path, cursor, str(jsonl_path), fid)

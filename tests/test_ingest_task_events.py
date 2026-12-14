@@ -474,6 +474,10 @@ class TaskEventIngestLeaseLivenessTests(unittest.TestCase):
         with mock.patch.object(ite, "_os_lock", side_effect=lambda p, *a, **kw: (locks.append(Path(p).name), orig_lock(p, *a, **kw))[1]), mock.patch.object(ite, "_quarantined_keys", side_effect=lambda p: (time.sleep(0.1), orig_qk(p))[1]), concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             res = [f.result() for f in [pool.submit(lambda s: (bar.wait(), ite.ingest(qj, s))[1], d) for d in (sa, sb)]]
         self.assertEqual((sum(r["quarantined"] for r in res), ite._quarantine_count(qp), locks.count(qp.name)), (1, 1, 2))
+    def test_corrupt_quarantine_fails_closed_on_valid_batch(self):
+        self.jsonl.write_text(_rec("v1", "general-purpose") + "\n", encoding="utf-8"); ite._quarantine_path(self.jsonl).write_text("{torn\n", encoding="utf-8")
+        with self.assertRaises(json.JSONDecodeError): ite.ingest(self.jsonl, self.state)
+        self.assertEqual((ite._read_cursor(self.state / ite.CURSOR_FILENAME), self._run_cli().returncode), (0, ite.EXIT_FAIL_CLOSED))
 
 
 if __name__ == "__main__":
