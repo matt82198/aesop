@@ -73,7 +73,7 @@ def _as_text(value):
     return value
 
 
-def run_shell_bounded(command, cwd=None, timeout_s=120.0):
+def run_shell_bounded(command, cwd=None, timeout_s=120.0, shell=True):
     """Run `command` through the platform shell, hard-bounded by timeout_s.
 
     Returns CommandResult. On timeout: exit 124, partial output preserved,
@@ -91,7 +91,7 @@ def run_shell_bounded(command, cwd=None, timeout_s=120.0):
         proc = subprocess.Popen(
             command,
             cwd=cwd,
-            shell=True,
+            shell=shell,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,

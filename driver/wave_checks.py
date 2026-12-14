@@ -1,16 +1,10 @@
 """Machine-readable facts for wave integration, repair routing, and Git reports."""
-import argparse
+import argparse, json, os, re, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
-import json
-import os
 from pathlib import Path
-import re
-import subprocess
-import sys
 from urllib.parse import unquote
 
-TOOLS = Path(__file__).resolve().parents[1] / "tools"
-sys.path.insert(0, str(TOOLS))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from receipt_common import judge_shard_count
 
 if __package__:
@@ -18,32 +12,32 @@ if __package__:
 else:
     from proc_util import run_shell_bounded
 
-# Only recognize a direct runner invocation. Shell pipelines and wrappers have
-# their own exit semantics and require an explicit shardMode on the item.
+# Only recognize a direct runner invocation (optionally quoted tokens, no shell chains/pipes).
 SHARD_COMMAND = re.compile(
-    r"(?:python(?:3(?:\.\d+)?)?|py(?: -3)?)\s+(?:\./)?tools/ci_shard_runner\.py"
-    r"\s+\d+\s+\d+(?:\s+[A-Za-z0-9_./=-]+)*"
+    r"(?:([\"']?)(?:(?:[A-Za-z0-9_.:/\\-]*[/\\])?python(?:3(?:\.\d+)?)?(?:\.exe)?|py)\1(?:[ \t]+([\"']?)-3\2)?)"
+    r"[ \t]+([\"']?)(?:\.[/\\])?tools[/\\]ci_shard_runner\.py\3[ \t]+([\"']?)\d+\4[ \t]+([\"']?)\d+\5"
+    r"(?:[ \t]+([\"']?)[A-Za-z0-9_.:/\\=-]+\6)*"
 )
 OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
-_SCRUBBED_GIT_ENV = frozenset({
-    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
-    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX",
-})
+_SCRUBBED_GIT_ENV = frozenset({"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+                               "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX"})
+
+
+def _req(cond, msg):
+    if not cond:
+        raise ValueError(msg)
 
 
 def shard_facts(stdout, exit_code, mode, expected=None):
-    if mode not in ("unittest", "pytest"):
-        raise ValueError("unknown shard mode")
-    if expected is not None and (type(expected) is not int or expected < 0):
-        raise ValueError("expectedTests must be a nonnegative integer")
+    _req(mode in ("unittest", "pytest"), "unknown shard mode")
+    _req(expected is None or (type(expected) is int and expected >= 0), "expectedTests must be a nonnegative integer")
     code, reason, record = judge_shard_count(stdout, mode == "pytest")
     if expected is not None and record and record[1] != expected:
-        reason = "completion record disagrees with collection count"
-        code = 1
+        reason, code = "completion record disagrees with collection count", 1
     green = exit_code == 0 and code == 0
-    return {"green": green, "passed": record[2] if green else None,
-            "skipped": record[3] if green else None, "failed": 0 if green else None,
-            "exitCode": exit_code, "reason": (f"process exited {exit_code}" if exit_code else reason)}
+    return {"green": green, "passed": record[2] if green else None, "skipped": record[3] if green else None,
+            "failed": 0 if green else None, "exitCode": exit_code,
+            "reason": f"process exited {exit_code}" if exit_code else reason}
 
 
 def run_item_gate(driver, item, cwd):
@@ -52,17 +46,20 @@ def run_item_gate(driver, item, cwd):
     if "shardMode" not in item and not SHARD_COMMAND.fullmatch(command.strip()):
         return result, None
     mode = item.get("shardMode", "pytest" if "PYTEST_TIMEOUT" in os.environ else "unittest")
-    facts = shard_facts(result.stdout, result.exit_code, mode, item.get("expectedTests"))
-    return result, facts
+    return result, shard_facts(result.stdout, result.exit_code, mode, item.get("expectedTests"))
 
 
 def owner_paths(log, items):
+    _req(isinstance(items, list), "items must be an array")
     owners = {}
     for item in items:
-        for path in item.get("ownsFiles", []):
+        _req(isinstance(item, dict) and isinstance(item.get("slug"), str) and item["slug"], "owner item must have nonempty slug")
+        owns = item.get("ownsFiles", [])
+        _req(isinstance(owns, list) and all(isinstance(p, str) for p in owns), "ownsFiles must be an array of strings")
+        for path in owns:
             owners.setdefault(path.replace("\\", "/"), set()).add(item["slug"])
     # Bound attribution to one failing node, the scope proved by the replay.
-    nodes = re.findall(r"^FAILED ([^\r\n]+?\.py)::([^\s]+)", log, re.M)
+    nodes = re.findall(r"^FAILED ([^\r\n]+?\.py)::([^\r\n]+?)(?:[ \t]+-[ \t]+[^\r\n]*)?\r?$", log, re.M)
     if len(set(nodes)) != 1:
         return []
     paths = [nodes[0][0], *re.findall(r"^([A-Za-z0-9_./\\-]+\.py):\d+:", log, re.M)]
@@ -73,8 +70,7 @@ def owner_paths(log, items):
 
 def git_output(repo, *args):
     env = {k: v for k, v in os.environ.items() if k not in _SCRUBBED_GIT_ENV}
-    return subprocess.run(["git", "-C", str(repo), *args], check=True, env=env,
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20).stdout
+    return subprocess.run(["git", "-C", str(repo), *args], check=True, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20).stdout
 
 
 def repo_head(repo):
@@ -86,16 +82,11 @@ def repo_head(repo):
 
 
 def git_facts(repo, base, head):
-    if not OID.fullmatch(head or "") or (base is not None and not OID.fullmatch(base)):
-        raise ValueError("expected full commit object ID")
-    if git_output(repo, "cat-file", "-t", head).strip() != b"commit":
-        raise ValueError("head must identify a commit")
+    _req(OID.fullmatch(head or "") and (base is None or OID.fullmatch(base)), "expected full commit object ID")
+    _req(git_output(repo, "cat-file", "-t", head).strip() == b"commit", "head must identify a commit")
     headers = git_output(repo, "cat-file", "-p", head).partition(b"\n\n")[0]
     parents = re.findall(rb"^parent ([0-9a-f]+)$", headers, re.M)
-    if parents:
-        names = git_output(repo, "diff", "--no-renames", "--name-only", "-z", parents[0].decode("ascii"), head)
-    else:
-        names = git_output(repo, "ls-tree", "-r", "--name-only", "-z", head)
+    names = git_output(repo, "diff", "--no-renames", "--name-only", "-z", parents[0].decode("ascii"), head) if parents else git_output(repo, "ls-tree", "-r", "--name-only", "-z", head)
     count = None
     if base is not None:
         git_output(repo, "merge-base", "--is-ancestor", base, head)
@@ -106,10 +97,7 @@ def git_facts(repo, base, head):
 
 def item_self_check(item, root, run_command=run_shell_bounded):
     """Execute the manifest command and verify the build report against the write root."""
-    cwd = root / item.get("workDir", ".")
-    files = item.get("filesWritten")
-    missing = []
-    error = None
+    cwd, files, missing, error = root / item.get("workDir", "."), item.get("filesWritten"), [], None
     try:
         code = run_command(item["selfCheckCmd"], cwd=str(cwd)).exit_code
     except (OSError, subprocess.SubprocessError) as exc:
@@ -132,18 +120,18 @@ def self_check_passed(facts):
 
 
 def _manifest_owners(manifest):
-    if not isinstance(manifest, dict):
-        raise ValueError("manifest must be a JSON object")
+    _req(isinstance(manifest, dict), "manifest must be a JSON object")
     rows = manifest["owners"] if "owners" in manifest else manifest["items"]
-    if not isinstance(rows, list):
-        raise ValueError("owners must be an array")
+    _req(isinstance(rows, list), "owners must be an array")
     return rows
 
 
 def grade_suite(process, command, manifest):
     """Grade one command independently of other commands in the batch."""
-    if SHARD_COMMAND.fullmatch(command.strip()):
-        suite = shard_facts(process.stdout, process.exit_code, "pytest" if "PYTEST_TIMEOUT" in os.environ else "unittest")
+    shard_mode = manifest.get("integrationShardMode") if isinstance(manifest, dict) else None
+    if shard_mode is not None or SHARD_COMMAND.fullmatch(command.strip()):
+        mode = shard_mode if shard_mode is not None else ("pytest" if "PYTEST_TIMEOUT" in os.environ else "unittest")
+        suite = shard_facts(process.stdout, process.exit_code, mode)
     else:
         suite = {"green": process.exit_code == 0, "exitCode": process.exit_code, "passed": None, "failed": None}
     if suite["green"]:
@@ -153,43 +141,41 @@ def grade_suite(process, command, manifest):
 
 
 def batch_self_checks(manifest, bash=None):
-    if not isinstance(manifest, dict):
-        raise ValueError("manifest must be a JSON object")
-    if "owners" in manifest and not isinstance(manifest["owners"], list):
-        raise ValueError("owners must be an array")
+    _req(isinstance(manifest, dict), "manifest must be a JSON object")
+    _req(bash is None or (isinstance(bash, str) and bash.strip()), "bash must be a nonempty executable path")
+    _req("owners" not in manifest or isinstance(manifest["owners"], list), "owners must be an array")
+    _req("integrationShardMode" not in manifest or manifest["integrationShardMode"] in ("unittest", "pytest"), "integrationShardMode must be unittest or pytest")
     commands = manifest.get("integrationCmds")
     if "integrationCmds" in manifest:
-        if "integrationCmd" in manifest or not isinstance(commands, list) or not commands:
-            raise ValueError("supply one integrationCmd or a nonempty integrationCmds array")
-        if not all(isinstance(cmd, str) and cmd.strip() for cmd in commands):
-            raise ValueError("integrationCmds entries must be nonempty strings")
-        if not isinstance(manifest.get("owners"), list):
-            raise ValueError("integrationCmds requires an owners array")
-    if "integrationCmd" in manifest and (not isinstance(manifest["integrationCmd"], str) or not manifest["integrationCmd"].strip()):
-        raise ValueError("integrationCmd must be a nonempty string")
-    root = Path(manifest["workDir"]).resolve(strict=True)
-    items = manifest["items"]
-    slugs = [item["slug"] for item in items]
-    if (not all(isinstance(s, str) and s for s in slugs) or len(set(slugs)) != len(items)
-            or not all(isinstance(i["selfCheckCmd"], str) and i["selfCheckCmd"].strip() for i in items)):
-        raise ValueError("self-checks require unique manifest slugs and nonempty commands")
+        _req("integrationCmd" not in manifest and isinstance(commands, list) and commands, "supply one integrationCmd or a nonempty integrationCmds array")
+        _req(all(isinstance(cmd, str) and cmd.strip() for cmd in commands), "integrationCmds entries must be nonempty strings")
+        _req(isinstance(manifest.get("owners"), list), "integrationCmds requires an owners array")
+    _req("integrationCmd" not in manifest or (isinstance(manifest["integrationCmd"], str) and manifest["integrationCmd"].strip()), "integrationCmd must be a nonempty string")
+    workdir, items = manifest.get("workDir"), manifest.get("items")
+    _req(isinstance(workdir, str) and workdir.strip(), "workDir must be a nonempty string")
+    _req(isinstance(items, list) and all(isinstance(i, dict) for i in items), "items must be an array of objects")
+    _req(items or "integrationCmd" in manifest or commands is not None, "batch manifest has no checks to evaluate")
+    root = Path(workdir).resolve(strict=True)
+    slugs = [i.get("slug") for i in items]
+    _req(not any(not isinstance(s, str) or not s for s in slugs) and len(set(slugs)) == len(items)
+         and not any(not isinstance(i.get("selfCheckCmd"), str) or not i["selfCheckCmd"].strip() for i in items),
+         "self-checks require unique manifest slugs and nonempty commands")
     post = manifest.get("postBuild")
-    if "postBuild" in manifest and (not isinstance(post, dict) or not isinstance(post.get("cmd"), str) or not post["cmd"].strip()
-            or not isinstance(post.get("afterItems"), list) or not post["afterItems"]
-            or any(not isinstance(s, str) or s not in set(slugs) for s in post["afterItems"])):
-        raise ValueError("postBuild requires nonempty cmd and known afterItems slugs")
+    _req("postBuild" not in manifest or (isinstance(post, dict) and isinstance(post.get("cmd"), str) and post["cmd"].strip()
+         and isinstance(post.get("afterItems"), list) and post["afterItems"]
+         and not any(not isinstance(s, str) or s not in set(slugs) for s in post["afterItems"])),
+         "postBuild requires nonempty cmd and known afterItems slugs")
+
     def run(command, cwd, timeout_s=120):
-        return run_shell_bounded([bash, "-c", command] if bash else command, cwd=cwd, timeout_s=timeout_s)
+        return run_shell_bounded([bash, "-c", command], cwd=cwd, timeout_s=timeout_s, shell=False) if bash else run_shell_bounded(command, cwd=cwd, timeout_s=timeout_s)
 
     with ThreadPoolExecutor() as pool:
         futures = {item["slug"]: pool.submit(item_self_check, item, root, run) for item in items}
         checks = {slug: {"slug": slug, **future.result()} for slug, future in futures.items()}
     post_exit = run(post["cmd"], cwd=str(root), timeout_s=900).exit_code if (post and all(self_check_passed(checks[s]) for s in post["afterItems"])) else None
     result = {"checks": checks, "postBuildExit": post_exit}
-
     def run_suite(command):
         return grade_suite(run(command, cwd=str(root), timeout_s=900), command, manifest)
-
     if commands is not None:
         first = [run_suite(commands[0])]
         with ThreadPoolExecutor() as pool:
@@ -203,36 +189,24 @@ def batch_self_checks(manifest, bash=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    shard = sub.add_parser("shard")
-    shard.add_argument("--log", required=True, type=Path)
-    shard.add_argument("--exit-code", required=True, type=int)
-    shard.add_argument("--mode", choices=["unittest", "pytest"],
-                       default="pytest" if "PYTEST_TIMEOUT" in os.environ else "unittest")
-    shard.add_argument("--expected", type=int)
-    git = sub.add_parser("git")
-    git.add_argument("--repo", default=".")
-    git.add_argument("--base")
-    git.add_argument("--head", required=True)
-    owners = sub.add_parser("owners")
-    owners.add_argument("--log", required=True, type=Path)
-    owners.add_argument("--manifest", required=True, type=Path)
-    checks = sub.add_parser("self")
-    checks.add_argument("--manifest", required=True, type=Path)
-    checks.add_argument("--bash", help="use the invoking Workflow Bash executable")
-    checks.add_argument("--url-encoded", action="store_true", help="input is percent-encoded UTF-8 JSON")
+    for name, opts in [
+        ("shard", [("--log", {"required": True, "type": Path}), ("--exit-code", {"required": True, "type": int}),
+                   ("--mode", {"choices": ["unittest", "pytest"], "default": "pytest" if "PYTEST_TIMEOUT" in os.environ else "unittest"}), ("--expected", {"type": int})]),
+        ("git", [("--repo", {"default": "."}), ("--base", {}), ("--head", {"required": True})]),
+        ("owners", [("--log", {"required": True, "type": Path}), ("--manifest", {"required": True, "type": Path})]),
+        ("self", [("--manifest", {"required": True, "type": Path}), ("--bash", {}), ("--url-encoded", {"action": "store_true"})]),
+    ]:
+        p = sub.add_parser(name)
+        for flag, kw in opts:
+            p.add_argument(flag, **kw)
     args = parser.parse_args()
     try:
         if args.command == "git":
             value = git_facts(args.repo, args.base, args.head)
         elif args.command in ("owners", "self"):
             payload = (sys.stdin.buffer.read().decode("utf-8") if hasattr(sys.stdin, "buffer") else sys.stdin.read()) if str(args.manifest) == "-" else args.manifest.read_text(encoding="utf-8")
-            if args.command == "self" and args.url_encoded:
-                payload = unquote(payload, errors="strict")
-            manifest = json.loads(payload)
-            if args.command == "self":
-                value = batch_self_checks(manifest, args.bash)
-            else:
-                value = {"failingItems": owner_paths(args.log.read_text(encoding="utf-8", errors="replace"), _manifest_owners(manifest))}
+            manifest = json.loads(unquote(payload, errors="strict") if args.command == "self" and args.url_encoded else payload)
+            value = batch_self_checks(manifest, args.bash) if args.command == "self" else {"failingItems": owner_paths(args.log.read_text(encoding="utf-8", errors="replace"), _manifest_owners(manifest))}
         else:
             value = shard_facts(args.log.read_text(encoding="utf-8", errors="replace"), args.exit_code, args.mode, args.expected)
     except (ValueError, KeyError, OSError, subprocess.SubprocessError) as exc:
@@ -242,8 +216,7 @@ def main():
     if args.command == "self":
         suites = [value.get("integration", {}), *value.get("integrations", [])]
         return int(not all(self_check_passed(row) for row in value["checks"].values())
-                   or value.get("postBuildExit") not in (None, 0)
-                   or any(suite.get("green") is False for suite in suites))
+                   or value.get("postBuildExit") not in (None, 0) or any(suite.get("green") is False for suite in suites))
     return 1 if value.get("green") is False else 0
 
 
