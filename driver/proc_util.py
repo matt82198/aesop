@@ -71,9 +71,7 @@ def _as_text(value):
     if isinstance(value, bytes):
         return value.decode("utf-8", errors="replace")
     return value
-
-
-def run_shell_bounded(command, cwd=None, timeout_s=120.0, shell=True):
+def run_shell_bounded(command, cwd=None, timeout_s=120.0, shell=True, env=None):
     """Run `command` through the platform shell, hard-bounded by timeout_s.
 
     Returns CommandResult. On timeout: exit 124, partial output preserved,
@@ -92,6 +90,7 @@ def run_shell_bounded(command, cwd=None, timeout_s=120.0, shell=True):
             command,
             cwd=cwd,
             shell=shell,
+            env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,

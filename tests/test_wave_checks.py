@@ -121,6 +121,12 @@ class WaveChecksTests(unittest.TestCase):
             res = batch_self_checks(m, bash=sys.executable)
         self.assertEqual((res["checks"]["fail"]["exitCode"], res["checks"]["ok"]["exitCode"]), (2, 0))
         self.assertTrue(all(call.kwargs.get("shell") is False for call in spy.call_args_list))
+        m_env1 = {"workDir": str(self.repo), "items": [{"slug": "env", "selfCheckCmd": 'python -c "import os, sys; sys.exit(0 if not os.environ.get(\'GIT_DIR\') and not os.environ.get(\'GIT_INDEX_FILE\') else 1)"', "filesWritten": []}]}
+        m_env2 = {"workDir": str(self.repo), "items": [{"slug": "env", "selfCheckCmd": "import os, sys; sys.exit(0 if not os.environ.get('GIT_DIR') and not os.environ.get('GIT_INDEX_FILE') else 1)", "filesWritten": []}]}
+        with patch.dict(os.environ, {"GIT_DIR": str(self.root / "decoy.git"), "GIT_INDEX_FILE": str(self.root / "decoy.idx")}), patch("driver.wave_checks.run_shell_bounded", wraps=run_shell_bounded) as spy:
+            self.assertEqual(batch_self_checks(m_env1, bash=None)["checks"]["env"]["exitCode"], 0)
+            self.assertEqual(batch_self_checks(m_env2, bash=sys.executable)["checks"]["env"]["exitCode"], 0)
+        self.assertTrue(all("GIT_DIR" not in (call.kwargs.get("env") or {}) for call in spy.call_args_list))
 
     def test_quoted_shard_commands_and_integration_shard_mode(self):
         for ok_cmd in ('python "tools/ci_shard_runner.py" 0 1', "python 'tools/ci_shard_runner.py' 0 1", 'python -u tools/ci_shard_runner.py 0 1', 'python -X utf8 -B "tools/ci_shard_runner.py" 0 1'):

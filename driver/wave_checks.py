@@ -23,6 +23,7 @@ SHARD_REF = re.compile(r"(?<![A-Za-z0-9_])ci_shard_runner\.py(?![A-Za-z0-9_])")
 OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 _SCRUBBED_GIT_ENV = frozenset({"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
                                "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX"})
+def _scrubbed_env(): return {k: v for k, v in os.environ.items() if k not in _SCRUBBED_GIT_ENV}
 
 
 def _req(cond, msg):
@@ -70,8 +71,7 @@ def owner_paths(log, items):
 
 
 def git_output(repo, *args):
-    env = {k: v for k, v in os.environ.items() if k not in _SCRUBBED_GIT_ENV}
-    return subprocess.run(["git", "-C", str(repo), *args], check=True, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20).stdout
+    return subprocess.run(["git", "-C", str(repo), *args], check=True, env=_scrubbed_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20).stdout
 
 
 def repo_head(repo):
@@ -166,9 +166,9 @@ def batch_self_checks(manifest, bash=None):
          and isinstance(post.get("afterItems"), list) and post["afterItems"]
          and not any(not isinstance(s, str) or s not in set(slugs) for s in post["afterItems"])),
          "postBuild requires nonempty cmd and known afterItems slugs")
-
+    clean_env = _scrubbed_env()
     def run(command, cwd, timeout_s=120):
-        return run_shell_bounded([bash, "-c", command], cwd=cwd, timeout_s=timeout_s, shell=False) if bash else run_shell_bounded(command, cwd=cwd, timeout_s=timeout_s)
+        return run_shell_bounded([bash, "-c", command], cwd=cwd, timeout_s=timeout_s, shell=False, env=clean_env) if bash else run_shell_bounded(command, cwd=cwd, timeout_s=timeout_s, env=clean_env)
 
     with ThreadPoolExecutor() as pool:
         futures = {item["slug"]: pool.submit(item_self_check, item, root, run) for item in items}
