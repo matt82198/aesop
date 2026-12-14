@@ -1248,6 +1248,7 @@ def _dispatch_adversarial_review(
                 _write_journal_entry(state_dir, slug, "adversarial_refuted", {
                     **evidence,
                     "verified": False,
+                    "delivery_state": "BUILT",
                     "refuted_reason": review_result.get("error"),
                 }, repo=item.get("repo"))
         else:
@@ -1265,9 +1266,11 @@ def _dispatch_adversarial_review(
         item_result["adversarial_review"] = "review_failed"
         item_result["review_error"] = str(exc)
         if state_dir:
+            failed_verified = bool(item_result.get("verified", False))
             _write_journal_entry(state_dir, slug, "adversarial_failed", {
                 **evidence,
-                "verified": False,
+                "verified": failed_verified,
+                "delivery_state": item_result.get("delivery_state", "BUILT") if failed_verified else "BUILT",
                 "error": str(exc),
             }, repo=item.get("repo"))
         return False  # Don't re-enter repair on dispatch failure
@@ -2946,7 +2949,7 @@ def _resolve_configured_push_ref(head_ref: str, push_specs: List[str], repo_path
         src, _, dst = body.partition(":")
         if not src or src.count("*") > 1 or (negative and dst):
             return None
-        if dst and dst.count("*") != src.count("*"):
+        if not negative and dst.count("*") != src.count("*"):
             return None
         mid = _match(src)
         if mid is None:
@@ -2964,7 +2967,7 @@ def _resolve_configured_push_ref(head_ref: str, push_specs: List[str], repo_path
 
 
 def _is_local_push_url(u: str) -> bool:
-    return bool(u) and not re.match(r"^[A-Za-z][A-Za-z0-9+.-]*(?://|::)", u) and ((os.name == "nt" and len(u) >= 2 and u[0].isalpha() and u[1] == ":") or ":" not in re.split(r"[/\\]" if os.name == "nt" else "/", u, 1)[0])
+    return bool(u) and not re.match(r"^[A-Za-z][A-Za-z0-9+.-]*(?:://|::)", u) and ((os.name == "nt" and len(u) >= 2 and u[0].isalpha() and u[1] == ":") or ":" not in re.split(r"[/\\]" if os.name == "nt" else "/", u, 1)[0])
 def _scrub_push_url(raw: str) -> str:
     if not (s := (raw or "").strip()) or _is_local_push_url(s): return s
     if (m := re.match(r"^([A-Za-z][A-Za-z0-9+.-]*)::(.*)$", s)): return f"{m.group(1)}::{inner}" if "::" not in m.group(2) and (inner := _scrub_push_url(m.group(2))) else ""
@@ -3477,10 +3480,16 @@ def result_to_report(wave_result: Dict[str, Any]) -> Dict[str, Any]:
     # RS3-W N7: green must be False when ZERO items ran -- all() over an
     # empty list is vacuously True, which turned a wave where every item
     # silently vanished into a green report.
+    shipped_repos = wave_result.get("shipped_repos") or []
+    ship_ok = not any(
+        repo.get("error") or repo.get("pushed") is False
+        for repo in shipped_repos
+    )
     green = (
         not wave_result.get("aborted", False)
         and len(built_items) > 0
         and all(item.get("verified", False) for item in built_items)
+        and ship_ok
     )
 
     report = {

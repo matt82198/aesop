@@ -1641,5 +1641,203 @@ class TestFinding2DeliveryStatesAndPushVerify(unittest.TestCase):
             with self.subTest(case=case_id): fn()
 
 
+class TestResultToReportShipState(unittest.TestCase):
+    """P1: result_to_report must mark green False when shipped_repos has a failure."""
+
+    def _base_wave_result(self, **extra):
+        result = {
+            "built": [{"slug": "item-1", "verified": True, "repairs": 0}],
+            "aborted": False,
+            "preflight_ok": True,
+        }
+        result.update(extra)
+        return result
+
+    def test_green_false_when_shipped_repo_pushed_false(self):
+        report = result_to_report(
+            self._base_wave_result(
+                shipped_repos=[{"repo": "a", "pushed": False}]
+            )
+        )
+        self.assertIs(report["integration"]["green"], False)
+
+    def test_green_false_when_shipped_repo_has_error(self):
+        report = result_to_report(
+            self._base_wave_result(
+                shipped_repos=[
+                    {"repo": "a", "pushed": True, "error": "hook failed"}
+                ]
+            )
+        )
+        self.assertIs(report["integration"]["green"], False)
+
+    def test_green_true_when_shipped_repos_all_pushed_without_error(self):
+        report = result_to_report(
+            self._base_wave_result(
+                shipped_repos=[{"repo": "a", "pushed": True, "error": None}]
+            )
+        )
+        self.assertIs(report["integration"]["green"], True)
+
+    def test_green_true_when_shipped_repos_absent_or_empty(self):
+        report_absent = result_to_report(self._base_wave_result())
+        self.assertIs(report_absent["integration"]["green"], True)
+
+        report_none = result_to_report(
+            self._base_wave_result(shipped_repos=None)
+        )
+        self.assertIs(report_none["integration"]["green"], True)
+
+        report_empty = result_to_report(
+            self._base_wave_result(shipped_repos=[])
+        )
+        self.assertIs(report_empty["integration"]["green"], True)
+
+
+class TestPushRefspecAndLocalUrlEdgeCases(unittest.TestCase):
+    """Focused TDD coverage for #1623 P2s in _resolve_configured_push_ref and _is_local_push_url."""
+
+    def test_colonless_non_negative_wildcard_refspec_rejected(self):
+        self.assertIsNone(
+            wave_loop._resolve_configured_push_ref(
+                "refs/heads/feat", ["refs/heads/*"], None, (), None
+            )
+        )
+
+    def test_colonless_non_wildcard_refspec_resolves(self):
+        self.assertEqual(
+            wave_loop._resolve_configured_push_ref(
+                "refs/heads/feat", ["refs/heads/feat"], None, (), None
+            ),
+            "refs/heads/feat",
+        )
+
+    def test_negative_wildcard_refspec_still_filters(self):
+        specs = ["^refs/heads/wip/*", "refs/heads/*:refs/heads/*"]
+        self.assertIsNone(
+            wave_loop._resolve_configured_push_ref(
+                "refs/heads/wip/x", specs, None, (), None
+            )
+        )
+        self.assertEqual(
+            wave_loop._resolve_configured_push_ref(
+                "refs/heads/feat", specs, None, (), None
+            ),
+            "refs/heads/feat",
+        )
+
+    def test_local_push_url_double_slash_relative_path(self):
+        self.assertTrue(wave_loop._is_local_push_url("foo//bar"))
+
+    def test_remote_push_urls_not_local(self):
+        self.assertFalse(wave_loop._is_local_push_url("https://example.com/repo.git"))
+        self.assertFalse(wave_loop._is_local_push_url("ext::ssh host git-upload-pack"))
+
+
+class TestAdversarialReviewJournalParity(unittest.TestCase):
+    """Adversarial review journal entries stay aligned with in-memory state."""
+
+    def test_adversarial_refuted_journal_sets_verified_false_and_built(self):
+        tmp = Path(tempfile.mkdtemp(dir=_MODULE_TMP, prefix="adv-ref-"))
+        sd = tmp / "state"
+        sd.mkdir()
+        item = {
+            "slug": "adv-refuted",
+            "ownsFiles": ["a.py"],
+            "prompt": "fix bug",
+            "testCmd": "exit 0",
+            "workDir": str(tmp),
+            "repo": "repo-x",
+        }
+        item_result = {
+            "slug": "adv-refuted",
+            "verified": True,
+            "delivery_state": "VERIFIED",
+            "filesWritten": ["a.py"],
+            "testExit": 0,
+        }
+        with mock.patch(
+            "wave_bridge.dispatch_item",
+            return_value={"verified": False, "error": "edge case bug"},
+        ):
+            refuted = wave_loop._dispatch_adversarial_review(
+                DispatchingFakeDriver(), item, item_result, state_dir=str(sd)
+            )
+        self.assertTrue(refuted)
+        entry = _load_journal_state(str(sd))[("repo-x", "adv-refuted")]
+        self.assertEqual(entry["phase"], "adversarial_refuted")
+        self.assertFalse(entry["verified"])
+        self.assertEqual(entry["delivery_state"], "BUILT")
+        self.assertEqual(entry["refuted_reason"], "edge case bug")
+
+    def test_adversarial_failed_journal_matches_in_memory_verified_true(self):
+        tmp = Path(tempfile.mkdtemp(dir=_MODULE_TMP, prefix="adv-fail-t-"))
+        sd = tmp / "state"
+        sd.mkdir()
+        item = {
+            "slug": "adv-fail-true",
+            "ownsFiles": ["b.py"],
+            "prompt": "fix bug",
+            "testCmd": "exit 0",
+            "workDir": str(tmp),
+            "repo": "repo-x",
+        }
+        item_result = {
+            "slug": "adv-fail-true",
+            "verified": True,
+            "delivery_state": "VERIFIED",
+            "filesWritten": ["b.py"],
+            "testExit": 0,
+        }
+        with mock.patch(
+            "wave_bridge.dispatch_item",
+            side_effect=RuntimeError("dispatch boom"),
+        ):
+            refuted = wave_loop._dispatch_adversarial_review(
+                DispatchingFakeDriver(), item, item_result, state_dir=str(sd)
+            )
+        self.assertFalse(refuted)
+        self.assertTrue(item_result["verified"])
+        self.assertEqual(item_result["delivery_state"], "VERIFIED")
+        entry = _load_journal_state(str(sd))[("repo-x", "adv-fail-true")]
+        self.assertEqual(entry["phase"], "adversarial_failed")
+        self.assertTrue(entry["verified"])
+        self.assertEqual(entry["delivery_state"], "VERIFIED")
+        self.assertEqual(entry["error"], "dispatch boom")
+
+    def test_adversarial_failed_journal_matches_in_memory_verified_false(self):
+        tmp = Path(tempfile.mkdtemp(dir=_MODULE_TMP, prefix="adv-fail-f-"))
+        sd = tmp / "state"
+        sd.mkdir()
+        item = {
+            "slug": "adv-fail-false",
+            "ownsFiles": ["c.py"],
+            "prompt": "fix bug",
+            "testCmd": "exit 0",
+            "workDir": str(tmp),
+            "repo": "repo-x",
+        }
+        item_result = {
+            "slug": "adv-fail-false",
+            "verified": False,
+            "delivery_state": "VERIFIED",
+            "filesWritten": ["c.py"],
+            "testExit": 1,
+        }
+        with mock.patch(
+            "wave_bridge.dispatch_item",
+            side_effect=RuntimeError("dispatch boom 2"),
+        ):
+            refuted = wave_loop._dispatch_adversarial_review(
+                DispatchingFakeDriver(), item, item_result, state_dir=str(sd)
+            )
+        self.assertFalse(refuted)
+        entry = _load_journal_state(str(sd))[("repo-x", "adv-fail-false")]
+        self.assertEqual(entry["phase"], "adversarial_failed")
+        self.assertFalse(entry["verified"])
+        self.assertEqual(entry["delivery_state"], "BUILT")
+        self.assertEqual(entry["error"], "dispatch boom 2")
+
+
 if __name__ == "__main__":
     unittest.main()
