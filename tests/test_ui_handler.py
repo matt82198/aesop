@@ -435,6 +435,7 @@ class TestSubmitInboxWire(unittest.TestCase):
             with self.subTest(case="legacy-multiline-continuations-ignored"):
                 inbox.write_bytes(
                     b"- [2026-12-13T10:00:00Z] header\n+ [review] pending\n+ [x] checked\n+ [] empty\n"
+                    b"+ use TEXT-JSON for output\n+ 2026-12-13 note about TEXT-JSON\n"
                     b'+ [note] mentions TEXT-JSON inline\n+ plain continuation\n+ [2026-12-13T10:05:00Z] TEXT-JSON "multi\\nline"\n'
                 )
                 seen.write_text("", encoding="utf-8")
@@ -453,6 +454,7 @@ class TestSubmitInboxWire(unittest.TestCase):
                 ("missing-open-bracket-no-close", b'+ 2026-12-13T10:00:00Z TEXT-JSON "a]\\nb"\n'), ("ctrl-before-tag", b'+ [2026-12-13T10:00:00Z] \rTEXT-JSON "a\\nb"\n'),
                 ("null-before-tag", b'+ [2026-12-13T10:00:00Z]\x00TEXT-JSON "a\\nb"\n'), ("tag-alnum-no-space", b"+ [2026-12-13T10:00:00Z] TEXT-JSONnull\n"),
                 ("malformed-json", b"+ [2026-12-13T10:00:00Z] TEXT-JSON {bad\n"), ("non-canonical-single-line", b'+ [2026-12-13T10:00:00Z] TEXT-JSON "plain"\n'),
+                ("deep-nested-non-string-json", b"+ [2026-12-13T10:00:00Z] TEXT-JSON " + b"[" * 5000 + b"\n"),
             ):
                 with self.subTest(case=name):
                     inbox.write_bytes(payload)

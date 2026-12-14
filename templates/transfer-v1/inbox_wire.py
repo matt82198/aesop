@@ -52,10 +52,13 @@ def parse_row(line):
             if not sep or not _is_wire_body(rest): return None
             if not line.startswith("+ [") or not valid_stamp(stamp): raise ValueError("invalid inbox timestamp")
             if not rest.startswith(" " + _PREFIX): raise ValueError(f"encoded inbox row missing {' ' + _PREFIX!r} separator")
-            text = json.loads(rest[1 + len(_PREFIX):])
+            raw_json = rest[1 + len(_PREFIX):]
+            if not raw_json.startswith('"'): raise ValueError("non-canonical encoded inbox row")
+            text = json.loads(raw_json)
             if not isinstance(text, str) or wire_body(text) != rest[1:]: raise ValueError("non-canonical encoded inbox row")
             return stamp, text
-        if _has_wire_tag(head): raise ValueError("invalid inbox timestamp")
+        tok, _, tail = head.partition(" ")
+        if _is_wire_body(head) or ("]" in head and _is_wire_body(head.partition("]")[2])) or (_is_wire_body(tail) and len(tok) >= 10 and tok[:4].isdigit() and tok[4] == "-" and tok[7] == "-"): raise ValueError("invalid inbox timestamp")
     return None
 @contextmanager
 def inbox_lock(path, timeout=10.0, *, is_link=None):
@@ -76,7 +79,8 @@ def inbox_lock(path, timeout=10.0, *, is_link=None):
     try:
         while True:
             try: _lock(); break
-            except OSError:
+            except OSError as exc:
+                if exc.errno not in {errno.EACCES, errno.EDEADLK, errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR}: raise
                 if time.monotonic() >= deadline: raise TimeoutError(f"timed out locking {lock_path}")
                 time.sleep(0.01)  # sleep-ok: bounded lock poll
         try: yield
@@ -113,13 +117,12 @@ def append_inbox_row(path, row, *, header="", is_link=None):
         try: fd = _open_nofollow(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         except FileExistsError:
             _check_not_link(target, is_link)
-            fd = _open_nofollow(target, os.O_RDWR)
+            fd = _open_nofollow(target, os.O_RDWR | os.O_APPEND)
             try:
                 size = os.fstat(fd).st_size
                 if size > 0:
                     os.lseek(fd, size - 1, os.SEEK_SET)
                     if os.read(fd, 1) != b"\n": raise InboxTailError("Inbox has an unterminated tail row; append refused")
-                os.lseek(fd, 0, os.SEEK_END)
                 _write_all(fd, row.encode("utf-8"))
             finally: os.close(fd)
             return
