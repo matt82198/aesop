@@ -16,7 +16,7 @@ else:
 SHARD_COMMAND = re.compile(
     r"(?:([\"']?)(?:(?:[A-Za-z0-9_.:/\\-]*[/\\])?python(?:3(?:\.\d+)?)?(?:\.exe)?|py)\1"
     r"(?:[ \t]+(?:([\"']?)-(?:3(?:\.\d+)?(?:-\d+)?|[BbEdIiOqSsUuVv]+|--check-hash-based-pycs=[A-Za-z]+)\2|([\"']?)-[WX][A-Za-z0-9_.:=-]+\3|(?:-[WX]|--check-hash-based-pycs)[ \t]+([\"']?)[A-Za-z0-9_.:=-]+\4))*)"
-    r"[ \t]+(?:([\"']?)(?:(?:[A-Za-z0-9_.:/\\-]*[/\\])?tools[/\\]ci_shard_runner\.py|-mtools\.ci_shard_runner)\5|([\"']?)-m\6[ \t]+([\"']?)tools\.ci_shard_runner\7)"
+    r"[ \t]+(?:([\"']?)(?:(?:[A-Za-z0-9_.:/\\-]*[/\\])?tools[/\\]ci_shard_runner\.py|-m(?:tools\.)?ci_shard_runner)\5|([\"']?)-m\6[ \t]+([\"']?)tools\.ci_shard_runner\7)"
     r"[ \t]+([\"']?)\d+\8[ \t]+([\"']?)\d+\9(?:[ \t]+(?P<aq>[\"']?)[A-Za-z0-9_.:/\\=-]+(?P=aq))*", re.I
 )
 SHARD_REF = re.compile(r"(?<![A-Za-z0-9_])ci_shard_runner(?:\.py)?(?![A-Za-z0-9_])", re.I)
@@ -76,12 +76,17 @@ def git_facts(repo, base, head):
     _req(git_output(repo, "cat-file", "-t", head).strip() == b"commit" and git_output(repo, "rev-parse", "--verify", f"{head}^{{commit}}").decode("ascii").strip() == head, "head must identify a commit")
     headers = git_output(repo, "cat-file", "-p", head).partition(b"\n\n")[0]
     parents = re.findall(rb"^parent ([0-9a-f]+)$", headers, re.M)
-    names = git_output(repo, "diff", "--no-renames", "--name-only", "-z", parents[0].decode("ascii"), head) if parents else git_output(repo, "ls-tree", "-r", "--name-only", "-z", head)
+    names = git_output(repo, "diff", "--no-renames", "--ignore-submodules=none", "--name-only", "-z", parents[0].decode("ascii"), head) if parents else git_output(repo, "ls-tree", "-r", "--name-only", "-z", head)
     count = None
     if base is not None:
         _req(git_output(repo, "cat-file", "-t", base).strip() == b"commit" and git_output(repo, "rev-parse", "--verify", f"{base}^{{commit}}").decode("ascii").strip() == base, "base must identify a commit")
         git_output(repo, "merge-base", "--is-ancestor", base, head)
-        count = int(git_output(repo, "rev-list", "--count", f"{base}..{head}"))
+        commit_range = f"{base}..{head}"
+        if git_output(repo, "rev-parse", "--is-shallow-repository").strip() == b"true":
+            # Shallow boundaries look like roots to the walk, but raw headers retain their parents.
+            roots = git_output(repo, "rev-list", "--max-parents=0", "--format=raw", commit_range)
+            _req(not re.search(rb"^parent ", roots, re.M), "incomplete history in requested commit range")
+        count = int(git_output(repo, "rev-list", "--count", commit_range))
     return {"base": base, "sha": head, "fileCount": names.count(b"\0"),
             "newCommitCount": count, "oneCommit": count == 1 if count is not None else None}
 def item_self_check(item, root, run_command=run_shell_bounded):

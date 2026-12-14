@@ -119,6 +119,21 @@ class WaveChecksTests(unittest.TestCase):
             self.assertEqual(batch_self_checks(m_env1, bash=None)["checks"]["env"]["exitCode"], 0)
             self.assertEqual(batch_self_checks(m_env2, bash=sys.executable)["checks"]["env"]["exitCode"], 0)
         self.assertTrue(all("GIT_DIR" not in (call.kwargs.get("env") or {}) for call in spy.call_args_list))
+    def test_compact_shard_module_requires_receipt_for_self_check_and_integration(self):
+        tools = self.repo / "tools"
+        tools.mkdir()
+        (tools / "ci_shard_runner.py").write_text("print('no receipt')\n", encoding="utf-8")
+        cmd = f"{SHARD_PY} -mci_shard_runner 0 1"
+        manifest = {"workDir": str(tools), "items": [{"slug": "one", "selfCheckCmd": cmd, "filesWritten": []}],
+                    "integrationCmd": cmd}
+        batch = batch_self_checks(manifest)
+        check, suite = batch["checks"]["one"], batch["integration"]
+        self.assertEqual((check["exitCode"], suite["exitCode"]), (0, 0))
+        self.assertEqual((self_check_passed(check), suite["green"]), (False, False))
+        self.assertIn("AESOP_SHARD_COUNT", check["error"])
+        self.assertIn("AESOP_SHARD_COUNT", suite["reason"])
+        mention = f'{PY} -c "print(\'-mci_shard_runner 0 1\')"'
+        self.assertTrue(batch_self_checks({**manifest, "integrationCmd": mention})["integration"]["green"])
     def test_quoted_shard_commands_and_integration_shard_mode(self):
         case_cmds = ('python tools/CI_SHARD_RUNNER.py 0 1', 'PYTHON.EXE TOOLS/Ci_Shard_Runner.PY 0 1', 'python -m tools.CI_SHARD_RUNNER 0 1')
         for ok_cmd in ('python "tools/ci_shard_runner.py" 0 1', "python 'tools/ci_shard_runner.py' 0 1", 'python -u tools/ci_shard_runner.py 0 1', 'python -X utf8 -B "tools/ci_shard_runner.py" 0 1',
@@ -166,6 +181,31 @@ class WaveChecksTests(unittest.TestCase):
         items = [{"slug": "a", "ownsFiles": ["src/lib.py", "tests/common.py"]}, {"slug": "b", "ownsFiles": ["tests/common.py"]}]
         two = "src/lib.py:7: ValueError\nFAILED tests/common.py::test_value[case - one] - AssertionError: [1] != [2]\nFAILED tests/common.py::test_value[case - two] - AssertionError: [1] != [2]"
         self.assertEqual((owner_paths(two, items), owner_paths("src/lib.py:7: ValueError\nFAILED tests/common.py::test_value[case one] - AssertionError", items)), ([], ["a"]))
+    def test_git_facts_counts_gitlink_update_when_diff_ignores_submodules(self):
+        initial = self._init_repo(self.repo)
+        self._git(self.repo, "update-index", "--add", "--cacheinfo", f"160000,{initial},module")
+        self._git(self.repo, "commit", "-m", "add gitlink")
+        base = self._git(self.repo, "rev-parse", "HEAD")
+        self._git(self.repo, "update-index", "--cacheinfo", f"160000,{base},module")
+        self._git(self.repo, "commit", "-m", "update gitlink")
+        head = self._git(self.repo, "rev-parse", "HEAD")
+        self._git(self.repo, "config", "diff.ignoreSubmodules", "all")
+        self.assertEqual(git_facts(self.repo, base, head)["fileCount"], 1)
+    def test_git_facts_rejects_shallow_second_parent_in_range(self):
+        root = self._init_repo(self.repo)
+        tree = self._git(self.repo, "rev-parse", "HEAD^{tree}")
+        base = self._git(self.repo, "commit-tree", tree, "-p", root, "-m", "base")
+        hidden = self._git(self.repo, "commit-tree", tree, "-p", base, "-m", "hidden")
+        side = self._git(self.repo, "commit-tree", tree, "-p", hidden, "-m", "side")
+        head = self._git(self.repo, "commit-tree", tree, "-p", base, "-p", side, "-m", "merge")
+        shallow = self.repo / ".git" / "shallow"
+        shallow.write_bytes(f"{base}\n".encode("ascii"))
+        self.assertEqual(git_facts(self.repo, base, head)["newCommitCount"], 3)
+        shallow.write_bytes(f"{side}\n".encode("ascii"))
+        self._git(self.repo, "merge-base", "--is-ancestor", base, head)
+        self.assertEqual(self._git(self.repo, "rev-list", "--count", f"{base}..{head}"), "2")
+        with self.assertRaisesRegex(ValueError, "incomplete history"):
+            git_facts(self.repo, base, head)
     def test_git_facts_ignores_replace_refs(self):
         base = self._init_repo(self.repo); (self.repo / "one.txt").write_text("a\n", encoding="utf-8"); (self.repo / "two.txt").write_text("b\n", encoding="utf-8"); self._git(self.repo, "add", "one.txt", "two.txt"); self._git(self.repo, "commit", "-m", "two"); head = self._git(self.repo, "rev-parse", "HEAD")
         self._git(self.repo, "rm", "--cached", "two.txt"); tree = self._git(self.repo, "write-tree"); repl = self._git(self.repo, "commit-tree", tree, "-p", base, "-m", "one"); self._git(self.repo, "replace", head, repl)
