@@ -1086,5 +1086,31 @@ class TestWaveSchedulerOutcomeReconciliation(unittest.TestCase):
                 if fail_emit: self.assertEqual(rep.get("error"), "emit_boom")
 
 
+class TestGateFailureNotVerifiedAndPerRepoShipment(unittest.TestCase):
+    """ACR run 034780a9 on aesop#1628: a fake-green gate failure must never verify or advance the tracker."""
+
+    def test_fake_green_gate_exit_is_not_verified_and_tracker_does_not_advance(self):
+        import wave_scheduler as ws
+        build = {"slug": "feat/x", "verified": True, "testExit": 0, "fake_green": True, "gate_test_exit": 2, "verificationTier": 1}
+        wave_result = {"built": [build], "shipped": ["feat/x"], "shipped_repos": [{"repo": ".", "committed": True, "sha": "a" * 40}]}
+        item = {"id": "id-1", "slug": "feat/x", "repo": "."}
+        self.assertFalse(ws._is_verified_build(build))
+        items_shipped, shipped_slugs = ws._build_items_shipped(wave_result, "fake", [item])
+        self.assertEqual((items_shipped, shipped_slugs), ([], []))
+        rec = ws._reconcile_selected_items([item], {}, wave_result, shipped_slugs, [], None, [], True)[0]
+        self.assertEqual((rec["outcome"], rec["shipped"], rec["tracker_status"]), ("FAILED", False, "todo"))
+
+    def test_same_slug_two_repos_first_committed_keeps_shipment_in_both_orders(self):
+        import wave_scheduler as ws
+        build = {"slug": "feat/shared", "verified": True, "testExit": 0, "verificationTier": 1}
+        wave_result = {"built": [build], "shipped": ["feat/shared"], "shipped_repos": [{"repo": "repoA", "committed": True, "sha": "b" * 40}]}
+        it_a = {"id": "id-a", "slug": "feat/shared", "repo": "repoA"}
+        it_b = {"id": "id-b", "slug": "feat/shared", "repo": "repoB"}
+        for order in ([it_a, it_b], [it_b, it_a]):
+            with self.subTest(order=[i["id"] for i in order]):
+                items_shipped, shipped_slugs = ws._build_items_shipped(wave_result, "fake", order)
+                self.assertEqual((shipped_slugs, [r["slug"] for r in items_shipped]), (["feat/shared"], ["feat/shared"]))
+
+
 if __name__ == "__main__":
     unittest.main()

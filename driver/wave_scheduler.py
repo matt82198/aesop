@@ -736,7 +736,16 @@ def _match_item_repo_ship(
     return (False, err) if err else ((True, None) if all((rec.get("committed") is True) or (rec.get("no_changes") is True) for rec in matches) else (False, "repo_not_committed"))
 
 
-def _is_verified_build(b: Any) -> bool: return isinstance(b, dict) and b.get("verified") is True and type(b.get("testExit")) is int and b.get("testExit") == 0
+def _is_verified_build(b: Any) -> bool:
+    """Shared verification predicate: exact gate pass only.
+
+    An explicit gate failure (fake_green, or gate_test_exit != 0 from the exact-gate rerun)
+    overrides any worker-claimed verified/testExit=0 and is never shipped.
+    """
+    if not (isinstance(b, dict) and b.get("verified") is True and type(b.get("testExit")) is int and b.get("testExit") == 0):
+        return False
+    gate = b.get("gate_test_exit")
+    return not b.get("fake_green") and (gate is None or (type(gate) is int and gate == 0))
 
 def _build_items_shipped(
     wave_result: Dict[str, Any],
@@ -752,7 +761,12 @@ def _build_items_shipped(
     built_by_slug = {
         b.get("slug"): b for b in (wave_result.get("built") or []) if isinstance(b, dict)
     }
-    item_by_slug = {it.get("slug"): it for it in (selected_items or []) if isinstance(it, dict) and it.get("slug")}
+    # Keep every item per slug: a shared slug across repos must not let the last selected item
+    # decide the repo filter. A slug ships if ANY of its items has committed repo evidence.
+    items_by_slug: Dict[Any, List[Optional[Dict[str, Any]]]] = {}
+    for it in (selected_items or []):
+        if isinstance(it, dict) and it.get("slug"):
+            items_by_slug.setdefault(it.get("slug"), []).append(it)
     blocked_set = set(blocked_slugs or [])
     items_shipped = []
     shipped_slugs = []
@@ -760,7 +774,9 @@ def _build_items_shipped(
         if isinstance(slug, dict):  # tolerate dict-shaped fakes
             slug = slug.get("slug", "unknown")
         b = built_by_slug.get(slug, {})
-        if slug in blocked_set or not _is_verified_build(b) or not _match_item_repo_ship(item_by_slug.get(slug), b, wave_result)[0]:
+        slug_items = items_by_slug.get(slug) or [None]
+        repo_ok = any(_match_item_repo_ship(it, b, wave_result)[0] for it in slug_items)
+        if slug in blocked_set or not _is_verified_build(b) or not repo_ok:
             continue
         shipped_slugs.append(slug)
         items_shipped.append({
