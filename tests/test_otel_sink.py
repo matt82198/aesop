@@ -365,15 +365,20 @@ class TestWindowsLinuxParity(unittest.TestCase):
 
 
 class _LocalOTLPCollector:
-    def __init__(self, status_code=200, response_body=b"{}", route_status=None, redirect_to=None):
+    def __init__(self, status_code=200, response_body=b"{}", route_status=None, redirect_to=None, content_type="application/json"):
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer; import threading
-        self.status_code, self.response_body, self.route_status, self.redirect_to, self.requests, outer = status_code, response_body, route_status or {}, redirect_to, [], self
+        self.status_code, self.response_body, self.route_status, self.redirect_to, self.content_type, self.requests, outer = status_code, response_body, route_status or {}, redirect_to, content_type, [], self
         class Handler(BaseHTTPRequestHandler):
             def _reply(self, method, raw=b""):
                 outer.requests.append({"method": method, "path": self.path, "host": self.headers.get("Host"), "body": json.loads(raw.decode("utf-8")) if raw else {}})
                 code = outer.route_status.get(self.path, outer.status_code); self.send_response(code)
                 if (loc := outer.redirect_to.get(self.path) if isinstance(outer.redirect_to, dict) else outer.redirect_to) and 300 <= code < 400: self.send_header("Location", loc)
-                self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(outer.response_body))); self.end_headers(); self.wfile.write(outer.response_body)
+                if isinstance(outer.content_type, (list, tuple)):
+                    for ct in outer.content_type:
+                        self.send_header("Content-Type", ct)
+                elif outer.content_type is not None:
+                    self.send_header("Content-Type", outer.content_type)
+                self.send_header("Content-Length", str(len(outer.response_body))); self.end_headers(); self.wfile.write(outer.response_body)
             def do_POST(self): self._reply("POST", self.rfile.read(int(self.headers.get("Content-Length", "0"))))
             def do_GET(self): self._reply("GET")
             def log_message(self, format, *args): return
@@ -431,7 +436,14 @@ class TestOTLPRealDeliveryAndFailureModes(unittest.TestCase):
         self.assertLess(time.monotonic() - t0, 1.2); t_hd.join(timeout=2); col_202 = _LocalOTLPCollector(202, response_body=b"{}"); self.addCleanup(col_202.close); s_202 = OTelSink(state_dir=self.state_dir, endpoint=col_202.url, dry_run=False); s_202.ingest_all(); o_202 = s_202.export(); self.assertTrue(not s_202.last_export_ok and o_202.startswith("ERROR:"), o_202)
         for body in (b"", b"   \n", b"not-json", b"{" + b" " * 65536 + b"}", b'{"error":"unauthorized"}', b'{"partialSuccess":{"unknown":1}}', b'{"partialSuccess":{"rejectedSpans":1,"rejectedSpans":0}}', b'{"partialSuccess":{"rejectedSpans":1}}', b'{"partial_success":{"rejected_spans":1}}', b'{"partialSuccess":{"rejected_data_points":"1"}}', b'{"partial_success":{"error_message":"bad"}}', b'{"partialSuccess":{"rejectedDataPoints":"2"}}', b'{"partialSuccess":{"rejectedSpans":[]}}', b'{"partialSuccess":{"rejectedSpans":0.5}}', b'{"partialSuccess":{"rejectedSpans":true}}', b'{"partialSuccess":{"rejectedSpans":-1}}', b'{"partialSuccess":{"rejectedSpans":""}}', b'{"partialSuccess":{"rejectedSpans":"\xd9\xa2"}}', b'{"partialSuccess":{"errorMessage":"dropped"}}', b'{"partialSuccess":{"errorMessage":123}}'): col = _LocalOTLPCollector(200, response_body=body); self.addCleanup(col.close); s = OTelSink(state_dir=self.state_dir, endpoint=col.url, dry_run=False); s.ingest_all(); out = s.export(); self.assertTrue(not s.last_export_ok and out.startswith("ERROR:"), (len(body), out))
         class _SlowResp:
-            def __init__(self, status=200, auto_close=False): self.status, self.ts, self.reads, self.closed, self.auto_close, self.fp = status, [], 0, False, auto_close, types.SimpleNamespace(raw=types.SimpleNamespace(_sock=types.SimpleNamespace(settimeout=lambda v: (_ for _ in ()).throw(OSError(errno.EBADF, "Bad file descriptor")) if self.closed else self.ts.append(v), fileno=lambda: -1 if self.closed else 5)))
+            def __init__(self, status=200, auto_close=False):
+                self.status = status
+                self.headers = {"Content-Type": "application/json"}
+                self.ts = []
+                self.reads = 0
+                self.closed = False
+                self.auto_close = auto_close
+                self.fp = types.SimpleNamespace(raw=types.SimpleNamespace(_sock=types.SimpleNamespace(settimeout=lambda v: (_ for _ in ()).throw(OSError(errno.EBADF, "Bad file descriptor")) if self.closed else self.ts.append(v), fileno=lambda: -1 if self.closed else 5)))
             def __enter__(self): return self
             def __exit__(self, *a): return False
             def isclosed(self): return self.closed
@@ -486,6 +498,143 @@ class TestOTLPRealDeliveryAndFailureModes(unittest.TestCase):
         dc, sl, acq = {}, threading.Lock(), [0]; dobs = _ObservedExporter(types.SimpleNamespace(export=lambda b: True), [], dc, "spans"); dobs.export([types.SimpleNamespace(_events=types.SimpleNamespace(dropped=1), _attributes=types.SimpleNamespace(dropped=2)), types.SimpleNamespace(dropped_events=1, _events=types.SimpleNamespace(dropped=1))]); self.assertEqual(dc["dropped"], 4); dobs.export([types.SimpleNamespace(events=[types.SimpleNamespace(dropped_attributes=1, _attributes=types.SimpleNamespace(dropped=1)), types.SimpleNamespace(_attributes=types.SimpleNamespace(dropped=2)), types.SimpleNamespace(attributes=types.SimpleNamespace(dropped=3))])]); self.assertEqual(dc["dropped"], 10)
         spy = type("_Spy", (), {"__enter__": lambda self: (acq.__setitem__(0, acq[0] + 1) or sl.__enter__()), "__exit__": lambda self, *a: sl.__exit__(*a)})(); s = OTelSink(state_dir=self.state_dir, endpoint="grpc://collector:4317", dry_run=False); s._sdk_export_lock, s._sdk_available, s._sdk_shut_down, s._tracer = spy, True, False, types.SimpleNamespace(); s._trace_provider = s._meter_provider = types.SimpleNamespace(force_flush=lambda: True, shutdown=lambda: True); s._span_exporter = _ObservedExporter(types.SimpleNamespace(export=lambda b: True), s._sdk_export_failures, s._sdk_export_counts, "spans", s._sdk_export_calls); self.assertTrue(s._export_otlp().startswith("VERIFIED:") and acq[0] >= 2)
         s2 = OTelSink(state_dir=self.state_dir, endpoint="grpc://collector:4317", dry_run=False); sp2 = SpanContext("sp", 1.0, 2.0); sp2.add_event(SpanContext("ev", 1.1, 1.2)); s2.add_span(sp2); s2._sdk_available, s2._sdk_shut_down, s2._tracer = True, False, types.SimpleNamespace(start_span=lambda *a, **k: types.SimpleNamespace(add_event=lambda *a, **k: None, end=lambda **k: None)); s2._span_exporter = _ObservedExporter(types.SimpleNamespace(export=lambda b: True), s2._sdk_export_failures, s2._sdk_export_counts, "spans", s2._sdk_export_calls); s2._trace_provider, s2._meter_provider = types.SimpleNamespace(force_flush=lambda: (s2._span_exporter.export([types.SimpleNamespace(events=[types.SimpleNamespace(dropped_attributes=1)])]), True)[1], shutdown=lambda: True), types.SimpleNamespace(force_flush=lambda: True, shutdown=lambda: True); res2 = s2.export(); self.assertTrue((not s2.last_export_ok) and res2.startswith("ERROR:"), res2)
+
+    def test_getaddrinfo_bounded_by_deadline(self):
+        import http.client
+        import socket
+        import threading
+        import types
+        from unittest.mock import patch
+        from urllib import error as urllib_error
+        from tools import otel_sink
+
+        # 1. Stalled DNS via _mk_otlp_conn must fail within the deadline
+        gate1 = threading.Event()
+        self.addCleanup(gate1.set)
+
+        def _stalled_dns_1(*_args, **_kwargs):
+            gate1.wait(1.5)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 80))]
+
+        with patch.object(otel_sink.socket, "getaddrinfo", side_effect=_stalled_dns_1):
+            conn = otel_sink._mk_otlp_conn(
+                http.client.HTTPConnection,
+                "slow.dns.invalid",
+                time.monotonic() + 0.1,
+            )
+            t0 = time.monotonic()
+            with self.assertRaisesRegex(TimeoutError, "OTLP deadline exceeded"):
+                conn.connect()
+            elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 0.6)
+
+        # 2. Stalled DNS end-to-end via _post_otlp_json must fail closed within the deadline
+        gate2 = threading.Event()
+        self.addCleanup(gate2.set)
+
+        def _stalled_dns_2(*_args, **_kwargs):
+            gate2.wait(1.5)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 4318))]
+
+        with patch.object(otel_sink.socket, "getaddrinfo", side_effect=_stalled_dns_2):
+            t0 = time.monotonic()
+            with self.assertRaises((TimeoutError, urllib_error.URLError)):
+                otel_sink._post_otlp_json(
+                    "http://slow.dns.invalid:4318/v1/traces", {}, timeout=0.1
+                )
+            elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 0.6)
+
+        # 3. Fake-clock deadline expiry during getaddrinfo raises without creating any socket
+        now = [0.0]
+        sockets_created = []
+
+        def _advancing_dns(*_args, **_kwargs):
+            now[0] = 11.0
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 80))]
+
+        with (
+            patch.object(
+                otel_sink, "time", types.SimpleNamespace(monotonic=lambda: now[0])
+            ),
+            patch.object(otel_sink.socket, "getaddrinfo", side_effect=_advancing_dns),
+            patch.object(
+                otel_sink.socket,
+                "socket",
+                side_effect=lambda *a, **k: sockets_created.append((a, k)),
+            ),
+        ):
+            conn = otel_sink._mk_otlp_conn(
+                http.client.HTTPConnection, "slow.dns.invalid", 10.0
+            )
+            with self.assertRaisesRegex(TimeoutError, "OTLP deadline exceeded"):
+                conn.connect()
+        self.assertEqual(sockets_created, [])
+
+        # 4. socket.gaierror propagates from getaddrinfo
+        with patch.object(
+            otel_sink.socket,
+            "getaddrinfo",
+            side_effect=socket.gaierror(-2, "name not resolved"),
+        ):
+            conn = otel_sink._mk_otlp_conn(
+                http.client.HTTPConnection,
+                "bad.dns.invalid",
+                time.monotonic() + 1.0,
+            )
+            with self.assertRaises(socket.gaierror):
+                conn.connect()
+
+    def test_http_response_requires_otlp_json_content_type(self):
+        plain_col = _LocalOTLPCollector(200, response_body=b"{}", content_type="text/plain")
+        self.addCleanup(plain_col.close)
+        proc = self._run_cli(["--endpoint", plain_col.url, "--state-dir", str(self.state_dir)])
+        self.assertNotEqual(proc.returncode, 0, f"expected CLI failure on text/plain, got stdout={proc.stdout!r}")
+        self.assertIn("ERROR:", proc.stderr + proc.stdout)
+
+        sink = OTelSink(state_dir=self.state_dir, endpoint=plain_col.url, dry_run=False)
+        sink.ingest_all()
+        out = sink.export()
+        self.assertFalse(sink.last_export_ok, out)
+        self.assertTrue(out.startswith("ERROR:"), out)
+
+        accepted_types = (
+            "application/json",
+            "Application/JSON",
+            "application/json; charset=utf-8",
+            'application/json; charset="UTF-8"',
+            'application/json; charset=utf-8; profile="https://example.test/a;b"',
+        )
+        for ct in accepted_types:
+            col = _LocalOTLPCollector(200, response_body=b"{}", content_type=ct)
+            self.addCleanup(col.close)
+            s = OTelSink(state_dir=self.state_dir, endpoint=col.url, dry_run=False)
+            s.add_span(SpanContext("ok", 1.0, 2.0))
+            res = s.export()
+            self.assertTrue(s.last_export_ok, f"expected accept for {ct!r}, got {res!r}")
+            self.assertTrue(res.startswith("VERIFIED:"), f"expected VERIFIED for {ct!r}, got {res!r}")
+
+        rejected_types = (
+            "text/plain",
+            "text/html",
+            "application/x-protobuf",
+            "application/problem+json",
+            None,
+            ["application/json", "text/plain"],
+            "application/json, text/plain",
+            "application/json; badparam",
+            'application/json; charset="utf-8',
+            "application/json; charset=utf-8; charset=utf-8",
+            "application/json; charset=iso-8859-1",
+        )
+        for ct in rejected_types:
+            col = _LocalOTLPCollector(200, response_body=b"{}", content_type=ct)
+            self.addCleanup(col.close)
+            s = OTelSink(state_dir=self.state_dir, endpoint=col.url, dry_run=False)
+            s.add_span(SpanContext("bad", 1.0, 2.0))
+            res = s.export()
+            self.assertFalse(s.last_export_ok, f"expected reject for {ct!r}, got {res!r}")
+            self.assertTrue(res.startswith("ERROR:"), f"expected ERROR for {ct!r}, got {res!r}")
 
 
 if __name__ == "__main__":

@@ -31,7 +31,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 from typing import List, Dict, Any, Optional
-import collections, http.client, io, json, secrets, socket, threading, types
+import collections, http.client, io, json, re, secrets, socket, threading, types
 from urllib import error as urllib_error, parse as urllib_parse, request as urllib_request
 
 # Ensure tools module is importable
@@ -225,10 +225,32 @@ class _DeadlineSock:
     def _decref_socketios(self): self._refs = max(0, self._refs - 1); (self._closed and self._refs == 0 and self._s.close())
     def close(self): self._closed = True; (self._refs == 0 and self._s.close())
     def __getattr__(self, name: str) -> Any: return getattr(self._s, name)
+def _resolve_addr(addr: tuple, rem_fn: Any) -> list:
+    rem = rem_fn()
+    done = threading.Event()
+    out: Dict[str, Any] = {}
+
+    def _worker() -> None:
+        try:
+            out["res"] = socket.getaddrinfo(addr[0], addr[1], 0, socket.SOCK_STREAM)
+        except BaseException as exc:
+            out["err"] = exc
+        finally:
+            done.set()
+
+    threading.Thread(target=_worker, daemon=True).start()
+    if not done.wait(timeout=rem):
+        raise TimeoutError("OTLP deadline exceeded")
+    rem_fn()
+    if "err" in out:
+        raise out["err"]
+    return out["res"]
+
+
 def _mk_otlp_conn(cls: Any, host: str, dl: Optional[float], **kw: Any) -> Any:
     c = cls(host, **kw); orig, ctx, _rem = c.connect, getattr(c, "_context", None), (lambda: r if (r := dl - time.monotonic()) > 0 else (_ for _ in ()).throw(TimeoutError("OTLP deadline exceeded")))
     def _dial(addr, _t=None, src=None, err=None):
-        for item in (_rem(), [*socket.getaddrinfo(addr[0], addr[1], 0, socket.SOCK_STREAM), None])[1]:
+        for item in [*_resolve_addr(addr, _rem), None]:
             try: r = s = None; r = _rem(); af, st, pr, _, sa = item if item else (_ for _ in ()).throw(err or OSError("getaddrinfo returns an empty list")); s = socket.socket(af, st, pr); s.settimeout(r); (src and s.bind(src)); s.connect(sa); return _DeadlineSock(s, dl)
             except OSError as e: err = e; (s and s.close()); ((r is None or item is None) and (_ for _ in ()).throw(e))
     def _c():
@@ -265,10 +287,69 @@ def _read_bounded(resp: Any, deadline: float, url: str) -> bytes:
         chunks.append(chunk)
     if (isinstance(rem_l := getattr(resp, "length", None), int) and rem_l > 0) or (cl is not None and total != cl): raise RuntimeError(f"Truncated OTLP response ({total} bytes) for {url}")
     return b"".join(chunks)
+
+
+_CT_TOKEN = r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+"
+_CT_MEDIA_TYPE_RE = re.compile(rf"({_CT_TOKEN}/{_CT_TOKEN})")
+_CT_PARAM_RE = re.compile(
+    rf'[ \t]*;[ \t]*({_CT_TOKEN})=(?:({_CT_TOKEN})|"((?:[^"\\\r\n]|\\[\t !-~])*)")'
+)
+_CT_UNESCAPE_RE = re.compile(r"\\(.)")
+
+
+def _check_otlp_content_type(resp: Any, url: str) -> None:
+    hdrs = getattr(resp, "headers", None)
+    if hdrs is None:
+        raise RuntimeError(f"Unexpected OTLP Content-Type None for {url}")
+    if hasattr(hdrs, "get_all"):
+        raw_cts = hdrs.get_all("Content-Type") or []
+    elif isinstance(hdrs, dict):
+        raw_cts = [
+            v for k, v in hdrs.items()
+            if isinstance(k, str) and k.lower() == "content-type"
+        ]
+    else:
+        v = hdrs.get("Content-Type")
+        raw_cts = [] if v is None else [v]
+
+    if len(raw_cts) != 1 or not isinstance(raw_cts[0], str):
+        raise RuntimeError(f"Unexpected OTLP Content-Type {raw_cts!r} for {url}")
+    raw_ct = raw_cts[0]
+    if "\r" in raw_ct or "\n" in raw_ct:
+        raise RuntimeError(f"Unexpected OTLP Content-Type {raw_cts!r} for {url}")
+
+    val = raw_ct.strip(" \t")
+    media_match = _CT_MEDIA_TYPE_RE.match(val)
+    if media_match is None or media_match.group(1).lower() != "application/json":
+        raise RuntimeError(f"Unexpected OTLP Content-Type {raw_cts!r} for {url}")
+
+    pos = media_match.end()
+    seen_params = set()
+    while pos < len(val):
+        param_match = _CT_PARAM_RE.match(val, pos)
+        if param_match is None:
+            raise RuntimeError(f"Unexpected OTLP Content-Type {raw_cts!r} for {url}")
+        param_name = param_match.group(1).lower()
+        if param_name in seen_params:
+            raise RuntimeError(f"Unexpected OTLP Content-Type {raw_cts!r} for {url}")
+        seen_params.add(param_name)
+
+        token_val = param_match.group(2)
+        if token_val is not None:
+            param_val = token_val
+        else:
+            param_val = _CT_UNESCAPE_RE.sub(r"\1", param_match.group(3))
+
+        if param_name == "charset" and param_val.lower() != "utf-8":
+            raise RuntimeError(f"Unexpected OTLP Content-Type {raw_cts!r} for {url}")
+        pos = param_match.end()
+
+
 def _post_otlp_json(url: str, payload: Dict[str, Any], timeout: float = 10.0) -> None:
     req = urllib_request.Request(url, data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST"); req._otlp_deadline = (deadline := time.monotonic() + timeout)
     with _OTLP_OPENER.open(req, timeout=max(0.001, deadline - time.monotonic())) as resp:
         if (status := getattr(resp, "status", 200)) != 200: raise RuntimeError(f"OTLP collector returned HTTP {status} for {url}")
+        _check_otlp_content_type(resp, url)
         if not (raw := _read_bounded(resp, deadline, url)) or not raw.strip(): raise RuntimeError(f"OTLP collector returned empty response body for {url}")
         data = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_dup_pairs)
         if not isinstance(data, dict) or (set(data) - {"partialSuccess", "partial_success"}) or ("partialSuccess" in data and "partial_success" in data): raise RuntimeError(f"Unexpected OTLP response {data!r} for {url}")
