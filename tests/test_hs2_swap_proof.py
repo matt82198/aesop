@@ -304,6 +304,8 @@ class TestNoOpDefaultInvariant(unittest.TestCase):
                 "merged",
                 "timestamp",
                 "success",
+                "outcome",
+                "item_outcomes",
                 "sha",
                 "tracker_update_attempted",
             },
