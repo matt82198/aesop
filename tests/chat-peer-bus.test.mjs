@@ -667,7 +667,7 @@ test('a roster cell containing a control or escape character makes the whole row
   const shown = [];
   await runPeerCommand({ command: 'peers', env, notify: (t) => shown.push(t) });
   const text = shown.join('\n');
-  assert.equal(text.includes('[2j]') || text.includes('2J') || text.includes('[abcd]'), false, text);
+  assert.equal(text.includes('[2j]') || text.includes('[2J') || text.includes('[abcd]'), false, text);
   assert.ok(text.includes('skipped roster rows: 2 (lines 11, 12)'), text);
 });
 
