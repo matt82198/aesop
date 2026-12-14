@@ -292,8 +292,8 @@ class OTelSink:
     def _check_sdk_availability(self):
         """Check if opentelemetry-sdk (not just API namespace) is installed."""
         try:
-            import opentelemetry.sdk.trace as _otel_sdk_trace
-            self._sdk_available = _otel_sdk_trace is not None
+            import opentelemetry.sdk.trace  # noqa: F401 -- import-success check
+            self._sdk_available = True
         except (ImportError, ModuleNotFoundError):
             self._sdk_available = False
         if not self._sdk_available and not self.dry_run and self.endpoint and not self._is_http_endpoint():
