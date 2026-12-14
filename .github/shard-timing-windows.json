@@ -416,6 +416,7 @@
   "tests/test_wave_dispatch.py": 0.015,
   "tests/test_wave_dispatch_agents_parity.py": 0.039,
   "tests/test_wave_e2e_first_wave.py": 2.632,
+  "tests/test_wave_evidence.py": 0.5,
   "tests/test_wave_gantt.py": 0.01,
   "tests/test_wave_history.py": 0.743,
   "tests/test_wave_ledger_hook.py": 1.002,

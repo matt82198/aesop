@@ -3,6 +3,7 @@
  *
  * Behaviour:
  *  - --help / -h prints the slash commands and returns 0 (no TTY needed);
+ *  - --agy-hooks-config prints the PreToolUse configuration as JSON;
  *  - any other flag (except --no-color) is a usage error (exit 2);
  *  - when stdin or stdout is not a terminal, nothing goes to stdout, exactly one line goes to
  *    stderr naming `aesop pipe`, and the exit code is 2. The decision comes from stdio/tty.mjs;
@@ -20,12 +21,14 @@
 
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
+import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import readline from 'node:readline';
 import { detectMode } from '../stdio/tty.mjs';
 import { PASTE_IDLE_MS, applyKey, createInputState, parseSlash } from './input.mjs';
 import { driverSource } from './driver_source.mjs';
 import { applyFeedEvent, feedPath, lastJobs, tailFeed } from './activity_feed.mjs';
+import { approvalDir, approvalLogPath, listPendingApprovals, recommendedHooksConfig, resolveApprovalRequest, watchPendingApprovals } from './agy_approvals.mjs';
 import { PEER_COMMANDS, runPeerCommand, useReceiptLine } from './peer_bus.mjs';
 import { applyDefaultProvider, authLines, detectLines, harnessSource, listModelLines, loadRegistry, matchRoute, probeProvider, resolveSelection } from './harness.mjs';
 // Stdlib-only history store. A missing, unreadable or malformed file starts with empty history.
@@ -107,12 +110,14 @@ function saveHistory(file, line) {
     return (err && err.code) || 'unknown error';
   }
 }
-import { displayWidth, resolveColor, resolveUnicode } from './render.mjs';
+import { displayedApprovalRows, displayWidth, resolveColor, resolveUnicode } from './render.mjs';
 import { Session, pipeSource } from './session.mjs';
 import { selectBackend } from './backends/orchestrator_source.mjs';
 
 const HELP_TEXT = [
   'aesop chat - interactive chat TUI (needs a terminal on stdin and stdout)',
+  '',
+  '  --agy-hooks-config     print agy PreToolUse configuration as JSON',
   '',
   'Slash commands:',
   '  /help                  list these commands',
@@ -128,6 +133,9 @@ const HELP_TEXT = [
   '  /agy <msg>             send one printable ASCII line to the agy CLI pid from peers config',
   '  /use <kind> <task>     request a roster worker kind from the orchestrator inbox (sender "matt" is an unverified label)',
   '  /peers                 worker roster, peer-bus commands, peers config, and last peer status',
+  '  /approvals             list pending agy approval requests across all sessions',
+  '  /approve [#|id]        approve a pending agy approval request',
+  '  /deny [#|id] [reason]  deny a pending agy approval request',
   '  /exit, /quit           leave chat (ctrl-c twice also quits)',
   '',
   'Keys: enter submits; end a line with a backslash then enter to continue it;',
@@ -170,6 +178,92 @@ function toKey(str, key) {
  *          env?: Record<string, string|undefined>, source?: (line: string) => AsyncIterable<string>}} [io]
  * @returns {Promise<number>} exit code
  */
+const SIGNING_KEY_ENV = 'AESOP_AGY_APPROVAL_SIGNING_KEY_FILE';
+const SIGNING_KEY_ENV_LOWER = SIGNING_KEY_ENV.toLowerCase();
+
+function wrapCaseInsensitiveEnv(target) {
+  const findKey = (prop) => {
+    if (typeof prop !== 'string') return prop;
+    if (Object.prototype.hasOwnProperty.call(target, prop)) return prop;
+    const lower = prop.toLowerCase();
+    for (const k of Object.keys(target)) {
+      if (k.toLowerCase() === lower) return k;
+    }
+    return undefined;
+  };
+
+  return new Proxy(target, {
+    get(t, prop, receiver) {
+      if (typeof prop !== 'string') return Reflect.get(t, prop, receiver);
+      const key = findKey(prop);
+      if (key !== undefined) return t[key];
+      return Reflect.get(t, prop, receiver);
+    },
+    has(t, prop) {
+      if (typeof prop !== 'string') return Reflect.has(t, prop);
+      const key = findKey(prop);
+      return key !== undefined ? true : Reflect.has(t, prop);
+    },
+    getOwnPropertyDescriptor(t, prop) {
+      if (typeof prop !== 'string') return Reflect.getOwnPropertyDescriptor(t, prop);
+      const key = findKey(prop);
+      if (key !== undefined) return Reflect.getOwnPropertyDescriptor(t, key);
+      return undefined;
+    },
+    ownKeys(t) {
+      return Reflect.ownKeys(t);
+    },
+    set(t, prop, value, receiver) {
+      if (typeof prop !== 'string') return Reflect.set(t, prop, value, receiver);
+      const key = findKey(prop);
+      t[key ?? prop] = value;
+      return true;
+    },
+    deleteProperty(t, prop) {
+      if (typeof prop !== 'string') return Reflect.deleteProperty(t, prop);
+      const lower = prop.toLowerCase();
+      let ok = true;
+      for (const k of Object.keys(t)) {
+        if (k.toLowerCase() === lower) {
+          ok = Reflect.deleteProperty(t, k) && ok;
+        }
+      }
+      return ok;
+    },
+  });
+}
+
+export function filterSigningEnv(env = {}, { caseInsensitive = process.platform === 'win32' } = {}) {
+  const source = env ?? {};
+  const target = {};
+  let signingKey;
+  for (const key of Object.keys(source)) {
+    const isSigningKey = caseInsensitive
+      ? key.toLowerCase() === SIGNING_KEY_ENV_LOWER
+      : key === SIGNING_KEY_ENV;
+    if (isSigningKey) {
+      if (signingKey === undefined || key === SIGNING_KEY_ENV) {
+        signingKey = source[key];
+      }
+      continue;
+    }
+    target[key] = source[key];
+  }
+  const chatEnv = caseInsensitive ? wrapCaseInsensitiveEnv(target) : target;
+  return { signingKey, chatEnv };
+}
+
+export function withSigningKey(env = {}, signingKey, { caseInsensitive = process.platform === 'win32' } = {}) {
+  const source = env ?? {};
+  const target = {};
+  for (const key of Object.keys(source)) {
+    if (caseInsensitive && key.toLowerCase() === SIGNING_KEY_ENV_LOWER) continue;
+    target[key] = source[key];
+  }
+  target[SIGNING_KEY_ENV] = signingKey;
+  return caseInsensitive ? wrapCaseInsensitiveEnv(target) : target;
+}
+
 export async function runChat({
   argv = [],
   stdin = process.stdin,
@@ -182,6 +276,11 @@ export async function runChat({
     stdout.write(`${HELP_TEXT}\n`);
     return 0;
   }
+  if (argv.length === 1 && argv[0] === '--agy-hooks-config') {
+    const hookScriptPath = fileURLToPath(new URL('./agy_approval_hook.mjs', import.meta.url));
+    stdout.write(JSON.stringify(recommendedHooksConfig({ hookScriptPath }), null, 2) + '\n');
+    return 0;
+  }
   const unknown = argv.find((arg) => arg.startsWith('-') && arg !== '--no-color');
   if (unknown !== undefined) {
     stderr.write(`aesop chat: unknown option ${unknown} (try aesop chat --help)\n`);
@@ -191,7 +290,26 @@ export async function runChat({
     stderr.write('aesop chat needs an interactive terminal; use `aesop pipe` for piped streams\n');
     return 2;
   }
-  return runInteractive({ argv, stdin, stdout, env, source });
+  // Keep signing configuration out of backend options and spawned processes.
+  const { signingKey, chatEnv } = filterSigningEnv(env);
+  const caseInsensitive = process.platform === 'win32';
+  const savedProcessEnv = [];
+  for (const [key, value] of Object.entries(process.env)) {
+    const matches = caseInsensitive
+      ? key.toLowerCase() === SIGNING_KEY_ENV_LOWER
+      : key === SIGNING_KEY_ENV;
+    if (matches) {
+      savedProcessEnv.push([key, value]);
+      Reflect.deleteProperty(process.env, key);
+    }
+  }
+  try {
+    return await runInteractive({ argv, stdin, stdout, env: chatEnv, source, signingKey });
+  } finally {
+    for (const [key, value] of savedProcessEnv) {
+      if (value !== undefined) Reflect.set(process.env, key, value);
+    }
+  }
 }
 
 /**
@@ -206,7 +324,7 @@ export function shouldEnterChat({ interactive, args = [], env = {} } = {}) {
   return args.includes('--chat-default') || env.AESOP_DEFAULT === 'chat';
 }
 
-function runInteractive({ argv, stdin, stdout, env, source }) {
+function runInteractive({ argv, stdin, stdout, env, source, signingKey }) {
   // Unset (or empty) AESOP_CHAT_HISTORY falls back to ~/.aesop/chat-history.json.
   const historyFile = env.AESOP_CHAT_HISTORY || join(os.homedir(), '.aesop', 'chat-history.json');
   const history = loadHistory(historyFile);
@@ -303,6 +421,25 @@ function runInteractive({ argv, stdin, stdout, env, source }) {
     if (!selection) session.state.transcript.push({ role: 'system', text: 'no provider configured (see /help)' });
   }
 
+  let approvalRows = new Map();
+  let nextApprovalRow = 1;
+  let currentApprovalRowMap = new Map();
+  const syncApprovals = (list) => {
+    // Keep numbers only for unchanged requests. Never recycle a number in this TUI.
+    const active = new Map();
+    const items = list.map((r) => {
+      const key = JSON.stringify(r);
+      const rowNum = approvalRows.get(key) ?? nextApprovalRow++;
+      active.set(key, rowNum);
+      return { ...r, rowNum };
+    });
+    approvalRows = active;
+    session.state.pendingApprovals = items;
+    return items;
+  };
+  const initialPendingApprovals = listPendingApprovals({ env });
+  syncApprovals(initialPendingApprovals);
+
   return new Promise((resolve) => {
     let input = { ...createInputState(), history, historyIndex: history.length };
     let chain = Promise.resolve();
@@ -336,6 +473,54 @@ function runInteractive({ argv, stdin, stdout, env, source }) {
     };
     let feedTail = tailFeed({ file: feedFile, onEvent: feedEvent });
     const stopFeed = () => { stopPeerTick(); if (feedTail) { feedTail.stop(); feedTail = null; } };
+    // Cross-session agy PreToolUse approvals (chat/agy_approvals.mjs): live updates without restarting the TUI.
+    let approvalWatcher = watchPendingApprovals({
+      env,
+      initial: initialPendingApprovals,
+      onChange: (list) => {
+        if (!restored) session.setPendingApprovals(syncApprovals(list));
+      },
+    });
+    const stopApprovals = () => { if (approvalWatcher) { approvalWatcher.stop(); approvalWatcher = null; } };
+    const approvalCommand = (slash) => {
+      const sys = (text) => session.state.transcript.push({ role: 'system', text });
+      if (slash.command === 'approvals') {
+        const items = syncApprovals(listPendingApprovals({ env }));
+        if (items.length === 0) {
+          sys(`approvals: no pending agy requests (queue: ${approvalDir(env)}, log: ${approvalLogPath(env)})`);
+        } else {
+          sys(`approvals: ${items.length} pending agy request${items.length === 1 ? '' : 's'} (log: ${approvalLogPath(env)})`);
+          items.forEach((r) => {
+            sys(`  [${r.rowNum}] id=${r.id} session=${r.session} dir=${r.cwd} | ${r.request}`);
+          });
+        }
+        session.emit();
+        return;
+      }
+      const rawArg = String(slash.arg ?? '').trim();
+      const sp = rawArg.search(/\s/);
+      const idOrIndex = sp === -1 ? rawArg : rawArg.slice(0, sp);
+      const reason = sp === -1 ? '' : rawArg.slice(sp + 1).trim();
+      const decision = slash.command === 'approve' ? 'allow' : 'deny';
+      let res;
+      try {
+        res = resolveApprovalRequest({
+          idOrIndex, decision, reason, displayedRowMap: currentApprovalRowMap,
+          env: withSigningKey(env, signingKey),
+        });
+      } catch (error) {
+        res = { ok: false, error: 'approvals: could not publish answer (' + (error.code || 'write error') + ')' };
+      }
+      syncApprovals(listPendingApprovals({ env }));
+      if (!res.ok) {
+        sys(res.error);
+      } else {
+        const verb = res.decision === 'allow' ? 'approved' : 'denied';
+        const suffix = res.logError ? ` (audit log error: ${res.logError})` : '';
+        sys(`${verb} agy [${res.rowIndex}] session=${res.entry.session} dir=${res.entry.cwd} | ${res.entry.request}${suffix}`);
+      }
+      session.emit();
+    };
     // Peer slash commands run without blocking the turn queue: a codex task can take hours.
     const peerCommand = (slash) => {
       const notifyPeer = (text) => { session.state.transcript.push({ role: 'system', text }); session.emit(); };
@@ -374,6 +559,7 @@ function runInteractive({ argv, stdin, stdout, env, source }) {
       // The driver backend owns a child process; end it on every exit path. Other backends have no close.
       try { backend.source.close?.(); } catch { /* best effort: never changes the exit code */ }
       stopFeed();
+      stopApprovals();
       clearPasteFlush();
       stdin.removeListener('keypress', onKeypress);
       if (typeof stdout.removeListener === 'function') stdout.removeListener('resize', onResize);
@@ -415,7 +601,9 @@ function runInteractive({ argv, stdin, stdout, env, source }) {
     // the request (H-R21); the pipe backend keeps the hint-then-quit behaviour.
     let turnAbort = null;
     const submit = (line) => {
-      const slash = harness && matchRoute(registry, line) ? null : parseSlash(line);
+      const parsed = parseSlash(line);
+      const localApproval = ['approvals', 'approve', 'deny'].includes(parsed?.command);
+      const slash = !localApproval && harness && matchRoute(registry, line) ? null : parsed;
       if (
         slash &&
         !slash.error &&
@@ -433,6 +621,15 @@ function runInteractive({ argv, stdin, stdout, env, source }) {
         if (history[history.length - 1] !== line) history.push(line);
         const failure = saveHistory(historyFile, line);
         if (failure) notice = `history not saved: ${failure}`;
+      }
+      // Agy approval commands run immediately (never queued behind a slow LLM turn or sent to backend.source).
+      if (localApproval) {
+        approvalCommand(slash);
+        if (notice) {
+          session.state.transcript.push({ role: 'system', text: notice });
+          session.emit();
+        }
+        return;
       }
       chain = chain.then(async () => {
         if (/^\/feed(\s|$)/.test(line.trim())) {
@@ -499,6 +696,10 @@ function runInteractive({ argv, stdin, stdout, env, source }) {
 
     const handleKey = (str, key) => {
       const result = applyKey(input, { ...toKey(str, key), now: Date.now() });
+      // Bind even a bare /approve to the panel visible when typing began.
+      if (!input.inputBuffer && result.state.inputBuffer) {
+        currentApprovalRowMap = displayedApprovalRows(session.state, session.opts);
+      }
       input = result.state;
       const effect = result.effect;
       if (effect && effect.type === 'quit') {

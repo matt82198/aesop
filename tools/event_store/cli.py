@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from event_store import claims  # noqa: E402
 from event_store import project as proj_mod  # noqa: E402
 from event_store import registry as reg_mod  # noqa: E402
-from event_store.store import LOCK_NAME, Store, StoreError  # noqa: E402
+from event_store.store import LOCK_NAME, RECOVERY_MARKER, UNCERTAIN_MARKER, Store, StoreError  # noqa: E402
 
 REPO_ENCODED_KEY = re.compile(r"^[A-Za-z0-9]+_(pr|issue|pull)_\d+$")
 
@@ -63,7 +63,7 @@ def git_commit(store_path, event):
             fh.write(msg)
         # The append-lock sidecar is never part of the store history (defence in depth:
         # this pathspec excludes it, and init.py writes a .gitignore rule for it too).
-        add_cmd = ["add", "-A", "--", ".", ":(exclude)" + LOCK_NAME]
+        add_cmd = ["add", "-A", "--", ".", *(f":(exclude){m}" for m in (LOCK_NAME, UNCERTAIN_MARKER, RECOVERY_MARKER))]
         for cmd in (add_cmd, ["commit", "-q", "-F", name]):
             r = subprocess.run(["git", "-C", str(store_path), *cmd],
                                capture_output=True, encoding="utf-8", errors="replace")

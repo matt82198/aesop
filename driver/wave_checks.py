@@ -73,13 +73,13 @@ def repo_head(repo):
     return value if OID.fullmatch(value) else None
 def git_facts(repo, base, head):
     _req(OID.fullmatch(head or "") and (base is None or OID.fullmatch(base)), "expected full commit object ID")
-    _req(git_output(repo, "cat-file", "-t", head).strip() == b"commit", "head must identify a commit")
+    _req(git_output(repo, "cat-file", "-t", head).strip() == b"commit" and git_output(repo, "rev-parse", "--verify", f"{head}^{{commit}}").decode("ascii").strip() == head, "head must identify a commit")
     headers = git_output(repo, "cat-file", "-p", head).partition(b"\n\n")[0]
     parents = re.findall(rb"^parent ([0-9a-f]+)$", headers, re.M)
     names = git_output(repo, "diff", "--no-renames", "--name-only", "-z", parents[0].decode("ascii"), head) if parents else git_output(repo, "ls-tree", "-r", "--name-only", "-z", head)
     count = None
     if base is not None:
-        _req(git_output(repo, "cat-file", "-t", base).strip() == b"commit", "base must identify a commit")
+        _req(git_output(repo, "cat-file", "-t", base).strip() == b"commit" and git_output(repo, "rev-parse", "--verify", f"{base}^{{commit}}").decode("ascii").strip() == base, "base must identify a commit")
         git_output(repo, "merge-base", "--is-ancestor", base, head)
         count = int(git_output(repo, "rev-list", "--count", f"{base}..{head}"))
     return {"base": base, "sha": head, "fileCount": names.count(b"\0"),
@@ -116,7 +116,8 @@ def _check_item_shard(item):
     cmd, mode, exp = item["selfCheckCmd"], item.get("shardMode"), item.get("expectedTests")
     _check_shard_opts(mode if "shardMode" in item else "unittest", exp)
     _check_shard_cmd(cmd, mode)
-    return cmd, (mode or ("pytest" if "PYTEST_TIMEOUT" in os.environ else "unittest")) if (mode is not None or SHARD_COMMAND.fullmatch(cmd.strip())) else None, exp
+    resolved = (mode or ("pytest" if "PYTEST_TIMEOUT" in os.environ else "unittest")) if (mode is not None or SHARD_COMMAND.fullmatch(cmd.strip())) else None
+    _req(exp is None or resolved is not None, "expectedTests requires shardMode or a ci_shard_runner.py command"); return cmd, resolved, exp
 def grade_suite(process, command, manifest):
     shard_mode = manifest.get("integrationShardMode") if isinstance(manifest, dict) else None
     _check_shard_cmd(command, shard_mode)
@@ -129,8 +130,6 @@ def grade_suite(process, command, manifest):
         return {**suite, "failingItems": [], "detail": ""}
     output = "\n".join((process.stdout, process.stderr))
     return {**suite, "failingItems": owner_paths(output, _manifest_owners(manifest)), "detail": suite.get("reason") or output[-2000:]}
-
-
 def batch_self_checks(manifest, bash=None):
     _req(isinstance(manifest, dict), "manifest must be a JSON object")
     _req(bash is None or (isinstance(bash, str) and bash.strip()), "bash must be a nonempty executable path")
@@ -178,8 +177,6 @@ def batch_self_checks(manifest, bash=None):
     elif "integrationCmd" in manifest:
         result["integration"] = run_suite(manifest["integrationCmd"])
     return result
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -212,7 +209,5 @@ def main():
         return int(not all(self_check_passed(row) for row in value["checks"].values())
                    or value.get("postBuildExit") not in (None, 0) or any(suite.get("green") is False for suite in suites))
     return 1 if value.get("green") is False else 0
-
-
 if __name__ == "__main__":
     raise SystemExit(main())

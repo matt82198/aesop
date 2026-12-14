@@ -82,6 +82,7 @@ const pythonNamespaces = {
   },
   wave: {
     check: 'driver/wave_checks.py',
+    evidence: 'driver/wave_evidence.py',
     preflight: 'tools/wave_preflight.py',
     'manifest-lint': 'tools/wave_manifest_lint.py',
     template: 'tools/wave_templates.py',
@@ -862,7 +863,7 @@ Commands (Python Tools):
     - lint              Code quality linters (encoding, claudemd, commit, deadcode, docstring, filesize, imports, todos, bash)
     - gate              Policy gates (secret-scan, dispatch, spec-contract, portability, stateapi, subprocess, watcher, metrics)
     - verify            Verification & dashboard (dashboard, activity-filter, cost-panel, dispatch-panel, failure-drilldown, prboard, scorecards, submit-encoding, wave-telemetry, test-coverage, counts)
-    - wave              Wave orchestration (check, preflight, manifest-lint, template, scorecard, resume)
+    - wave              Wave orchestration (check, preflight, evidence, manifest-lint, template, scorecard, resume)
     - state             State layer (query, rebuild, verify, ensure)
     - tracker           Tracker automation (autoclose, guard, reconcile)
     - cost              Cost analysis (ceiling, projection, forecast, econ)
@@ -1090,10 +1091,13 @@ const IGNORED_ARTIFACT_NAMES = new Set([
   'node_modules',
   'aesop-fleet',
   '.git',
+  '.venv',
+  'venv',
   'build',
   'coverage',
   '.pytest_cache',
-  '.mypy_cache'
+  '.mypy_cache',
+  '.ruff_cache'
 ]);
 
 function isIgnoredArtifactEntry(name) {

@@ -47,6 +47,8 @@ class WaveChecksTests(unittest.TestCase):
         later = git_facts(self.repo, base, self._git(self.repo, "rev-parse", "HEAD"))
         self.assertEqual((later["fileCount"], later["newCommitCount"], later["oneCommit"]), (0, 2, False))
         self._git(self.repo, "tag", "-a", "v0", "-m", "tag", base); tag_oid = self._git(self.repo, "rev-parse", "v0"); self.assertEqual(self._git(self.repo, "cat-file", "-t", tag_oid), "tag"); self.assertRaises(ValueError, git_facts, self.repo, tag_oid, head)
+        s256 = self.root / "s256"; s256.mkdir(); [self._git(s256, *c) for c in (["init", "--object-format=sha256", "-b", "fixture"], ["config", "user.name", "Fixture"], ["config", "user.email", "fixture@example.invalid"], ["commit", "--allow-empty", "-m", "b"])]; b64 = self._git(s256, "rev-parse", "HEAD")
+        self._git(s256, "commit", "--allow-empty", "-m", "h"); h64 = self._git(s256, "rev-parse", "HEAD"); self.assertEqual((len(b64), len(h64)), (64, 64)); self.assertIs(git_facts(s256, b64, h64)["oneCommit"], True); self.assertRaises(ValueError, git_facts, s256, b64, h64[:40]); self.assertRaises(ValueError, git_facts, s256, b64[:40], h64)
     def test_singular_integration_cmd_failure_without_owners_returns_exit_1_not_keyerror(self):
         manifest = {"workDir": str(self.repo),
                     "items": [{"slug": "one", "selfCheckCmd": f'{PY} -c "pass"', "filesWritten": [], "ownsFiles": ["tests/test_ex.py"]}],
@@ -146,6 +148,8 @@ class WaveChecksTests(unittest.TestCase):
                 os.environ.pop("PYTEST_TIMEOUT", None); proc = self._cli("self", "--manifest", str(self._json("sc.json", sc_m)))
             out = json.loads(proc.stdout)
             self.assertEqual((proc.returncode, self_check_passed(out["checks"]["one"]), out["checks"]["one"]["error"] is None, out["postBuildExit"]), (0 if ok else 1, ok, ok, 0 if ok else None), proc.stderr)
+        with patch("driver.wave_checks.run_shell_bounded") as spy: [self.assertRaises(ValueError, batch_self_checks, {**sc_m, "items": [{"slug": "one", "selfCheckCmd": f'{PY} -c "pass"', "filesWritten": [], "expectedTests": e}]}) for e in (0, 2)]; spy.assert_not_called()
+        for cmd, ok in ((f'{PY} -c "pass"', False), (f'{PY} -c "print(\'AESOP_SHARD_COUNT mode=unittest expected=2 ran=2 skipped=0\')"', True)): out = batch_self_checks({**sc_m, "items": [{"slug": "one", "selfCheckCmd": cmd, "filesWritten": [], "shardMode": "unittest", "expectedTests": 2}]}); self.assertEqual((self_check_passed(out["checks"]["one"]), out["postBuildExit"]), (ok, 0 if ok else None))
     def test_malformed_manifests_and_parametrized_pytest_nodes(self):
         for bad in ({"workDir": None, "items": []}, {"workDir": "", "items": []}, {"workDir": str(self.repo), "items": {}},
                     {"workDir": str(self.repo), "items": ""}, {"workDir": str(self.repo), "items": []},

@@ -1,3 +1,4 @@
+import { renderWavePrompts } from './helpers/render-wave-prompts.mjs'
 // GOLDEN RENDER TEST: Capture exact prompt strings for field-absent manifests
 // and verify byte-identical output across changes.
 //
@@ -74,48 +75,19 @@ test('golden render: build prompt for field-absent manifest is byte-identical', 
     'Build prompt must be byte-identical for field-absent manifest')
 })
 
-// Test: Repair prompt for field-absent manifest should match golden snapshot
-test('golden render: repair prompt for field-absent manifest is byte-identical', () => {
-  const WORK = '/work'
-  const HINT = 'Read the shared contract/specs in /work before implementing.'
-
-  const item = {
-    slug: 'repair-example',
-    ownsFiles: ['src/repair.py'],
-    prompt: 'Repair the broken code',
-    workDir: '/work',
-  }
-
-  const v = { detail: 'Test suite failed: 2 failures' }
-
-  // Render the repair prompt (as template does)
-  const itemFiles = (item.ownsFiles || []).map(f => `  ${f}`).join('\n')
-  const repairPrompt = `ONE-TURN-WAVE repair for item "${item.slug}". Working dir: ${WORK}. The integration suite failed: ${v.detail}\n` +
-    lastTestOutputSection(item) +
-    `\n** SCOPED REPAIR CONTEXT (token discipline — repair cache-read tax fix, measured #1 sink): **\n` +
-    `You are given ONLY (a) the failing-suite verdict above and (b) the diff of YOUR OWN files. Do NOT re-read the whole prior build context — re-reading the full build is the measured top token sink.\n` +
-    `To see exactly what you changed, run ONCE: \`git -C ${WORK} diff -- ${(item.ownsFiles || []).join(' ')}\` (your owned files only).\n` +
-    ownsFilesDiffSection(item) +
-    `You MAY read your OWNED files and the named contract (${HINT}); do NOT read sibling workers' files or dump the whole build.\n` +
-    `\n** TARGETED TEST DISCIPLINE (latency fix #1): **\n` +
-    `You own these files (run tests ONLY for these, never the full union suite):\n${itemFiles}\n` +
-    `\nTo run tests for ONLY your files:\n` +
-    `  - Identify which test files/tests exercise your owned files (from the integration failure details).\n` +
-    `  - Run ONLY those specific tests, e.g., 'pytest test_foo.py::test_bar' or 'python -m unittest tests.test_module.TestClass.test_method'.\n` +
-    `  - Do NOT run the full 'npm test' / 'python -m unittest discover' / 'pytest' suite yourself.\n` +
-    `\n** RUN-ONCE-TO-FILE (latency fix #1): **\n` +
-    `When running a command that produces verbose output:\n` +
-    `  1. Run it ONCE with full timeout (>= 5 minutes): cmd > /tmp/repair-output.log 2>&1; echo "exit=$?" >> /tmp/repair-output.log\n` +
-    `  2. Read the file to see results (tail, grep, etc) — never re-run the suite to see another slice.\n` +
-    `  3. Fix based on that ONE output; multiple runs of the same suite burn wall-clock minutes.\n` +
-    `\nFix ONLY your owned files with Edit/Write. Report.`
+// Render the shipped workflow with a failing verifier and compare the entire repair prompt.
+test('golden render: repair prompt for field-absent manifest is byte-identical', async () => {
+  const item = { slug: 'repair-example', ownsFiles: ['src/repair.py'], prompt: 'Repair the broken code' }
+  const args = { workDir: '/work', testCmd: 'test', contractHint: 'Read the shared contract/specs in /work before implementing.', requireAdversarialReview: false, items: [item] }
+  const { prompts } = await renderWavePrompts(args, item.slug)
+  const repairPrompt = prompts.Repair
 
   // Golden snapshot for field-absent repair prompt (EXACT bytes)
   const expectedRepairPrompt =
-    `ONE-TURN-WAVE repair for item "repair-example". Working dir: /work. The integration suite failed: Test suite failed: 2 failures\n` +
+    `ONE-TURN-WAVE repair for item "repair-example". Working dir: /work. The integration suite failed: test result\n` +
     `\n** SCOPED REPAIR CONTEXT (token discipline — repair cache-read tax fix, measured #1 sink): **\n` +
     `You are given ONLY (a) the failing-suite verdict above and (b) the diff of YOUR OWN files. Do NOT re-read the whole prior build context — re-reading the full build is the measured top token sink.\n` +
-    `To see exactly what you changed, run ONCE: \`git -C /work diff -- src/repair.py\` (your owned files only).\n` +
+    'Save the diff once with git diff --output=<local-file> -- <owned paths> in the worktree (your owned files only). Read aesop wave evidence diff <local-file> --failure-log <saved-log> using the verification log if available.\n' +
     `You MAY read your OWNED files and the named contract (Read the shared contract/specs in /work before implementing.); do NOT read sibling workers' files or dump the whole build.\n` +
     `\n** TARGETED TEST DISCIPLINE (latency fix #1): **\n` +
     `You own these files (run tests ONLY for these, never the full union suite):\n  src/repair.py\n` +
@@ -125,8 +97,8 @@ test('golden render: repair prompt for field-absent manifest is byte-identical',
     `  - Do NOT run the full 'npm test' / 'python -m unittest discover' / 'pytest' suite yourself.\n` +
     `\n** RUN-ONCE-TO-FILE (latency fix #1): **\n` +
     `When running a command that produces verbose output:\n` +
-    `  1. Run it ONCE with full timeout (>= 5 minutes): cmd > /tmp/repair-output.log 2>&1; echo "exit=$?" >> /tmp/repair-output.log\n` +
-    `  2. Read the file to see results (tail, grep, etc) — never re-run the suite to see another slice.\n` +
+    '  1. Run it ONCE with full timeout (>= 5 minutes). Save full output to a unique local log and record the exit code separately.\n' +
+    '  2. For a failing run, read aesop wave evidence log <saved-log> first. Use the full saved output for any missing failures or counts.\n' +
     `  3. Fix based on that ONE output; multiple runs of the same suite burn wall-clock minutes.\n` +
     `\nFix ONLY your owned files with Edit/Write. Report.`
 
