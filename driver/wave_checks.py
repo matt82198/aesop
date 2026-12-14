@@ -16,10 +16,10 @@ else:
 SHARD_COMMAND = re.compile(
     r"(?:([\"']?)(?:(?:[A-Za-z0-9_.:/\\-]*[/\\])?python(?:3(?:\.\d+)?)?(?:\.exe)?|py)\1"
     r"(?:[ \t]+(?:([\"']?)-(?:3(?:\.\d+)?(?:-\d+)?|[BbEdIiOqSsUuVv]+|--check-hash-based-pycs=[A-Za-z]+)\2|([\"']?)-[WX][A-Za-z0-9_.:=-]+\3|(?:-[WX]|--check-hash-based-pycs)[ \t]+([\"']?)[A-Za-z0-9_.:=-]+\4))*)"
-    r"[ \t]+([\"']?)(?:[A-Za-z0-9_.:/\\-]*[/\\])?tools[/\\]ci_shard_runner\.py\5[ \t]+([\"']?)\d+\6[ \t]+([\"']?)\d+\7"
-    r"(?:[ \t]+([\"']?)[A-Za-z0-9_.:/\\=-]+\8)*"
+    r"[ \t]+(?:([\"']?)(?:(?:[A-Za-z0-9_.:/\\-]*[/\\])?tools[/\\]ci_shard_runner\.py|-mtools\.ci_shard_runner)\5|([\"']?)-m\6[ \t]+([\"']?)tools\.ci_shard_runner\7)"
+    r"[ \t]+([\"']?)\d+\8[ \t]+([\"']?)\d+\9(?:[ \t]+(?P<aq>[\"']?)[A-Za-z0-9_.:/\\=-]+(?P=aq))*"
 )
-SHARD_REF = re.compile(r"(?<![A-Za-z0-9_])ci_shard_runner\.py(?![A-Za-z0-9_])")
+SHARD_REF = re.compile(r"(?<![A-Za-z0-9_])ci_shard_runner(?:\.py)?(?![A-Za-z0-9_])")
 OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 _SCRUBBED_GIT_ENV = frozenset({"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
                                "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX"})

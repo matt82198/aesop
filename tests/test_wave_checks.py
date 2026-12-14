@@ -115,24 +115,25 @@ class WaveChecksTests(unittest.TestCase):
             self.assertEqual(batch_self_checks(m_env2, bash=sys.executable)["checks"]["env"]["exitCode"], 0)
         self.assertTrue(all("GIT_DIR" not in (call.kwargs.get("env") or {}) for call in spy.call_args_list))
     def test_quoted_shard_commands_and_integration_shard_mode(self):
-        for ok_cmd in ('python "tools/ci_shard_runner.py" 0 1', "python 'tools/ci_shard_runner.py' 0 1", 'python -u tools/ci_shard_runner.py 0 1', 'python -X utf8 -B "tools/ci_shard_runner.py" 0 1'):
-            self.assertIsNotNone(SHARD_COMMAND.fullmatch(ok_cmd))
-        for bad_cmd in ('python "tools/ci_shard_runner.py" 0 1 && echo ok', 'python "tools/ci_shard_runner.py" 0 1 | cat', 'python "tools/ci_shard_runner.py" 0 1\necho ok'):
-            self.assertIsNone(SHARD_COMMAND.fullmatch(bad_cmd))
+        for ok_cmd in ('python "tools/ci_shard_runner.py" 0 1', "python 'tools/ci_shard_runner.py' 0 1", 'python -u tools/ci_shard_runner.py 0 1', 'python -X utf8 -B "tools/ci_shard_runner.py" 0 1',
+                       'python -m tools.ci_shard_runner 0 1', 'python -u -m tools.ci_shard_runner 0 1', 'python "-m" "tools.ci_shard_runner" 0 1', 'python -mtools.ci_shard_runner 0 1'):
+            self.assertIsNotNone(SHARD_COMMAND.fullmatch(ok_cmd), ok_cmd)
+        for bad_cmd in ('python "tools/ci_shard_runner.py" 0 1 && echo ok', 'python "tools/ci_shard_runner.py" 0 1 | cat', 'python "tools/ci_shard_runner.py" 0 1\necho ok', 'python -m tools.ci_shard_runner 0 1 && echo ok'):
+            self.assertIsNone(SHARD_COMMAND.fullmatch(bad_cmd), bad_cmd)
         (self.repo / "tools").mkdir(exist_ok=True)
         (self.repo / "tools" / "ci_shard_runner.py").write_text("print('no receipt')\n", encoding="utf-8")
         base = {"workDir": str(self.repo), "items": [{"slug": "one", "selfCheckCmd": f'{PY} -c "pass"', "filesWritten": []}]}
-        for extra in ({"integrationCmd": f'{SHARD_PY} "tools/ci_shard_runner.py" 0 1'}, {"integrationCmd": f'{PY} -c "print(1)"', "integrationShardMode": "unittest"}, {"integrationCmd": f"{SHARD_PY} -u tools/ci_shard_runner.py 0 1"}):
+        for extra in ({"integrationCmd": f'{SHARD_PY} "tools/ci_shard_runner.py" 0 1'}, {"integrationCmd": f'{PY} -c "print(1)"', "integrationShardMode": "unittest"}, {"integrationCmd": f"{SHARD_PY} -u tools/ci_shard_runner.py 0 1"}, {"integrationCmd": f"{SHARD_PY} -m tools.ci_shard_runner 0 1"}):
             self.assertFalse(batch_self_checks({**base, **extra})["integration"]["green"])
         with self.assertRaises(ValueError):
             batch_self_checks({**base, "integrationCmd": f'{PY} -c "pass"', "integrationShardMode": "bad"})
-        ambig = f'{SHARD_PY} "tools/ci_shard_runner.py" 0 1 && echo ok'
-        with patch("driver.wave_checks.run_shell_bounded") as spy:
-            for extra in ({"integrationCmd": ambig}, {"owners": [], "integrationCmds": [f'{PY} -c "pass"', ambig]}):
-                with self.assertRaises(ValueError): batch_self_checks({**base, **extra})
-            spy.assert_not_called()
-        with self.assertRaises(ValueError):
-            run_item_gate(SimpleNamespace(run_command=lambda c, cwd=None: SimpleNamespace(stdout="", exit_code=0)), {"testCmd": ambig}, str(self.repo))
+        for ambig in (f'{SHARD_PY} "tools/ci_shard_runner.py" 0 1 && echo ok', f'{SHARD_PY} -m tools.ci_shard_runner 0 1 && echo ok'):
+            with patch("driver.wave_checks.run_shell_bounded") as spy:
+                for extra in ({"integrationCmd": ambig}, {"owners": [], "integrationCmds": [f'{PY} -c "pass"', ambig]}):
+                    with self.assertRaises(ValueError): batch_self_checks({**base, **extra})
+                spy.assert_not_called()
+            with self.assertRaises(ValueError):
+                run_item_gate(SimpleNamespace(run_command=lambda c, cwd=None: (_ for _ in ()).throw(AssertionError("should not run"))), {"testCmd": ambig}, str(self.repo))
     def test_malformed_manifests_and_parametrized_pytest_nodes(self):
         for bad in ({"workDir": None, "items": []}, {"workDir": "", "items": []}, {"workDir": str(self.repo), "items": {}},
                     {"workDir": str(self.repo), "items": ""}, {"workDir": str(self.repo), "items": []},
