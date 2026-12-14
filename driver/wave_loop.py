@@ -2885,8 +2885,7 @@ def _persist_delivery_state(state_dir, repo_path, repo_items, state, commit_sha=
             if state != "PUSHED": ir["delivery_state"] = state
         else:
             ir["delivery_state"] = state
-            if ship_error: ir["ship_error"] = ship_error
-            else: ir.pop("ship_error", None)
+            ir.__setitem__("ship_error", ship_error) if ship_error else ir.pop("ship_error", None)
     return all_ok
 def _qualify_branch_ref(raw: str, allow_glob: bool = False) -> str:
     return "" if (not raw or raw.startswith(("-", "/")) or raw.endswith("/") or ".." in raw or "//" in raw or "@{" in raw or any(ch.isspace() or ord(ch) < 32 for ch in raw) or (not allow_glob and "*" in raw)) else (raw if raw.startswith("refs/") else f"refs/heads/{raw}")
@@ -2909,15 +2908,17 @@ def _resolve_configured_push_ref(head_ref: str, push_specs: List[str]) -> Option
         if target not in matched: matched.append(target)
     return matched[0] if len(matched) == 1 else None
 def _is_local_push_url(u: str) -> bool:
-    return bool(u) and not re.match(r"^[A-Za-z][A-Za-z0-9+.-]*(?://|::)", u) and ((len(u) >= 2 and u[0].isalpha() and u[1] == ":") or ":" not in re.split(r"[/\\]", u, 1)[0])
+    return bool(u) and not re.match(r"^[A-Za-z][A-Za-z0-9+.-]*(?://|::)", u) and ((os.name == "nt" and len(u) >= 2 and u[0].isalpha() and u[1] == ":") or ":" not in re.split(r"[/\\]" if os.name == "nt" else "/", u, 1)[0])
 def _scrub_push_url(raw: str) -> str:
     if not (s := (raw or "").strip()) or _is_local_push_url(s): return s
     if (m := re.match(r"^([A-Za-z][A-Za-z0-9+.-]*)::(.*)$", s)): return f"{m.group(1)}::{inner}" if "::" not in m.group(2) and (inner := _scrub_push_url(m.group(2))) else ""
     if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", s):
-        p = urlsplit(s); ui, hp = p.netloc.rsplit("@", 1) if "@" in p.netloc else ("", p.netloc); u = ui.split(":", 1)[0] if p.scheme.lower() in ("ssh", "git+ssh", "ssh+git", "sftp") else ""
-        return urlunsplit((p.scheme, f"{u}@{hp}" if u else hp, p.path, "", "")) if hp or (p.scheme.lower() == "file" and p.path) else ""
-    if (m := re.match(r"^(?:([^/\\]*)@)?(\[[^\]/\\]+\]|[^/\\:@]+):(.*)$", s)):
-        u = (m.group(1) or "").split(":", 1)[0]; return f"{f'{u}@' if u else ''}{m.group(2)}:{re.split(r'[?#]', m.group(3), 1)[0]}"
+        try:
+            p = urlsplit(s); ui, hp = p.netloc.rsplit("@", 1) if "@" in p.netloc else ("", p.netloc); u = ui.split(":", 1)[0] if p.scheme.lower() in ("ssh", "git+ssh", "ssh+git", "sftp") else ""
+            return urlunsplit((p.scheme, f"{u}@{hp}" if u else hp, p.path, "", "")) if hp or (p.scheme.lower() == "file" and p.path) else ""
+        except ValueError: return ""
+    pat = r"^(?:([^/\\]*)@)?(\[[^\]/\\]+\]|[^/\\:@]+):(.*)$" if os.name == "nt" else r"^(?:([^/]*)@)?(\[[^\]/]+\]|[^/:@]+):(.*)$"
+    if (m := re.match(pat, s)): u = (m.group(1) or "").split(":", 1)[0]; return f"{f'{u}@' if u else ''}{m.group(2)}:{re.split(r'[?#]', m.group(3), 1)[0]}"
     return ""
 def _scrub_push_urls(urls: Tuple[str, ...]) -> Tuple[str, ...]:
     eps = tuple(_scrub_push_url(u) for u in urls); return eps if eps and all(eps) else ()
@@ -2937,26 +2938,31 @@ def _remote_ref_oids(repo_path: str, push_urls: Tuple[str, ...], remote_ref: Opt
 def _verify_push_urls(repo_path: str, push_urls: Tuple[str, ...], remote_ref: Optional[str], commit_sha: Optional[str], driver: AgentDriver) -> bool:
     return bool((oids := _remote_ref_oids(repo_path, push_urls, remote_ref, driver) if commit_sha else None)) and all(o == commit_sha for o in oids)
 def _verify_remote_contains_sha(repo_path: str, push_urls: Tuple[str, ...], remote_ref: Optional[str], commit_sha: Optional[str], driver: AgentDriver) -> bool:
-    return bool((oids := _remote_ref_oids(repo_path, push_urls, remote_ref, driver) if isinstance(commit_sha, str) and _OID_RE.match(commit_sha) else None)) and all(o == commit_sha or driver.run_command(f"git merge-base --is-ancestor {_quote_arg(commit_sha)} {_quote_arg(o)}", cwd=repo_path).exit_code == 0 for o in set(oids))
-def _resolve_push_destination(repo_path: str, driver: AgentDriver) -> Tuple[Optional[str], Optional[str], Optional[str], Tuple[str, ...], Optional[str]]:
+    if not (oids := _remote_ref_oids(repo_path, push_urls, remote_ref, driver) if isinstance(commit_sha, str) and _OID_RE.match(commit_sha) else None): return False
+    for u, o in zip(push_urls, oids):
+        if o != commit_sha and (rc := driver.run_command(f"git merge-base --is-ancestor {_quote_arg(commit_sha)} {_quote_arg(o)}", cwd=repo_path).exit_code) != 0 and (rc == 1 or driver.run_command(f"git -c gc.auto=0 fetch --no-tags --no-write-fetch-head --quiet -- {_quote_arg(u)} {_quote_arg(remote_ref)}", cwd=repo_path).exit_code != 0 or driver.run_command(f"git merge-base --is-ancestor {_quote_arg(commit_sha)} {_quote_arg(o)}", cwd=repo_path).exit_code != 0): return False
+    return True
+def _resolve_push_destination(repo_path: str, driver: AgentDriver) -> Tuple[Optional[str], Optional[str], Optional[str], Tuple[str, ...], Optional[str], bool]:
     sha_res, sym_res = driver.run_command("git rev-parse HEAD", cwd=repo_path), driver.run_command("git symbolic-ref --quiet HEAD", cwd=repo_path)
     commit_sha = sha if sha_res.exit_code == 0 and _OID_RE.match(sha := (sha_res.stdout or "").strip()) else None
     head_ref = raw if sym_res.exit_code == 0 and (raw := (sym_res.stdout or "").strip()).startswith("refs/heads/") and raw[11:] else None
     cfg_res = driver.run_command("git config --list -z", cwd=repo_path) if head_ref else None
-    if not cfg_res or cfg_res.exit_code != 0: return commit_sha, head_ref, None, (), None
+    if not cfg_res or cfg_res.exit_code != 0: return commit_sha, head_ref, None, (), None, False
     cfg: Dict[str, str] = {}; cfg_multi: Dict[str, List[str]] = {}
     for entry in (cfg_res.stdout or "").split("\0"):
         if "\n" in entry: k, v = (p.strip() for p in entry.split("\n", 1)); cfg[k] = v; cfg_multi.setdefault(k, []).append(v)
+    remotes = {k[7:k.rfind(".")] for k in cfg if k.startswith("remote.") and k.count(".") >= 2 and k[7:k.rfind(".")]}; def_remote = "origin" if ("origin" in remotes or len(remotes) != 1) else next(iter(remotes))
     branch = head_ref[11:]; push_remote, branch_remote = cfg.get(f"branch.{branch}.pushremote") or cfg.get("remote.pushdefault"), cfg.get(f"branch.{branch}.remote")
-    remote_name = push_remote or branch_remote or "origin"; push_specs = cfg_multi.get(f"remote.{remote_name}.push", [])
-    merges, fetch_remote = cfg_multi.get(f"branch.{branch}.merge", []), branch_remote or ("origin" if any(k.startswith("remote.origin.") for k in cfg) else None)
+    remote_name = push_remote or branch_remote or def_remote; push_specs = cfg_multi.get(f"remote.{remote_name}.push", [])
+    merges, fetch_remote = cfg_multi.get(f"branch.{branch}.merge", []), branch_remote or (def_remote if def_remote in remotes else None)
     mode, merge_ref, same, auto_setup, push_urls = (cfg.get("push.default") or "simple").lower(), (merges[0] if len(merges) == 1 else ""), (not fetch_remote or fetch_remote == remote_name), (cfg.get("push.autosetupremote") or "").lower() in ("true", "1", "yes", "on"), ()
+    auto_track = bool(not push_specs and same and auto_setup and not merges and mode in ("simple", "upstream", "tracking"))
     if push_specs: remote_ref = _resolve_configured_push_ref(head_ref, push_specs)
-    elif mode in ("upstream", "tracking"): remote_ref = merge_ref if same and branch_remote == remote_name and len(merges) == 1 and merge_ref.startswith("refs/heads/") and _qualify_branch_ref(merge_ref) == merge_ref else None
-    elif mode == "simple": remote_ref = head_ref if (not same or (len(merges) == 1 and branch_remote == remote_name and merge_ref == head_ref) or (auto_setup and not merges)) else None
+    elif mode in ("upstream", "tracking"): remote_ref = (head_ref if auto_track else (merge_ref if branch_remote == remote_name and len(merges) == 1 and merge_ref.startswith("refs/heads/") and _qualify_branch_ref(merge_ref) == merge_ref else None)) if same else None
+    elif mode == "simple": remote_ref = head_ref if (not same or (len(merges) == 1 and branch_remote == remote_name and merge_ref == head_ref) or auto_track) else None
     elif mode == "matching": push_urls = _resolve_remote_push_urls(repo_path, remote_name, driver); remote_ref = head_ref if _remote_ref_oids(repo_path, push_urls, head_ref, driver) is not None else None
     else: remote_ref = head_ref if mode == "current" else None
-    return (commit_sha, head_ref, remote_name, push_urls or _resolve_remote_push_urls(repo_path, remote_name, driver), remote_ref) if (remote_name and not remote_name.startswith("-") and remote_ref and not remote_ref.startswith("-")) else (commit_sha, head_ref, None, (), None)
+    return (commit_sha, head_ref, remote_name, push_urls or _resolve_remote_push_urls(repo_path, remote_name, driver), remote_ref, auto_track) if (remote_name and not remote_name.startswith("-") and remote_ref and not remote_ref.startswith("-")) else (commit_sha, head_ref, None, (), None, False)
 def _ship_fail(repo_path: str, count: int, sha: Optional[str], error: str, committed: bool = True, pushed: bool = False, state: Optional[str] = None):
     return {"repo": repo_path, "committed": committed, "pushed": pushed, "delivery_state": state or ("COMMITTED" if committed else "VERIFIED"), "sha": sha, "error": error, "files_count": count}, []
 def _mark_pushed_record(state_dir, repo_path, repo_items, sha, remote, ref, *, head_ref=None, push_endpoints=None, no_changes=False, total_count=None):
@@ -2965,10 +2971,11 @@ def _mark_pushed_record(state_dir, repo_path, repo_items, sha, remote, ref, *, h
     if no_changes:
         for _, _, ir in repo_items: ir["ship_no_changes"] = True
     return {"repo": repo_path, "committed": not no_changes, "pushed": True, "delivery_state": "PUSHED", "sha": sha, "files_count": total_count or len(repo_items), **({"no_changes": True} if no_changes else {})}, [ir["slug"] for _, _, ir in repo_items]
-def _push_and_verify_remote(repo_path, repo_items, commit_sha, remote_name, push_urls, remote_ref, driver, state_dir=None, *, head_ref=None, no_changes=False):
+def _push_and_verify_remote(repo_path, repo_items, commit_sha, remote_name, push_urls, remote_ref, driver, state_dir=None, *, head_ref=None, no_changes=False, auto_track=False):
     eps = list(_scrub_push_urls(push_urls))
     err = "push_destination_unresolved" if not (commit_sha and remote_name and push_urls and eps and remote_ref) else ("git_push_failed" if driver.run_command(f"git push {_quote_arg(remote_name)} {_quote_arg(f'{commit_sha}:{remote_ref}')}", cwd=repo_path).exit_code != 0 else (None if _verify_push_urls(repo_path, push_urls, remote_ref, commit_sha, driver) else "git_remote_verify_failed"))
     if err: _persist_delivery_state(state_dir, repo_path, repo_items, "COMMITTED", commit_sha, err, remote_name, remote_ref, head_ref=head_ref, push_endpoints=eps); return _ship_fail(repo_path, len(repo_items), commit_sha, err)
+    if auto_track and head_ref and head_ref.startswith("refs/heads/"): driver.run_command(f"git config {_quote_arg(f'branch.{head_ref[11:]}.remote')} {_quote_arg(remote_name)}", cwd=repo_path); driver.run_command(f"git config {_quote_arg(f'branch.{head_ref[11:]}.merge')} {_quote_arg(remote_ref)}", cwd=repo_path)
     return _mark_pushed_record(state_dir, repo_path, repo_items, commit_sha, remote_name, remote_ref, head_ref=head_ref, push_endpoints=eps, no_changes=no_changes)
 def _valid_eps(raw) -> Tuple[str, ...]:
     return tuple(raw) if isinstance(raw, (list, tuple)) and raw and all(isinstance(x, str) and x for x in raw) else ()
@@ -3022,7 +3029,7 @@ def _ship_commit_and_push(
         "nothing to commit"
         in ((commit_result.stdout or "") + (commit_result.stderr or "")).lower()
     ):
-        head_sha, head_ref, remote_name, push_urls, remote_ref = _resolve_push_destination(repo_path, driver)
+        head_sha, head_ref, remote_name, push_urls, remote_ref, _ = _resolve_push_destination(repo_path, driver)
         if head_sha and head_ref and remote_name and (eps := list(_scrub_push_urls(push_urls))) and remote_ref and _verify_push_urls(repo_path, push_urls, remote_ref, head_sha, driver):
             return _mark_pushed_record(state_dir, repo_path, repo_items, head_sha, remote_name, remote_ref, head_ref=head_ref, push_endpoints=eps, no_changes=True)
         for _, _, ir in repo_items: ir["ship_error"] = "unverified_local_head"
@@ -3046,13 +3053,13 @@ def _ship_commit_and_push(
             "unstage_error": None if unstage_ok else reset_result.stderr,
         }, shipped_slugs
 
-    commit_sha, head_ref, remote_name, push_urls, remote_ref = _resolve_push_destination(repo_path, driver)
+    commit_sha, head_ref, remote_name, push_urls, remote_ref, auto_track = _resolve_push_destination(repo_path, driver)
     if not commit_sha or not head_ref:
         for _, _, ir in repo_items: ir["ship_error"] = "head_sha_unresolved"
         return _ship_fail(repo_path, len(repo_items), None, "head_sha_unresolved")
     if not _persist_delivery_state(state_dir, repo_path, repo_items, "COMMITTED", commit_sha, None, remote_name, remote_ref, head_ref=head_ref, push_endpoints=list(_scrub_push_urls(push_urls))):
         return _ship_fail(repo_path, len(repo_items), commit_sha, "journal_write_failed")
-    return _push_and_verify_remote(repo_path, repo_items, commit_sha, remote_name, push_urls, remote_ref, driver, state_dir, head_ref=head_ref)
+    return _push_and_verify_remote(repo_path, repo_items, commit_sha, remote_name, push_urls, remote_ref, driver, state_dir, head_ref=head_ref, auto_track=auto_track)
 
 
 def _ship_one_repo(
