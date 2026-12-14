@@ -61,20 +61,21 @@ temp_json=""
 temp_result=""
 saved_heartbeat=""; heartbeat_pending=0
 saved_blocked_marker=""; blocked_marker_pending=0
-temp_diag=""; temp_push=""; temp_health=""; temp_sub=""
+temp_diag=""; temp_push=""; temp_health=""; temp_sub=""; temp_hb=""; temp_blk=""
 cleanup_temp_files() {
   if [ "$heartbeat_pending" = 1 ]; then
-    if [ -n "$saved_heartbeat" ]; then mv -f "$saved_heartbeat" "$HEARTBEAT"
+    if [ -n "$saved_heartbeat" ]; then mv -f "$saved_heartbeat" "$HEARTBEAT" 2>/dev/null || rm -f "$saved_heartbeat"
     else rm -f "$HEARTBEAT"; fi
+    saved_heartbeat=""
     heartbeat_pending=0
-  elif [ -n "$saved_heartbeat" ]; then rm -f "$saved_heartbeat"; fi
+  elif [ -n "$saved_heartbeat" ]; then rm -f "$saved_heartbeat"; saved_heartbeat=""; fi
   if [ "$blocked_marker_pending" = 1 ]; then
     if [ -n "$saved_blocked_marker" ]; then mv -f "$saved_blocked_marker" "$BLOCKED_MARKER" 2>/dev/null || rm -f "$saved_blocked_marker"
     else rm -f "$BLOCKED_MARKER"; fi
     saved_blocked_marker=""
     blocked_marker_pending=0
   elif [ -n "$saved_blocked_marker" ]; then rm -f "$saved_blocked_marker"; saved_blocked_marker=""; fi
-  rm -f "$temp_json" "$temp_result" "$temp_diag" "$temp_push" "$temp_health"; [ -n "$temp_sub" ] && rm -rf "$temp_sub"
+  rm -f "$temp_json" "$temp_result" "$temp_diag" "$temp_push" "$temp_health" "$temp_hb" "$temp_blk"; [ -n "$temp_sub" ] && rm -rf "$temp_sub"
 }
 trap cleanup_temp_files EXIT INT TERM
 
@@ -89,18 +90,29 @@ log_err() { echo "[$(ts)] $*" | tee -a "$LOG" >&2; }
 # a failed discovery leaves the previous heartbeat untouched.
 write_heartbeat() {
   [ -z "$HEARTBEAT" ] && return 0
-  mkdir -p "$(dirname "$HEARTBEAT")" 2>/dev/null && [ ! -d "$HEARTBEAT" ] && date +%s > "$HEARTBEAT" 2>/dev/null
+  local tdir="$(dirname "$HEARTBEAT")"
+  if mkdir -p "$tdir" 2>/dev/null && [ ! -L "$HEARTBEAT" ] && [ ! -d "$HEARTBEAT" ] && temp_hb=$(mktemp "$tdir/.watchdog-heartbeat.XXXXXX" 2>/dev/null) && date +%s > "$temp_hb" 2>/dev/null && mv -f "$temp_hb" "$HEARTBEAT" 2>/dev/null; then
+    temp_hb=""
+    return 0
+  fi
+  rm -f "$temp_hb" 2>/dev/null; temp_hb=""
+  return 1
 }
 
 write_blocked_marker() {
   [ -z "$BLOCKED_MARKER" ] && return 0
-  mkdir -p "$(dirname "$BLOCKED_MARKER")" 2>/dev/null && [ ! -d "$BLOCKED_MARKER" ] && printf '%s' "$1" > "$BLOCKED_MARKER" 2>/dev/null
+  local tdir="$(dirname "$BLOCKED_MARKER")"
+  if mkdir -p "$tdir" 2>/dev/null && [ ! -L "$BLOCKED_MARKER" ] && [ ! -d "$BLOCKED_MARKER" ] && temp_blk=$(mktemp "$tdir/.watchdog-blocked.XXXXXX" 2>/dev/null) && printf '%s' "$1" > "$temp_blk" 2>/dev/null && mv -f "$temp_blk" "$BLOCKED_MARKER" 2>/dev/null; then
+    temp_blk=""
+    return 0
+  fi
+  rm -f "$temp_blk" 2>/dev/null; temp_blk=""
+  return 1
 }
 
 clear_blocked_marker() {
-  if [ -n "$BLOCKED_MARKER" ]; then
-    rm -f "$BLOCKED_MARKER" 2>/dev/null
-  fi
+  [ -z "$BLOCKED_MARKER" ] && return 0
+  [ ! -L "$BLOCKED_MARKER" ] && [ ! -d "$BLOCKED_MARKER" ] && rm -f "$BLOCKED_MARKER" 2>/dev/null
 }
 
 
@@ -566,6 +578,10 @@ main() {
   # Keep the start-of-cycle liveness signal provisional until both health files land.
   begin_provisional_heartbeat() {
     [ -z "$HEARTBEAT" ] && return 0
+    if [ -L "$HEARTBEAT" ] || [ -d "$HEARTBEAT" ]; then
+      write_health_status false FAILED || true
+      exit 1
+    fi
     if [ -f "$HEARTBEAT" ]; then
       saved_heartbeat=$(mktemp "$HEARTBEAT.XXXXXX") && cp -p "$HEARTBEAT" "$saved_heartbeat" || {
         write_health_status false FAILED || true
@@ -736,11 +752,15 @@ $real_dir"
 
   local cycle_health="HEALTHY" persist_ok=1; if [ "$cnt_failed" -gt 0 ] || [ "$cnt_timeout" -gt 0 ]; then cycle_health="DEGRADED"; elif [ "$cnt_blocked" -gt 0 ]; then cycle_health="BLOCKED"; fi
   if [ -n "$BLOCKED_MARKER" ]; then
-    if [ -f "$BLOCKED_MARKER" ]; then
-      saved_blocked_marker=$(mktemp "$BLOCKED_MARKER.XXXXXX" 2>/dev/null) && cp -p "$BLOCKED_MARKER" "$saved_blocked_marker" 2>/dev/null || persist_ok=0
-    fi
-    if [ "$persist_ok" -eq 1 ] && { [ ! -e "$BLOCKED_MARKER" ] || [ -f "$BLOCKED_MARKER" ]; }; then
-      blocked_marker_pending=1
+    if [ -L "$BLOCKED_MARKER" ] || [ -d "$BLOCKED_MARKER" ]; then
+      persist_ok=0
+    else
+      if [ -f "$BLOCKED_MARKER" ]; then
+        saved_blocked_marker=$(mktemp "$BLOCKED_MARKER.XXXXXX" 2>/dev/null) && cp -p "$BLOCKED_MARKER" "$saved_blocked_marker" 2>/dev/null || persist_ok=0
+      fi
+      if [ "$persist_ok" -eq 1 ] && { [ ! -e "$BLOCKED_MARKER" ] || [ -f "$BLOCKED_MARKER" ]; }; then
+        blocked_marker_pending=1
+      fi
     fi
   fi
   if [ "$persist_ok" -eq 1 ]; then

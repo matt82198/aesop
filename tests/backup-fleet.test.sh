@@ -1580,6 +1580,133 @@ test_p1_failed_health_restores_prev_blocked_marker_on_blocked_cycle() {
   fi
 }
 
+_SYMLINK_MSYS=""
+_mk_symlink() {
+  local t="$1" l="$2"
+  rm -f "$l" 2>/dev/null || true
+  ln -s "$t" "$l" 2>/dev/null
+  if [ ! -L "$l" ]; then
+    rm -f "$l" 2>/dev/null || true
+    MSYS=winsymlinks:lnk ln -s "$t" "$l" 2>/dev/null
+    _SYMLINK_MSYS="winsymlinks:lnk"
+  fi
+  [ -L "$l" ]
+}
+
+test_p1_heartbeat_symlink_rejected() {
+  setup_fixture; create_mock_scanner
+  local py="$(_a11_py)" bare="$TEST_DIR/hb-sym.git" repo="$TEST_DIR/hb-sym-repo"
+  git init -q --bare "$bare"
+  _a11_git_init "$repo" "$bare" && echo ok > "$repo/r" && git -C "$repo" add r && git -C "$repo" commit -q -m init && git -C "$repo" push -q -u origin HEAD:main
+  printf '{"repos":[{"path":"%s"}]}\n' "$repo" > "$AESOP_FIXTURE/aesop.config.json"
+
+  # (a) $HEARTBEAT symlink to external regular file
+  local cond_a="$TEST_DIR/cond-hb-sym-reg" ext_a="$TEST_DIR/ext-hb-target.txt"
+  mkdir -p "$cond_a/state"
+  printf 'DO_NOT_CLOBBER' > "$ext_a"
+  _mk_symlink "$ext_a" "$cond_a/state/.watchdog-heartbeat" || { fail "R-AESOP-BACKUP-SYMLINK: failed to create heartbeat symlink"; return; }
+
+  MSYS="${_SYMLINK_MSYS:-${MSYS:-}}" AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$cond_a" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/hb-sym-reg.log" 2>&1
+  local ec_a=$?
+  local ext_a_after="" health_ok_a=0 leftover_a=0
+  ext_a_after=$("$py" -c 'import sys; print(open(sys.argv[1]).read(), end="")' "$ext_a" 2>/dev/null || true)
+  leftover_a=$(find "$cond_a/state" -maxdepth 1 -name '.watchdog-heartbeat.*' 2>/dev/null | wc -l | tr -d ' ')
+  if "$py" -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d.get("cycle_completed") is False and d.get("backup_health") == "FAILED"' "$AESOP_FIXTURE/state/.watchdog-health.json" 2>/dev/null; then
+    health_ok_a=1
+  fi
+
+  if [ "$ec_a" -eq 1 ] && [ "$ext_a_after" = "DO_NOT_CLOBBER" ] && [ -L "$cond_a/state/.watchdog-heartbeat" ] && [ "$health_ok_a" -eq 1 ] && [ "$leftover_a" -eq 0 ]; then
+    pass "R-AESOP-BACKUP-SYMLINK: heartbeat symlink to regular file aborts (exit 1), preserves target and symlink, reports FAILED health, leaves no temp files"
+  else
+    fail "R-AESOP-BACKUP-SYMLINK: heartbeat symlink to regular file was not rejected safely (ec=$ec_a ext_after='$ext_a_after' is_link=$( [ -L "$cond_a/state/.watchdog-heartbeat" ] && echo 1 || echo 0 ) health_ok=$health_ok_a leftover=$leftover_a)"
+  fi
+
+  # (b) $HEARTBEAT dangling symlink to non-existent external file
+  local cond_b="$TEST_DIR/cond-hb-sym-dang" ext_b="$TEST_DIR/ext-hb-dangling.txt"
+  mkdir -p "$cond_b/state"
+  rm -f "$ext_b"
+  _mk_symlink "$ext_b" "$cond_b/state/.watchdog-heartbeat" || { fail "R-AESOP-BACKUP-SYMLINK: failed to create dangling heartbeat symlink"; return; }
+
+  MSYS="${_SYMLINK_MSYS:-${MSYS:-}}" AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$cond_b" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/hb-sym-dang.log" 2>&1
+  local ec_b=$?
+  local leftover_b=0
+  leftover_b=$(find "$cond_b/state" -maxdepth 1 -name '.watchdog-heartbeat.*' 2>/dev/null | wc -l | tr -d ' ')
+
+  if [ "$ec_b" -eq 1 ] && [ ! -e "$ext_b" ] && [ -L "$cond_b/state/.watchdog-heartbeat" ] && [ "$leftover_b" -eq 0 ]; then
+    pass "R-AESOP-BACKUP-SYMLINK: dangling heartbeat symlink aborts (exit 1), does not create target, preserves symlink"
+  else
+    fail "R-AESOP-BACKUP-SYMLINK: dangling heartbeat symlink was not rejected safely (ec=$ec_b target_exists=$( [ -e "$ext_b" ] && echo 1 || echo 0 ) is_link=$( [ -L "$cond_b/state/.watchdog-heartbeat" ] && echo 1 || echo 0 ) leftover=$leftover_b)"
+  fi
+}
+
+test_p1_blocked_marker_symlink_rejected() {
+  setup_fixture; create_mock_scanner
+  local py="$(_a11_py)" bare="$TEST_DIR/blk-sym.git" repo="$TEST_DIR/blk-sym-repo"
+  git init -q --bare "$bare"
+  _a11_git_init "$repo" "$bare" && echo ok > "$repo/r" && git -C "$repo" add r && git -C "$repo" commit -q -m init && git -C "$repo" push -q -u origin HEAD:main
+  printf '{"repos":[{"path":"%s"}]}\n' "$repo" > "$AESOP_FIXTURE/aesop.config.json"
+
+  # (c1) $BLOCKED_MARKER symlink to external regular file on CLEAN cycle (any_blocked=0)
+  local cond_c1="$TEST_DIR/cond-blk-sym-clean" ext_c1="$TEST_DIR/ext-blk-clean.txt"
+  mkdir -p "$cond_c1/state"
+  printf 'DO_NOT_CLOBBER' > "$ext_c1"
+  printf '1234567890\n' > "$cond_c1/state/.watchdog-heartbeat"
+  _mk_symlink "$ext_c1" "$cond_c1/state/.watchdog-blocked" || { fail "R-AESOP-BACKUP-SYMLINK: failed to create blocked symlink (clean)"; return; }
+
+  MSYS="${_SYMLINK_MSYS:-${MSYS:-}}" AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$cond_c1" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/blk-sym-clean.log" 2>&1
+  local ec_c1=$?
+  local ext_c1_after="" hb_c1_after="" leftover_c1=0
+  ext_c1_after=$("$py" -c 'import sys; print(open(sys.argv[1]).read(), end="")' "$ext_c1" 2>/dev/null || true)
+  hb_c1_after=$(cat "$cond_c1/state/.watchdog-heartbeat" 2>/dev/null || true)
+  leftover_c1=$(find "$cond_c1/state" -maxdepth 1 -name '.watchdog-blocked.*' 2>/dev/null | wc -l | tr -d ' ')
+
+  if [ "$ec_c1" -eq 1 ] && [ "$ext_c1_after" = "DO_NOT_CLOBBER" ] && [ -L "$cond_c1/state/.watchdog-blocked" ] && [ "$hb_c1_after" = "1234567890" ] && [ "$leftover_c1" -eq 0 ]; then
+    pass "R-AESOP-BACKUP-SYMLINK: blocked marker symlink on clean cycle aborts (exit 1), preserves target/symlink, restores heartbeat, leaves no temp files"
+  else
+    fail "R-AESOP-BACKUP-SYMLINK: blocked marker symlink on clean cycle was not rejected safely (ec=$ec_c1 ext_after='$ext_c1_after' is_link=$( [ -L "$cond_c1/state/.watchdog-blocked" ] && echo 1 || echo 0 ) hb_after='$hb_c1_after' leftover=$leftover_c1)"
+  fi
+
+  # Introduce secret to trigger BLOCKED cycle (any_blocked=1)
+  printf 'KEY=%s\n' "AK""IA1234567890FAKEKEY1" > "$repo/s.env"
+
+  # (c2) $BLOCKED_MARKER symlink to external regular file on BLOCKED cycle (any_blocked=1)
+  local cond_c2="$TEST_DIR/cond-blk-sym-blk" ext_c2="$TEST_DIR/ext-blk-blk.txt"
+  mkdir -p "$cond_c2/state"
+  printf 'DO_NOT_CLOBBER' > "$ext_c2"
+  printf '1234567890\n' > "$cond_c2/state/.watchdog-heartbeat"
+  _mk_symlink "$ext_c2" "$cond_c2/state/.watchdog-blocked" || { fail "R-AESOP-BACKUP-SYMLINK: failed to create blocked symlink (blocked)"; return; }
+
+  MSYS="${_SYMLINK_MSYS:-${MSYS:-}}" AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$cond_c2" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/blk-sym-blk.log" 2>&1
+  local ec_c2=$?
+  local ext_c2_after="" hb_c2_after="" leftover_c2=0
+  ext_c2_after=$("$py" -c 'import sys; print(open(sys.argv[1]).read(), end="")' "$ext_c2" 2>/dev/null || true)
+  hb_c2_after=$(cat "$cond_c2/state/.watchdog-heartbeat" 2>/dev/null || true)
+  leftover_c2=$(find "$cond_c2/state" -maxdepth 1 -name '.watchdog-blocked.*' 2>/dev/null | wc -l | tr -d ' ')
+
+  if [ "$ec_c2" -eq 1 ] && [ "$ext_c2_after" = "DO_NOT_CLOBBER" ] && [ -L "$cond_c2/state/.watchdog-blocked" ] && [ "$hb_c2_after" = "1234567890" ] && [ "$leftover_c2" -eq 0 ]; then
+    pass "R-AESOP-BACKUP-SYMLINK: blocked marker symlink on blocked cycle aborts (exit 1), preserves target/symlink, restores heartbeat, leaves no temp files"
+  else
+    fail "R-AESOP-BACKUP-SYMLINK: blocked marker symlink on blocked cycle was not rejected safely (ec=$ec_c2 ext_after='$ext_c2_after' is_link=$( [ -L "$cond_c2/state/.watchdog-blocked" ] && echo 1 || echo 0 ) hb_after='$hb_c2_after' leftover=$leftover_c2)"
+  fi
+
+  # (d) $BLOCKED_MARKER dangling symlink on BLOCKED cycle
+  local cond_d="$TEST_DIR/cond-blk-sym-dang" ext_d="$TEST_DIR/ext-blk-dangling.txt"
+  mkdir -p "$cond_d/state"
+  rm -f "$ext_d"
+  _mk_symlink "$ext_d" "$cond_d/state/.watchdog-blocked" || { fail "R-AESOP-BACKUP-SYMLINK: failed to create dangling blocked symlink"; return; }
+
+  MSYS="${_SYMLINK_MSYS:-${MSYS:-}}" AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$cond_d" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/blk-sym-dang.log" 2>&1
+  local ec_d=$?
+  local leftover_d=0
+  leftover_d=$(find "$cond_d/state" -maxdepth 1 -name '.watchdog-blocked.*' 2>/dev/null | wc -l | tr -d ' ')
+
+  if [ "$ec_d" -eq 1 ] && [ ! -e "$ext_d" ] && [ -L "$cond_d/state/.watchdog-blocked" ] && [ "$leftover_d" -eq 0 ]; then
+    pass "R-AESOP-BACKUP-SYMLINK: dangling blocked marker symlink aborts (exit 1), does not create target, preserves symlink"
+  else
+    fail "R-AESOP-BACKUP-SYMLINK: dangling blocked marker symlink was not rejected safely (ec=$ec_d target_exists=$( [ -e "$ext_d" ] && echo 1 || echo 0 ) is_link=$( [ -L "$cond_d/state/.watchdog-blocked" ] && echo 1 || echo 0 ) leftover=$leftover_d)"
+  fi
+}
+
 # ===== Run all tests =====
 
 echo "=================================================="
@@ -1669,6 +1796,7 @@ test_audit11_class_a_allowlisted_diag_and_push_cleanup; test_audit11_class_b_pin
 test_p1_add_delete_and_wip_secret_scan; test_p1_pushinsteadof_destination_parity; test_p1_ahead_primary_pushes_missing_secondary; test_p1_portable_nul_parse_no_gawk
 test_p1_push_dest_default_branch_protection; test_p1_multi_push_dest_mixed_default_branches; test_p1_unresolved_detached_head_push_dest_fails_closed; test_p1_incomplete_autodiscovery_preserves_snapshot_and_blocked_marker; test_p1_repos_status_directory_aborts_cycle
 test_p1_failed_health_restores_prev_blocked_marker_on_clean_cycle; test_p1_failed_health_removes_new_blocked_marker_when_none_existed; test_p1_failed_health_restores_prev_blocked_marker_on_blocked_cycle
+test_p1_heartbeat_symlink_rejected; test_p1_blocked_marker_symlink_rejected
 echo ""
 
 echo "=================================================="
