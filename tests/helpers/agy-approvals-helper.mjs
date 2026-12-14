@@ -43,9 +43,17 @@ export function makePayload({
   };
 }
 
-export function spawnHook(payloadText, env = {}, scriptPath = HOOK_SCRIPT) {
+export function isolatedHookEnv(env) {
+  const dir = env?.AESOP_AGY_APPROVAL_DIR;
+  if (!dir) throw new Error('hook tests require a temporary approval directory');
+  const inherited = Object.fromEntries(Object.entries(process.env).filter(([k]) =>
+    !/^(?:AESOP_AGY_|AGY_HEADLESS$|ANTIGRAVITY_HEADLESS$)/i.test(k)));
+  return { ...inherited, ...env, AESOP_AGY_APPROVAL_LOG: join(dir, 'audit.jsonl') };
+}
+
+export function spawnHook(payloadText, env, scriptPath = HOOK_SCRIPT) {
   const proc = spawn(process.execPath, [scriptPath], {
-    env: { ...process.env, ...env },
+    env: isolatedHookEnv(env),
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
   });

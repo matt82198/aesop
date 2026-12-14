@@ -21,7 +21,7 @@ import {
 import { displayedApprovalRows, renderFrame } from '../chat/render.mjs';
 import { isHookMainModule, runApprovalHook } from '../chat/agy_approval_hook.mjs';
 import {
-  HOOK_SCRIPT,
+  HOOK_SCRIPT, isolatedHookEnv,
   freshDir,
   makePayload,
   readAuditEntries,
@@ -116,7 +116,7 @@ for (const [platform, interactive] of [['linux', false], ['darwin', false], ['li
 test('CLI denies and exits before the runner timeout even when stdin stays open', async (t) => {
   const dir = freshDir();
   t.after(() => safeRm(dir));
-  const env = { ...process.env, ...hookEnv(dir), AESOP_AGY_APPROVAL_TIMEOUT_MS: '200' };
+  const env = isolatedHookEnv({ ...hookEnv(dir), AESOP_AGY_APPROVAL_TIMEOUT_MS: '200' });
   const child = spawn(process.execPath, [HOOK_SCRIPT, '--runner-timeout-sec=2'], {
     env, windowsHide: true, timeout: 2000,
   });
@@ -399,7 +399,8 @@ test('symlink_or_junction_cli_entry_runs_fail_closed_hook', async () => {
     symlinkSync(join(HOOK_SCRIPT, '..'), linkDir, process.platform === 'win32' ? 'junction' : 'dir');
     const linkedScript = join(linkDir, 'agy_approval_hook.mjs');
     assert.equal(isHookMainModule(pathToFileURL(HOOK_SCRIPT).href, linkedScript), true);
-    const res = await spawnHook('{not json', {}, linkedScript);
+    const res = await spawnHook('{not json', hookEnv(dir), linkedScript);
+    assert.equal(readAuditEntries(dir).length, 1);
     assert.equal(res.code, 0);
     assert.equal(res.json?.decision, 'deny');
   } finally {

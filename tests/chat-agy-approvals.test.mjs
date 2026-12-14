@@ -24,7 +24,7 @@ import {
 import { displayedApprovalRows, displayWidth, renderFrame } from '../chat/render.mjs';
 import { runChat } from '../chat/cli.mjs';
 import {
-  HOOK_SCRIPT,
+  HOOK_SCRIPT, isolatedHookEnv,
   cleanupHooks,
   freshDir,
   makePayload,
@@ -241,10 +241,10 @@ test('generated command enforces a custom runner timeout before publishing', (t)
   assert.equal(hook.timeout, 2);
   const run = (timeout) => JSON.parse(execSync(hook.command, {
     input: JSON.stringify(makePayload()), encoding: 'utf8', timeout: 5000, windowsHide: true,
-    env: {
-      ...process.env, AESOP_AGY_APPROVAL_DIR: dir, AESOP_AGY_PARENT_CMDLINE: 'agy',
+    env: isolatedHookEnv({
+      AESOP_AGY_APPROVAL_DIR: dir, AESOP_AGY_PARENT_CMDLINE: 'agy',
       AESOP_AGY_SETTINGS_PATH: join(dir, 'settings.json'), AESOP_AGY_APPROVAL_TIMEOUT_MS: timeout,
-    },
+    }),
   }));
   assert.equal(run('1900').decision, 'deny');
   assert.equal(existsSync(join(dir, 'pending')), false);
