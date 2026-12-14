@@ -210,6 +210,7 @@ def _append_quarantine(path: Path, rows: list) -> None:
         fh.flush()
         os.fsync(fh.fileno())
 def _quarantine_locked(qp: Path, fid, prev_fid, source: str, cands: list) -> int:
+    if not cands and not qp.exists(): return 0
     with _os_lock(qp, wait_s=10.0, max_attempts=500):
         qk, rows = _quarantined_keys(qp), []
         for s, rt, err in cands:
@@ -393,6 +394,7 @@ def _ingest_locked(jsonl_path, state_dir: Path, max_bytes: int = 0, max_events: 
         return result
 
     quarantine_path = _quarantine_path(jsonl_path)
+    if quarantine_path.exists(): _quarantine_locked(quarantine_path, fid, prev_fid, str(jsonl_path), [])
     cand_quarantine = []
     api = StateAPI(resolve_db_path(state_dir, "tracker"))
     try:
@@ -432,7 +434,7 @@ def _ingest_locked(jsonl_path, state_dir: Path, max_bytes: int = 0, max_events: 
                     _append_lifecycle(api, record, event_id, seen_lifecycle, result)
             if contiguous:
                 cursor = end
-        result["quarantined"] = _quarantine_locked(quarantine_path, fid, prev_fid, str(jsonl_path), cand_quarantine)
+        result["quarantined"] = _quarantine_locked(quarantine_path, fid, prev_fid, str(jsonl_path), cand_quarantine) if cand_quarantine else 0
         result["cursor"] = cursor
         if (cursor != cur_doc.get("offset")) or (fid != prev_fid) or ("offset" not in cur_doc):
             _write_cursor(cursor_path, cursor, str(jsonl_path), fid)
