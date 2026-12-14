@@ -18,25 +18,20 @@ class WaveChecksTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.repo = self.root / "work"
         self.repo.mkdir()
-
     def _git(self, repo, *args):
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         return subprocess.check_output(["git", *args], cwd=repo, env=env, encoding="utf-8", errors="replace", timeout=20).strip()
-
     def _init_repo(self, repo):
         repo.mkdir(exist_ok=True)
         for cmd in (["init", "-b", "fixture"], ["config", "user.name", "Fixture"], ["config", "user.email", "fixture@example.invalid"], ["commit", "--allow-empty", "-m", "baseline"]):
             self._git(repo, *cmd)
         return self._git(repo, "rev-parse", "HEAD")
-
     def _cli(self, *args):
         return subprocess.run([sys.executable, WAVE_CHECKS_SCRIPT, *args], capture_output=True, encoding="utf-8", errors="replace", timeout=20)
-
     def _json(self, name, obj):
         p = self.root / name
         p.write_text(json.dumps(obj), encoding="utf-8")
         return p
-
     def test_git_facts_and_repo_head_scrub_inherited_git_env(self):
         base = self._init_repo(self.repo)
         (self.repo / "one.txt").write_text("a\n", encoding="utf-8")
@@ -54,7 +49,6 @@ class WaveChecksTests(unittest.TestCase):
         self._git(self.repo, "commit", "--allow-empty", "-m", "second")
         later = git_facts(self.repo, base, self._git(self.repo, "rev-parse", "HEAD"))
         self.assertEqual((later["fileCount"], later["newCommitCount"], later["oneCommit"]), (0, 2, False))
-
     def test_singular_integration_cmd_failure_without_owners_returns_exit_1_not_keyerror(self):
         manifest = {"workDir": str(self.repo),
                     "items": [{"slug": "one", "selfCheckCmd": 'python -c "pass"', "filesWritten": [], "ownsFiles": ["tests/test_ex.py"]}],
@@ -65,7 +59,6 @@ class WaveChecksTests(unittest.TestCase):
         proc = self._cli("self", "--manifest", str(self._json("manifest.json", manifest)))
         self.assertEqual(proc.returncode, 1, proc.stderr)
         self.assertFalse(json.loads(proc.stdout)["integration"]["green"])
-
     def test_batch_keeps_shard_and_item_receipts_independent(self):
         (self.repo / "tools").mkdir()
         runner = self.repo / "tools" / "ci_shard_runner.py"
@@ -83,7 +76,6 @@ class WaveChecksTests(unittest.TestCase):
             self.assertEqual((rows[0]["green"], rows[0]["passed"], rows[0]["failed"]), (True, None, None))
             suite = batch["integration"]
             self.assertEqual((suite["green"], suite["exitCode"], suite["failingItems"]), (green, 0, [] if green else ["another"]))
-
     def test_shard_gate_and_owner_boundaries(self):
         line = "AESOP_SHARD_COUNT mode=pytest expected=3 ran=2 skipped=1"
         with self.assertRaises(ValueError):
@@ -95,7 +87,6 @@ class WaveChecksTests(unittest.TestCase):
         log = "src/lib.py:7: ValueError\nFAILED tests/common.py::test_value"
         items = [{"slug": "a", "ownsFiles": ["src/lib.py", "tests/common.py"]}, {"slug": "b", "ownsFiles": ["tests/common.py"]}]
         self.assertEqual((owner_paths(log, items), owner_paths(log.splitlines()[-1], items), owner_paths(log + "\nFAILED tests/other.py::test_two", items)), (["a"], [], []))
-
     def test_postbuild_validation_exit_blank_integration_and_owners_cli(self):
         base = {"workDir": str(self.repo), "items": [{"slug": "one", "selfCheckCmd": 'python -c "pass"', "filesWritten": []}]}
         for bad in ({"integrationCmd": ""}, {"integrationCmd": "   "}, {"integrationCmd": None},
@@ -110,7 +101,6 @@ class WaveChecksTests(unittest.TestCase):
         omp = self._json("o.json", {**base, "owners": [{"slug": "own1", "ownsFiles": ["tests/x.py"]}]})
         op = self._cli("owners", "--log", str(lp), "--manifest", str(omp))
         self.assertEqual((op.returncode, json.loads(op.stdout)["failingItems"]), (0, ["own1"]), op.stderr)
-
     def test_bash_uses_shell_false_and_validates_nonempty(self):
         self.assertEqual(run_shell_bounded([sys.executable, "-c", "import sys; sys.exit(2)"], shell=False).exit_code, 2)
         for bad_bash in ("", "   ", 123):
@@ -127,7 +117,6 @@ class WaveChecksTests(unittest.TestCase):
             self.assertEqual(batch_self_checks(m_env1, bash=None)["checks"]["env"]["exitCode"], 0)
             self.assertEqual(batch_self_checks(m_env2, bash=sys.executable)["checks"]["env"]["exitCode"], 0)
         self.assertTrue(all("GIT_DIR" not in (call.kwargs.get("env") or {}) for call in spy.call_args_list))
-
     def test_quoted_shard_commands_and_integration_shard_mode(self):
         for ok_cmd in ('python "tools/ci_shard_runner.py" 0 1', "python 'tools/ci_shard_runner.py' 0 1", 'python -u tools/ci_shard_runner.py 0 1', 'python -X utf8 -B "tools/ci_shard_runner.py" 0 1'):
             self.assertIsNotNone(SHARD_COMMAND.fullmatch(ok_cmd))
@@ -144,7 +133,6 @@ class WaveChecksTests(unittest.TestCase):
             batch_self_checks({**base, "integrationCmd": 'python "tools/ci_shard_runner.py" 0 1 && echo ok'})
         with self.assertRaises(ValueError):
             run_item_gate(SimpleNamespace(run_command=lambda c, cwd=None: SimpleNamespace(stdout="", exit_code=0)), {"testCmd": 'python "tools/ci_shard_runner.py" 0 1 && echo ok'}, str(self.repo))
-
     def test_malformed_manifests_and_parametrized_pytest_nodes(self):
         for bad in ({"workDir": None, "items": []}, {"workDir": "", "items": []}, {"workDir": str(self.repo), "items": {}},
                     {"workDir": str(self.repo), "items": ""}, {"workDir": str(self.repo), "items": []},
