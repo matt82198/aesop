@@ -192,9 +192,8 @@ def _quarantined_offsets(path: Path) -> set:
 
 
 def _quarantined_keys(path: Path) -> set:
-    if not path.exists():
-        return set()
-    return {(r.get("file_id"), r["offset"]) for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip() for r in (json.loads(ln),)}
+    if not path.exists(): return set()
+    return {(r["file_id"], r["offset"]) if r.get("file_id") is not None else (None, r["offset"], r.get("raw")) for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip() for r in (json.loads(ln),)}
 
 
 def _quarantine_count(path: Path) -> int:
@@ -210,6 +209,14 @@ def _append_quarantine(path: Path, rows: list) -> None:
             fh.write(json.dumps(row, ensure_ascii=True) + "\n")
         fh.flush()
         os.fsync(fh.fileno())
+def _quarantine_locked(qp: Path, fid, prev_fid, source: str, cands: list) -> int:
+    with _os_lock(qp, wait_s=10.0, max_attempts=500):
+        qk, rows = _quarantined_keys(qp), []
+        for s, rt, err in cands:
+            if (fid, s) not in qk and (prev_fid is not None or (None, s, rt) not in qk):
+                qk.add((fid, s)); rows.append({"offset": s, "file_id": fid, "ts": datetime.now(timezone.utc).isoformat(), "error": err, "raw": rt, "source": source})
+        if rows: _append_quarantine(qp, rows)
+        return len(rows)
 
 
 def _read_cursor(cursor_path: Path) -> int:
@@ -386,8 +393,7 @@ def _ingest_locked(jsonl_path, state_dir: Path, max_bytes: int = 0, max_events: 
         return result
 
     quarantine_path = _quarantine_path(jsonl_path)
-    quarantined_keys = _quarantined_keys(quarantine_path)
-    new_quarantine_rows = []
+    cand_quarantine = []
     api = StateAPI(resolve_db_path(state_dir, "tracker"))
     try:
         seen = {e["payload"].get("event_id") for e in api.get(STREAM)}
@@ -407,17 +413,7 @@ def _ingest_locked(jsonl_path, state_dir: Path, max_bytes: int = 0, max_events: 
                     continue
                 # Bytes follow the malformed line, so it can never become valid
                 # (a torn record glued to the next one). Quarantine it and move on.
-                if (fid, start) not in quarantined_keys and (prev_fid is not None or (None, start) not in quarantined_keys):
-                    quarantined_keys.add((fid, start))
-                    new_quarantine_rows.append({
-                        "offset": start,
-                        "file_id": fid,
-                        "ts": datetime.now(timezone.utc).isoformat(),
-                        "error": error,
-                        "raw": raw.decode("utf-8", errors="replace"),
-                        "source": str(jsonl_path),
-                    })
-                    result["quarantined"] += 1
+                cand_quarantine.append((start, raw.decode("utf-8", errors="replace"), error))
             else:
                 event_id = _event_id(raw, start)
                 if event_id in seen or _legacy_event_id(raw) in seen:
@@ -436,8 +432,8 @@ def _ingest_locked(jsonl_path, state_dir: Path, max_bytes: int = 0, max_events: 
                     _append_lifecycle(api, record, event_id, seen_lifecycle, result)
             if contiguous:
                 cursor = end
-        if new_quarantine_rows:
-            _append_quarantine(quarantine_path, new_quarantine_rows)
+        if cand_quarantine:
+            result["quarantined"] = _quarantine_locked(quarantine_path, fid, prev_fid, str(jsonl_path), cand_quarantine)
         result["cursor"] = cursor
         if (cursor != cur_doc.get("offset")) or (fid != prev_fid) or ("offset" not in cur_doc):
             _write_cursor(cursor_path, cursor, str(jsonl_path), fid)
@@ -512,18 +508,14 @@ def _win_k32():
     if _WIN_K32 is None:
         from ctypes import wintypes
         k32, pft = ctypes.WinDLL("kernel32", use_last_error=True), ctypes.POINTER(wintypes.FILETIME)
-        k32.OpenProcess.argtypes, k32.OpenProcess.restype = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD], wintypes.HANDLE
-        k32.GetExitCodeProcess.argtypes, k32.GetExitCodeProcess.restype = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)], wintypes.BOOL
-        k32.GetProcessTimes.argtypes, k32.GetProcessTimes.restype = [wintypes.HANDLE, pft, pft, pft, pft], wintypes.BOOL
-        k32.TerminateProcess.argtypes, k32.TerminateProcess.restype = [wintypes.HANDLE, wintypes.UINT], wintypes.BOOL
-        k32.CloseHandle.argtypes, k32.CloseHandle.restype = [wintypes.HANDLE], wintypes.BOOL
+        k32.OpenProcess.argtypes, k32.OpenProcess.restype = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD], wintypes.HANDLE; k32.GetExitCodeProcess.argtypes, k32.GetExitCodeProcess.restype = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)], wintypes.BOOL
+        k32.GetProcessTimes.argtypes, k32.GetProcessTimes.restype = [wintypes.HANDLE, pft, pft, pft, pft], wintypes.BOOL; k32.TerminateProcess.argtypes, k32.TerminateProcess.restype = [wintypes.HANDLE, wintypes.UINT], wintypes.BOOL; k32.CloseHandle.argtypes, k32.CloseHandle.restype = [wintypes.HANDLE], wintypes.BOOL
         _WIN_K32 = k32
     return _WIN_K32
 def _win_handle_birth(k32, h):
     from ctypes import wintypes
     code, ts = wintypes.DWORD(), [wintypes.FILETIME() for _ in range(4)]
-    if not k32.GetExitCodeProcess(h, ctypes.byref(code)) or code.value != 259: return None
-    return str((ts[0].dwHighDateTime << 32) | ts[0].dwLowDateTime) if k32.GetProcessTimes(h, *(ctypes.byref(t) for t in ts)) else None
+    return (str((ts[0].dwHighDateTime << 32) | ts[0].dwLowDateTime) if k32.GetProcessTimes(h, *(ctypes.byref(t) for t in ts)) else None) if k32.GetExitCodeProcess(h, ctypes.byref(code)) and code.value == 259 else None
 def process_birth(pid: int):
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0: return None
     if os.name == "nt":
@@ -616,8 +608,10 @@ def consumer_liveness(jsonl_path, state_dir, sla_s: float = 30.0) -> dict:
     if exp <= now: return _live(False, "DEAD", lease["pid"], lag, "lease_expired", hid)
     if not process_alive(lease["pid"], lease["birth"]): return _live(False, "DEAD", lease["pid"], lag, "process_dead", hid)
     lqp = lease.get("queue_path")
-    if not isinstance(lqp, str) or not lqp.strip(): return _live(False, "ERROR", lease["pid"], lag, "invalid_lease:queue_path", hid)
-    if _norm_qpath(lqp) != _norm_qpath(qp): return _live(False, "DEAD", lease["pid"], lag, "queue_mismatch", hid)
+    if not isinstance(lqp, str) or not lqp.strip() or "\x00" in lqp: return _live(False, "ERROR", lease["pid"], lag, "invalid_lease:queue_path", hid)
+    try: same_q = _norm_qpath(lqp) == _norm_qpath(qp)
+    except (OSError, ValueError): return _live(False, "ERROR", lease["pid"], lag, "invalid_lease:queue_path", hid)
+    if not same_q: return _live(False, "DEAD", lease["pid"], lag, "queue_mismatch", hid)
     if off > tot: return _live(False, "ERROR", lease["pid"], None, "cursor_past_eof", hid)
     bp, max_ts = sdir / "task-events-ingest.backlog.json", now + MAX_CLOCK_SKEW_S
     try: cur_ts, armed_ts = (_ts_num(cur["updated_at"], max_ts) if "updated_at" in cur else 0.0), (_ts_num(lease["armed_at"], max_ts) if "armed_at" in lease else 0.0)

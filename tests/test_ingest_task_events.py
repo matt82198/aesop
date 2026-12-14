@@ -382,70 +382,46 @@ class TaskEventIngestTests(unittest.TestCase):
 
 
 class TaskEventIngestLeaseLivenessTests(unittest.TestCase):
-    def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory(); self.root = Path(self._tmp.name)
-        self.state = self.root / "state"; self.state.mkdir()
-        self.jsonl = self.root / "task-events.jsonl"; self.jsonl.write_text("", encoding="utf-8")
+    def setUp(self): self._tmp = tempfile.TemporaryDirectory(); self.root = Path(self._tmp.name); self.state = self.root / "state"; self.state.mkdir(); self.jsonl = self.root / "task-events.jsonl"; self.jsonl.write_text("", encoding="utf-8")
     def tearDown(self): self._tmp.cleanup()
-    def _run_cli(self, *extra):
-        return subprocess.run([sys.executable, SCRIPT, "--jsonl", str(self.jsonl), "--state-dir", str(self.state), *extra], capture_output=True, encoding="utf-8", errors="replace", timeout=20)
+    def _run_cli(self, *extra): return subprocess.run([sys.executable, SCRIPT, "--jsonl", str(self.jsonl), "--state-dir", str(self.state), *extra], capture_output=True, encoding="utf-8", errors="replace", timeout=20)
     def _task_ids(self):
         api = StateAPI(resolve_db_path(self.state, "tracker"))
         try: return [e["payload"]["agent_id"] for e in api.get("task")]
         finally: api.close()
     def test_ingest_lock_and_file_identity_rename_vs_shrink(self):
         import unittest.mock as mock
-        self.jsonl.write_bytes((_rec("a1", "general-purpose") + "\n").encode("utf-8"))
-        seen_locks, orig_lock = [], ite._os_lock
-        with mock.patch.object(ite, "_os_lock", side_effect=lambda p, *a, **kw: (seen_locks.append(Path(p).name), orig_lock(p, *a, **kw))[1]):
-            res1 = ite.ingest(self.jsonl, self.state)
-        self.assertEqual(res1["ingested"], 1); self.assertIn("task-events-ingest.ingest", seen_locks)
-        tmp = self.root / "next.tmp"; tmp.write_bytes((_rec("a2", "general-purpose") + "\n").encode("utf-8")); os.replace(tmp, self.jsonl)
-        self.assertEqual((ite.check(self.jsonl, self.state), ite.status(self.jsonl, self.state)["lag_bytes"]), (ite.EXIT_CHECK_PENDING, self.jsonl.stat().st_size))
-        res2 = ite.ingest(self.jsonl, self.state)
-        self.assertEqual((res2["exit_code"], res2["ingested"], self._task_ids()), (ite.EXIT_OK, 1, ["a1", "a2"]))
-        self.jsonl.write_bytes(b"")
-        self.assertEqual(ite.ingest(self.jsonl, self.state)["exit_code"], ite.EXIT_FAIL_CLOSED)
+        self.jsonl.write_bytes((_rec("a1", "general-purpose") + "\n").encode("utf-8")); seen_locks, orig_lock = [], ite._os_lock
+        with mock.patch.object(ite, "_os_lock", side_effect=lambda p, *a, **kw: (seen_locks.append(Path(p).name), orig_lock(p, *a, **kw))[1]): res1 = ite.ingest(self.jsonl, self.state)
+        self.assertEqual(res1["ingested"], 1); self.assertIn("task-events-ingest.ingest", seen_locks); tmp = self.root / "next.tmp"; tmp.write_bytes((_rec("a2", "general-purpose") + "\n").encode("utf-8")); os.replace(tmp, self.jsonl)
+        self.assertEqual((ite.check(self.jsonl, self.state), ite.status(self.jsonl, self.state)["lag_bytes"]), (ite.EXIT_CHECK_PENDING, self.jsonl.stat().st_size)); res2 = ite.ingest(self.jsonl, self.state)
+        self.assertEqual((res2["exit_code"], res2["ingested"], self._task_ids()), (ite.EXIT_OK, 1, ["a1", "a2"])); self.jsonl.write_bytes(b""); self.assertEqual(ite.ingest(self.jsonl, self.state)["exit_code"], ite.EXIT_FAIL_CLOSED)
     def test_liveness_sla_missing_queue_and_queue_mismatch(self):
         import time
-        self.jsonl.write_text(_rec("a1", "general-purpose") + "\n", encoding="utf-8"); r_dead = self._run_cli("--liveness")
-        self.assertTrue(r_dead.returncode != 0 and json.loads(r_dead.stdout)["status"] == "DEAD"); self.assertEqual(ite.ingest(self.jsonl, self.state)["ingested"], 1)
-        pid, old = os.getpid(), time.time() - 120.0; ite.write_lease(self.state, self.jsonl, pid, ite.process_birth(pid), armed_at=old)
-        live = ite.consumer_liveness(self.jsonl, self.state, sla_s=30.0); self.assertTrue(live["alive"] and live["lag_bytes"] == 0)
-        q_other = self.root / "other.jsonl"; q_other.write_text("", encoding="utf-8"); self.assertEqual(ite.consumer_liveness(q_other, self.state)["reason"], "queue_mismatch")
-        self.jsonl.write_text(_rec("a1", "general-purpose") + "\n" + _rec("a2", "general-purpose") + "\n", encoding="utf-8")
-        cur_p = self.state / ite.CURSOR_FILENAME; cur = json.loads(cur_p.read_text(encoding="utf-8")); cur["updated_at"] = old; cur_p.write_text(json.dumps(cur), encoding="utf-8")
-        self.assertEqual(ite.consumer_liveness(self.jsonl, self.state, sla_s=30.0)["reason"], "draining_within_sla")
-        (self.state / "task-events-ingest.backlog.json").unlink(missing_ok=True); os.utime(self.jsonl, (old, old))
-        stale = ite.consumer_liveness(self.jsonl, self.state, sla_s=30.0); self.assertEqual((stale["alive"], stale["status"]), (False, "STALE"))
-        self.jsonl.unlink(); missing = ite.consumer_liveness(self.jsonl, self.state, sla_s=30.0); self.assertEqual((missing["alive"], missing["status"], missing["reason"]), (False, "ERROR", "cursor_past_eof"))
-        qdir = self.root / "qdir"; qdir.mkdir(); self.assertEqual(ite.consumer_liveness(qdir, self.state)["status"], "ERROR")
+        self.jsonl.write_text(_rec("a1", "general-purpose") + "\n", encoding="utf-8"); r_dead = self._run_cli("--liveness"); self.assertTrue(r_dead.returncode != 0 and json.loads(r_dead.stdout)["status"] == "DEAD"); self.assertEqual(ite.ingest(self.jsonl, self.state)["ingested"], 1)
+        pid, old = os.getpid(), time.time() - 120.0; ite.write_lease(self.state, self.jsonl, pid, ite.process_birth(pid), armed_at=old); live = ite.consumer_liveness(self.jsonl, self.state, sla_s=30.0); self.assertTrue(live["alive"] and live["lag_bytes"] == 0)
+        q_other = self.root / "other.jsonl"; q_other.write_text("", encoding="utf-8"); self.assertEqual(ite.consumer_liveness(q_other, self.state)["reason"], "queue_mismatch"); self.jsonl.write_text(_rec("a1", "general-purpose") + "\n" + _rec("a2", "general-purpose") + "\n", encoding="utf-8")
+        cur_p = self.state / ite.CURSOR_FILENAME; cur = json.loads(cur_p.read_text(encoding="utf-8")); cur["updated_at"] = old; cur_p.write_text(json.dumps(cur), encoding="utf-8"); self.assertEqual(ite.consumer_liveness(self.jsonl, self.state, sla_s=30.0)["reason"], "draining_within_sla")
+        (self.state / "task-events-ingest.backlog.json").unlink(missing_ok=True); os.utime(self.jsonl, (old, old)); stale = ite.consumer_liveness(self.jsonl, self.state, sla_s=30.0); self.assertEqual((stale["alive"], stale["status"]), (False, "STALE"))
+        self.jsonl.unlink(); missing = ite.consumer_liveness(self.jsonl, self.state, sla_s=30.0); self.assertEqual((missing["alive"], missing["status"], missing["reason"]), (False, "ERROR", "cursor_past_eof")); qdir = self.root / "qdir"; qdir.mkdir(); self.assertEqual(ite.consumer_liveness(qdir, self.state)["status"], "ERROR")
     def test_birth_macos_terminate_bounds_and_mutually_exclusive_cli(self):
         import signal, unittest.mock as mock
         proc, tail = self.root / "proc", " ".join(["0"] * 18 + ["88888", "0"])
         for pid_s, st in (("42", "Z"), ("43", "S")): (proc / pid_s).mkdir(parents=True); (proc / pid_s / "stat").write_text(f"{pid_s} (py) {st} {tail}\n", encoding="utf-8")
-        with mock.patch.object(ite, "_PROC_ROOT", proc), mock.patch.object(ite, "_ps_lstart", return_value=None):
-            self.assertEqual((ite._unix_process_birth(42), ite._unix_process_birth(43), ite._unix_process_birth(44)), (None, "88888", None))
+        with mock.patch.object(ite, "_PROC_ROOT", proc), mock.patch.object(ite, "_ps_lstart", return_value=None): self.assertEqual((ite._unix_process_birth(42), ite._unix_process_birth(43), ite._unix_process_birth(44)), (None, "88888", None))
         self.assertFalse(ite.terminate_verified(os.getpid(), f"posix:{os.getpid()}")); killed, pidfd_sent, closed_fds = [], [], []
-        with mock.patch.object(os, "name", "posix"), mock.patch.object(ite, "_unix_process_birth", return_value="b99"), mock.patch.object(os, "kill", side_effect=lambda p, s: killed.append((p, s))), mock.patch.object(os, "pidfd_open", None, create=True):
-            self.assertFalse(ite.terminate_verified(99999, "b99")); self.assertEqual(killed, [])
-        with mock.patch.object(os, "name", "posix"), mock.patch.object(ite, "_unix_process_birth", return_value="b99"), mock.patch.object(os, "pidfd_open", return_value=77, create=True), mock.patch.object(signal, "pidfd_send_signal", side_effect=lambda fd, s: pidfd_sent.append((fd, s)), create=True), mock.patch.object(os, "close", side_effect=lambda fd: closed_fds.append(fd)):
-            self.assertEqual((ite.terminate_verified(99999, "b99"), ite.terminate_verified(99999, "wrong")), (True, False))
-        big = (_rec("b1", "general-purpose") + "\n") * 800; self.jsonl.write_bytes((big + '{"partial').encode("utf-8"))
-        self.assertEqual((pidfd_sent, closed_fds, ite._complete_bytes(self.jsonl), self._run_cli("--liveness", "--check").returncode), ([(77, getattr(signal, "SIGKILL", 9))], [77, 77], len(big.encode("utf-8")), 2))
+        with mock.patch.object(os, "name", "posix"), mock.patch.object(ite, "_unix_process_birth", return_value="b99"), mock.patch.object(os, "kill", side_effect=lambda p, s: killed.append((p, s))), mock.patch.object(os, "pidfd_open", None, create=True): self.assertFalse(ite.terminate_verified(99999, "b99")); self.assertEqual(killed, [])
+        with mock.patch.object(os, "name", "posix"), mock.patch.object(ite, "_unix_process_birth", return_value="b99"), mock.patch.object(os, "pidfd_open", return_value=77, create=True), mock.patch.object(signal, "pidfd_send_signal", side_effect=lambda fd, s: pidfd_sent.append((fd, s)), create=True), mock.patch.object(os, "close", side_effect=lambda fd: closed_fds.append(fd)): self.assertEqual((ite.terminate_verified(99999, "b99"), ite.terminate_verified(99999, "wrong")), (True, False))
+        big = (_rec("b1", "general-purpose") + "\n") * 800; self.jsonl.write_bytes((big + '{"partial').encode("utf-8")); self.assertEqual((pidfd_sent, closed_fds, ite._complete_bytes(self.jsonl), self._run_cli("--liveness", "--check").returncode), ([(77, getattr(signal, "SIGKILL", 9))], [77, 77], len(big.encode("utf-8")), 2))
     def test_rotation_single_fd_quarantine_file_id_lease_lock_and_noprogress_sla(self):
-        import concurrent.futures, time, unittest.mock as mock
+        import concurrent.futures, threading, time, unittest.mock as mock
         self.jsonl.write_bytes(b"bad1\n" + (_rec("q1", "general-purpose") + "\n").encode("utf-8")); orig_open, q_opens = open, []
         with mock.patch("builtins.open", side_effect=lambda p, *a, **kw: (q_opens.append(1) if Path(p) == self.jsonl else None, orig_open(p, *a, **kw))[1]): r1 = ite.ingest(self.jsonl, self.state)
-        self.assertEqual((r1["exit_code"], r1["quarantined"], r1["ingested"], len(q_opens)), (ite.EXIT_OK, 1, 1, 1))
-        tmp = self.root / "rot2.tmp"; tmp.write_bytes(b"bad2\n" + (_rec("q2", "general-purpose") + "\n").encode("utf-8")); os.replace(tmp, self.jsonl)
-        r2 = ite.ingest(self.jsonl, self.state); qrows = [json.loads(ln) for ln in ite._quarantine_path(self.jsonl).read_text(encoding="utf-8").splitlines() if ln.strip()]
-        self.assertTrue((r2["exit_code"], r2["quarantined"], r2["ingested"]) == (ite.EXIT_OK, 1, 1) and len(qrows) == 2 and all(row.get("file_id") for row in qrows))
+        self.assertEqual((r1["exit_code"], r1["quarantined"], r1["ingested"], len(q_opens)), (ite.EXIT_OK, 1, 1, 1)); tmp = self.root / "rot2.tmp"; tmp.write_bytes(b"bad2\n" + (_rec("q2", "general-purpose") + "\n").encode("utf-8")); os.replace(tmp, self.jsonl)
+        r2 = ite.ingest(self.jsonl, self.state); qrows = [json.loads(ln) for ln in ite._quarantine_path(self.jsonl).read_text(encoding="utf-8").splitlines() if ln.strip()]; self.assertTrue((r2["exit_code"], r2["quarantined"], r2["ingested"]) == (ite.EXIT_OK, 1, 1) and len(qrows) == 2 and all(row.get("file_id") for row in qrows))
         lease_locks, orig_lock = [], ite._os_lock
-        with mock.patch.object(ite, "_os_lock", side_effect=lambda p, *a, **kw: (lease_locks.append(Path(p).name), orig_lock(p, *a, **kw))[1]), concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-            gens = [f.result()["generation"] for f in [pool.submit(ite.write_lease, self.state, self.jsonl, 1000 + i, f"b{i}") for i in range(4)]]
-        self.assertEqual(sorted(gens), [1, 2, 3, 4]); self.assertIn(ite.LEASE_FILENAME, lease_locks)
-        pid, old = os.getpid(), time.time() - 120.0; ite.write_lease(self.state, self.jsonl, pid, ite.process_birth(pid), armed_at=old)
+        with mock.patch.object(ite, "_os_lock", side_effect=lambda p, *a, **kw: (lease_locks.append(Path(p).name), orig_lock(p, *a, **kw))[1]), concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool: gens = [f.result()["generation"] for f in [pool.submit(ite.write_lease, self.state, self.jsonl, 1000 + i, f"b{i}") for i in range(4)]]
+        self.assertEqual(sorted(gens), [1, 2, 3, 4]); self.assertIn(ite.LEASE_FILENAME, lease_locks); pid, old = os.getpid(), time.time() - 120.0; ite.write_lease(self.state, self.jsonl, pid, ite.process_birth(pid), armed_at=old)
         with open(self.jsonl, "ab") as fh: fh.write(b"broken-tail\n")
         os.utime(self.jsonl, (old, old)); cur_p = self.state / ite.CURSOR_FILENAME; c0 = json.loads(cur_p.read_text(encoding="utf-8")); c0["updated_at"] = old; cur_p.write_text(json.dumps(c0), encoding="utf-8"); os.utime(cur_p, (old, old))
         self.assertEqual((ite.ingest(self.jsonl, self.state)["exit_code"], ite.ingest(self.jsonl, self.state)["exit_code"]), (ite.EXIT_FAIL_CLOSED, ite.EXIT_FAIL_CLOSED))
@@ -453,7 +429,7 @@ class TaskEventIngestLeaseLivenessTests(unittest.TestCase):
         for bad_off in (None, "", [], {}, True, -10, 12.9):
             with self.assertRaises(ValueError): ite._effective_offset_for_fid({"offset": bad_off}, None)
         self.assertEqual(ite._effective_offset_for_fid({}, None), 0); lp = self.state / ite.LEASE_FILENAME; base_lease = ite.write_lease(self.state, self.jsonl, pid, ite.process_birth(pid), armed_at=old)
-        for bad_qp in (123, {"bad": 1}, "", None):
+        for bad_qp in (123, {"bad": 1}, "", None, "bad\x00path"):
             lp.write_text(json.dumps({**base_lease, "queue_path": bad_qp}), encoding="utf-8"); r = ite.consumer_liveness(self.jsonl, self.state, sla_s=30.0); self.assertEqual((r["status"], r["reason"]), ("ERROR", "invalid_lease:queue_path"))
         lp.write_text(json.dumps(base_lease), encoding="utf-8"); bp = self.state / "task-events-ingest.backlog.json"
         for bad_ts in (True, "bad", None, -1, float("inf"), float("nan")):
@@ -490,6 +466,14 @@ class TaskEventIngestLeaseLivenessTests(unittest.TestCase):
         os.utime(ql2, (old, old)); self.assertEqual(ite.consumer_liveness(ql2, sl2)["status"], "STALE"); b02 = json.loads(bp2.read_text(encoding="utf-8"))
         bp2.write_text(json.dumps({**b02, "pending_since": fut}), encoding="utf-8"); self.assertEqual(ite.consumer_liveness(ql2, sl2)["status"], "ERROR")
         bp2.write_text(json.dumps({**b02, "pending_since": sk}), encoding="utf-8"); self.assertEqual(ite.consumer_liveness(ql2, sl2)["status"], "ALIVE")
+        ql3, sl3 = self.root / "leg3.jsonl", self.root / "sl3"; sl3.mkdir(); vrec = (_rec("l3", "general-purpose") + "\n").encode("utf-8"); leg_qrow = json.dumps({"offset": 0, "raw": "old-bad", "error": "bad"}) + "\n"
+        ql3.write_bytes(b"new-bad\n" + vrec); (sl3 / ite.CURSOR_FILENAME).write_text(json.dumps({"offset": 0}), encoding="utf-8"); ite._quarantine_path(ql3).write_text(leg_qrow, encoding="utf-8"); self.assertEqual((ite.ingest(ql3, sl3)["quarantined"], ite._quarantine_count(ite._quarantine_path(ql3))), (1, 2))
+        ql3.write_bytes(b"old-bad\n" + vrec); (sl3 / ite.CURSOR_FILENAME).write_text(json.dumps({"offset": 0}), encoding="utf-8"); ite._quarantine_path(ql3).write_text(leg_qrow, encoding="utf-8"); self.assertEqual(ite.ingest(ql3, sl3)["quarantined"], 0)
+        qj, sa, sb = self.root / "shared.jsonl", self.root / "sa", self.root / "sb"; qj.write_bytes(b"bad1\n" + (_rec("s1", "general-purpose") + "\n").encode("utf-8"))
+        qp, orig_qk, locks, bar = ite._quarantine_path(qj), ite._quarantined_keys, [], threading.Barrier(2)
+        with mock.patch.object(ite, "_os_lock", side_effect=lambda p, *a, **kw: (locks.append(Path(p).name), orig_lock(p, *a, **kw))[1]), mock.patch.object(ite, "_quarantined_keys", side_effect=lambda p: (time.sleep(0.1), orig_qk(p))[1]), concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            res = [f.result() for f in [pool.submit(lambda s: (bar.wait(), ite.ingest(qj, s))[1], d) for d in (sa, sb)]]
+        self.assertEqual((sum(r["quarantined"] for r in res), ite._quarantine_count(qp), locks.count(qp.name)), (1, 1, 2))
 
 
 if __name__ == "__main__":
