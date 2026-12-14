@@ -995,6 +995,8 @@ def append_review_run(verdict_files, ledger_path, actor="aesop-review", repo_roo
     )
 
     target = Path(ledger_path)
+    if target.is_symlink():
+        raise VerdictRecordError("ledger path must not be a symlink: %s" % target)
     if target.exists() and not target.is_file():
         raise VerdictRecordError("ledger path %s is not a regular file" % target)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -1018,7 +1020,9 @@ def append_review_run(verdict_files, ledger_path, actor="aesop-review", repo_roo
     }
 
     try:
-        with _append_lock(target.parent):
+        with _append_lock(target.parent.resolve()):
+            if target.is_symlink() or (target.exists() and not target.is_file()):
+                raise VerdictRecordError("ledger path %s is invalid or symlink" % target)
             next_seq, prev_sha256 = _read_existing_ledger_tail(target)
             timestamp = datetime.now(timezone.utc).isoformat()
             row_sha256 = _compute_ledger_row_sha256(
@@ -1055,9 +1059,9 @@ def _verify_legacy_row_provenance(row, root, state_dir):
     if evaluate_review_run_verdict({**row, "payload": {**payload, "trusted": True}})[1] != "APPROVED":
         raise VerdictRecordError("legacy row rejected by trust/provenance check on seq=%s" % row.get("seq"))
     raw_base, raw_head, raw_diff = payload.get("base_sha"), payload.get("head_sha"), payload.get("diff_sha256")
-    base_sha = raw_base.strip().lower() if isinstance(raw_base, str) else ""
-    head_sha = raw_head.strip().lower() if isinstance(raw_head, str) else ""
-    diff_sha = raw_diff.strip().lower() if isinstance(raw_diff, str) else ""
+    base_sha = raw_base.strip(_JS_TRIM).lower() if isinstance(raw_base, str) else ""
+    head_sha = raw_head.strip(_JS_TRIM).lower() if isinstance(raw_head, str) else ""
+    diff_sha = raw_diff.strip(_JS_TRIM).lower() if isinstance(raw_diff, str) else ""
     if not _HEX40_RE.fullmatch(base_sha) or not _HEX40_RE.fullmatch(head_sha) or base_sha == head_sha or not _HEX64_RE.fullmatch(diff_sha):
         raise VerdictRecordError("invalid SHAs on seq=%s" % row.get("seq"))
     cpaths = payload.get("chunk_diff_paths")
@@ -1069,26 +1073,26 @@ def _verify_legacy_row_provenance(row, root, state_dir):
             raise VerdictRecordError("invalid verdict_paths on seq=%s" % row.get("seq"))
     else:
         rids = payload["review_run_ids"] if "review_run_ids" in payload else ([payload["review_run_id"]] if "review_run_id" in payload else None)
-        if not isinstance(rids, list) or not rids or not all(isinstance(x, str) and _HEX32_RE.fullmatch(x.strip().lower()) for x in rids):
+        if not isinstance(rids, list) or not rids or not all(isinstance(x, str) and _HEX32_RE.fullmatch(x.strip(_JS_TRIM).lower()) for x in rids):
             raise VerdictRecordError("missing attested verdict_paths or review_run_ids on seq=%s" % row.get("seq"))
         sdir = _resolve_review_state_dir(state_dir)
-        vpaths = [str(sdir / "runs" / x.strip().lower() / "verdict.json") for x in rids]
+        vpaths = [str(sdir / "runs" / x.strip(_JS_TRIM).lower() / "verdict.json") for x in rids]
     summary = collect_approved_verdicts(vpaths, repo_root=root, state_dir=state_dir, chunk_diffs=cpaths)
-    if (summary["repo_slug"].lower(), summary["pr_number"], summary["base_sha"], summary["head_sha"], summary["diff_sha256"]) != (
-        payload["repo_slug"].strip().lower(), _json_safe_int(payload.get("pr_number")), base_sha, head_sha, diff_sha
+    if (summary["repo_slug"].strip(_JS_TRIM).lower(), summary["pr_number"], summary["base_sha"], summary["head_sha"], summary["diff_sha256"]) != (
+        payload["repo_slug"].strip(_JS_TRIM).lower(), _json_safe_int(payload.get("pr_number")), base_sha, head_sha, diff_sha
     ):
         raise VerdictRecordError("verdict summary mismatch on seq=%s" % row.get("seq"))
     if "diff_sha256s" in payload:
         raw_ds = payload.get("diff_sha256s")
-        if not isinstance(raw_ds, list) or not all(isinstance(x, str) for x in raw_ds) or [x.strip().lower() for x in raw_ds] != summary["diff_sha256s"]:
+        if not isinstance(raw_ds, list) or not all(isinstance(x, str) for x in raw_ds) or [x.strip(_JS_TRIM).lower() for x in raw_ds] != summary["diff_sha256s"]:
             raise VerdictRecordError("diff_sha256s mismatch on seq=%s" % row.get("seq"))
     if "review_run_ids" in payload:
         raw_rids = payload.get("review_run_ids")
-        if not isinstance(raw_rids, list) or not all(isinstance(x, str) for x in raw_rids) or [x.strip().lower() for x in raw_rids] != summary["review_run_ids"]:
+        if not isinstance(raw_rids, list) or not all(isinstance(x, str) for x in raw_rids) or [x.strip(_JS_TRIM).lower() for x in raw_rids] != summary["review_run_ids"]:
             raise VerdictRecordError("review_run_ids mismatch on seq=%s" % row.get("seq"))
     if "review_run_id" in payload:
         raw_rid = payload.get("review_run_id")
-        if not isinstance(raw_rid, str) or [raw_rid.strip().lower()] != summary["review_run_ids"]:
+        if not isinstance(raw_rid, str) or [raw_rid.strip(_JS_TRIM).lower()] != summary["review_run_ids"]:
             raise VerdictRecordError("review_run_id mismatch on seq=%s" % row.get("seq"))
     return {
         "schema_version": ACR_VERDICT_SCHEMA_VERSION, "trusted": True, "verdict": "APPROVED",
@@ -1109,12 +1113,14 @@ def migrate_legacy_verdict_rows(ledger_path, actor="aesop-review", repo_root=Non
         raise VerdictRecordError("invalid migration actor")
     clean_actor = actor.strip(_JS_TRIM)
     target = Path(ledger_path)
+    if target.is_symlink():
+        raise VerdictRecordError("ledger path must not be a symlink: %s" % target)
     root = _resolve_repo_root(repo_root)
     migrated, skipped = [], []
     try:
-        with _append_lock(target.parent):
-            if not target.exists():
-                raise VerdictRecordError("ledger does not exist: %s" % target)
+        with _append_lock(target.parent.resolve()):
+            if target.is_symlink() or not target.is_file():
+                raise VerdictRecordError("ledger does not exist or is invalid: %s" % target)
             next_seq, prev_sha, rows = _read_verified_ledger_rows(target)
             latest = {}
             for r in rows:
