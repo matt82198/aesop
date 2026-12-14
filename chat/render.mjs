@@ -397,7 +397,8 @@ function renderMessageLines(msg, spinner, columns, color, unicode) {
 
 /** Keep command boundaries visible without emitting terminal control sequences. */
 export function escapeApprovalText(text) {
-  return String(text ?? '').replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, (ch) => {
+  return String(text ?? '').replace(/[\\\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, (ch) => {
+    if (ch === '\\') return '\\\\';
     if (ch === '\n') return '\\n';
     if (ch === '\r') return '\\r';
     if (ch === '\t') return '\\t';
