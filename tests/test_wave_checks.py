@@ -166,4 +166,8 @@ class WaveChecksTests(unittest.TestCase):
         items = [{"slug": "a", "ownsFiles": ["src/lib.py", "tests/common.py"]}, {"slug": "b", "ownsFiles": ["tests/common.py"]}]
         two = "src/lib.py:7: ValueError\nFAILED tests/common.py::test_value[case - one] - AssertionError: [1] != [2]\nFAILED tests/common.py::test_value[case - two] - AssertionError: [1] != [2]"
         self.assertEqual((owner_paths(two, items), owner_paths("src/lib.py:7: ValueError\nFAILED tests/common.py::test_value[case one] - AssertionError", items)), ([], ["a"]))
+    def test_git_facts_ignores_replace_refs(self):
+        base = self._init_repo(self.repo); (self.repo / "one.txt").write_text("a\n", encoding="utf-8"); (self.repo / "two.txt").write_text("b\n", encoding="utf-8"); self._git(self.repo, "add", "one.txt", "two.txt"); self._git(self.repo, "commit", "-m", "two"); head = self._git(self.repo, "rev-parse", "HEAD")
+        self._git(self.repo, "rm", "--cached", "two.txt"); tree = self._git(self.repo, "write-tree"); repl = self._git(self.repo, "commit-tree", tree, "-p", base, "-m", "one"); self._git(self.repo, "replace", head, repl)
+        self.assertEqual(len(self._git(self.repo, "diff", "--name-only", base, head).splitlines()), 1); self.assertEqual((git_facts(self.repo, base, head)["fileCount"], repo_head(self.repo)), (2, head))
 if __name__ == "__main__": unittest.main()

@@ -22,7 +22,7 @@ SHARD_COMMAND = re.compile(
 SHARD_REF = re.compile(r"(?<![A-Za-z0-9_])ci_shard_runner(?:\.py)?(?![A-Za-z0-9_])", re.I)
 OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 _SCRUBBED_GIT_ENV = frozenset({"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
-                               "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX"})
+                               "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX", "GIT_REPLACE_REF_BASE", "GIT_NO_REPLACE_OBJECTS"})
 def _scrubbed_env(): return {k: v for k, v in os.environ.items() if k not in _SCRUBBED_GIT_ENV}
 def _req(cond, msg):
     if not cond:
@@ -64,7 +64,7 @@ def owner_paths(log, items):
     unique = set().union(*(hit for hit in hits if len(hit) == 1))
     return sorted(unique) if len(unique) == 1 else []
 def git_output(repo, *args):
-    return subprocess.run(["git", "-C", str(repo), *args], check=True, env=_scrubbed_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20).stdout
+    return subprocess.run(["git", "--no-replace-objects", "-C", str(repo), *args], check=True, env=_scrubbed_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20).stdout
 def repo_head(repo):
     try:
         value = git_output(repo, "rev-parse", "--verify", "HEAD^{commit}").decode("ascii").strip()
