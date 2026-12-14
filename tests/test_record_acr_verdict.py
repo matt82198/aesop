@@ -981,6 +981,102 @@ class TestRecordAcrVerdict(unittest.TestCase):
             self.assertEqual(list(hijack_objs.iterdir()), [])
             self.assertEqual(list(hijack_alt.iterdir()), [])
 
+    def _seed_legacy_approvals(self, mod, folder, count=1):
+        ledger = folder / "legacy.jsonl"
+        prev = "0" * 64
+        rows = []
+        for seq in range(1, count + 1):
+            vf = _write_verdict(folder / str(seq) / "verdict.json", pr_number=seq)
+            payload = {
+                "verdict": "APPROVED", "stage": "pr_review", "repo_slug": "matt82198/aesop",
+                "pr_number": seq, "base_sha": BASE_A1, "head_sha": HEAD_A,
+                "diff_sha256": DIFF_1, "verdict_paths": [str(vf)],
+            }
+            row = {
+                "seq": seq, "timestamp": "2026-12-12T00:00:00Z", "kind": "review_run",
+                "actor": "aesop-review", "payload": payload, "prev_sha256": prev,
+            }
+            prev = row["sha256"] = mod._compute_ledger_row_sha256(**row)
+            rows.append(json.dumps(row) + "\n")
+        ledger.write_text("".join(rows), encoding="utf-8")
+        return ledger, vf
+
+    def test_both_writers_refuse_reserved_or_blank_actor_without_appending(self):
+        mod = _load_tool()
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger, vf = self._seed_legacy_approvals(mod, Path(tmp))
+            original = ledger.read_bytes()
+            for args in (["--verdict-file", str(vf)], ["--migrate-legacy"]):
+                for actor in (" Reconcile-PR ", "\ufeffReconcile-PR", "\x85", "\ufeff\x85\ufeff"):
+                    with self.subTest(mode=args[0], actor=actor):
+                        ledger.write_bytes(original)
+                        with patch("sys.stderr", new_callable=io.StringIO) as err:
+                            rc = mod.main([*args, "--actor", actor, "--ledger", str(ledger)])
+                        self.assertEqual(rc, 1)
+                        self.assertIn("actor", err.getvalue())
+                        self.assertEqual(ledger.read_bytes(), original)
+            migrated, skipped = mod.migrate_legacy_verdict_rows(ledger, actor=" reviewer ")
+            self.assertEqual(skipped, [])
+            self.assertEqual(migrated[0]["actor"], "reviewer")
+            self.assertEqual(mod._read_verified_ledger_rows(ledger)[2][-1], migrated[0])
+
+    def test_recorder_rejects_approval_with_unrepresentable_sweep_key(self):
+        mod = _load_tool()
+        with tempfile.TemporaryDirectory() as tmp:
+            vf = _write_verdict(Path(tmp) / "run" / "verdict.json", pr_number=2**53)
+            ledger = Path(tmp) / "ledger.jsonl"
+            with self.assertRaisesRegex(mod.VerdictRecordError, "approval"):
+                mod.append_review_run([vf], ledger)
+            self.assertFalse(ledger.exists())
+
+    def test_migration_git_timeout_on_second_row_aborts_entire_batch(self):
+        mod = _load_tool()
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger, _ = self._seed_legacy_approvals(mod, Path(tmp), count=2)
+            original = ledger.read_bytes()
+            run = subprocess.run
+            def timeout_second_base(cmd, **kwargs):
+                if "rev-parse" in cmd and cmd[-1] == BASE_A1 + "^{commit}":
+                    if timeout_second_base.seen:
+                        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+                    timeout_second_base.seen = True
+                return run(cmd, **kwargs)
+            timeout_second_base.seen = False
+            with patch.object(mod.subprocess, "run", timeout_second_base), \
+                    patch("sys.stderr", new_callable=io.StringIO) as err:
+                rc = mod.main(["--migrate-legacy", "--ledger", str(ledger)])
+            self.assertEqual(rc, 1)
+            self.assertIn("git rev-parse", err.getvalue())
+            self.assertIn("timed out", err.getvalue())
+            self.assertEqual(ledger.read_bytes(), original)
+
+    def test_migration_distinguishes_git_failures_from_negative_results(self):
+        mod = _load_tool()
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger, _ = self._seed_legacy_approvals(mod, Path(tmp))
+            original = ledger.read_bytes()
+            run = subprocess.run
+            for flag, code, expected in (
+                ("rev-parse", 1, 0), ("merge-base", 1, 0),
+                ("rev-parse", 128, 1), ("merge-base", 128, 1),
+                ("--name-only", 1, 1), ("--binary", 1, 1),
+            ):
+                def git_result(cmd, **kwargs):
+                    if flag in cmd:
+                        return subprocess.CompletedProcess(cmd, code, stdout="", stderr="")
+                    return run(cmd, **kwargs)
+                with self.subTest(flag=flag, code=code), patch.object(mod.subprocess, "run", git_result), \
+                        patch("sys.stderr", new_callable=io.StringIO) as err, \
+                        patch("sys.stdout", new_callable=io.StringIO) as out:
+                    rc = mod.main(["--migrate-legacy", "--ledger", str(ledger)])
+                    self.assertEqual(rc, expected)
+                    if expected:
+                        self.assertIn("git ", err.getvalue())
+                        self.assertNotIn("MIGRATED", out.getvalue())
+                    else:
+                        self.assertIn("MIGRATED count=0 skipped=1", out.getvalue())
+                    self.assertEqual(ledger.read_bytes(), original)
+
     def test_finding5_versioned_trust_head_verdict_fields_and_legacy_migration(self):
         mod = _load_tool()
         pr_sweep = _load_pr_sweep()

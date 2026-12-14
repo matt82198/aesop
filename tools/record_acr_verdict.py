@@ -54,6 +54,10 @@ class VerdictRecordError(ValueError):
     """Raised when verdict inputs or target ledger fail fail-closed validation."""
 
 
+class GitVerificationError(VerdictRecordError):
+    """Git could not perform verification, so migration must abort the batch."""
+
+
 def _json_safe_int(val):
     if isinstance(val, bool) or not isinstance(val, (int, float)) or not (abs(val) <= 9007199254740991):
         return None
@@ -454,9 +458,12 @@ def _git_verify_commit(root, sha, env):
             timeout=15,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise VerdictRecordError("git rev-parse failed in %s: %s" % (root, exc)) from exc
+        raise GitVerificationError("git rev-parse failed in %s: %s" % (root, exc)) from exc
     resolved = (proc.stdout or "").strip().lower()
-    if proc.returncode != 0 or resolved != sha:
+    # With --verify --quiet, exit 1 means the requested commit is absent.
+    if proc.returncode not in (0, 1) or (proc.returncode == 1 and proc.stderr):
+        raise GitVerificationError("git rev-parse exited %d in %s" % (proc.returncode, root))
+    if proc.returncode == 1 or resolved != sha:
         raise VerdictRecordError("commit %s not found in repository %s" % (sha, root))
 
 
@@ -651,9 +658,9 @@ def _git_diff_norm(root, env, diff_range, paths, label):
             timeout=30,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise VerdictRecordError("git diff failed for %s: %s" % (label, exc)) from exc
+        raise GitVerificationError("git diff failed for %s: %s" % (label, exc)) from exc
     if diff_proc.returncode != 0:
-        raise VerdictRecordError("git diff exited %d for %s" % (diff_proc.returncode, label))
+        raise GitVerificationError("git diff exited %d for %s" % (diff_proc.returncode, label))
     return _normalize_patch_text(diff_proc.stdout.decode("utf-8", errors="replace"))
 
 
@@ -742,8 +749,10 @@ def _recompute_and_verify_diffs(records, repo_root=None, chunk_diffs=None):
             timeout=15,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise VerdictRecordError("git merge-base failed in %s: %s" % (root, exc)) from exc
-    if anc.returncode != 0:
+        raise GitVerificationError("git merge-base failed in %s: %s" % (root, exc)) from exc
+    if anc.returncode not in (0, 1):
+        raise GitVerificationError("git merge-base exited %d in %s" % (anc.returncode, root))
+    if anc.returncode == 1:
         raise VerdictRecordError(
             "base_sha %s is not an ancestor of head_sha %s in %s" % (base_sha[:12], head_sha[:12], root)
         )
@@ -763,9 +772,9 @@ def _recompute_and_verify_diffs(records, repo_root=None, chunk_diffs=None):
             timeout=30,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise VerdictRecordError("git diff --name-only failed in %s: %s" % (root, exc)) from exc
+        raise GitVerificationError("git diff --name-only failed in %s: %s" % (root, exc)) from exc
     if names_proc.returncode != 0:
-        raise VerdictRecordError(
+        raise GitVerificationError(
             "git diff --name-only %s failed (rc=%d)" % (diff_range, names_proc.returncode)
         )
     changed_files = [entry for entry in (names_proc.stdout or "").split("\x00") if entry]
@@ -984,12 +993,34 @@ def _read_existing_ledger_tail(ledger_path):
     return next_seq, prev_sha256
 
 
+def _normalize_recording_actor(actor):
+    # Trim the union of JS whitespace (including BOM) and Python str.strip()
+    # whitespace so both the sweep and ledger verifier see the same actor.
+    clean = actor.strip(_JS_TRIM + "\x1c\x1d\x1e\x1f\x85") if isinstance(actor, str) else ""
+    if not clean or clean.lower() == "reconcile-pr":
+        raise VerdictRecordError("actor must be nonblank and cannot be reconcile-pr")
+    return clean
+
+
+def _build_approval_row(seq, prev_sha256, actor, payload):
+    row = {
+        "seq": seq,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "kind": "review_run",
+        "actor": actor,
+        "payload": payload,
+        "prev_sha256": prev_sha256,
+    }
+    if evaluate_review_run_verdict(row)[1] != "APPROVED":
+        raise VerdictRecordError("new review_run failed approval validation")
+    row["sha256"] = _compute_ledger_row_sha256(**row)
+    return row
+
+
 def append_review_run(verdict_files, ledger_path, actor="aesop-review", repo_root=None,
                       state_dir=None, chunk_diffs=None):
     """Validate pr-check verdict files + ledger and append one review_run row under .append.lock."""
-    if not isinstance(actor, str) or not actor.strip():
-        raise VerdictRecordError("actor must be a non-empty string")
-    clean_actor = actor.strip()
+    clean_actor = _normalize_recording_actor(actor)
     summary = collect_approved_verdicts(
         verdict_files, repo_root=repo_root, state_dir=state_dir, chunk_diffs=chunk_diffs
     )
@@ -1024,24 +1055,7 @@ def append_review_run(verdict_files, ledger_path, actor="aesop-review", repo_roo
             if target.is_symlink() or (target.exists() and not target.is_file()):
                 raise VerdictRecordError("ledger path %s is invalid or symlink" % target)
             next_seq, prev_sha256 = _read_existing_ledger_tail(target)
-            timestamp = datetime.now(timezone.utc).isoformat()
-            row_sha256 = _compute_ledger_row_sha256(
-                seq=next_seq,
-                timestamp=timestamp,
-                kind="review_run",
-                actor=clean_actor,
-                payload=payload,
-                prev_sha256=prev_sha256,
-            )
-            body = {
-                "seq": next_seq,
-                "timestamp": timestamp,
-                "kind": "review_run",
-                "actor": clean_actor,
-                "payload": payload,
-                "prev_sha256": prev_sha256,
-                "sha256": row_sha256,
-            }
+            body = _build_approval_row(next_seq, prev_sha256, clean_actor, payload)
             with target.open("a", encoding="utf-8", newline="\n") as fh:
                 fh.write(json.dumps(body) + "\n")
                 fh.flush()
@@ -1097,9 +1111,8 @@ def _verify_legacy_row_provenance(row, root, state_dir):
 
 def migrate_legacy_verdict_rows(ledger_path, actor="aesop-review", repo_root=None, state_dir=None):
     """Verify provenance on latest unflagged APPROVED review_run rows and append trusted v1 rows."""
-    if not isinstance(actor, str) or not actor.strip(_JS_TRIM) or actor.strip(_JS_TRIM).lower() == "reconcile-pr":
-        raise VerdictRecordError("invalid migration actor")
-    clean_actor, target = actor.strip(_JS_TRIM), Path(ledger_path)
+    clean_actor = _normalize_recording_actor(actor)
+    target = Path(ledger_path)
     initial = target.lstat()
     if target.is_symlink() or not stat.S_ISREG(initial.st_mode):
         raise VerdictRecordError("ledger path must be a regular file: %s" % target)
@@ -1119,14 +1132,14 @@ def migrate_legacy_verdict_rows(ledger_path, actor="aesop-review", repo_root=Non
                     continue
                 try:
                     new_pl = _verify_legacy_row_provenance(r, root, state_dir)
+                except GitVerificationError:
+                    raise
                 except VerdictRecordError as exc:
                     skipped.append((r["seq"], str(exc)))
                     continue
-                ts = datetime.now(timezone.utc).isoformat()
-                rh = _compute_ledger_row_sha256(seq=next_seq, timestamp=ts, kind="review_run", actor=clean_actor, payload=new_pl, prev_sha256=prev_sha)
-                body = {"seq": next_seq, "timestamp": ts, "kind": "review_run", "actor": clean_actor, "payload": new_pl, "prev_sha256": prev_sha, "sha256": rh}
+                body = _build_approval_row(next_seq, prev_sha, clean_actor, new_pl)
                 migrated.append(body)
-                prev_sha, next_seq = rh, next_seq + 1
+                prev_sha, next_seq = body["sha256"], next_seq + 1
             if migrated:
                 data = "".join(json.dumps(row) + "\n" for row in migrated).encode("utf-8")
                 fh.seek(0)
