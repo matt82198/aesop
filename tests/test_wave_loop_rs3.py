@@ -1445,6 +1445,102 @@ class TestFinding2DeliveryStatesAndPushVerify(unittest.TestCase):
         class _D(ClaudeCodeDriver):
             def run_command(self, command, cwd=None, shell=None): r = fn(command); return r if r is not None else super().run_command(command, cwd=cwd, shell=shell)
         return _D()
+    def test_push_pattern_uses_full_ref_or_does_not_match(self):
+        _, repo, bare, sd, rr, _, _ = self._fixture("push-pattern-")
+        self._git(repo, "checkout", "-b", "codex/pattern")
+        for i, (src, expected) in enumerate([
+            ("*", "refs/heads/archive/refs/heads/codex/pattern"),
+            ("codex/*", None),
+            ("refs/heads/codex/*", "refs/heads/archive/pattern"),
+        ]):
+            with self.subTest(src=src):
+                self._git(repo, "config", "remote.origin.push", f"{src}:refs/heads/archive/*")
+                ref = self._git(repo, "for-each-ref", "--format=%(push:remoteref)", "refs/heads/codex/pattern")
+                self.assertEqual(ref or None, expected)
+                calls = []
+                item = self._seed(sd, repo, rr, f"pattern-{i}", [f"item{i}"], "change\n")
+                result = self._run(self._drv(calls.append), [item], sd, repo)
+                if expected:
+                    self.assertEqual(result["shipped"], [item["slug"]])
+                    actual = self._git(bare, "for-each-ref", "--format=%(objectname)", expected)
+                    self.assertEqual(actual, self._git(repo, "rev-parse", "HEAD"))
+                else:
+                    self.assertEqual(self._err(result), "push_destination_unresolved")
+                    self.assertFalse(any(c.startswith("git push ") for c in calls))
+
+    def test_short_destination_checks_all_endpoints_before_push(self):
+        tmp, repo, bare, sd, rr, _, _ = self._fixture("push-tag-")
+        mirror = tmp / "mirror.git"
+        self._git(tmp, "init", "--bare", "-q", str(mirror))
+        self._git(repo, "push", str(mirror), "HEAD:refs/tags/release")
+        self._git(repo, "remote", "set-url", "--add", "--push", "origin", str(bare))
+        self._git(repo, "remote", "set-url", "--add", "--push", "origin", str(mirror))
+        self._git(repo, "config", "remote.origin.push", "HEAD:release")
+        for i in range(2):
+            with self.subTest(ambiguous=bool(i)):
+                if i:
+                    self._git(repo, "push", str(mirror), "HEAD:refs/heads/release")
+                calls = []
+                item = self._seed(sd, repo, rr, f"release-{i}", [f"file{i}"], "change\n")
+                result = self._run(self._drv(calls.append), [item], sd, repo)
+                self.assertEqual(self._err(result), "push_destination_unresolved")
+                self.assertFalse(any(c.startswith("git push ") for c in calls))
+                self.assertEqual(self._git(bare, "for-each-ref", "refs/heads/release"), "")
+
+    def _schedule_fixture(self, repo, sd, items, review=False, tracker_ok=True):
+        manifest = {"items": items, "adversarial_review": {"enabled": review, "sample_frac": 1}}
+        selected = [dict(it, id="id-" + it["slug"]) for it in items]
+        outcome = (True, None) if tracker_ok else (False, "tracker interrupted")
+        with mock.patch.object(ws, "REPO", repo), mock.patch.object(
+            ws, "_write_tracker_status_atomic", return_value=outcome,
+        ) as tracker:
+            driver = ClaudeCodeDriver()
+            driver.dispatch_worker = mock.Mock(side_effect=AssertionError("unexpected worker dispatch"))
+            report = ws._phase_run_wave_and_process(
+                driver, manifest, sd, selected, [it["id"] for it in selected],
+                None, str(sd / "tracker.json"), "fixture", [], None,
+            )
+            return report, tracker
+
+    def test_scheduler_partial_and_deferred_recovery(self):
+        _, repo, bare, sd, rr, remote, branch = self._fixture("recover-report-")
+        local = self._commit(repo, "b", "change\n", "ahead")
+        a, b = self._it(repo, "a", ["README.md"]), self._it(repo, "b", ["b"])
+        for it, sha in [(a, remote), (b, local)]:
+            self._wje(sd, rr, it, "committed", "COMMITTED", sha, it["ownsFiles"][0], branch, eps=[str(bare)])
+        for partial in (True, False):
+            with self.subTest(partial=partial):
+                report, tracker = self._schedule_fixture(repo, sd, [a, b] if partial else [b])
+                self.assertEqual(report.get("sha"), remote if partial else None, report)
+                self.assertFalse(report["success"])
+                self.assertEqual(report["error"], "committed_recovery_deferred")
+                if partial:
+                    self.assertEqual(tracker.call_args.args[1], ["id-a"])
+                else:
+                    tracker.assert_not_called()
+                self.assertEqual(_load_journal_state(str(sd))[(rr, "b")]["commit_sha"], local)
+
+    def test_approved_pushed_resume_survives_tracker_failure(self):
+        _, repo, bare, sd, rr, sha, branch = self._fixture("review-resume-")
+        item = self._it(repo, "approved", ["README.md"])
+        self._wje(sd, rr, item, "pushed", "PUSHED", sha, "README.md", branch, eps=[str(bare)])
+        before = _load_journal_state(str(sd))[(rr, "approved")]
+        with mock.patch("wave_bridge.dispatch_item", return_value={"verified": True}) as dispatch:
+            first, _ = self._schedule_fixture(repo, sd, [item], review=True, tracker_ok=False)
+            self.assertEqual(first.get("tracker_update_error"), "tracker interrupted", first)
+            dispatch.assert_called_once()
+            after = _load_journal_state(str(sd))[(rr, "approved")]
+            with mock.patch.object(wave_loop, "dispatch_item", return_value={"verified": False}) as build:
+                second, tracker = self._schedule_fixture(repo, sd, [item])
+                build.assert_not_called()
+            dispatch.assert_called_once()
+            for key in ("fingerprint", "filesWritten", "delivery_state", "commit_sha", "head_ref",
+                        "push_remote", "remote_ref", "push_endpoints"):
+                self.assertEqual(after[key], before[key])
+            self.assertTrue(second["success"], second)
+            self.assertEqual(second["sha"], sha)
+            self.assertEqual(tracker.call_args.args[1], ["id-approved"])
+
     def test_delivery_states_lifecycle_and_guards(self):
         self.assertEqual(wave_loop.DELIVERY_STATES, ("BUILT", "VERIFIED", "COMMITTED", "PUSHED", "PR_OPEN", "APPROVED", "MERGED", "LANDING_VERIFIED"))
         tmp, repo_dir, bare_dir, sd, rr, init_sha, branch = self._fixture("f2-life-"); r1 = self._run(self._pfail(), [self._seed(sd, repo_dir, rr, "f2-item", ["feat.py"], "x=1\n")], sd, repo_dir)

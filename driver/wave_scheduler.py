@@ -55,7 +55,7 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 # Import core modules
-from wave_loop import run_wave
+from wave_loop import run_wave, _PUSHED_STATES
 from agent_driver import AgentDriver
 
 # Tracker writes go through the event-sourced WriteAPI (F-01); repo root must be importable.
@@ -832,6 +832,31 @@ def _phase_process_wave_result(
     return items_shipped, shipped_slugs, blocked_lane, orchestrator_gate
 
 
+def _shipping_error(wave_result):
+    for repo in wave_result.get("shipped_repos") or []:
+        if repo.get("error"):
+            return repo["error"]
+        if repo.get("pushed") is False:
+            return "repository_not_pushed"
+    return None
+
+
+def _shipped_sha(wave_result, shipped_slugs):
+    if not shipped_slugs:
+        return None
+    for repo in wave_result.get("shipped_repos") or []:
+        # Older successful records predate the pushed flag.
+        if (not repo.get("error") and repo.get("pushed", repo.get("committed"))
+                and repo.get("sha") and repo.get("delivery_state", "PUSHED") in _PUSHED_STATES):
+            return repo["sha"]
+    # A partially recovered repo has an error but can still contain confirmed items.
+    for item in wave_result.get("built") or []:
+        if (item.get("slug") in shipped_slugs and item.get("verified")
+                and item.get("delivery_state") in _PUSHED_STATES and item.get("commit_sha")):
+            return item["commit_sha"]
+    return None
+
+
 def _phase_update_tracker_and_derive_success(
     tracker_path: str,
     wave_id: str,
@@ -885,7 +910,8 @@ def _phase_update_tracker_and_derive_success(
         except Exception as te:
             tracker_update_error = f"tracker_update_exception: {te}"
 
-    wave_ok = bool(wave_result.get("preflight_ok")) and not wave_result.get("aborted")
+    wave_ok = (bool(wave_result.get("preflight_ok")) and not wave_result.get("aborted")
+               and not _shipping_error(wave_result))
     all_verified = all(i.get("verified") for i in items_shipped) if items_shipped else True
 
     return tracker_update_attempted, tracker_update_error, wave_ok, all_verified, tracker_unmapped
@@ -946,9 +972,7 @@ def _phase_run_wave_and_process(
             wave_result,
         )
 
-        # Ship sha comes from the per-repo ship results (no top-level sha key).
-        repo_results = wave_result.get("shipped_repos") or []
-        sha = next((r.get("sha") for r in repo_results if isinstance(r, dict) and r.get("sha")), None)
+        sha = _shipped_sha(wave_result, shipped_slugs)
         branch = None  # run_wave ships on the current branch; scheduler does not switch branches
 
         # Extract blocked slugs from orchestrator_gate
@@ -964,6 +988,7 @@ def _phase_run_wave_and_process(
             items_failed_build=failed_build_ids if failed_build_ids else None,
             branch=branch,
             sha=sha,
+            error=_shipping_error(wave_result),
             tracker_update_attempted=tracker_update_attempted,
             tracker_update_error=tracker_update_error,
             tracker_unmapped_slugs=tracker_unmapped if tracker_unmapped else None,

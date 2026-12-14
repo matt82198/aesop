@@ -1209,6 +1209,14 @@ def _dispatch_adversarial_review(
     owned_files = item.get("ownsFiles", [])
     original_prompt = item.get("prompt", "")
 
+    # A review replaces the item's journal record. Keep the evidence used by
+    # trust-verify and remote reconciliation if tracker bookkeeping is interrupted.
+    evidence = {key: item_result[key] for key in (
+        "filesWritten", "testExit", "delivery_state", "commit_sha", "head_ref",
+        "push_remote", "remote_ref", "push_endpoints",
+    ) if key in item_result}
+    evidence["fingerprint"] = _item_fingerprint(item)
+
     # Build a review prompt: ask reviewer to refute the change
     review_prompt = (
         f"You are a code reviewer. Examine the following change and attempt to refute it. "
@@ -1238,6 +1246,7 @@ def _dispatch_adversarial_review(
             item_result["review_error"] = review_result.get("error", "Issues found")
             if state_dir:
                 _write_journal_entry(state_dir, slug, "adversarial_refuted", {
+                    **evidence,
                     "verified": False,
                     "refuted_reason": review_result.get("error"),
                 }, repo=item.get("repo"))
@@ -1245,6 +1254,7 @@ def _dispatch_adversarial_review(
             item_result["adversarial_review"] = "approved"
             if state_dir:
                 _write_journal_entry(state_dir, slug, "adversarial_approved", {
+                    **evidence,
                     "verified": True,
                 }, repo=item.get("repo"))
 
@@ -1256,6 +1266,7 @@ def _dispatch_adversarial_review(
         item_result["review_error"] = str(exc)
         if state_dir:
             _write_journal_entry(state_dir, slug, "adversarial_failed", {
+                **evidence,
                 "verified": False,
                 "error": str(exc),
             }, repo=item.get("repo"))
@@ -2887,26 +2898,71 @@ def _persist_delivery_state(state_dir, repo_path, repo_items, state, commit_sha=
             ir["delivery_state"] = state
             ir.__setitem__("ship_error", ship_error) if ship_error else ir.pop("ship_error", None)
     return all_ok
-def _qualify_branch_ref(raw: str, allow_glob: bool = False) -> str:
-    return "" if (not raw or raw.startswith(("-", "/")) or raw.endswith("/") or ".." in raw or "//" in raw or "@{" in raw or any(ch.isspace() or ord(ch) < 32 for ch in raw) or (not allow_glob and "*" in raw)) else (raw if raw.startswith("refs/") else f"refs/heads/{raw}")
-def _resolve_configured_push_ref(head_ref: str, push_specs: List[str]) -> Optional[str]:
-    def _match(pat: str) -> Optional[str]:
-        norm = head_ref if pat == "HEAD" else _qualify_branch_ref(pat, allow_glob=True)
-        if not norm or "*" not in norm: return "" if norm == head_ref else None
-        pre, suf = norm.split("*", 1) if norm.count("*") == 1 else (None, None)
-        return head_ref[len(pre):len(head_ref) - len(suf) if suf else len(head_ref)] if pre is not None and head_ref.startswith(pre) and head_ref.endswith(suf) and len(head_ref) >= len(pre) + len(suf) else None
-    matched: List[str] = []
-    for spec in (raw.strip() for raw in push_specs if raw.strip()):
-        if spec.startswith("^"):
-            if _match(spec[1:]) is not None: return None
+
+def _qualify_branch_ref(raw: str) -> str:
+    if (not raw or raw.startswith(("-", "/")) or raw.endswith("/") or ".." in raw
+            or "//" in raw or "@{" in raw or any(ch.isspace() or ord(ch) < 32
+                                                or ch in "*:?[]^\\" for ch in raw)):
+        return ""
+    return raw if raw.startswith("refs/") else f"refs/heads/{raw}"
+
+
+def _short_target_is_branch(repo_path, urls, dst, driver):
+    """Git first tries to resolve a short destination against advertised refs."""
+    alternatives = {dst, f"refs/{dst}", f"refs/tags/{dst}",
+                    f"refs/remotes/{dst}", f"refs/remotes/{dst}/HEAD"}
+    if not urls or not _scrub_push_urls(urls) or dst == "HEAD":
+        return False
+    for url in urls:
+        # ls-remote patterns match suffixes at slash boundaries.
+        patterns = f"{_quote_arg(dst)} {_quote_arg(f'refs/remotes/{dst}/HEAD')}"
+        ls = driver.run_command(f"git ls-remote -- {_quote_arg(url)} {patterns}", cwd=repo_path)
+        if ls.exit_code:
+            return False
+        for line in (ls.stdout or "").splitlines():
+            oid, _, ref = line.partition("\t")
+            if not _OID_RE.fullmatch(oid) or not ref or ref in alternatives:
+                return False
+    return True
+
+
+def _resolve_configured_push_ref(head_ref: str, push_specs: List[str], repo_path, urls, driver) -> Optional[str]:
+    def _match(src: str) -> Optional[str]:
+        if "*" not in src:
+            return "" if src == "HEAD" or _qualify_branch_ref(src) == head_ref else None
+        # Git applies a pattern to the full ref, even when its prefix is empty.
+        prefix, suffix = src.split("*", 1)
+        end = len(head_ref) - len(suffix)
+        if head_ref.startswith(prefix) and head_ref.endswith(suffix) and end >= len(prefix):
+            return head_ref[len(prefix):end]
+        return None
+
+    matched = set()
+    for spec in push_specs:
+        if not spec or spec.count(":") > 1 or spec.startswith(":") or spec.endswith(":"):
+            return None
+        negative = spec.startswith("^")
+        body = spec[1:] if negative or spec.startswith("+") else spec
+        src, _, dst = body.partition(":")
+        if not src or src.count("*") > 1 or (negative and dst):
+            return None
+        if dst and dst.count("*") != src.count("*"):
+            return None
+        mid = _match(src)
+        if mid is None:
             continue
-        body = spec[1:] if spec.startswith("+") else spec
-        if not body or body.startswith(":") or body.endswith(":"): return None
-        src, dst = body.split(":", 1) if ":" in body else (body, "")
-        if (mid := _match(src)) is None: continue
-        if not (target := _qualify_branch_ref(head_ref if not dst else (dst.replace("*", mid, 1) if "*" in src and dst.count("*") == 1 else ("" if "*" in src else dst)))): return None
-        if target not in matched: matched.append(target)
-    return matched[0] if len(matched) == 1 else None
+        if negative:
+            return None
+        target = dst.replace("*", mid) if dst else head_ref
+        branch_ref = _qualify_branch_ref(target)
+        if not branch_ref.startswith("refs/heads/"):
+            return None
+        if branch_ref != target and ("*" in src or not _short_target_is_branch(repo_path, urls, target, driver)):
+            return None
+        matched.add(branch_ref)
+    return next(iter(matched)) if len(matched) == 1 else None
+
+
 def _is_local_push_url(u: str) -> bool:
     return bool(u) and not re.match(r"^[A-Za-z][A-Za-z0-9+.-]*(?://|::)", u) and ((os.name == "nt" and len(u) >= 2 and u[0].isalpha() and u[1] == ":") or ":" not in re.split(r"[/\\]" if os.name == "nt" else "/", u, 1)[0])
 def _scrub_push_url(raw: str) -> str:
@@ -2957,7 +3013,9 @@ def _resolve_push_destination(repo_path: str, driver: AgentDriver) -> Tuple[Opti
     merges, fetch_remote = cfg_multi.get(f"branch.{branch}.merge", []), branch_remote or (def_remote if def_remote in remotes else None)
     mode, merge_ref, same, auto_setup, push_urls = (cfg.get("push.default") or "simple").lower(), (merges[0] if len(merges) == 1 else ""), (not fetch_remote or fetch_remote == remote_name), (cfg.get("push.autosetupremote") or "").lower() in ("true", "1", "yes", "on"), ()
     auto_track = bool(not push_specs and same and auto_setup and not merges and mode in ("simple", "upstream", "tracking"))
-    if push_specs: remote_ref = _resolve_configured_push_ref(head_ref, push_specs)
+    if push_specs:
+        push_urls = _resolve_remote_push_urls(repo_path, remote_name, driver)
+        remote_ref = _resolve_configured_push_ref(head_ref, push_specs, repo_path, push_urls, driver)
     elif mode in ("upstream", "tracking"): remote_ref = (head_ref if auto_track else (merge_ref if branch_remote == remote_name and len(merges) == 1 and merge_ref.startswith("refs/heads/") and _qualify_branch_ref(merge_ref) == merge_ref else None)) if same else None
     elif mode == "simple": remote_ref = head_ref if (not same or (len(merges) == 1 and branch_remote == remote_name and merge_ref == head_ref) or auto_track) else None
     elif mode == "matching": push_urls = _resolve_remote_push_urls(repo_path, remote_name, driver); remote_ref = head_ref if _remote_ref_oids(repo_path, push_urls, head_ref, driver) is not None else None
@@ -3005,8 +3063,10 @@ def _recover_committed_items(repo_path, committed_items, driver, state_dir=None,
         else: deferred.extend(grp)
     if not deferred: return {"repo": repo_path, "committed": False, "pushed": True, "no_changes": True, "delivery_state": "PUSHED", "sha": last_sha, "files_count": cnt}, recovered
     _persist_delivery_state(state_dir, repo_path, deferred, "COMMITTED", ship_error="committed_recovery_deferred")
-    shas = {e[2].get("commit_sha") for e in deferred}
-    return _ship_fail(repo_path, cnt, next(iter(shas)) if len(shas) == 1 else None, "committed_recovery_deferred")[0], list(recovered)
+    failure, _ = _ship_fail(repo_path, cnt, None, "committed_recovery_deferred")
+    failure["deferred_shas"] = sorted({ir["commit_sha"] for _, _, ir in deferred
+                                       if isinstance(ir.get("commit_sha"), str)})
+    return failure, recovered
 
 
 def _ship_commit_and_push(
