@@ -461,7 +461,6 @@ class TestSubmitInboxWire(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 drain.cmd_mark_all()
             self.assertFalse(seen.exists())
-
     def test_submit_append_to_inbox_encodes_multiline_and_rejects_empty(self):
         import io
         from contextlib import redirect_stdout
@@ -488,6 +487,22 @@ class TestSubmitInboxWire(unittest.TestCase):
             self.assertEqual(submit.append_to_inbox("a\nb"), (True, None))
             self.assertEqual([t for _, t in inbox_drain.read_inbox()], [literal, literal, "a\nb"])
 
+    def test_terminal_legacy_cr_allows_pending_mark_all_and_append(self):
+        stack, inbox, seen, submit, inbox_drain = self._wire_env()
+        with stack:
+            legacy = b"- [2026-12-13] done\r"
+            inbox.write_bytes(legacy)
+            with self.subTest(operation="pending"):
+                self.assertEqual(inbox_drain.get_pending(), [("2026-12-13", "done")])
+            with self.subTest(operation="mark-all"):
+                inbox_drain.cmd_mark_all()
+                self.assertEqual(seen.read_text(encoding="utf-8").splitlines(), ["2026-12-13"])
+                self.assertEqual(inbox_drain.get_pending(), [])
+            with self.subTest(operation="append"):
+                self.assertEqual(submit.append_to_inbox("next"), (True, None))
+                self.assertTrue(inbox.read_bytes().startswith(legacy))
+                self.assertEqual([text for _, text in inbox_drain.read_inbox()], ["done", "next"])
+                self.assertEqual([text for _, text in inbox_drain.get_pending()], ["next"])
     def test_unterminated_tail_rejects_next_submit_under_append_lock(self):
         stack, inbox, seen, submit, inbox_drain = self._wire_env()
         with stack:
@@ -503,10 +518,15 @@ class TestSubmitInboxWire(unittest.TestCase):
 
     def test_inbox_drain_tail_and_row_framing_table(self):
         import io
-        from contextlib import contextmanager, redirect_stdout
+        from contextlib import contextmanager, redirect_stderr, redirect_stdout
         from unittest.mock import patch
         stack, inbox, seen, _, inbox_drain = self._wire_env()
         with stack:
+            for sep in (b"\r", b"\r\n", b"\n"):
+                with self.subTest(separator=sep):
+                    inbox.write_bytes(b"- [2026-12-12] old" + sep + b"- [2026-12-13] new\n")
+                    seen.write_bytes(b"2026-12-12\n")
+                    self.assertEqual(inbox_drain.get_pending(), [("2026-12-13", "new")])
             for name, payload, seen_txt, want_line in (
                 ("partial-dash-after-seen", b"- [2026-12-13T10:00:00Z] done\n- [2026-12-13T12:00:00Z] torn", "2026-12-13T10:00:00Z\n", ":2"),
                 ("partial-encoded-line-1", b'+ [2026-12-13T12:00:00Z] TEXT-JSON "a\\nb"', "", ":1"),
@@ -537,6 +557,8 @@ class TestSubmitInboxWire(unittest.TestCase):
                 with redirect_stdout(buf): inbox_drain.cmd_pending(count=True)
                 self.assertEqual(buf.getvalue(), "3\n")
             for name, payload in (
+                ("lone-high-surrogate", b'+ [2026-12-13] TEXT-JSON "\\ud800"\n'),
+                ("lone-low-surrogate", b'+ [2026-12-13] TEXT-JSON "\\udfff"\n'),
                 ("empty-stamp", b'+ [] TEXT-JSON "a\\nb"\n'), ("blank-stamp", b'+ [   ] TEXT-JSON "a\\nb"\n'),
                 ("missing-plus-space", b'+[] TEXT-JSON "a\\nb"\n'), ("extra-plus-space", b'+  [2026-12-13T10:00:00Z] TEXT-JSON "a\\nb"\n'),
                 ("non-iso-encoded-stamp", b'+ [corrupt-ts] TEXT-JSON "a\\nb"\n'), ("bare-tag-no-json", b"+ [2026-12-13T10:00:00Z] TEXT-JSON\n"),
@@ -576,6 +598,27 @@ class TestSubmitInboxWire(unittest.TestCase):
                 with self.assertRaises(SystemExit) as ctx: inbox_drain.cmd_mark_all()
                 self.assertIn("mark-all refused: '42' is not an ISO timestamp", str(ctx.exception))
                 self.assertEqual(seen.read_text(encoding="utf-8"), "")
+            for name, payload in (
+                ("cr-extra-dash-space", b"- [2026-12-13] valid\r-  [2026-12-14] broken\r"),
+                ("cr-missing-dash-space", b"- [2026-12-13] valid\r-[2026-12-14] broken\r"),
+                ("cr-extra-plus-space", b'- [2026-12-13] valid\r+  [2026-12-14T10:00:00Z] TEXT-JSON "a\\nb"\r'),
+            ):
+                with self.subTest(case=name):
+                    inbox.write_bytes(payload); seen.write_text("", encoding="utf-8")
+                    for fn in (inbox_drain.read_inbox, inbox_drain.cmd_pending, inbox_drain.cmd_mark_all):
+                        with self.assertRaises(SystemExit) as ctx: fn()
+                        self.assertIn("Corrupt inbox row", str(ctx.exception)); self.assertIn(":2", str(ctx.exception))
+                    self.assertEqual(seen.read_text(encoding="utf-8"), "")
+            with self.subTest(case="cr-unterminated-tail"):
+                inbox.write_bytes(b"- [2026-12-13] valid\r- [2026-12-14] torn"); seen.write_text("", encoding="utf-8")
+                for fn in (inbox_drain.read_inbox, lambda: inbox_drain.cmd_pending(count=True), inbox_drain.cmd_mark_all):
+                    with self.assertRaises(SystemExit) as ctx: fn()
+                    self.assertIn("Unterminated inbox tail row", str(ctx.exception)); self.assertIn(":2", str(ctx.exception))
+                out, err = io.StringIO(), io.StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    inbox_drain.cmd_pending()
+                self.assertEqual(out.getvalue(), "[2026-12-13] valid\n")
+                self.assertIn("Unterminated inbox tail row", err.getvalue()); self.assertIn(":2", err.getvalue())
 
     def test_new_inbox_creation_passes_0o666_mode_not_executable_0o777(self):
         from unittest.mock import patch

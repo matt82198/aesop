@@ -9,7 +9,6 @@ try:
     from tools.event_store.store import LOCK_NAME, StoreError, _append_lock
 finally:
     sys.path.pop(0)
-
 _LAYOUT = json.loads(Path(__file__).with_name("ui-inbox.template.json").read_bytes())
 _PREFIX, _TAG = _LAYOUT["quoted_prefix"], _LAYOUT["quoted_prefix"].strip()
 
@@ -38,8 +37,6 @@ def is_iso_stamp(value):
     except ValueError:
         return False
     return True
-
-
 def valid_stamp(stamp):
     return isinstance(stamp, str) and bool(stamp.strip()) and stamp.isprintable() and "[" not in stamp and "]" not in stamp
 def wire_body(text):
@@ -98,12 +95,13 @@ def inbox_lock(path, timeout=10.0, *, is_link=None):
     root = Path(path).parent
     root.mkdir(parents=True, exist_ok=True)
     _check_not_link(root / LOCK_NAME, is_link)
+    def _lock():
+        return _append_lock(root, limit=timeout)
     try:
-        with _append_lock(root, limit=timeout):
+        with _lock():
             yield
     except StoreError as exc:
         raise OSError(str(exc)) from exc
-
 def _write_all(fd, data):
     view, total = memoryview(data), 0
     while total < len(view):
@@ -139,7 +137,7 @@ def append_inbox_row(path, row, *, header="", is_link=None):
                 size = os.fstat(fd).st_size
                 if size > 0:
                     os.lseek(fd, size - 1, os.SEEK_SET)
-                    if os.read(fd, 1) != b"\n": raise InboxTailError("Inbox has an unterminated tail row; append refused")
+                    if os.read(fd, 1) not in (b"\r", b"\n"): raise InboxTailError("Inbox has an unterminated tail row; append refused")
                 _write_all(fd, row.encode("utf-8"))
             finally: os.close(fd)
             return

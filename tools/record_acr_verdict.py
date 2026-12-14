@@ -21,6 +21,7 @@ sys.path.insert(0, str(_TOOLS_DIR))
 from event_store.store import StoreError, _append_lock  # noqa: E402
 
 REVIEW_LEDGER_REL = Path(".aesop-review") / "ledger.jsonl"
+ACR_VERDICT_SCHEMA_VERSION = 1
 REVIEW_LEDGER_ENV = "AESOP_REVIEW_LEDGER"
 REVIEW_STATE_DIR_ENV = "AESOP_REVIEW_STATE_DIR"
 REVIEW_REPO_ROOT_ENV = "AESOP_REVIEW_REPO_ROOT"
@@ -46,10 +47,46 @@ _REQUIRED_LEDGER_KEYS = frozenset(
 _SEAT_CHUNK_FIELDS = (
     "index", "files", "diff_sha256", "status", "raw_output_path", "output_bytes", "output_sha256"
 )
+_JS_TRIM = " \t\n\r\v\f\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
 
 
 class VerdictRecordError(ValueError):
     """Raised when verdict inputs or target ledger fail fail-closed validation."""
+
+
+class GitVerificationError(VerdictRecordError):
+    """Git could not perform verification, so migration must abort the batch."""
+
+
+def _json_safe_int(val):
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not (abs(val) <= 9007199254740991):
+        return None
+    return val if isinstance(val, int) else (int(val) if val.is_integer() else None)
+
+
+def evaluate_review_run_verdict(row, *, allow_sha_prefix=False):
+    """Versioned, head-bound ACR review_run trust and verdict evaluator (schema v1)."""
+    payload = row.get("payload") if isinstance(row, dict) and row.get("kind") == "review_run" else None
+    if not isinstance(payload, dict):
+        return None, None
+    repo_slug, pr_norm, head_sha = payload.get("repo_slug"), _json_safe_int(payload.get("pr_number")), payload.get("head_sha")
+    if not isinstance(repo_slug, str) or "/" not in repo_slug or not repo_slug.strip(_JS_TRIM) or pr_norm is None or pr_norm <= 0 or not isinstance(head_sha, str):
+        return None, None
+    head_norm = head_sha.strip(_JS_TRIM).lower()
+    if not (re.compile(r"^[0-9a-f]{7,40}$") if allow_sha_prefix else _HEX40_RE).fullmatch(head_norm):
+        return None, None
+    key, prov = (repo_slug.strip(_JS_TRIM).lower(), pr_norm, head_norm), payload.get("provenance")
+    vals = tuple("" if v is None else (v.strip(_JS_TRIM).lower() if isinstance(v, str) else None) for v in (row.get("actor"), payload.get("trust_level"), payload.get("grade_source"), payload.get("defect_id")))
+    if None in vals:
+        return key, "UNTRUSTED"
+    is_ext = vals[0] == "reconcile-pr" or vals[2] == "external_s5" or vals[3].startswith("s5:")
+    if ("schema_version" in payload and _json_safe_int(payload["schema_version"]) != ACR_VERDICT_SCHEMA_VERSION) or payload.get("trusted") is not True or vals[1] == "untrusted" or ("provenance" in payload and (not isinstance(prov, dict) or ("trusted" in prov and prov["trusted"] is not True))) or (is_ext and (not isinstance(prov, dict) or prov.get("trusted") is not True)):
+        return key, "UNTRUSTED"
+    raw_v = payload.get("verdict")
+    verdict = raw_v.strip(_JS_TRIM) if isinstance(raw_v, str) and raw_v.strip(_JS_TRIM) else "NO_VERDICT"
+    if verdict.upper() == "APPROVED" and (("layer1_passed" in payload and payload["layer1_passed"] is not True) or any(k in payload and _json_safe_int(payload[k]) != 0 for k in ("p0_count", "p1_count"))):
+        return key, "UNTRUSTED"
+    return key, verdict
 
 
 def resolve_ledger_path(ledger_arg=None, checkout_root=None):
@@ -144,6 +181,7 @@ def _verify_seat_evidence(seats, path_label):
     if not isinstance(seats, list) or not seats:
         raise VerdictRecordError("verdict file %s missing non-empty review_evidence" % path_label)
     completed_model_count = 0
+    completed_seat_ids = []
     for seat in seats:
         req = ("seat_id", "kind", "status", "raw_output_path", "output_bytes", "output_sha256")
         if not isinstance(seat, dict) or any(k not in seat for k in req):
@@ -162,8 +200,12 @@ def _verify_seat_evidence(seats, path_label):
         if status in ("failed", "capture-error"):
             raise VerdictRecordError("verdict file %s seat %s ended in %s" % (path_label, seat_id, status))
         is_heuristic = kind.strip().lower() == "heuristic" or seat_id.strip().lower().startswith("heuristic")
-        if status == "completed" and not is_heuristic:
-            completed_model_count += 1
+        if status == "completed":
+            clean_sid = seat_id.strip()
+            if clean_sid not in completed_seat_ids:
+                completed_seat_ids.append(clean_sid)
+            if not is_heuristic:
+                completed_model_count += 1
 
         raw_path = seat["raw_output_path"]
         size = seat["output_bytes"]
@@ -202,6 +244,7 @@ def _verify_seat_evidence(seats, path_label):
 
     if completed_model_count == 0:
         raise VerdictRecordError("verdict file %s has no completed non-heuristic review seat" % path_label)
+    return completed_seat_ids
 
 
 def _verify_always_review_and_extract_chunks(data, path_label):
@@ -339,8 +382,8 @@ def _verify_pr_check_attestation(data, path_label, state_dir=None):
     if not hmac.compare_digest(digest, anchor):
         raise VerdictRecordError("verdict file %s does not match pr-check pipeline attestation" % path_label)
 
-    _verify_seat_evidence(data.get("review_evidence"), path_label)
-    return run_id
+    seat_ids = _verify_seat_evidence(data.get("review_evidence"), path_label)
+    return run_id, seat_ids
 
 
 def _load_and_validate_verdict_file(path, state_dir=None):
@@ -378,7 +421,12 @@ def _load_and_validate_verdict_file(path, state_dir=None):
     if base_sha.lower() == head_sha.lower():
         raise VerdictRecordError("verdict file %s base_sha equals head_sha" % path)
 
-    run_id = _verify_pr_check_attestation(data, path, state_dir=state_dir)
+    raw_pf = data.get("producer_family")
+    if raw_pf is not None and (not isinstance(raw_pf, str) or not raw_pf.strip()):
+        raise VerdictRecordError("verdict file %s invalid producer_family" % path)
+    producer_family = raw_pf.strip() if isinstance(raw_pf, str) else None
+
+    run_id, seat_ids = _verify_pr_check_attestation(data, path, state_dir=state_dir)
     diff_files, chunk_index, chunk_count = _verify_always_review_and_extract_chunks(data, path)
 
     return {
@@ -393,6 +441,8 @@ def _load_and_validate_verdict_file(path, state_dir=None):
         "diff_files": diff_files,
         "chunk_index": chunk_index,
         "chunk_count": chunk_count,
+        "seat_ids": seat_ids,
+        "producer_family": producer_family,
     }
 
 
@@ -408,9 +458,12 @@ def _git_verify_commit(root, sha, env):
             timeout=15,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise VerdictRecordError("git rev-parse failed in %s: %s" % (root, exc)) from exc
+        raise GitVerificationError("git rev-parse failed in %s: %s" % (root, exc)) from exc
     resolved = (proc.stdout or "").strip().lower()
-    if proc.returncode != 0 or resolved != sha:
+    # With --verify --quiet, exit 1 means the requested commit is absent.
+    if proc.returncode not in (0, 1) or (proc.returncode == 1 and proc.stderr):
+        raise GitVerificationError("git rev-parse exited %d in %s" % (proc.returncode, root))
+    if proc.returncode == 1 or resolved != sha:
         raise VerdictRecordError("commit %s not found in repository %s" % (sha, root))
 
 
@@ -605,9 +658,9 @@ def _git_diff_norm(root, env, diff_range, paths, label):
             timeout=30,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise VerdictRecordError("git diff failed for %s: %s" % (label, exc)) from exc
+        raise GitVerificationError("git diff failed for %s: %s" % (label, exc)) from exc
     if diff_proc.returncode != 0:
-        raise VerdictRecordError("git diff exited %d for %s" % (diff_proc.returncode, label))
+        raise GitVerificationError("git diff exited %d for %s" % (diff_proc.returncode, label))
     return _normalize_patch_text(diff_proc.stdout.decode("utf-8", errors="replace"))
 
 
@@ -696,8 +749,10 @@ def _recompute_and_verify_diffs(records, repo_root=None, chunk_diffs=None):
             timeout=15,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise VerdictRecordError("git merge-base failed in %s: %s" % (root, exc)) from exc
-    if anc.returncode != 0:
+        raise GitVerificationError("git merge-base failed in %s: %s" % (root, exc)) from exc
+    if anc.returncode not in (0, 1):
+        raise GitVerificationError("git merge-base exited %d in %s" % (anc.returncode, root))
+    if anc.returncode == 1:
         raise VerdictRecordError(
             "base_sha %s is not an ancestor of head_sha %s in %s" % (base_sha[:12], head_sha[:12], root)
         )
@@ -717,9 +772,9 @@ def _recompute_and_verify_diffs(records, repo_root=None, chunk_diffs=None):
             timeout=30,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise VerdictRecordError("git diff --name-only failed in %s: %s" % (root, exc)) from exc
+        raise GitVerificationError("git diff --name-only failed in %s: %s" % (root, exc)) from exc
     if names_proc.returncode != 0:
-        raise VerdictRecordError(
+        raise GitVerificationError(
             "git diff --name-only %s failed (rc=%d)" % (diff_range, names_proc.returncode)
         )
     changed_files = [entry for entry in (names_proc.stdout or "").split("\x00") if entry]
@@ -816,6 +871,10 @@ def collect_approved_verdicts(verdict_files, repo_root=None, state_dir=None, chu
         )
 
     records.sort(key=lambda r: r["chunk_index"])
+    pfs = {r["producer_family"] for r in records if r.get("producer_family") is not None}
+    if len(pfs) > 1:
+        raise VerdictRecordError("conflicting producer_family across chunk verdict files: %r" % sorted(pfs))
+    seat_ids = list(dict.fromkeys(sid for r in records for sid in r.get("seat_ids", ())))
     _recompute_and_verify_diffs(records, repo_root=repo_root, chunk_diffs=chunk_diffs)
 
     first = records[0]
@@ -827,6 +886,9 @@ def collect_approved_verdicts(verdict_files, repo_root=None, state_dir=None, chu
         "diff_sha256": first["diff_sha256"],
         "diff_sha256s": [r["diff_sha256"] for r in records],
         "verdict_paths": [r["resolved_path"] for r in records],
+        "review_run_ids": [r["review_run_id"] for r in records],
+        "seat_ids": seat_ids,
+        "producer_family": next(iter(pfs), None),
     }
 
 
@@ -843,15 +905,15 @@ def _compute_ledger_row_sha256(*, seq, timestamp, kind, actor, payload, prev_sha
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
-def _read_existing_ledger_tail(ledger_path):
-    """Verify full hash chain from genesis and return (next_seq, prev_sha256)."""
+def _read_verified_ledger_rows(ledger_path, raw_bytes=None):
+    """Verify full hash chain from genesis and return (next_seq, prev_sha256, rows)."""
     p = Path(ledger_path)
-    if not p.exists():
-        return 1, _GENESIS_HASH
-    if not p.is_file():
+    if raw_bytes is None and not p.exists():
+        return 1, _GENESIS_HASH, []
+    if raw_bytes is None and not p.is_file():
         raise VerdictRecordError("existing ledger path %s is not a regular file" % p)
     try:
-        raw_bytes = p.read_bytes()
+        raw_bytes = p.read_bytes() if raw_bytes is None else raw_bytes
         text = raw_bytes.decode("utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise VerdictRecordError("cannot read existing ledger %s: %s" % (p, exc)) from exc
@@ -860,6 +922,7 @@ def _read_existing_ledger_tail(ledger_path):
 
     expected_seq = 1
     expected_prev = _GENESIS_HASH
+    parsed_rows = []
     for lineno, line in enumerate(text.splitlines(), 1):
         if not line.strip():
             continue
@@ -920,28 +983,61 @@ def _read_existing_ledger_tail(ledger_path):
             )
         expected_prev = row_hash
         expected_seq += 1
+        parsed_rows.append(row)
 
-    return expected_seq, expected_prev
+    return expected_seq, expected_prev, parsed_rows
+
+
+def _read_existing_ledger_tail(ledger_path):
+    next_seq, prev_sha256, _rows = _read_verified_ledger_rows(ledger_path)
+    return next_seq, prev_sha256
+
+
+def _normalize_recording_actor(actor):
+    # Trim the union of JS whitespace (including BOM) and Python str.strip()
+    # whitespace so both the sweep and ledger verifier see the same actor.
+    clean = actor.strip(_JS_TRIM + "\x1c\x1d\x1e\x1f\x85") if isinstance(actor, str) else ""
+    if not clean or clean.lower() == "reconcile-pr":
+        raise VerdictRecordError("actor must be nonblank and cannot be reconcile-pr")
+    return clean
+
+
+def _build_approval_row(seq, prev_sha256, actor, payload):
+    row = {
+        "seq": seq,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "kind": "review_run",
+        "actor": actor,
+        "payload": payload,
+        "prev_sha256": prev_sha256,
+    }
+    if evaluate_review_run_verdict(row)[1] != "APPROVED":
+        raise VerdictRecordError("new review_run failed approval validation")
+    row["sha256"] = _compute_ledger_row_sha256(**row)
+    return row
 
 
 def append_review_run(verdict_files, ledger_path, actor="aesop-review", repo_root=None,
                       state_dir=None, chunk_diffs=None):
     """Validate pr-check verdict files + ledger and append one review_run row under .append.lock."""
-    if not isinstance(actor, str) or not actor.strip():
-        raise VerdictRecordError("actor must be a non-empty string")
-    clean_actor = actor.strip()
+    clean_actor = _normalize_recording_actor(actor)
     summary = collect_approved_verdicts(
         verdict_files, repo_root=repo_root, state_dir=state_dir, chunk_diffs=chunk_diffs
     )
 
     target = Path(ledger_path)
+    if target.is_symlink():
+        raise VerdictRecordError("ledger path must not be a symlink: %s" % target)
     if target.exists() and not target.is_file():
         raise VerdictRecordError("ledger path %s is not a regular file" % target)
     target.parent.mkdir(parents=True, exist_ok=True)
 
     payload = {
+        "schema_version": ACR_VERDICT_SCHEMA_VERSION,
+        "trusted": True,
         "verdict": "APPROVED",
         "stage": "pr_review",
+        "layer1_passed": True,
         "repo_slug": summary["repo_slug"],
         "pr_number": summary["pr_number"],
         "base_sha": summary["base_sha"],
@@ -949,29 +1045,17 @@ def append_review_run(verdict_files, ledger_path, actor="aesop-review", repo_roo
         "diff_sha256": summary["diff_sha256"],
         "diff_sha256s": summary["diff_sha256s"],
         "verdict_paths": summary["verdict_paths"],
+        "review_run_ids": summary["review_run_ids"],
+        "seat_ids": summary["seat_ids"],
+        "producer_family": summary["producer_family"],
     }
 
     try:
-        with _append_lock(target.parent):
+        with _append_lock(target.parent.resolve()):
+            if target.is_symlink() or (target.exists() and not target.is_file()):
+                raise VerdictRecordError("ledger path %s is invalid or symlink" % target)
             next_seq, prev_sha256 = _read_existing_ledger_tail(target)
-            timestamp = datetime.now(timezone.utc).isoformat()
-            row_sha256 = _compute_ledger_row_sha256(
-                seq=next_seq,
-                timestamp=timestamp,
-                kind="review_run",
-                actor=clean_actor,
-                payload=payload,
-                prev_sha256=prev_sha256,
-            )
-            body = {
-                "seq": next_seq,
-                "timestamp": timestamp,
-                "kind": "review_run",
-                "actor": clean_actor,
-                "payload": payload,
-                "prev_sha256": prev_sha256,
-                "sha256": row_sha256,
-            }
+            body = _build_approval_row(next_seq, prev_sha256, clean_actor, payload)
             with target.open("a", encoding="utf-8", newline="\n") as fh:
                 fh.write(json.dumps(body) + "\n")
                 fh.flush()
@@ -982,10 +1066,99 @@ def append_review_run(verdict_files, ledger_path, actor="aesop-review", repo_roo
     return body
 
 
+def _verify_legacy_row_provenance(row, root, state_dir):
+    payload = row["payload"]
+    if row.get("actor") != "aesop-review" or payload.get("stage") != "pr_review":
+        raise VerdictRecordError("unverified actor or stage on seq=%s" % row.get("seq"))
+    if evaluate_review_run_verdict({**row, "payload": {**payload, "trusted": True}})[1] != "APPROVED":
+        raise VerdictRecordError("legacy row rejected by trust/provenance check on seq=%s" % row.get("seq"))
+    base_sha, head_sha, diff_sha = (v.strip(_JS_TRIM).lower() if isinstance(v, str) else ""
+                                    for v in (payload.get("base_sha"), payload.get("head_sha"), payload.get("diff_sha256")))
+    if not _HEX40_RE.fullmatch(base_sha) or not _HEX40_RE.fullmatch(head_sha) or base_sha == head_sha or not _HEX64_RE.fullmatch(diff_sha):
+        raise VerdictRecordError("invalid SHAs on seq=%s" % row.get("seq"))
+    cpaths = payload.get("chunk_diff_paths")
+    if "chunk_diff_paths" in payload and (not isinstance(cpaths, list) or not cpaths or not all(isinstance(x, str) and x.strip() for x in cpaths)):
+        raise VerdictRecordError("invalid chunk_diff_paths on seq=%s" % row.get("seq"))
+    if "verdict_paths" in payload:
+        vpaths = payload.get("verdict_paths")
+        if not isinstance(vpaths, list) or not vpaths or not all(isinstance(x, str) and x.strip() for x in vpaths):
+            raise VerdictRecordError("invalid verdict_paths on seq=%s" % row.get("seq"))
+    else:
+        rids = payload["review_run_ids"] if "review_run_ids" in payload else ([payload["review_run_id"]] if "review_run_id" in payload else None)
+        if not isinstance(rids, list) or not rids or not all(isinstance(x, str) and _HEX32_RE.fullmatch(x.strip(_JS_TRIM).lower()) for x in rids):
+            raise VerdictRecordError("missing attested verdict_paths or review_run_ids on seq=%s" % row.get("seq"))
+        sdir = _resolve_review_state_dir(state_dir)
+        vpaths = [str(sdir / "runs" / x.strip(_JS_TRIM).lower() / "verdict.json") for x in rids]
+    summary = collect_approved_verdicts(vpaths, repo_root=root, state_dir=state_dir, chunk_diffs=cpaths)
+    if (summary["repo_slug"].strip(_JS_TRIM).lower(), summary["pr_number"], summary["base_sha"], summary["head_sha"], summary["diff_sha256"]) != (
+        payload["repo_slug"].strip(_JS_TRIM).lower(), _json_safe_int(payload.get("pr_number")), base_sha, head_sha, diff_sha
+    ):
+        raise VerdictRecordError("verdict summary mismatch on seq=%s" % row.get("seq"))
+    for key in payload.keys() & {"diff_sha256s", "review_run_ids", "review_run_id"}:
+        singular = key == "review_run_id"
+        values = [payload[key]] if singular else payload[key]
+        if (not isinstance(values, list) or not all(isinstance(x, str) for x in values)
+                or [x.strip(_JS_TRIM).lower() for x in values] != summary["review_run_ids" if singular else key]):
+            raise VerdictRecordError("%s mismatch on seq=%s" % (key, row["seq"]))
+    return {
+        **summary, "schema_version": ACR_VERDICT_SCHEMA_VERSION, "trusted": True,
+        "verdict": "APPROVED", "stage": "pr_review", "layer1_passed": True,
+        "migrated_from_seq": row["seq"],
+        "provenance": {"trusted": True, "source": "verified_ledger_migration",
+                       "migrated_from_seq": row["seq"], "migrated_from_sha256": row["sha256"]},
+    }
+
+
+def migrate_legacy_verdict_rows(ledger_path, actor="aesop-review", repo_root=None, state_dir=None):
+    """Verify provenance on latest unflagged APPROVED review_run rows and append trusted v1 rows."""
+    clean_actor = _normalize_recording_actor(actor)
+    target = Path(ledger_path)
+    initial = target.lstat()
+    if target.is_symlink() or not stat.S_ISREG(initial.st_mode):
+        raise VerdictRecordError("ledger path must be a regular file: %s" % target)
+    root, migrated, skipped = _resolve_repo_root(repo_root), [], []
+    def open_ledger(path, flags):
+        return os.open(path, flags | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        with _append_lock(target.parent.resolve()), open(target, "r+b", opener=open_ledger) as fh:
+            if not os.path.samestat(initial, os.fstat(fh.fileno())) or not os.path.samestat(initial, target.lstat()):
+                raise VerdictRecordError("ledger changed before migration: %s" % target)
+            raw = fh.read()
+            next_seq, prev_sha, rows = _read_verified_ledger_rows(target, raw_bytes=raw)
+            latest = {key: r for r in rows if (key := evaluate_review_run_verdict(r)[0]) is not None}
+            for r in sorted(latest.values(), key=lambda item: item["seq"]):
+                pl = r["payload"]
+                if "trusted" in pl or pl.get("verdict") != "APPROVED":
+                    continue
+                try:
+                    new_pl = _verify_legacy_row_provenance(r, root, state_dir)
+                except GitVerificationError:
+                    raise
+                except VerdictRecordError as exc:
+                    skipped.append((r["seq"], str(exc)))
+                    continue
+                body = _build_approval_row(next_seq, prev_sha, clean_actor, new_pl)
+                migrated.append(body)
+                prev_sha, next_seq = body["sha256"], next_seq + 1
+            if migrated:
+                data = "".join(json.dumps(row) + "\n" for row in migrated).encode("utf-8")
+                fh.seek(0)
+                if fh.read() != raw or not os.path.samestat(initial, target.lstat()):
+                    raise VerdictRecordError("ledger changed during migration: %s" % target)
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+    except StoreError as exc:
+        raise VerdictRecordError("cannot acquire ledger append lock for %s: %s" % (target, exc)) from exc
+    return migrated, skipped
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Append a whole-PR APPROVED review_run row from pr-check verdict files.")
-    parser.add_argument("--verdict-file", action="append", required=True,
+    parser = argparse.ArgumentParser(description="Append or provenance-migrate APPROVED review_run rows in .aesop-review/ledger.jsonl.")
+    parser.add_argument("--verdict-file", action="append", default=None,
                         help="Path to an aesop-review pr-check verdict JSON file (repeatable for chunks).")
+    parser.add_argument("--migrate-legacy", action="store_true",
+                        help="Provenance-verify unflagged historical APPROVED rows and append schema v1 trusted rows.")
     parser.add_argument("--chunk-diff", action="append", default=None,
                         help="Path to a chunk diff file for hunk-split chunk verification (repeatable).")
     parser.add_argument("--ledger", default=None,
@@ -997,14 +1170,16 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     try:
+        if bool(args.migrate_legacy) == bool(args.verdict_file):
+            raise VerdictRecordError("specify exactly one of --verdict-file or --migrate-legacy")
+        if args.migrate_legacy and args.chunk_diff:
+            raise VerdictRecordError("--chunk-diff cannot be combined with --migrate-legacy")
         ledger_path = resolve_ledger_path(ledger_arg=args.ledger, checkout_root=args.repo_root)
-        row = append_review_run(
-            args.verdict_file,
-            ledger_path,
-            actor=args.actor,
-            repo_root=args.repo_root,
-            chunk_diffs=args.chunk_diff,
-        )
+        if args.migrate_legacy:
+            migrated, skipped = migrate_legacy_verdict_rows(ledger_path, actor=args.actor, repo_root=args.repo_root)
+            print("MIGRATED count=%d skipped=%d ledger=%s" % (len(migrated), len(skipped), ledger_path))
+            return 0
+        row = append_review_run(args.verdict_file, ledger_path, actor=args.actor, repo_root=args.repo_root, chunk_diffs=args.chunk_diff)
     except (VerdictRecordError, OSError) as exc:
         msg = " ".join(str(exc).splitlines()).strip()
         print("ERROR: %s" % msg, file=sys.stderr)

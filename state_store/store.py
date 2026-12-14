@@ -325,6 +325,60 @@ class EventStore:
 
         return self._locked_write(_do_append)
 
+    def append_batch(
+        self,
+        stream: str,
+        events: list[tuple[str, dict]],
+        actor: str = "system",
+        expected_version: int | None = None,
+        post_verify=None,
+    ) -> list[int]:
+        """Atomically append ``(event_type, payload)`` pairs to ``stream``.
+
+        All inserts and the optional ``post_verify`` callback execute inside one
+        ``BEGIN IMMEDIATE`` transaction under ``_locked_write``; any error rolls
+        back the entire batch so zero events are persisted.
+        """
+        serialized = [
+            (event_type, json.dumps(payload)) for event_type, payload in events
+        ]
+
+        def _do_append_batch():
+            conn = self._get_conn()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT COALESCE(MAX(version), 0) FROM events WHERE stream = ?",
+                    (stream,),
+                ).fetchone()
+                current_version = row[0]
+
+                if expected_version is not None and current_version != expected_version:
+                    raise ConcurrencyConflict(expected_version, current_version)
+
+                now = time.time()
+                versions = []
+                for idx, (event_type, payload_json) in enumerate(serialized, start=1):
+                    ver = current_version + idx
+                    conn.execute(
+                        "INSERT INTO events (ts, actor, stream, type, payload, version) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        (now, actor, stream, event_type, payload_json, ver),
+                    )
+                    versions.append(ver)
+
+                if post_verify is not None:
+                    post_verify()
+
+                conn.commit()
+                return versions
+            except BaseException:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+
+        return self._locked_write(_do_append_batch)
+
     def _locked_write(self, fn):
         """Run one write transaction under the in-process write lock, with lock retry.
 

@@ -455,3 +455,170 @@ test('render_emoji_variation_selectors_and_zwj_clusters_measure_and_wrap_accurat
   const deployLines = stripAnsi(frame).split('\n').filter((l) => l.includes('Deploy') || l.includes('status'));
   assert.equal(deployLines.length, 2, '26-column assistant emoji line must wrap onto 2 lines at columns=24');
 });
+
+test('escape_approval_text_escapes_literal_backslashes_before_control_chars', async () => {
+  const { escapeApprovalText, renderApprovalLines } = await loadRender();
+
+  assert.equal(escapeApprovalText('echo a\\nb'), 'echo a\\\\nb');
+  assert.equal(escapeApprovalText('echo a\nb'), 'echo a\\nb');
+  assert.notEqual(escapeApprovalText('echo a\\nb'), escapeApprovalText('echo a\nb'));
+
+  assert.notDeepEqual(
+    renderApprovalLines([{ request: 'echo a\\nb' }], 100, false, false),
+    renderApprovalLines([{ request: 'echo a\nb' }], 100, false, false),
+  );
+
+  assert.notDeepEqual(
+    renderApprovalLines([{ request: 'echo a  b' }], 100, false, false),
+    renderApprovalLines([{ request: 'echo a\\u0020\\u0020b' }], 100, false, false),
+  );
+});
+
+function makePendingApprovals(count) {
+  return Array.from({ length: count }, (_, i) => ({
+    id: `req-${i + 1}`,
+    session: `sess-${i + 1}`,
+    cwd: '/w',
+    request: `run step ${i + 1}`,
+  }));
+}
+
+test('render_classic_frame_reserves_transcript_space_under_many_pending_approvals', async () => {
+  const { renderFrame, displayedApprovalRows } = await loadRender();
+  const state = makeState({
+    pendingApprovals: makePendingApprovals(25),
+    transcript: [{ role: 'system', text: 'approvals: could not publish answer (EACCES)' }],
+  });
+  const opts = { columns: 80, rows: 24, color: false };
+  const frame = renderFrame(state, opts);
+  const plain = stripAnsi(frame);
+
+  assert.ok(
+    plain.includes('approvals: could not publish answer'),
+    `expected transcript error to remain visible in 24x80 classic frame:\n${plain}`,
+  );
+  assert.ok(
+    plain.includes('Pending agy approvals (25)'),
+    `expected pending approvals header in frame:\n${plain}`,
+  );
+  assert.ok(
+    plain.includes('hidden'),
+    `expected overflow hidden marker for 25 approvals:\n${plain}`,
+  );
+
+  const visibleInFrame = plain
+    .split('\n')
+    .map((line) => line.match(/^  \[(\d+)\] /)?.[1])
+    .filter(Boolean)
+    .map(Number);
+  const displayed = Array.from(displayedApprovalRows(state, opts).keys());
+  assert.ok(visibleInFrame.length > 0, 'expected at least one visible approval row');
+  assert.deepEqual(displayed, visibleInFrame);
+});
+
+test('render_compact_classic_frame_reserves_transcript_space_under_many_pending_approvals', async () => {
+  const { renderFrame } = await loadRender();
+  const state = makeState({
+    pendingApprovals: makePendingApprovals(15),
+    transcript: [{ role: 'system', text: 'failed approval' }],
+  });
+  const frame = renderFrame(state, { columns: 80, rows: 10, color: false });
+  const plain = stripAnsi(frame);
+
+  assert.ok(
+    plain.includes('failed approval'),
+    `expected transcript line to remain visible in compact 10x80 classic frame:\n${plain}`,
+  );
+});
+
+test('render_claude_agy_frame_reserves_transcript_space_under_many_pending_approvals', async () => {
+  const { renderFrame } = await loadRender();
+  const state = makeState({
+    chrome: 'claude-agy',
+    pendingApprovals: makePendingApprovals(25),
+    transcript: [{ role: 'system', text: 'failed approval' }],
+  });
+  const frame = renderFrame(state, { columns: 80, rows: 24, color: false });
+  const plain = stripAnsi(frame);
+
+  assert.ok(
+    plain.includes('failed approval'),
+    `expected transcript line to remain visible in 24x80 claude-agy frame:\n${plain}`,
+  );
+  assert.ok(
+    plain.includes('Pending agy approvals (25)'),
+    `expected pending approvals alongside transcript in claude-agy frame:\n${plain}`,
+  );
+});
+
+test('render_claude_agy_compact_frames_reserve_transcript_and_match_displayed_approvals', async () => {
+  const { renderFrame, displayedApprovalRows } = await loadRender();
+  const state = makeState({
+    chrome: 'claude-agy',
+    pendingApprovals: makePendingApprovals(25),
+    transcript: [{ role: 'system', text: 'failed approval' }],
+  });
+
+  for (const rows of [10, 15]) {
+    const opts = { columns: 80, rows, color: false };
+    const plain = stripAnsi(renderFrame(state, opts));
+    assert.ok(
+      plain.includes('failed approval'),
+      `expected transcript line to remain visible in ${rows}x80 claude-agy frame:\n${plain}`,
+    );
+    const visibleInFrame = plain
+      .split('\n')
+      .map((line) => line.match(/^  \[(\d+)\] /)?.[1])
+      .filter(Boolean)
+      .map(Number);
+    const displayed = Array.from(displayedApprovalRows(state, opts).keys());
+    assert.deepEqual(
+      displayed,
+      visibleInFrame,
+      `displayedApprovalRows must match rendered [N] rows in ${rows}x80 claude-agy frame`,
+    );
+  }
+});
+
+test('render_claude_agy_popup_and_drawer_frames_reserve_transcript_under_many_approvals', async () => {
+  const { renderFrame } = await loadRender();
+  const base = {
+    chrome: 'claude-agy',
+    pendingApprovals: makePendingApprovals(25),
+    transcript: [{ role: 'system', text: 'failed approval' }],
+  };
+
+  const cases = [
+    {
+      label: '23x80 with 6-item popup',
+      state: makeState({
+        ...base,
+        popup: { items: ['/a', '/b', '/c', '/d', '/e', '/f'], selected: 0 },
+      }),
+      opts: { columns: 80, rows: 23, color: false },
+    },
+    {
+      label: '24x80 with drawerMode open',
+      state: makeState({ ...base, drawerMode: 'open' }),
+      opts: { columns: 80, rows: 24, color: false },
+    },
+    {
+      label: '24x80 with drawerMode roster',
+      state: makeState({ ...base, drawerMode: 'roster' }),
+      opts: { columns: 80, rows: 24, color: false },
+    },
+    {
+      label: '15x120 with wide drawerMode open',
+      state: makeState({ ...base, drawerMode: 'open' }),
+      opts: { columns: 120, rows: 15, color: false },
+    },
+  ];
+
+  for (const { label, state, opts } of cases) {
+    const plain = stripAnsi(renderFrame(state, opts));
+    assert.ok(
+      plain.includes('failed approval'),
+      `expected transcript line to remain visible in ${label} claude-agy frame:\n${plain}`,
+    );
+  }
+});
