@@ -68,3 +68,6 @@ class WaveEvidenceTests(unittest.TestCase):
         self.assertEqual(meta["status"], "deterministic")
         self.assertIn("+first", view)
         self.assertNotIn("+later", view)
+        for cap in (-5, 0, 1, 10, 40, 200):
+            bounded, _ = wave.diff_view(raw, b"", cap)
+            self.assertLessEqual(len(bounded.encode()), max(0, cap))

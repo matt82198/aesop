@@ -39,6 +39,11 @@ class ContextEvidenceUnitTests(unittest.TestCase):
 
         def select(argv, **kwargs):
             self.assertEqual(json.loads(kwargs["input"]), counts)
+            self.assertEqual(argv[-2], "transcript-error")
+            self.assertIn(
+                f"'{argv[-2]}':",
+                (Path(__file__).resolve().parents[1] / "chat" / "context_excerpt.mjs").read_text(encoding="utf-8"),
+            )
             self.assertEqual(argv[-1], "qwen-haiku")
             return subprocess.CompletedProcess(
                 argv, 0, json.dumps({"backend": "haiku", "status": "selected", "index": 1}),
@@ -46,12 +51,12 @@ class ContextEvidenceUnitTests(unittest.TestCase):
 
         with patch.object(context_evidence.subprocess, "run", side_effect=select):
             self.assertEqual(
-                context_evidence.select_index(counts, "qwen-haiku", "transcript-errors"),
+                context_evidence.select_index(counts, "qwen-haiku"),
                 (1, "haiku", "selected"),
             )
         with patch.object(context_evidence.subprocess, "run", side_effect=FileNotFoundError):
             self.assertEqual(
-                context_evidence.select_index(counts, "qwen", "transcript-errors"),
+                context_evidence.select_index(counts, "qwen", "transcript-error"),
                 (None, "source", "unavailable"),
             )
 

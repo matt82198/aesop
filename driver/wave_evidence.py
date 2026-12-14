@@ -36,6 +36,7 @@ class Hunk(NamedTuple):
 
 def diff_view(raw, hint, budget):
     """Rank unified diff hunks using local overlap with the failed test."""
+    budget = max(0, budget)
     diagnostic_lines = _DIAGNOSTIC.findall(hint)
     terms = set(_IDENT.findall((b"\n".join(diagnostic_lines) if diagnostic_lines else hint).lower())) - _STOP
     hunks = []
@@ -69,18 +70,28 @@ def diff_view(raw, hint, budget):
 
     best = min(hunks, key=lambda h: (-h.shared, -h.strongest, -h.edits, h.start))
     start, body, end, file_start, focus = best.start, best.body, best.end, best.file_start, best.focus
-    parts, ranges = [], []
+    parts, ranges, used = [], [], 0
     for a, b in ((file_start, start), (start, body)):
         if a is not None and a < b:
-            limit = min(180, b - a)
+            sep = 1 if parts else 0
+            limit = min(180, b - a, budget - used - sep)
+            if limit <= 0:
+                break
             newline = raw.find(b"\n", a, a + limit)
             text, span = evidence._slice(raw, a, newline + 1 if newline >= 0 else a + limit, limit)
+            if text:
+                parts.append(text)
+                ranges.append(span)
+                used += sep + len(text.encode())
+    sep = 1 if parts else 0
+    remaining = max(0, budget - used - sep)
+    if remaining > 0 and body < end:
+        a = max(body, min(focus - remaining // 4, end - remaining))
+        text, span = evidence._slice(raw, a, min(end, a + remaining), remaining)
+        if text:
             parts.append(text)
             ranges.append(span)
-    remaining = budget - sum(len(text.encode()) for text in parts) - 2 * len(parts)
-    a = max(body, min(focus - remaining // 4, end - remaining))
-    text, span = evidence._slice(raw, a, min(end, a + remaining), remaining)
-    return "\n".join([*parts, text]), {"backend": "source", "status": "deterministic", "ranges": [*ranges, span]}
+    return "\n".join(parts), {"backend": "source", "status": "deterministic", "ranges": ranges}
 
 
 def focus(raw, kind, hint):
