@@ -1041,6 +1041,20 @@ class TestRecordAcrVerdict(unittest.TestCase):
             except OSError:
                 with patch.object(Path, "is_symlink", return_value=True):
                     self.assertEqual((mod.main(["--migrate-legacy", "--ledger", str(mig)]), mod.main(["--verdict-file", str(vf), "--ledger", str(mig)])), (1, 1))
+            original = mig.read_bytes()
+            mig.write_bytes(original.rstrip(b"\r\n"))
+            with self.assertRaisesRegex(mod.VerdictRecordError, "newline"):
+                mod.migrate_legacy_verdict_rows(mig, repo_root=_FIXTURE_REPO)
+            mig.write_bytes(original)
+            decoy = tmp_path / "decoy.jsonl"
+            decoy.write_bytes(original)
+            lstat = Path.lstat
+            def swap_after_verification(path):
+                return lstat(decoy if path == mig and verify.called else path)
+            with patch.object(mod, "_verify_legacy_row_provenance", wraps=mod._verify_legacy_row_provenance) as verify:
+                with patch.object(Path, "lstat", swap_after_verification), self.assertRaisesRegex(mod.VerdictRecordError, "changed"):
+                    mod.migrate_legacy_verdict_rows(mig, repo_root=_FIXTURE_REPO)
+            self.assertEqual(mig.read_bytes(), original)
             self.assertEqual(mod.main(["--migrate-legacy", "--ledger", str(mig), "--repo-root", str(_FIXTURE_REPO)]), 0)
             post_rows, _ = pr_sweep.load_review_rows(mig)
             self.assertEqual((len(post_rows), [pr_sweep.head_has_approving_verdict(post_rows, "matt82198/aesop", n, HEAD_A) for n in (1565, 1568, 1566, 1567, 1569, 1571, 1572, 1573, 1574, 1575, 1576)]), (15, [True] * 2 + [False] * 9))
