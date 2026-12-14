@@ -125,7 +125,7 @@ def append_inbox_row(path, row, *, header="", is_link=None):
                 size = os.fstat(fd).st_size
                 if size > 0:
                     os.lseek(fd, size - 1, os.SEEK_SET)
-                    if os.read(fd, 1) != b"\n": raise InboxTailError("Inbox has an unterminated tail row; append refused")
+                    if os.read(fd, 1) not in (b"\r", b"\n"): raise InboxTailError("Inbox has an unterminated tail row; append refused")
                 _write_all(fd, row.encode("utf-8"))
             finally: os.close(fd)
             return

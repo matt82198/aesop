@@ -395,6 +395,23 @@ class TestSubmitInboxWire(unittest.TestCase):
             self.assertEqual(submit.append_to_inbox("a\nb"), (True, None))
             self.assertEqual([t for _, t in inbox_drain.read_inbox()], [literal, literal, "a\nb"])
 
+    def test_terminal_legacy_cr_allows_pending_mark_all_and_append(self):
+        stack, inbox, seen, submit, inbox_drain = self._wire_env()
+        with stack:
+            legacy = b"- [2026-12-13] done\r"
+            inbox.write_bytes(legacy)
+            with self.subTest(operation="pending"):
+                self.assertEqual(inbox_drain.get_pending(), [("2026-12-13", "done")])
+            with self.subTest(operation="mark-all"):
+                inbox_drain.cmd_mark_all()
+                self.assertEqual(seen.read_text(encoding="utf-8").splitlines(), ["2026-12-13"])
+                self.assertEqual(inbox_drain.get_pending(), [])
+            with self.subTest(operation="append"):
+                self.assertEqual(submit.append_to_inbox("next"), (True, None))
+                self.assertTrue(inbox.read_bytes().startswith(legacy))
+                self.assertEqual([text for _, text in inbox_drain.read_inbox()], ["done", "next"])
+                self.assertEqual([text for _, text in inbox_drain.get_pending()], ["next"])
+
     def test_unterminated_tail_rejects_next_submit_under_append_lock(self):
         stack, inbox, seen, submit, inbox_drain = self._wire_env()
         with stack:

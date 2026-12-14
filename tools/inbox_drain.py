@@ -135,7 +135,8 @@ def read_inbox():
                 raw_lines = _read_raw_lines()
         except (OSError, TimeoutError, ValueError) as exc:
             raise SystemExit(f"Cannot lock {INBOX_PATH.absolute()}: {exc}") from exc
-        if raw_lines and not raw_lines[-1].endswith(b"\n"):
+        # After the locked reread, a terminal CR is a complete legacy line ending.
+        if raw_lines and not raw_lines[-1].endswith((b"\r", b"\n")):
             raise SystemExit(f"Unterminated inbox tail row in {INBOX_PATH.absolute()}:{len(raw_lines)}")
 
     items = []
