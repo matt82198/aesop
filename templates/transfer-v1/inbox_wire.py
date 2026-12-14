@@ -50,17 +50,17 @@ def parse_row(line):
         head = _strip_ws_ctrl(line[1:])
         if head.startswith("["):
             stamp, sep, rest = head[1:].partition("]")
-            if _has_wire_tag(stamp): raise ValueError("unclosed encoded inbox timestamp")
-            if sep and not _is_wire_body(rest) and (_is_wire_body(rest.lstrip("]")) or (_looks_iso_prefix(stamp) and _has_wire_tag(rest))): raise ValueError("invalid inbox timestamp")
+            if _has_wire_tag(stamp) or (not sep and _looks_iso_prefix(stamp)): raise ValueError("unclosed encoded inbox timestamp")
+            if sep and not _is_wire_body(rest) and (_is_wire_body(rest.lstrip("]")) or _looks_iso_prefix(stamp.strip())): raise ValueError("corrupt encoded inbox row")
             if not sep or not _is_wire_body(rest): return None
             if not line.startswith("+ [") or not valid_stamp(stamp): raise ValueError("invalid inbox timestamp")
             if not rest.startswith(" " + _PREFIX): raise ValueError(f"encoded inbox row missing {' ' + _PREFIX!r} separator")
             if not rest.startswith('"', 1 + len(_PREFIX)): raise ValueError("non-canonical encoded inbox row")
             text = json.loads(rest[1 + len(_PREFIX):])
-            if not isinstance(text, str) or wire_body(text) != rest[1:]: raise ValueError("non-canonical encoded inbox row")
+            if not isinstance(text, str) or not text.strip() or json.dumps(text, ensure_ascii=True) != rest[1 + len(_PREFIX):] or (text.isascii() and text.isprintable() and not text.startswith(_PREFIX)): raise ValueError("non-canonical encoded inbox row")
             return stamp, text
-        tok, _, tail = head.partition(" ")
-        if _is_wire_body(head) or ("]" in head and _is_wire_body(head.partition("]")[2].lstrip("]"))) or (_is_wire_body(tail) and _looks_iso_prefix(tok)): raise ValueError("invalid inbox timestamp")
+        before, bsep, after = head.partition("]"); tok, _, tail = head.partition(" ")
+        if _is_wire_body(head) or (bsep and (_is_wire_body(after.lstrip("]")) or (_looks_iso_prefix(before) and not any(c.isspace() for c in before)))) or (_looks_iso_prefix(tok) and (_is_wire_body(tail) or (len(tok) > 10 and tok[10] in "Tt" and '"' in tail))): raise ValueError("invalid inbox timestamp")
     return None
 @contextmanager
 def inbox_lock(path, timeout=10.0, *, is_link=None):

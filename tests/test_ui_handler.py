@@ -436,13 +436,13 @@ class TestSubmitInboxWire(unittest.TestCase):
                 inbox.write_bytes(
                     b"- [2026-12-13T10:00:00Z] header\n+ [review] pending\n+ [x] checked\n+ [] empty\n"
                     b"+ use TEXT-JSON for output\n+ 2026-12-13 note about TEXT-JSON\n- use ] to close the list\n- 2026-12-13 note with ]\n"
-                    b'+ [note] mentions TEXT-JSON inline\n+ plain continuation\n+ [2026-12-13T10:05:00Z] TEXT-JSON "multi\\nline"\n'
+                    b'+ [note] mentions TEXT-JSON inline\n+ plain continuation\n+ [2026-12-13T10:05:00Z] TEXT-JSON "multi\\nline"\n+ [2026-12-13T10:06:00Z] TEXT-JSON "\\ud83e\\udee0"\n'
                 )
                 seen.write_text("", encoding="utf-8")
-                self.assertEqual(inbox_drain.read_inbox(), [("2026-12-13T10:00:00Z", "header"), ("2026-12-13T10:05:00Z", "multi\nline")])
+                self.assertEqual(inbox_drain.read_inbox(), [("2026-12-13T10:00:00Z", "header"), ("2026-12-13T10:05:00Z", "multi\nline"), ("2026-12-13T10:06:00Z", "\U0001fae0")])
                 buf = io.StringIO()
                 with redirect_stdout(buf): inbox_drain.cmd_pending(count=True)
-                self.assertEqual(buf.getvalue(), "2\n")
+                self.assertEqual(buf.getvalue(), "3\n")
             for name, payload in (
                 ("empty-stamp", b'+ [] TEXT-JSON "a\\nb"\n'), ("blank-stamp", b'+ [   ] TEXT-JSON "a\\nb"\n'),
                 ("missing-plus-space", b'+[] TEXT-JSON "a\\nb"\n'), ("extra-plus-space", b'+  [2026-12-13T10:00:00Z] TEXT-JSON "a\\nb"\n'),
@@ -454,14 +454,16 @@ class TestSubmitInboxWire(unittest.TestCase):
                 ("missing-open-bracket-no-close", b'+ 2026-12-13T10:00:00Z TEXT-JSON "a]\\nb"\n'), ("ctrl-before-tag", b'+ [2026-12-13T10:00:00Z] \rTEXT-JSON "a\\nb"\n'),
                 ("null-before-tag", b'+ [2026-12-13T10:00:00Z]\x00TEXT-JSON "a\\nb"\n'), ("tag-alnum-no-space", b"+ [2026-12-13T10:00:00Z] TEXT-JSONnull\n"),
                 ("malformed-json", b"+ [2026-12-13T10:00:00Z] TEXT-JSON {bad\n"), ("non-canonical-single-line", b'+ [2026-12-13T10:00:00Z] TEXT-JSON "plain"\n'),
-                ("deep-nested-non-string-json", b"+ [2026-12-13T10:00:00Z] TEXT-JSON " + b"[" * 5000 + b"\n"),
+                ("deep-nested-non-string-json", b"+ [2026-12-13T10:00:00Z] TEXT-JSON " + b"[" * 5000 + b"\n"), ("damaged-wire-tag", b'+ [2026-12-13T10:00:00Z] TEXT-JSO "a\\nb"\n'),
+                ("missing-wire-tag-iso", b'+ [2026-12-13T10:00:00Z] "a\\nb"\n'), ("empty-iso-plus", b"+ [2026-12-13T10:00:00Z]\n"),
+                ("unclosed-iso-damaged-tag", b'+ [2026-12-13T10:00:00Z TEXT-JSO "a\\nb"\n'), ("missing-open-bracket-damaged-tag", b'+ 2026-12-13T10:00:00Z] TEXT-JSO "a\\nb"\n'),
                 ("double-close-bracket-encoded", b'+ [2026-12-13T10:00:00Z]] TEXT-JSON "a\\nb"\n'), ("iso-extra-token-before-tag", b'+ [2026-12-13T10:00:00Z] extra TEXT-JSON "a\\nb"\n'),
             ):
                 with self.subTest(case=name):
                     inbox.write_bytes(payload)
-                    with self.assertRaises(SystemExit) as ctx: inbox_drain.read_inbox()
-                    self.assertIn("Corrupt inbox row", str(ctx.exception))
-                    self.assertIn(f"{inbox.absolute()}:1", str(ctx.exception))
+                    for fn in (inbox_drain.read_inbox, inbox_drain.cmd_pending, inbox_drain.cmd_mark_all):
+                        with self.assertRaises(SystemExit) as ctx: fn()
+                        self.assertIn("Corrupt inbox row", str(ctx.exception)); self.assertIn(f"{inbox.absolute()}:1", str(ctx.exception))
             for name, bad_row in (
                 ("legacy-empty-ts", b"- [] pending\n"), ("legacy-blank-ts", b"- [   ] pending\n"),
                 ("legacy-nonprintable-ts", b"- [\x01] pending\n"), ("legacy-empty-body", b"- [2026-12-13T10:00:00Z]\n"),
