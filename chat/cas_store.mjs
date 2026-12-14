@@ -9,87 +9,47 @@ const HEX_RE = /^[0-9a-f]+$/, HEX2_RE = /^[0-9a-f]{2}$/, HEX64_RE = /^[0-9a-f]{6
 const EC_RE = /(?<![A-Za-z0-9_])[Ee][Xx][Ii][Tt](?:ed)?(?:[ \t]+with)?(?:[ \t]+code)?[_=:\t ]+(-?[0-9]{1,3})(?![A-Za-z0-9_])/, SW_RE = /(?<![A-Za-z0-9_])(PASS|PASSED|FAIL|FAILED|OK|ERROR|GREEN|RED|MERGED|BLOCKED)(?![A-Za-z0-9_])/;
 const NUM_RE = /(?<![A-Za-z0-9_#./-])(-?[0-9]+(?:\.[0-9]+)?)(?![A-Za-z0-9_./])/g, PATH_RE = /(?<![A-Za-z0-9_.:\\-])([A-Za-z]:[/\\](?:[A-Za-z0-9_.-]+[/\\])*[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,8}|(?:[A-Za-z0-9_.-]+[/\\])+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,8})(?![A-Za-z0-9_/\\])/g;
 const PR_RE = /(?:(?<![A-Za-z0-9_])PR[ \t]*#?|(?<![A-Za-z0-9_])#)([1-9][0-9]{0,6})(?![A-Za-z0-9_])/g, SHA_RE = /(?<![A-Za-z0-9_])([0-9a-f]{7,64})(?![A-Za-z0-9_])/g;
-const sha256 = (buf) => createHash('sha256').update(buf).digest('hex'), utf8Strict = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+const sha256 = (b) => createHash('sha256').update(b).digest('hex'), utf8Strict = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 export const canon = (v) => (Array.isArray(v) ? v.map(canon) : (v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, canon(v[k])])) : v));
-export const isQualifiedAbs = (p, platform = process.platform) => (typeof p === 'string' && (platform === 'win32' ? path.win32.isAbsolute(p) && /^(?:[A-Za-z]:[\\/]|[\\/]{2}(?![.?](?:[\\/]|$))[^\\/]+(?:[\\/][^\\/]+)+|[\\/]{2}[.?][\\/](?:UNC[\\/][^\\/]+[\\/][^\\/]+|[A-Za-z]:[\\/]))/.test(p) : path.posix.isAbsolute(p)));
-const trimSep = (p, platform = process.platform) => {
-  const root = (platform === 'win32' ? path.win32 : path.posix).parse(p).root;
-  let s = p;
-  while (s.length > root.length && (s.endsWith('/') || (platform === 'win32' && s.endsWith('\\')))) s = s.slice(0, -1);
-  return s;
-};
-export class CasIntegrityError extends Error { constructor(msg) { super(msg); this.name = 'CasIntegrityError'; } }
-export function resolveCasRoot(env = process.env, platform = process.platform) {
-  const mod = platform === 'win32' ? path.win32 : path.posix;
-  if (env.AESOP_CAS_ROOT) { if (!isQualifiedAbs(env.AESOP_CAS_ROOT, platform)) throw new Error(`AESOP_CAS_ROOT must be absolute: ${env.AESOP_CAS_ROOT}`); return trimSep(env.AESOP_CAS_ROOT, platform); }
-  if (env.AESOP_STATE_ROOT) { if (!isQualifiedAbs(env.AESOP_STATE_ROOT, platform)) throw new Error(`AESOP_STATE_ROOT must be absolute: ${env.AESOP_STATE_ROOT}`); return mod.join(trimSep(env.AESOP_STATE_ROOT, platform), 'cas'); }
-  const cands = platform === 'win32' ? [env.USERPROFILE, env.HOME, homedir()] : [env.HOME, env.USERPROFILE, homedir()];
-  const home = cands.find((c) => isQualifiedAbs(c, platform)) || homedir();
-  return mod.join(trimSep(home, platform), '.aesop', 'state', 'cas');
+export const isQualifiedAbs = (p, pf = process.platform) => (typeof p === 'string' && (pf === 'win32' ? path.win32.isAbsolute(p) && /^(?:[A-Za-z]:[\\/]|[\\/]{2}(?![.?](?:[\\/]|$))[^\\/]+(?:[\\/][^\\/]+)+|[\\/]{2}[.?][\\/](?:UNC[\\/][^\\/]+[\\/][^\\/]+|[A-Za-z]:[\\/]))/.test(p) : path.posix.isAbsolute(p)));
+const trimSep = (p, pf = process.platform) => { const root = (pf === 'win32' ? path.win32 : path.posix).parse(p).root; let s = p; while (s.length > root.length && (s.endsWith('/') || (pf === 'win32' && s.endsWith('\\')))) s = s.slice(0, -1); return s; };
+export class CasIntegrityError extends Error { constructor(m) { super(m); this.name = 'CasIntegrityError'; } }
+export function resolveCasRoot(env = process.env, pf = process.platform) {
+  const mod = pf === 'win32' ? path.win32 : path.posix;
+  if (env.AESOP_CAS_ROOT) { if (!isQualifiedAbs(env.AESOP_CAS_ROOT, pf)) throw new Error(`AESOP_CAS_ROOT must be absolute: ${env.AESOP_CAS_ROOT}`); return trimSep(env.AESOP_CAS_ROOT, pf); }
+  if (env.AESOP_STATE_ROOT) { if (!isQualifiedAbs(env.AESOP_STATE_ROOT, pf)) throw new Error(`AESOP_STATE_ROOT must be absolute: ${env.AESOP_STATE_ROOT}`); return mod.join(trimSep(env.AESOP_STATE_ROOT, pf), 'cas'); }
+  const cands = pf === 'win32' ? [env.USERPROFILE, env.HOME, homedir()] : [env.HOME, env.USERPROFILE, homedir()];
+  return mod.join(trimSep(cands.find((c) => isQualifiedAbs(c, pf)) || homedir(), pf), '.aesop', 'state', 'cas');
 }
-const noAncSym = (raw) => {
-  let cur = trimSep(path.normalize(String(raw)));
-  while (true) {
-    noSymlink(cur);
-    const par = path.dirname(cur);
-    if (par === cur || fs.existsSync(cur)) break;
-    cur = par;
-  }
-};
+const noAncSym = (raw) => { let cur = trimSep(path.normalize(String(raw))); while (true) { noSymlink(cur); const par = path.dirname(cur); if (par === cur || fs.existsSync(cur)) break; cur = par; } };
 const rootOf = (o = {}) => {
-  const env = o.env ?? process.env;
-  let r;
-  if (o.casRoot == null) {
-    r = resolveCasRoot(env);
-    if (!env.AESOP_CAS_ROOT && env.AESOP_STATE_ROOT) {
-      noAncSym(env.AESOP_STATE_ROOT);
-    } else if (!env.AESOP_CAS_ROOT && !env.AESOP_STATE_ROOT) {
-      noAncSym(path.dirname(r));
-      noAncSym(path.dirname(path.dirname(r)));
-    }
-  } else {
-    r = o.casRoot;
-    if (!isQualifiedAbs(r)) throw new Error(`casRoot must be absolute: ${r}`);
-  }
-  const norm = trimSep(path.normalize(r));
-  noAncSym(norm);
-  return norm;
+  const env = o.env ?? process.env; let r;
+  if (o.casRoot == null) { r = resolveCasRoot(env); if (!env.AESOP_CAS_ROOT && env.AESOP_STATE_ROOT) noAncSym(env.AESOP_STATE_ROOT); else if (!env.AESOP_CAS_ROOT && !env.AESOP_STATE_ROOT) { noAncSym(path.dirname(r)); noAncSym(path.dirname(path.dirname(r))); } }
+  else { r = o.casRoot; if (!isQualifiedAbs(r)) throw new Error(`casRoot must be absolute: ${r}`); }
+  const norm = trimSep(path.normalize(r)); noAncSym(norm); return norm;
 };
 const noSymlink = (...ps) => { for (const raw of ps) { const p = trimSep(path.normalize(String(raw))); try { if (fs.lstatSync(p).isSymbolicLink()) throw new CasIntegrityError(`symlink refused: ${p}`); } catch (e) { if (e instanceof CasIntegrityError || e.code !== 'ENOENT') throw e; } } };
-function verifyFile(p, expected) {
-  noSymlink(p); let raw;
-  try { raw = fs.readFileSync(p); } catch (e) { if (e.code === 'ENOENT') throw new CasIntegrityError(`missing CAS object: ${p}`); throw e; }
-  if (sha256(raw) !== expected) throw new CasIntegrityError(`sha256 mismatch for ${p}`);
-  return raw;
-}
+function verifyFile(p, expected) { noSymlink(p); let raw; try { raw = fs.readFileSync(p); } catch (e) { if (e.code === 'ENOENT') throw new CasIntegrityError(`missing CAS object: ${p}`); throw e; } if (sha256(raw) !== expected) throw new CasIntegrityError(`sha256 mismatch for ${p}`); return raw; }
 export function putCas(root, sub, ext, buf) {
   const digest = sha256(buf), subD = path.join(root, sub), tmpD = path.join(root, 'tmp'), shard = path.join(subD, digest.slice(0, 2)), target = path.join(shard, `${digest}.${ext}`), tmp = path.join(tmpD, `${process.pid}-${randomBytes(8).toString('hex')}.tmp`);
   noSymlink(root, tmpD, subD, shard, target); fs.mkdirSync(tmpD, { recursive: true }); fs.mkdirSync(shard, { recursive: true }); noSymlink(root, tmpD, subD, shard, target);
   try {
     const fd = fs.openSync(tmp, 'wx', 0o644); try { fs.writeFileSync(fd, buf); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
     verifyFile(tmp, digest);
-    try {
-      fs.linkSync(tmp, target);
-    } catch (e) {
-      if (e.code === 'EXDEV' || e.code === 'EPERM' || e.code === 'ENOTSUP' || e.code === 'ENOSYS') {
+    try { fs.linkSync(tmp, target); } catch (e) {
+      if (['EXDEV', 'EPERM', 'ENOTSUP', 'ENOSYS'].includes(e.code)) {
         const shardTmp = path.join(shard, `.${process.pid}-${randomBytes(8).toString('hex')}.tmp`);
         try {
           fs.copyFileSync(tmp, shardTmp, fs.constants.COPYFILE_EXCL);
-          const sfd = fs.openSync(shardTmp, 'r+');
-          try { fs.fsyncSync(sfd); } finally { fs.closeSync(sfd); }
+          const sfd = fs.openSync(shardTmp, 'r+'); try { fs.fsyncSync(sfd); } finally { fs.closeSync(sfd); }
           verifyFile(shardTmp, digest);
-          try {
-            fs.linkSync(shardTmp, target);
-          } catch (e2) {
-            if (e2.code === 'EXDEV' || e2.code === 'EPERM' || e2.code === 'ENOTSUP' || e2.code === 'ENOSYS') {
-              let exists = false;
-              try { fs.lstatSync(target); exists = true; } catch (e3) { if (e3.code !== 'ENOENT') throw e3; }
+          try { fs.linkSync(shardTmp, target); } catch (e2) {
+            if (['EXDEV', 'EPERM', 'ENOTSUP', 'ENOSYS'].includes(e2.code)) {
+              let exists = false; try { fs.lstatSync(target); exists = true; } catch (e3) { if (e3.code !== 'ENOENT') throw e3; }
               if (!exists) { try { fs.renameSync(shardTmp, target); } catch (e4) { if (e4.code !== 'EEXIST') throw e4; } }
             } else if (e2.code !== 'EEXIST') throw e2;
           }
-        } finally {
-          fs.rmSync(shardTmp, { force: true });
-        }
+        } finally { fs.rmSync(shardTmp, { force: true }); }
       } else if (e.code !== 'EEXIST') throw e;
       verifyFile(target, digest);
     }
@@ -127,20 +87,15 @@ export function resolveShortPtr(prefix, ids, opts = {}) {
     const shards = prefix.length >= 2 ? [path.join(envD, prefix.slice(0, 2))] : (fs.existsSync(envD) ? fs.readdirSync(envD).filter((n) => HEX2_RE.test(n) && n.startsWith(prefix)).map((n) => path.join(envD, n)) : []);
     pool = [];
     for (const sh of shards) {
-      let shSt;
-      try { shSt = fs.lstatSync(sh); } catch (e) { if (e.code === 'ENOENT') continue; throw e; }
+      let shSt; try { shSt = fs.lstatSync(sh); } catch (e) { if (e.code === 'ENOENT') continue; throw e; }
       if (shSt.isSymbolicLink()) throw new CasIntegrityError(`symlink refused: ${sh}`);
       if (!shSt.isDirectory()) continue;
-      let names;
-      try { names = fs.readdirSync(sh); } catch (e) { if (e.code === 'ENOENT') continue; throw e; }
+      let names; try { names = fs.readdirSync(sh); } catch (e) { if (e.code === 'ENOENT') continue; throw e; }
       const shardHex = path.basename(sh);
       for (const n of names) {
-        if (!n.endsWith('.json')) continue;
-        const full = n.slice(0, -5);
+        if (!n.endsWith('.json')) continue; const full = n.slice(0, -5);
         if (!HEX64_RE.test(full) || !full.startsWith(shardHex)) continue;
-        const ep = path.join(sh, n);
-        let eSt;
-        try { eSt = fs.lstatSync(ep); } catch (e) { if (e.code === 'ENOENT') continue; throw e; }
+        const ep = path.join(sh, n); let eSt; try { eSt = fs.lstatSync(ep); } catch (e) { if (e.code === 'ENOENT') continue; throw e; }
         if (eSt.isSymbolicLink()) throw new CasIntegrityError(`symlink refused: ${ep}`);
         if (eSt.isFile()) pool.push(full);
       }
@@ -152,8 +107,7 @@ export function resolveShortPtr(prefix, ids, opts = {}) {
 }
 export function inspectPtr(ptrId, opts = {}) {
   const root = rootOf(opts), full = resolveShortPtr(ptrId, null, { casRoot: root }), sh = path.join(root, 'envelopes', full.slice(0, 2)); noSymlink(root, path.join(root, 'envelopes'), sh);
-  let obj;
-  try { obj = JSON.parse(utf8Strict.decode(verifyFile(path.join(sh, `${full}.json`), full))); } catch (e) { if (e instanceof CasIntegrityError) throw e; throw new CasIntegrityError(`invalid envelope json for ${full}`); }
+  let obj; try { obj = JSON.parse(utf8Strict.decode(verifyFile(path.join(sh, `${full}.json`), full))); } catch (e) { if (e instanceof CasIntegrityError) throw e; throw new CasIntegrityError(`invalid envelope json for ${full}`); }
   if (!obj || typeof obj !== 'object' || Array.isArray(obj) || obj.schema !== SCHEMA) throw new CasIntegrityError(`invalid envelope schema for ${full}`);
   return { ...obj, ptr_id: full };
 }
@@ -171,8 +125,7 @@ export function rawBytes(ptrId, { field = 'body', casRoot, env } = {}) {
       const csha = String(chunks[i]); if (!HEX64_RE.test(csha)) throw new CasIntegrityError('invalid chunk sha');
       const csh = path.join(root, 'chunks', csha.slice(0, 2)); noSymlink(root, path.join(root, 'chunks'), csh);
       const blk = verifyFile(path.join(csh, `${csha}.blk`), csha);
-      const expLen = i === chunks.length - 1 ? total - i * CHUNK_BYTES : CHUNK_BYTES;
-      if (blk.length !== expLen) throw new CasIntegrityError('chunk byte_len mismatch');
+      if (blk.length !== (i === chunks.length - 1 ? total - i * CHUNK_BYTES : CHUNK_BYTES)) throw new CasIntegrityError('chunk byte_len mismatch');
       h.update(blk);
     }
     if (h.digest('hex') !== bsha) throw new CasIntegrityError('chunk stream sha256 mismatch');
@@ -188,24 +141,18 @@ export function slicePtr(ptrId, { field = 'body', offset = 0, limit = MAX_SLICE_
   const end = Math.min(total, offset + limit); if (offset > total) throw new RangeError(`offset ${offset} > byte_len ${total}`);
   let part;
   if (chunks.length > 0) {
-    const bsha = String(fmeta.blob_sha256);
-    if (!HEX64_RE.test(bsha) || (field === 'body' && envObj.payload_sha256 !== bsha)) throw new CasIntegrityError('invalid blob sha');
-    const bsh = path.join(root, 'blobs', bsha.slice(0, 2));
-    noSymlink(root, path.join(root, 'blobs'), bsh);
+    const bsha = String(fmeta.blob_sha256); if (!HEX64_RE.test(bsha) || (field === 'body' && envObj.payload_sha256 !== bsha)) throw new CasIntegrityError('invalid blob sha');
+    const bsh = path.join(root, 'blobs', bsha.slice(0, 2)); noSymlink(root, path.join(root, 'blobs'), bsh);
     if (verifyFile(path.join(bsh, `${bsha}.blob`), bsha).length !== total) throw new CasIntegrityError('blob byte_len mismatch');
     if (chunks.length !== Math.ceil(total / CHUNK_BYTES)) throw new CasIntegrityError('chunk table length mismatch');
     const c0 = offset === end ? Math.floor((total - 1) / CHUNK_BYTES) : Math.floor(offset / CHUNK_BYTES), c1 = offset === end ? c0 : Math.floor((end - 1) / CHUNK_BYTES), blks = [];
     const h = createHash('sha256');
     for (let i = 0; i < chunks.length; i += 1) {
-      const csha = String(chunks[i]);
-      if (!HEX64_RE.test(csha)) throw new CasIntegrityError('invalid chunk sha');
-      const sh = path.join(root, 'chunks', csha.slice(0, 2));
-      noSymlink(root, path.join(root, 'chunks'), sh);
+      const csha = String(chunks[i]); if (!HEX64_RE.test(csha)) throw new CasIntegrityError('invalid chunk sha');
+      const sh = path.join(root, 'chunks', csha.slice(0, 2)); noSymlink(root, path.join(root, 'chunks'), sh);
       const blk = verifyFile(path.join(sh, `${csha}.blk`), csha);
-      const expLen = i === chunks.length - 1 ? total - i * CHUNK_BYTES : CHUNK_BYTES;
-      if (blk.length !== expLen) throw new CasIntegrityError('chunk byte_len mismatch');
-      h.update(blk);
-      if (i >= c0 && i <= c1) blks.push(blk);
+      if (blk.length !== (i === chunks.length - 1 ? total - i * CHUNK_BYTES : CHUNK_BYTES)) throw new CasIntegrityError('chunk byte_len mismatch');
+      h.update(blk); if (i >= c0 && i <= c1) blks.push(blk);
     }
     if (h.digest('hex') !== bsha) throw new CasIntegrityError('chunk stream sha256 mismatch');
     part = offset === end ? Buffer.alloc(0) : Buffer.concat(blks).subarray(offset - c0 * CHUNK_BYTES, end - c0 * CHUNK_BYTES);
