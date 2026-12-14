@@ -751,45 +751,53 @@ class TestOTLPRealDeliveryAndFailureModes(unittest.TestCase):
         import types
         from unittest.mock import patch
 
-        class _FakeGrpcSpanExporter:
-            __module__ = "opentelemetry.exporter.otlp.proto.grpc.trace_exporter"
+        cases = (
+            (types.SimpleNamespace(rejected_data_points=2, error_message=""), "rejected=2"),
+            (types.SimpleNamespace(rejected_data_points=0, error_message="metric quota exceeded"), "metric quota exceeded"),
+        )
+        for ps, expected_detail in cases:
+            metric_rpc_calls = []
 
-            def __init__(self, endpoint=None):
-                self._client = types.SimpleNamespace(
-                    Export=lambda req, *a, **kw: types.SimpleNamespace(
-                        partial_success=types.SimpleNamespace(rejected_spans=0, error_message="")
-                    )
-                )
+            class _FakeGrpcSpanExporter:
+                __module__ = "opentelemetry.exporter.otlp.proto.grpc.trace_exporter"
 
-            def export(self, batch):
-                self._client.Export(batch)
-                return types.SimpleNamespace(name="SUCCESS")
-
-        class _FakeGrpcMetricExporter:
-            __module__ = "opentelemetry.exporter.otlp.proto.grpc.metric_exporter"
-
-            def __init__(self, endpoint=None):
-                self._client = types.SimpleNamespace(
-                    Export=lambda req, *a, **kw: types.SimpleNamespace(
-                        partial_success=types.SimpleNamespace(
-                            rejected_data_points=2, error_message=""
+                def __init__(self, endpoint=None):
+                    self._client = types.SimpleNamespace(
+                        Export=lambda req, *a, **kw: types.SimpleNamespace(
+                            partial_success=types.SimpleNamespace(rejected_spans=0, error_message="")
                         )
                     )
+
+                def export(self, batch):
+                    self._client.Export(batch)
+                    return types.SimpleNamespace(name="SUCCESS")
+
+            class _FakeGrpcMetricExporter:
+                __module__ = "opentelemetry.exporter.otlp.proto.grpc.metric_exporter"
+
+                def __init__(self, endpoint=None):
+                    def _rpc_export(req, *a, **kw):
+                        metric_rpc_calls.append(req)
+                        return types.SimpleNamespace(partial_success=ps)
+
+                    self._client = types.SimpleNamespace(Export=_rpc_export)
+
+                def export(self, batch):
+                    self._client.Export(batch)
+                    return types.SimpleNamespace(name="SUCCESS")
+
+            mods = self._make_grpc_sdk_modules(_FakeGrpcSpanExporter, _FakeGrpcMetricExporter)
+            with patch.dict(sys.modules, mods):
+                sink = OTelSink(
+                    state_dir=self.state_dir, endpoint="grpc://collector:4317", dry_run=False
                 )
-
-            def export(self, batch):
-                self._client.Export(batch)
-                return types.SimpleNamespace(name="SUCCESS")
-
-        mods = self._make_grpc_sdk_modules(_FakeGrpcSpanExporter, _FakeGrpcMetricExporter)
-        with patch.dict(sys.modules, mods):
-            sink = OTelSink(
-                state_dir=self.state_dir, endpoint="grpc://collector:4317", dry_run=False
-            )
-            sink.add_metric(Metric("fleet.agents", 3, "gauge", 1700000000.0))
-            out = sink.export()
-        self.assertFalse(sink.last_export_ok, out)
-        self.assertTrue(out.startswith("ERROR:"), out)
+                sink.add_metric(Metric("fleet.agents", 3, "gauge", 1700000000.0))
+                out = sink.export()
+            self.assertEqual(len(metric_rpc_calls), 1, f"expected metric RPC call for {ps!r}, got {out!r}")
+            self.assertFalse(sink.last_export_ok, f"expected fail for {ps!r}, got {out!r}")
+            self.assertTrue(out.startswith("ERROR:"), f"expected ERROR for {ps!r}, got {out!r}")
+            self.assertIn("partial_success", out, f"expected partial_success error for {ps!r}, got {out!r}")
+            self.assertIn(expected_detail, out, f"expected {expected_detail!r} in {out!r}")
 
     def test_grpc_empty_proto3_partial_success_verifies(self):
         import types
