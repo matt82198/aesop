@@ -187,7 +187,7 @@ class _ObservedExporter:
                 if _export_failed(res): self._failures.append(f"{self._label}: {res}")
                 else:
                     self._calls[self._label] = self._calls.get(self._label, 0) + 1; self._counts[self._label] = self._counts.get(self._label, 0) + _batch_items(batch, self._label)
-                    if self._label == "spans": self._counts["events"] = self._counts.get("events", 0) + sum(len(ev) if (ev := getattr(x, "events", None)) is not None else 0 for x in (batch or ())); self._counts["dropped"] = self._counts.get("dropped", 0) + sum(max(int(getattr(x, "dropped_events", 0) or 0), int(getattr(getattr(x, "_events", None), "dropped", 0) or 0)) + max(int(getattr(x, "dropped_attributes", 0) or 0), int(getattr(getattr(x, "_attributes", None), "dropped", 0) or 0)) for x in (batch or ()))
+                    if self._label == "spans": self._counts["events"] = self._counts.get("events", 0) + sum(len(ev) if (ev := getattr(x, "events", None)) is not None else 0 for x in (batch or ())); self._counts["dropped"] = self._counts.get("dropped", 0) + sum(max(int(getattr(x, "dropped_events", 0) or 0), int(getattr(getattr(x, "_events", None), "dropped", 0) or 0)) + max(int(getattr(x, "dropped_attributes", 0) or 0), int(getattr(getattr(x, "_attributes", None), "dropped", 0) or 0)) + sum(max(int(getattr(e, "dropped_attributes", 0) or 0), int(getattr(getattr(e, "_attributes", None), "dropped", 0) or 0), int(getattr(getattr(e, "attributes", None), "dropped", 0) or 0)) for e in (getattr(x, "events", None) or ())) for x in (batch or ()))
                     if self._label == "metrics" and self._series is not None:
                         for sm_m, dp in ((m, dp) for rm in (getattr(batch, "resource_metrics", None) or ()) for sm in (getattr(rm, "scope_metrics", None) or ()) for m in (getattr(sm, "metrics", None) or ()) for dp in (getattr(getattr(m, "data", None), "data_points", None) or ())): k = _metric_series_key(sm_m.name, getattr(dp, "attributes", None)); self._series[k] = self._series.get(k, 0) + int(getattr(dp, "count", 1) or 1)
             return res
@@ -226,14 +226,15 @@ class _DeadlineSock:
     def close(self): self._closed = True; (self._refs == 0 and self._s.close())
     def __getattr__(self, name: str) -> Any: return getattr(self._s, name)
 def _mk_otlp_conn(cls: Any, host: str, dl: Optional[float], **kw: Any) -> Any:
-    c = cls(host, **kw); orig = c.connect
+    c = cls(host, **kw); orig, ctx, _rem = c.connect, getattr(c, "_context", None), (lambda: r if (r := dl - time.monotonic()) > 0 else (_ for _ in ()).throw(TimeoutError("OTLP deadline exceeded")))
+    def _dial(addr, _t=None, src=None, err=None):
+        for item in (_rem(), [*socket.getaddrinfo(addr[0], addr[1], 0, socket.SOCK_STREAM), None])[1]:
+            try: r = s = None; r = _rem(); af, st, pr, _, sa = item if item else (_ for _ in ()).throw(err or OSError("getaddrinfo returns an empty list")); s = socket.socket(af, st, pr); s.settimeout(r); (src and s.bind(src)); s.connect(sa); return _DeadlineSock(s, dl)
+            except OSError as e: err = e; (s and s.close()); ((r is None or item is None) and (_ for _ in ()).throw(e))
     def _c():
-        if (r := dl - time.monotonic()) <= 0: raise TimeoutError("OTLP deadline exceeded")
-        c.timeout = r; orig()
-        if dl - time.monotonic() <= 0: c.close(); raise TimeoutError("OTLP deadline exceeded")
-        c.sock = _DeadlineSock(c.sock, dl)
-    if dl is not None: c.connect = _c
-    return c
+        try: c.timeout = _rem(); orig(); _rem(); c.sock = c.sock if isinstance(c.sock, _DeadlineSock) else _DeadlineSock(c.sock, dl)
+        except BaseException: c.close(); raise
+    return c if dl is None else (setattr(c, "_create_connection", _dial), setattr(c, "connect", _c), ctx is not None and setattr(c, "_context", types.SimpleNamespace(wrap_socket=lambda s, *a, **k: (raw := s._s if isinstance(s, _DeadlineSock) else s, raw.settimeout(_rem()), ws := ctx.wrap_socket(raw, *a, **k), _DeadlineSock(ws, dl) if dl - time.monotonic() > 0 else (ws.close(), _rem())[1])[3])), c)[3]
 class _OTLPHandler(urllib_request.HTTPSHandler, urllib_request.HTTPHandler):
     def http_open(self, req): return self.do_open(lambda h, **kw: _mk_otlp_conn(http.client.HTTPConnection, h, getattr(req, "_otlp_deadline", None), **kw), req)
     def https_open(self, req): return self.do_open(lambda h, **kw: _mk_otlp_conn(http.client.HTTPSConnection, h, getattr(req, "_otlp_deadline", None), context=self._context, **kw), req)
