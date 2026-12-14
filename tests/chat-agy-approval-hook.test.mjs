@@ -618,3 +618,51 @@ test('Darwin ps path reaching PID 1 inspects PID 1, stops cleanly, and detects h
   assert.equal(isHeadlessAgyCommandLine(lines), true);
   assert.deepEqual(queriedPids, ['42', '1']);
 });
+
+test('runApprovalHook denies instead of rejecting when approvalDir(env) throws', async (t) => {
+  const dir = freshDir();
+  t.after(() => safeRm(dir));
+  const stdinText = JSON.stringify(makePayload({ conversationId: 'sess-bad-dir', cwd: '/work/bad-dir' }));
+
+  // Cross-platform case: approvalDir(env) throws when env.HOME is non-string (path.join TypeError).
+  const crossPlatformEnv = {
+    ...verifier,
+    HOME: 123,
+    AESOP_AGY_APPROVAL_LOG: join(dir, 'audit.jsonl'),
+    AESOP_AGY_APPROVAL_TIMEOUT_MS: '500',
+    AESOP_AGY_PARENT_CMDLINE: 'agy',
+  };
+  const crossRes = await runApprovalHook({ stdinText, env: crossPlatformEnv, settings: {}, parentCommandLine: 'agy' });
+  assert.equal(crossRes.decision, 'deny');
+  assert.match(crossRes.reason, /default deny/i);
+  const auditEntries = readAuditEntries(dir);
+  assert.equal(auditEntries.length, 1);
+  assert.equal(auditEntries[0].answer, 'deny');
+  assert.equal(auditEntries[0].source, 'error');
+  assert.equal(auditEntries[0].session, 'sess-bad-dir');
+
+  // Also verify bestEffortAudit does not re-throw when AESOP_AGY_APPROVAL_LOG is unset and approvalDir(env) throws.
+  const noLogEnv = {
+    ...verifier,
+    HOME: 123,
+    AESOP_AGY_APPROVAL_TIMEOUT_MS: '500',
+    AESOP_AGY_PARENT_CMDLINE: 'agy',
+  };
+  const noLogRes = await runApprovalHook({ stdinText, env: noLogEnv, settings: {}, parentCommandLine: 'agy' });
+  assert.equal(noLogRes.decision, 'deny');
+  assert.match(noLogRes.reason, /default deny/i);
+
+  // Windows drive-relative AESOP_AGY_APPROVAL_DIR throws in approvalDir(env).
+  if (process.platform === 'win32') {
+    const driveRelEnv = {
+      ...verifier,
+      AESOP_AGY_APPROVAL_DIR: 'D:approvals',
+      AESOP_AGY_APPROVAL_TIMEOUT_MS: '500',
+      AESOP_AGY_PARENT_CMDLINE: 'agy',
+    };
+    const winRes = await runApprovalHook({ stdinText, env: driveRelEnv, settings: {}, parentCommandLine: 'agy' });
+    assert.equal(winRes.decision, 'deny');
+    assert.match(winRes.reason, /Drive-relative Windows path/i);
+    assert.match(winRes.reason, /default deny/i);
+  }
+});

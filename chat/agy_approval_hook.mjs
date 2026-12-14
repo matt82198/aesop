@@ -327,7 +327,14 @@ export async function runApprovalHook({
 
   const key = pinnedKey(env.AESOP_AGY_APPROVAL_PUBLIC_KEY);
   if (!key) return deny('aesop agy approval hook: invalid or missing AESOP_AGY_APPROVAL_PUBLIC_KEY (default deny)', req);
-  const root = approvalDir(env);
+  let root;
+  try {
+    root = approvalDir(env);
+  } catch (err) {
+    return deny(`aesop agy approval hook: ${err && err.message ? err.message : 'invalid approval dir'} (default deny)`, {
+      id: req.id, session: req.session, cwd: req.cwd, tool: req.tool, request: req.request, source: 'error',
+    });
+  }
   const answersDir = answersDirOf(root);
   const answerFile = join(answersDir, `${req.id}.json`);
 

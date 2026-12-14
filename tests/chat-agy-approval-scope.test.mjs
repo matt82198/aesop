@@ -132,6 +132,26 @@ test('workspace links to outside files require approval for existing and new tar
   }
 });
 
+test('junction traversal with dot, duplicate slash, or nested parent segments requires approval', (t) => {
+  const { cwd, outside } = linkedWorkspace(t);
+  mkdirSync(join(outside, 'sub'));
+  mkdirSync(join(cwd, 'sub'));
+  writeFileSync(join(cwd, 'file.txt'), 'inside');
+
+  for (const Path of ['external/./../file.txt', 'external//../file.txt', 'external/sub/../../file.txt']) {
+    assert.deepEqual(
+      scopeFor({ toolName: 'write_file', cwd, args: { Path } }),
+      { queue: true, reason: 'unresolved-target-path' },
+      Path,
+    );
+  }
+
+  assert.deepEqual(
+    scopeFor({ toolName: 'write_file', cwd, args: { Path: 'sub/./../file.txt' } }),
+    { queue: false, reason: 'in-workspace-edit' },
+  );
+});
+
 test('dangling links cannot pass as new workspace files even with non-workspace access', (t) => {
   const { cwd, outside, kind } = linkedWorkspace(t);
   symlinkSync(join(outside, 'missing'), join(cwd, 'dangling'), kind);
@@ -192,6 +212,26 @@ test('wildcard rules also reject adjacent ampersands in command aliases', () => 
   const settings = { permissions: { allow: ['command(echo:*)'] } };
   const args = { cmd: 'echo ready&whoami', SafeToAutoRun: false };
   assert.equal(scopeFor({ toolName: 'shell', args }, settings).queue, true);
+});
+
+test('wildcard rules reject PowerShell parenthesized subexpressions while preserving plain and exact allow rules', () => {
+  const wildcardSettings = { permissions: { allow: ['command(echo:*)'] } };
+  for (const CommandLine of ['echo (calc.exe)', 'echo @(calc.exe)']) {
+    assert.deepEqual(
+      scopeFor({ args: { CommandLine, BypassSandbox: true } }, wildcardSettings),
+      { queue: true, reason: 'elevated-command' },
+      CommandLine,
+    );
+  }
+  assert.deepEqual(
+    scopeFor({ args: { CommandLine: 'echo hello', BypassSandbox: true } }, wildcardSettings),
+    { queue: false, reason: 'settings-allow' },
+  );
+  const exactSettings = { permissions: { allow: ['command(echo (ok))'] } };
+  assert.deepEqual(
+    scopeFor({ args: { CommandLine: 'echo (ok)', BypassSandbox: true } }, exactSettings),
+    { queue: false, reason: 'settings-allow' },
+  );
 });
 
 test('a drive-relative parent traversal is never resolved under cwd', () => {

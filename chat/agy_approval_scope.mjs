@@ -20,7 +20,7 @@ const PATH_APPROVAL_TOOLS = new Set([
 ]);
 const CMD_APPROVAL_TOOLS = new Set(['run_command', 'run_shell_command', 'shell', 'bash']);
 export const DEFAULT_HOOK_MATCHER = [...CMD_APPROVAL_TOOLS, ...PATH_APPROVAL_TOOLS].join('|');
-const SHELL_CHAIN_RE = /[&;|`\r\n><]|\$\(/;
+const SHELL_CHAIN_RE = /[&;|`\r\n><()]/;
 const AGY_VALUE_FLAGS = new Set([
   '--add-dir', '--agent', '--conversation', '-r', '--resume', '--effort',
   '--input-format', '--json-schema', '--log-file', '--mode', '--model',
@@ -176,8 +176,21 @@ function normalizeScopePath(rawPath, cwd = '') {
     // POSIX follows links before '..'. Windows can collapse the pair first,
     // so queue ambiguous junction traversals before normalizing them away.
     if (process.platform === 'win32') {
-      for (const match of path.matchAll(/[\\/]\.\.(?=[\\/]|$)/g)) {
-        if (lstatSync(path.slice(0, match.index)).isSymbolicLink()) return '';
+      const rootPrefix = drive ? path.slice(0, 2) : '';
+      const rest = drive ? path.slice(2) : path;
+      const segs = rest.split(/[\\/]+/).filter((s) => s !== '' && s !== '.');
+      const lastDotDot = segs.lastIndexOf('..');
+      if (lastDotDot !== -1) {
+        const prefix = [];
+        for (let i = 0; i <= lastDotDot; i++) {
+          if (segs[i] === '..') {
+            if (prefix.length > 0) prefix.pop();
+          } else {
+            prefix.push(segs[i]);
+            const probe = rootPrefix ? `${rootPrefix}\\${prefix.join('\\')}` : `\\${prefix.join('\\')}`;
+            if (lstatSync(probe).isSymbolicLink()) return '';
+          }
+        }
       }
       path = win32.normalize(path);
     } else {
