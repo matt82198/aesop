@@ -63,7 +63,7 @@ def _slice(data, start, end, budget, tail=False):
     return text, [start, end]
 
 
-def select_index(choices, mode, operation):
+def select_index(choices, mode, operation="context-excerpt"):
     """Select one local menu entry and return a validated index and provenance."""
     if mode == "source" or len(choices) < 2:
         return None, "source", "deterministic"

@@ -20,6 +20,9 @@ test('prepared evidence reaches the actual build and repair workers', async () =
   assert.match(prompts.Repair, /repair-view/);
   assert.match(prompts.Repair, /diff-view/);
   assert.doesNotMatch(prompts.Repair, /git -C .* diff/);
+  assert.match(prompts.Repair, /git diff --output=<local-file> -- <owned paths>/);
+  assert.match(prompts.Repair, /aesop wave evidence diff <local-file> --failure-log <saved-log>/);
+  assert.match(prompts.Repair, /supplemental initial evidence/i);
 });
 
 test('meta block is a pure literal export', () => {

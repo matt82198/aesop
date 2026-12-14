@@ -536,8 +536,8 @@ while (v && !v.green && round < CAP) {
       lastTestOutputSection(it) +
       `\n** SCOPED REPAIR CONTEXT (token discipline — repair cache-read tax fix, measured #1 sink): **\n` +
       `You are given ONLY (a) the failing-suite verdict above and (b) the diff of YOUR OWN files. Do NOT re-read the whole prior build context — re-reading the full build is the measured top token sink.\n` +
-      (it.ownsFilesDiff ? 'Use the supplied diff first. Recover its full source if a needed change is outside the excerpt.\n' :
-        'Save the diff once with git diff --output=<local-file> -- <owned paths> in the worktree (your owned files only). Read aesop wave evidence diff <local-file> --failure-log <saved-log> using the verification log if available.\n') +
+      'Save the diff once with git diff --output=<local-file> -- <owned paths> in the worktree (your owned files only). Read aesop wave evidence diff <local-file> --failure-log <saved-log> using the verification log if available.\n' +
+      (it.ownsFilesDiff ? 'Treat the supplied pre-build diff below only as supplemental initial evidence (recover its full source only if needed; it excludes Build and prior repair edits).\n' : '') +
       ownsFilesDiffSection(it) +
       `You MAY read your OWNED files and the named contract (${HINT}); do NOT read sibling workers' files or dump the whole build.\n` +
       `\n** TARGETED TEST DISCIPLINE (latency fix #1): **\n` +
