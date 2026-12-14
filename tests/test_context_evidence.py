@@ -40,10 +40,6 @@ class ContextEvidenceUnitTests(unittest.TestCase):
         def select(argv, **kwargs):
             self.assertEqual(json.loads(kwargs["input"]), counts)
             self.assertEqual(argv[-2], "transcript-error")
-            self.assertIn(
-                f"'{argv[-2]}':",
-                (Path(__file__).resolve().parents[1] / "chat" / "context_excerpt.mjs").read_text(encoding="utf-8"),
-            )
             self.assertEqual(argv[-1], "qwen-haiku")
             return subprocess.CompletedProcess(
                 argv, 0, json.dumps({"backend": "haiku", "status": "selected", "index": 1}),
@@ -59,6 +55,20 @@ class ContextEvidenceUnitTests(unittest.TestCase):
                 context_evidence.select_index(counts, "qwen", "transcript-error"),
                 (None, "source", "unavailable"),
             )
+        bridge = Path(__file__).resolve().parents[1] / "chat" / "context_excerpt.mjs"
+        proc = subprocess.run(
+            ["node", str(bridge), "transcript-error", "qwen-haiku"],
+            input="[]", capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(
+            json.loads(proc.stdout),
+            {"backend": "source", "status": "no-options", "index": -1},
+        )
+        self.assertEqual(
+            context_evidence.select_index(counts, "qwen-haiku", "unknown-operation"),
+            (None, "source", "unavailable"),
+        )
 
     def test_legacy_selector_settings_stay_local_and_tiny_caps_keep_utf8_budget(self):
         raw = b"private-name\r\n" * 100 + b"ERROR: expected result\n" * 10 + b"# pass 10\r\n# fail 1\r\n"

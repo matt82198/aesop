@@ -3,7 +3,9 @@
 // so it cannot be executed here — these assert its load-bearing structure as text.
 import test from 'node:test';
 import assert from 'node:assert';
-import { readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { renderWavePrompts } from './helpers/render-wave-prompts.mjs';
@@ -23,6 +25,69 @@ test('prepared evidence reaches the actual build and repair workers', async () =
   assert.match(prompts.Repair, /git diff --output=<local-file> -- <owned paths>/);
   assert.match(prompts.Repair, /aesop wave evidence diff <local-file> --failure-log <saved-log>/);
   assert.match(prompts.Repair, /supplemental initial evidence/i);
+});
+
+test('slice-1 contract: CLI wave evidence prepare output feeds flat-dispatch Build/Repair prompts and recovers exact bytes', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'aesop-wave-ev-'));
+  try {
+    const noise = 'noise\r\n'.repeat(800);
+    const log = noise + 'AssertionError: parse_header normalize_name\r\n# fail 1\r\n';
+    const diff = (
+      'diff --git a/private.py b/private.py\r\n' +
+      '@@ -1 +1 @@\r\n-old\r\n+parse_header()\r\n' +
+      '@@ -8 +8 @@\r\n-before\r\n+normalize_name(parse_header())\r\n' +
+      ' unchanged\r\n'.repeat(600)
+    );
+    const item = {
+      slug: 'sample',
+      ownsFiles: ['private.py'],
+      prompt: 'fix',
+      initialFailedTestOutput: log,
+      lastTestOutput: log,
+      ownsFilesDiff: diff,
+    };
+    const rawManifest = JSON.stringify({
+      workDir: '/repo',
+      testCmd: 'test',
+      requireAdversarialReview: false,
+      items: [item],
+    });
+    const cliPath = join(dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'cli.js');
+    const stdout = execFileSync(process.execPath, [cliPath, 'wave', 'evidence', 'prepare', '-'], {
+      input: rawManifest,
+      env: { ...process.env, AESOP_CAS_ROOT: tmpDir },
+      encoding: 'utf8',
+      timeout: 30000,
+    });
+    const envelope = JSON.parse(stdout);
+    assert.equal(envelope.format, 'aesop.wave-evidence.v1');
+    assert.equal(envelope.selections.length, 3);
+
+    const { prompts, result } = await renderWavePrompts(stdout, item.slug);
+    assert.equal(result.mergeReady, true);
+
+    const initialSel = envelope.selections.find(s => s.field === 'initialFailedTestOutput');
+    assert.ok(initialSel, 'expected selection for initialFailedTestOutput');
+    assert.match(prompts.Build, /AssertionError: parse_header normalize_name/);
+    assert.match(prompts.Build, /# fail 1/);
+    assert.ok(prompts.Build.includes(`aesop wave evidence recover ${initialSel.source.sha256}`));
+    assert.ok(!prompts.Build.includes(noise), 'Build prompt must not include full repeated noise');
+
+    assert.match(prompts.Repair, /AssertionError: parse_header normalize_name/);
+    assert.match(prompts.Repair, /# fail 1/);
+    assert.ok(prompts.Repair.includes('+normalize_name(parse_header())'));
+    assert.ok(!prompts.Repair.includes('+parse_header()'));
+
+    for (const sel of envelope.selections) {
+      const recovered = execFileSync(process.execPath, [cliPath, 'wave', 'evidence', 'recover', sel.source.sha256], {
+        env: { ...process.env, AESOP_CAS_ROOT: tmpDir },
+        timeout: 30000,
+      });
+      assert.deepStrictEqual(recovered, Buffer.from(item[sel.field], 'utf8'));
+    }
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 test('meta block is a pure literal export', () => {
@@ -94,6 +159,7 @@ test('raw manifests route newly captured verification logs and repair diffs thro
       assert.match(prompt, /Green only on exit 0 with no failures/);
       assert.match(prompt, /From the full log report exact passed\/failed counts/);
       assert.match(prompt, /map every failing test to its owning slug \(sample\)/);
+      assert.match(prompt, /log path in detail/);
     }
     assert.ok(prompts.Repair.includes(savedLog));
     assert.match(prompts.Repair, /aesop wave evidence diff .*--failure-log/);

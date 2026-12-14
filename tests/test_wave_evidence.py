@@ -36,6 +36,13 @@ class WaveEvidenceTests(unittest.TestCase):
         self.assertIn("# fail 1", changed["lastTestOutput"])
         self.assertEqual(changed["prompt"], item["prompt"])
         self.assertEqual(changed["ownsFiles"], item["ownsFiles"])
+        self.assertEqual(
+            [(row["item"], row["field"]) for row in report["selections"]],
+            [
+                (0, "initialFailedTestOutput"), (0, "lastTestOutput"), (0, "ownsFilesDiff"),
+                (1, "initialFailedTestOutput"), (1, "lastTestOutput"), (1, "ownsFilesDiff"),
+            ],
+        )
         for row in report["selections"]:
             view = report["manifest"]["items"][row["item"]][row["field"]]
             self.assertLessEqual(len(view.encode()), wave.VIEW_BYTES)
