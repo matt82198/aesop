@@ -334,7 +334,8 @@ class TestPerRepoShip(unittest.TestCase):
         # Prepare git config for ship.
         git_config = {"expectTopLevel": str(_FIXTURE_REPO_A)}
 
-        result = run_wave(driver, manifest, git=git_config)
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as state_dir:
+            result = run_wave(driver, manifest, state_dir=state_dir, git=git_config)
 
         # Wave should complete successfully.
         self.assertTrue(result["preflight_ok"])
@@ -421,7 +422,8 @@ class TestPerRepoShip(unittest.TestCase):
         # Prepare git config for ship.
         git_config = {"expectTopLevel": str(_FIXTURE_REPO_A)}
 
-        result = run_wave(driver, manifest, git=git_config)
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as state_dir:
+            result = run_wave(driver, manifest, state_dir=state_dir, git=git_config)
 
         # Wave should complete successfully.
         self.assertTrue(result["preflight_ok"])
@@ -477,7 +479,8 @@ class TestPerRepoShip(unittest.TestCase):
 
         git_config = {"expectTopLevel": str(_FIXTURE_REPO_A)}
 
-        result = run_wave(driver, manifest, git=git_config)
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as state_dir:
+            result = run_wave(driver, manifest, state_dir=state_dir, git=git_config)
 
         # Wave should complete (preflight OK, items verified).
         self.assertTrue(result["preflight_ok"])
@@ -577,7 +580,8 @@ class TestPerRepoShip(unittest.TestCase):
         # Git config specifies the repo to use as default.
         git_config = {"expectTopLevel": str(_FIXTURE_REPO_A)}
 
-        result = run_wave(driver, manifest, git=git_config)
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as state_dir:
+            result = run_wave(driver, manifest, state_dir=state_dir, git=git_config)
 
         # Wave should complete successfully.
         self.assertTrue(result["preflight_ok"])
@@ -666,7 +670,8 @@ class TestPerRepoShip(unittest.TestCase):
         }
 
         git_config = {"expectTopLevel": str(_FIXTURE_REPO_A)}
-        result = run_wave(driver, manifest, git=git_config)
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as state_dir:
+            result = run_wave(driver, manifest, state_dir=state_dir, git=git_config)
 
         # Wave should complete (preflight OK, item verified, but ship fails on add).
         self.assertTrue(result["preflight_ok"])

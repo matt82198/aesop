@@ -1186,5 +1186,78 @@ class TestGateFailureNotVerifiedAndPerRepoShipment(unittest.TestCase):
                 self.assertEqual((shipped_slugs, [r["slug"] for r in items_shipped]), (["feat/shared"], ["feat/shared"]))
 
 
+class TestPushedItemRepoShaVerification(unittest.TestCase):
+    """P0 PR #1623: non-error PUSHED items must match repo verified SHA evidence."""
+
+    def _case(self, repo_rec, commit_sha="a" * 40):
+        item = {"id": "id-p", "slug": "feat/pushed", "repo": "."}
+        built = {
+            "slug": "feat/pushed",
+            "verified": True,
+            "testExit": 0,
+            "verificationTier": 2,
+            "delivery_state": "PUSHED",
+            "commit_sha": commit_sha,
+        }
+        wave_result = {
+            "preflight_ok": True,
+            "aborted": False,
+            "built": [built],
+            "shipped": ["feat/pushed"],
+            "shipped_repos": [{"repo": ".", "committed": True, "pushed": True, "error": None, **repo_rec}],
+        }
+        return item, built, wave_result
+
+    def test_pushed_item_rejected_when_verified_shas_has_only_other_sha(self):
+        import wave_scheduler as ws
+        my_sha = "a" * 40
+        other_sha = "b" * 40
+        for label, extra in (
+            ("other_verified_sha", {"verified_shas": [other_sha]}),
+            ("other_verified_sha_even_with_matching_sha", {"verified_shas": [other_sha], "sha": my_sha}),
+            ("empty_verified_shas", {"verified_shas": []}),
+            ("missing_sha_evidence", {}),
+        ):
+            with self.subTest(label):
+                item, built, wr = self._case(extra, commit_sha=my_sha)
+                self.assertEqual(ws._match_item_repo_ship(item, built, wr), (False, "resumed_pushed_not_verified"))
+                self.assertEqual(ws._build_items_shipped(wr, "fake", [item]), ([], []))
+
+    def test_pushed_item_rejected_when_sha_in_failed_or_deferred_shas(self):
+        import wave_scheduler as ws
+        my_sha = "a" * 40
+        for label, extra in (
+            ("failed_shas_only", {"failed_shas": [my_sha]}),
+            ("failed_shas_with_verified_shas", {"verified_shas": [my_sha], "failed_shas": [my_sha]}),
+            ("failed_shas_with_sha", {"sha": my_sha, "failed_shas": [my_sha]}),
+            ("deferred_shas_only", {"deferred_shas": [my_sha]}),
+            ("deferred_shas_with_verified_shas", {"verified_shas": [my_sha], "deferred_shas": [my_sha]}),
+            ("deferred_shas_with_sha", {"sha": my_sha, "deferred_shas": [my_sha]}),
+        ):
+            with self.subTest(label):
+                item, built, wr = self._case(extra, commit_sha=my_sha)
+                self.assertEqual(ws._match_item_repo_ship(item, built, wr), (False, "resumed_pushed_not_verified"))
+                self.assertEqual(ws._build_items_shipped(wr, "fake", [item]), ([], []))
+
+    def test_pushed_item_promoted_when_verified_shas_matches_and_not_failed_or_deferred(self):
+        import wave_scheduler as ws
+        my_sha = "a" * 40
+        other_sha = "b" * 40
+        for label, extra in (
+            ("verified_shas_match", {"verified_shas": [my_sha]}),
+            ("verified_shas_with_unrelated_failed_and_deferred", {
+                "verified_shas": [my_sha],
+                "failed_shas": [other_sha],
+                "deferred_shas": ["c" * 40],
+            }),
+            ("matching_sha_without_verified_shas", {"sha": my_sha}),
+        ):
+            with self.subTest(label):
+                item, built, wr = self._case(extra, commit_sha=my_sha)
+                self.assertEqual(ws._match_item_repo_ship(item, built, wr), (True, None))
+                items_shipped, shipped_slugs = ws._build_items_shipped(wr, "fake", [item])
+                self.assertEqual((shipped_slugs, [r["slug"] for r in items_shipped]), (["feat/pushed"], ["feat/pushed"]))
+
+
 if __name__ == "__main__":
     unittest.main()

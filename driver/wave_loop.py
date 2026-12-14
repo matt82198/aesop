@@ -2888,14 +2888,27 @@ def _ship_add_files(
     return files_to_add, None
 
 
+def _has_state_dir(state_dir: Any) -> bool:
+    if state_dir is None:
+        return False
+    try:
+        raw = os.fspath(state_dir)
+    except TypeError:
+        return False
+    if isinstance(raw, bytes):
+        return bool(raw.strip())
+    return isinstance(raw, str) and bool(raw.strip())
+
+
 def _persist_delivery_state(state_dir, repo_path, repo_items, state, commit_sha=None, ship_error=None, push_remote=None, remote_ref=None, head_ref=None, push_endpoints=None) -> bool:
-    all_ok = True
+    has_dir = _has_state_dir(state_dir)
+    all_ok = has_dir
     for _, item, ir in repo_items:
         vals = {k: (ir.get(k) if v is None else v) for k, v in (("commit_sha", commit_sha), ("head_ref", head_ref), ("push_remote", push_remote), ("remote_ref", remote_ref), ("push_endpoints", list(push_endpoints) if push_endpoints is not None else None))}
         ir.update({k: v for k, v in vals.items() if v is not None})
-        ok = not state_dir or bool(_write_journal_entry(state_dir, ir["slug"], state.lower(), {"verified": bool(ir.get("verified", True)), "testExit": ir.get("testExit", 0), "fingerprint": _item_fingerprint(item), "filesWritten": list(ir.get("filesWritten") or []), "delivery_state": state, "ship_error": ship_error, **vals}, repo=repo_path))
+        ok = has_dir and bool(_write_journal_entry(state_dir, ir["slug"], state.lower(), {"verified": bool(ir.get("verified", True)), "testExit": ir.get("testExit", 0), "fingerprint": _item_fingerprint(item), "filesWritten": list(ir.get("filesWritten") or []), "delivery_state": state, "ship_error": ship_error, **vals}, repo=repo_path))
         if not ok:
-            all_ok, ir["ship_error"] = False, "journal_write_failed"
+            all_ok, ir["ship_error"] = False, ("journal_write_failed" if has_dir else "state_dir_required")
             if state != "PUSHED": ir["delivery_state"] = state
         else:
             ir["delivery_state"] = state
@@ -3204,7 +3217,8 @@ def _ship_commit_and_push(
 
     commit_sha, head_ref, remote_name, push_urls, remote_ref, auto_track = _resolve_push_destination(repo_path, driver)
     if not commit_sha:
-        for _, _, ir in repo_items: ir["ship_error"] = "head_sha_unresolved"
+        if not _persist_delivery_state(state_dir, repo_path, repo_items, "COMMITTED", None, "head_sha_unresolved", None, None, head_ref=None, push_endpoints=[]):
+            return _ship_fail(repo_path, len(repo_items), None, "journal_write_failed")
         return _ship_fail(repo_path, len(repo_items), None, "head_sha_unresolved")
     if not head_ref:
         if not _persist_delivery_state(state_dir, repo_path, repo_items, "COMMITTED", commit_sha, "push_destination_unresolved", None, None, head_ref=None, push_endpoints=[]):
@@ -3230,6 +3244,11 @@ def _ship_one_repo(
     toplevel_error = _ship_check_repo_toplevel(repo_path, repo_items, driver)
     if toplevel_error is not None:
         return toplevel_error, []
+
+    if not _has_state_dir(state_dir):
+        for _, _, ir in repo_items:
+            ir["ship_error"] = "state_dir_required"
+        return _ship_fail(repo_path, len(repo_items), None, "state_dir_required", committed=False, pushed=False)
 
     total_items, committed_items, pushed_items = len(repo_items), [e for e in repo_items if e[2].get("delivery_state") == "COMMITTED"], [e for e in repo_items if e[2].get("delivery_state") in _PUSHED_STATES]
     repo_items = [e for e in repo_items if e[2].get("delivery_state") not in _PUSHED_STATES and e[2].get("delivery_state") != "COMMITTED"]

@@ -747,21 +747,34 @@ def _match_item_repo_ship(
         and isinstance(slug, str) and bool(slug) and slug in shipped_slugs
         and not wave_result.get("aborted")
     )
+    sha_rejected = has_valid_pushed and any(
+        _sha_in_field(rec, "failed_shas", commit_sha) or _sha_in_field(rec, "deferred_shas", commit_sha)
+        for rec in matches
+    )
+    has_verified_sha = (
+        has_valid_pushed
+        and not sha_rejected
+        and any(_sha_in_field(rec, "verified_shas", commit_sha) for rec in matches)
+    )
     err = next((str(rec["error"]) for rec in matches if rec.get("error")), None)
     has_unpushed = any(rec.get("pushed") is False for rec in matches)
     if err or has_unpushed:
-        if (
-            has_valid_pushed
-            and any(_sha_in_field(rec, "verified_shas", commit_sha) for rec in matches)
-            and not any(
-                _sha_in_field(rec, "failed_shas", commit_sha) or _sha_in_field(rec, "deferred_shas", commit_sha)
-                for rec in matches
-            )
-        ):
+        if has_verified_sha:
             return True, None
         return (False, err) if err else (False, "repository_not_pushed")
     if is_pushed:
-        return (True, None) if has_valid_pushed else (False, "resumed_pushed_not_verified")
+        has_non_error_sha = has_verified_sha or (
+            has_valid_pushed
+            and not sha_rejected
+            and any(
+                "verified_shas" not in rec
+                and rec.get("pushed") is True
+                and isinstance(rec.get("sha"), str)
+                and rec.get("sha") == commit_sha
+                for rec in matches
+            )
+        )
+        return (True, None) if has_non_error_sha else (False, "resumed_pushed_not_verified")
     return ((True, None) if all((rec.get("committed") is True) or (rec.get("no_changes") is True) for rec in matches) else (False, "repo_not_committed"))
 
 

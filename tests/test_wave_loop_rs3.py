@@ -1638,7 +1638,7 @@ class TestFinding2DeliveryStatesAndPushVerify(unittest.TestCase):
                 "aborted": False,
                 "built": [b1, b2],
                 "shipped": ["s2"],
-                "shipped_repos": [{"repo": str(repo_a), "committed": True, "pushed": True}],
+                "shipped_repos": [{"repo": str(repo_a), "committed": True, "pushed": True, "sha": sha, "verified_shas": [sha]}],
             }
             self.assertEqual(ws._match_item_repo_ship(item_s1, b1, wr), (False, "resumed_pushed_not_verified"))
             self.assertEqual(ws._match_item_repo_ship(item_s2, b2, wr), (True, None))
@@ -1863,7 +1863,7 @@ class TestFinding2DeliveryStatesAndPushVerify(unittest.TestCase):
             self.assertEqual((self._run(ClaudeCodeDriver(), [self._seed(sd, repo_dir, rr, "t9", ["m9.py"], "m=9\n")], sd, repo_dir).get("shipped"), self._git(bare_dir, "rev-parse", "refs/heads/side")), (["t9"], side_init))
         def _c3088():
             tmp, repo_dir, bare_dir, sd, rr, _, branch = self._fixture("f2-t10-"); hit = [False]; res1 = self._run(self._drv(lambda c: (hit.__setitem__(0, True), CommandResult(exit_code=128, stderr="t"))[1] if c.strip() == "git rev-parse HEAD" and not hit[0] else None), [self._seed(sd, repo_dir, rr, "t10", ["r1.py"], "r=1\n")], sd, repo_dir); r_unv = self._err(self._run(ClaudeCodeDriver(), [self._it(repo_dir, "t10", ["r1.py"])], sd, repo_dir)); self._git(repo_dir, "push", "origin", f"HEAD:refs/heads/{branch}")
-            self.assertEqual((res1.get("shipped"), self._err(res1), _load_journal_state(str(sd))[(rr, "t10")].get("delivery_state"), r_unv, self._run(ClaudeCodeDriver(), [self._it(repo_dir, "t10", ["r1.py"])], sd, repo_dir).get("shipped")), (None, "head_sha_unresolved", None, "unverified_local_head", ["t10"]))
+            self.assertEqual((res1.get("shipped"), self._err(res1), _load_journal_state(str(sd))[(rr, "t10")].get("delivery_state"), r_unv, self._run(ClaudeCodeDriver(), [self._it(repo_dir, "t10", ["r1.py"])], sd, repo_dir).get("shipped")), (None, "head_sha_unresolved", "COMMITTED", "committed_recovery_deferred", None))
         def _c2907():
             tmp, repo_dir, bare_dir, sd, rr, _, branch = self._fixture("f2-t11-"); self._git(repo_dir, "config", "remote.origin.push", f"{branch}:"); cmds = []; e_bad = self._err(self._run(self._drv(lambda c: cmds.append(c)), [self._seed(sd, repo_dir, rr, "t11b", ["bad.py"], "b=1\n")], sd, repo_dir)); self._git(repo_dir, "config", "remote.origin.push", "feat/sub:pub/feat/sub"); self._git(repo_dir, "checkout", "-b", "feat/sub")
             self.assertEqual((e_bad, any(c.strip().startswith("git push") for c in cmds), self._run(ClaudeCodeDriver(), [self._seed(sd, repo_dir, rr, "t11", ["sl.py"], "s=1\n")], sd, repo_dir).get("shipped"), self._git(bare_dir, "rev-parse", "refs/heads/pub/feat/sub")), ("push_destination_unresolved", False, ["t11"], self._git(repo_dir, "rev-parse", "HEAD")))
@@ -2190,9 +2190,18 @@ class TestFinding2DeliveryStatesAndPushVerify(unittest.TestCase):
             res = self._run(drv, [self._seed(sd, repo_dir, rr, "unres-item", ["u.py"], "u = 1\n")], sd, repo_dir)
             sr = (res.get("shipped_repos") or [{}])[0]
             self.assertIsNone(res.get("shipped"))
+            self.assertIs(sr.get("committed"), True)
+            self.assertIs(sr.get("pushed"), False)
+            self.assertEqual(sr.get("delivery_state"), "COMMITTED")
             self.assertEqual(sr.get("error"), "head_sha_unresolved")
             self.assertIsNone(sr.get("sha"))
-            self.assertIsNone(_load_journal_state(str(sd))[(rr, "unres-item")].get("delivery_state"))
+            b = res["built"][0]
+            self.assertEqual(b.get("delivery_state"), "COMMITTED")
+            self.assertEqual(b.get("ship_error"), "head_sha_unresolved")
+            j = _load_journal_state(str(sd))[(rr, "unres-item")]
+            self.assertEqual(j.get("delivery_state"), "COMMITTED")
+            self.assertEqual(j.get("ship_error"), "head_sha_unresolved")
+            self.assertIsNone(j.get("commit_sha"))
 
 
 class TestResultToReportShipState(unittest.TestCase):
@@ -2391,6 +2400,227 @@ class TestAdversarialReviewJournalParity(unittest.TestCase):
         self.assertFalse(entry["verified"])
         self.assertEqual(entry["delivery_state"], "BUILT")
         self.assertEqual(entry["error"], "dispatch boom 2")
+
+
+class TestHeadShaUnresolvedPersistence(unittest.TestCase):
+    """P1: failed rev-parse after git commit must persist COMMITTED + head_sha_unresolved."""
+
+    def _make_repo_items(self, tmp):
+        item = {
+            "slug": "unres-sha-item",
+            "ownsFiles": ["a.py"],
+            "prompt": "fix bug",
+            "testCmd": "exit 0",
+            "workDir": str(tmp),
+        }
+        item_result = {
+            "slug": "unres-sha-item",
+            "verified": True,
+            "delivery_state": "VERIFIED",
+            "filesWritten": ["a.py"],
+            "testExit": 0,
+        }
+        return [(0, item, item_result)], item, item_result
+
+    def _rev_parse_fail_driver(self):
+        class RevParseFailDriver(DispatchingFakeDriver):
+            def run_command(self, command, cwd=None, shell=None):
+                if command.strip() == "git rev-parse HEAD":
+                    return CommandResult(exit_code=128, stderr="fatal: ambiguous argument 'HEAD'")
+                if command.strip() == "git symbolic-ref --quiet HEAD":
+                    return CommandResult(exit_code=0, stdout="refs/heads/main\n")
+                return CommandResult(exit_code=0, stdout="OK")
+
+        return RevParseFailDriver()
+
+    def test_rev_parse_failure_persists_committed_and_blocks_promotion(self):
+        tmp = Path(tempfile.mkdtemp(dir=_MODULE_TMP, prefix="unres-sha-"))
+        sd = tmp / "state"
+        sd.mkdir()
+        repo_path = str(tmp.resolve())
+        repo_items, _, ir = self._make_repo_items(tmp)
+
+        rec, shipped = wave_loop._ship_commit_and_push(
+            repo_path, repo_items, self._rev_parse_fail_driver(), state_dir=str(sd)
+        )
+
+        self.assertEqual(shipped, [])
+        self.assertIs(rec["committed"], True)
+        self.assertIs(rec["pushed"], False)
+        self.assertEqual(rec["delivery_state"], "COMMITTED")
+        self.assertIsNone(rec["sha"])
+        self.assertEqual(rec["error"], "head_sha_unresolved")
+
+        self.assertEqual(ir["delivery_state"], "COMMITTED")
+        self.assertEqual(ir["ship_error"], "head_sha_unresolved")
+
+        entry = _load_journal_state(str(sd))[(repo_path, "unres-sha-item")]
+        self.assertEqual(entry["phase"], "committed")
+        self.assertEqual(entry["delivery_state"], "COMMITTED")
+        self.assertEqual(entry["ship_error"], "head_sha_unresolved")
+        self.assertIsNone(entry["commit_sha"])
+        self.assertIsNone(entry["head_ref"])
+        self.assertEqual(entry["push_endpoints"], [])
+
+    def test_rev_parse_failure_journal_write_failed(self):
+        tmp = Path(tempfile.mkdtemp(dir=_MODULE_TMP, prefix="unres-jwf-"))
+        sd = tmp / "state"
+        sd.mkdir()
+        repo_path = str(tmp.resolve())
+        repo_items, _, ir = self._make_repo_items(tmp)
+
+        with mock.patch.object(wave_loop, "_write_journal_entry", return_value=False):
+            rec, shipped = wave_loop._ship_commit_and_push(
+                repo_path, repo_items, self._rev_parse_fail_driver(), state_dir=str(sd)
+            )
+
+        self.assertEqual(shipped, [])
+        self.assertIs(rec["committed"], True)
+        self.assertIs(rec["pushed"], False)
+        self.assertEqual(rec["delivery_state"], "COMMITTED")
+        self.assertIsNone(rec["sha"])
+        self.assertEqual(rec["error"], "journal_write_failed")
+        self.assertEqual(ir["delivery_state"], "COMMITTED")
+        self.assertEqual(ir["ship_error"], "journal_write_failed")
+
+    def test_recover_committed_items_blocks_unresolved_sha_without_crashing(self):
+        tmp = Path(tempfile.mkdtemp(dir=_MODULE_TMP, prefix="unres-rec-"))
+        sd = tmp / "state"
+        sd.mkdir()
+        repo_path = str(tmp.resolve())
+        repo_items, _, ir = self._make_repo_items(tmp)
+        ir["delivery_state"] = "COMMITTED"
+        ir["commit_sha"] = None
+        ir["head_ref"] = None
+        ir["push_endpoints"] = []
+        ir["ship_error"] = "head_sha_unresolved"
+
+        rec, recovered = wave_loop._recover_committed_items(
+            repo_path, repo_items, DispatchingFakeDriver(), state_dir=str(sd), total_count=1
+        )
+
+        self.assertEqual(recovered, [])
+        self.assertIs(rec["committed"], True)
+        self.assertIs(rec["pushed"], False)
+        self.assertEqual(rec["delivery_state"], "COMMITTED")
+        self.assertEqual(rec["error"], "committed_recovery_deferred")
+        self.assertEqual(rec["deferred_shas"], [])
+        self.assertEqual(ir["delivery_state"], "COMMITTED")
+        self.assertEqual(ir["ship_error"], "committed_recovery_deferred")
+        entry = _load_journal_state(str(sd))[(repo_path, "unres-sha-item")]
+        self.assertEqual(entry["delivery_state"], "COMMITTED")
+        self.assertEqual(entry["ship_error"], "committed_recovery_deferred")
+        self.assertIsNone(entry["commit_sha"])
+
+
+class TestShipStateDirRequiredFailClosed(unittest.TestCase):
+    """P1 (#1623 ac634ba8): shipping without a valid state_dir must fail closed."""
+
+    def test_persist_delivery_state_fails_closed_when_state_dir_missing_or_blank(self):
+        for bad_state_dir in (None, "", "   ", "\t\n"):
+            item = {
+                "slug": "p1-persist",
+                "ownsFiles": ["a.py"],
+                "prompt": "p",
+                "testCmd": "exit 0",
+            }
+            ir = {
+                "slug": "p1-persist",
+                "verified": True,
+                "filesWritten": ["a.py"],
+                "testExit": 0,
+                "delivery_state": "VERIFIED",
+            }
+            ok = wave_loop._persist_delivery_state(
+                bad_state_dir,
+                "/tmp/repo",
+                [(0, item, ir)],
+                "PUSHED",
+                commit_sha="a" * 40,
+                push_remote="origin",
+                remote_ref="refs/heads/main",
+                head_ref="refs/heads/main",
+                push_endpoints=["https://example.com/repo.git"],
+            )
+            self.assertFalse(ok, f"state_dir={bad_state_dir!r} must fail closed")
+            self.assertEqual(ir.get("ship_error"), "state_dir_required")
+            self.assertNotEqual(ir.get("delivery_state"), "PUSHED")
+
+    def test_ship_one_repo_fails_closed_when_state_dir_missing_or_blank(self):
+        tmp = Path(tempfile.mkdtemp(dir=_MODULE_TMP, prefix="p1-ship-"))
+        repo_dir = tmp / "repo"
+        repo_dir.mkdir()
+        repo_resolved = str(repo_dir.resolve())
+
+        for bad_state_dir in (None, "", "   "):
+            driver = ShipFakeDriver(repo_resolved)
+            item = {
+                "slug": "p1-ship-item",
+                "ownsFiles": ["x.py"],
+                "prompt": "p",
+                "testCmd": "exit 0",
+                "workDir": str(repo_dir),
+            }
+            ir = {
+                "slug": "p1-ship-item",
+                "verified": True,
+                "filesWritten": ["x.py"],
+                "testExit": 0,
+                "delivery_state": "VERIFIED",
+            }
+            res, shipped = wave_loop._ship_one_repo(
+                repo_resolved, [(0, item, ir)], driver, state_dir=bad_state_dir
+            )
+            self.assertEqual(shipped, [], f"state_dir={bad_state_dir!r} must not ship")
+            self.assertFalse(res.get("committed"))
+            self.assertFalse(res.get("pushed"))
+            self.assertEqual(res.get("error"), "state_dir_required")
+            self.assertEqual(ir.get("ship_error"), "state_dir_required")
+            self.assertNotEqual(ir.get("delivery_state"), "PUSHED")
+            self.assertFalse(
+                any(
+                    cmd.startswith(("git add", "git commit", "git push"))
+                    for cmd in driver.commands
+                ),
+                f"git mutation ran without state_dir={bad_state_dir!r}: {driver.commands}",
+            )
+
+    def test_run_wave_ship_with_none_or_empty_state_dir_fails_closed(self):
+        for idx, bad_state_dir in enumerate((None, "")):
+            tmp = Path(tempfile.mkdtemp(dir=_MODULE_TMP, prefix=f"p1-wave-{idx}-"))
+            repo_dir = tmp / "repo"
+            repo_dir.mkdir()
+            repo_resolved = str(repo_dir.resolve())
+            driver = ShipFakeDriver(repo_resolved)
+            item = {
+                "slug": f"p1-wave-item-{idx}",
+                "ownsFiles": ["x.py"],
+                "prompt": "p",
+                "testCmd": "exit 0",
+                "workDir": str(repo_dir),
+            }
+            result = run_wave(
+                driver,
+                {"items": [item]},
+                state_dir=bad_state_dir,
+                git={"expectTopLevel": str(repo_dir)},
+            )
+            self.assertFalse(result.get("shipped"), f"state_dir={bad_state_dir!r}")
+            shipped_repos = result.get("shipped_repos") or []
+            self.assertEqual(len(shipped_repos), 1)
+            self.assertFalse(shipped_repos[0].get("committed"))
+            self.assertFalse(shipped_repos[0].get("pushed"))
+            self.assertEqual(shipped_repos[0].get("error"), "state_dir_required")
+            built = result["built"][0]
+            self.assertEqual(built.get("ship_error"), "state_dir_required")
+            self.assertNotEqual(built.get("delivery_state"), "PUSHED")
+            self.assertFalse(
+                any(
+                    cmd.startswith(("git add", "git commit", "git push"))
+                    for cmd in driver.commands
+                ),
+                f"git mutation ran without state_dir={bad_state_dir!r}: {driver.commands}",
+            )
 
 
 if __name__ == "__main__":

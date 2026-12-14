@@ -494,10 +494,11 @@ class TestOrchestratorSeatLive(unittest.TestCase):
         honest decision_failed record."""
         backend = FakeOrchestratorBackend([])  # exhausted -> raises -> retries
         with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / "state"
             result = run_wave(
                 ShipCapableFakeDriver(),
                 _one_item_manifest(td),
-                state_dir=None,
+                state_dir=str(state_dir),
                 git={"expectTopLevel": str(REPO)},
                 orchestrator_backend=backend,
             )
@@ -513,10 +514,11 @@ class TestOrchestratorSeatLive(unittest.TestCase):
     def test_escalate_ships_with_honest_record(self):
         backend = FakeOrchestratorBackend([_ESCALATE_DECISION])
         with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / "state"
             result = run_wave(
                 ShipCapableFakeDriver(),
                 _one_item_manifest(td),
-                state_dir=None,
+                state_dir=str(state_dir),
                 git={"expectTopLevel": str(REPO)},
                 orchestrator_backend=backend,
             )
