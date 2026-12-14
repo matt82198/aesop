@@ -135,31 +135,34 @@ function enqueueAndWaitForAnswer({ enqueue, answerFile, answersDir, deadlineMs, 
   });
 }
 
-function defaultDetectParentCommandLine(remainingMs) {
+export function defaultDetectParentCommandLine(
+  remainingMs,
+  { platform = process.platform, ppid = process.ppid, readFile = readFileSync, execFile = execFileSync } = {},
+) {
   const lines = [];
   try {
-    if (process.platform === 'linux') {
-      let pid = process.ppid;
-      for (let i = 0; i < 6 && pid > 1; i += 1) {
+    if (platform === 'linux') {
+      let pid = ppid;
+      for (let i = 0; i < 6 && pid >= 1; i += 1) {
         // Quote each argv entry for the scope tokenizer, including embedded quotes and newlines.
-        const rawCmd = readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+        const rawCmd = readFile(`/proc/${pid}/cmdline`, 'utf8');
         if (rawCmd) lines.push(rawCmd.replace(/\0$/, '').split('\0').map(arg => JSON.stringify(arg)).join(' '));
-        const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+        const stat = readFile(`/proc/${pid}/stat`, 'utf8');
         const rparen = stat.lastIndexOf(')');
         const fields = rparen >= 0 ? stat.slice(rparen + 2).split(' ') : [];
         const nextPid = Number(fields[1]);
-        if (!Number.isInteger(nextPid) || nextPid <= 1 || nextPid === pid) break;
+        if (pid === 1 || !Number.isInteger(nextPid) || nextPid < 1 || nextPid === pid) break;
         pid = nextPid;
       }
     }
-    if (process.platform === 'darwin') {
+    if (platform === 'darwin') {
       // Share half the remaining budget across all ancestors, leaving time to queue.
       const lookupDeadline = Date.now() + Math.floor(remainingMs / 2);
-      let pid = process.ppid;
-      for (let i = 0; i < 6 && pid > 1; i += 1) {
+      let pid = ppid;
+      for (let i = 0; i < 6 && pid >= 1; i += 1) {
         const timeout = Math.min(1500, lookupDeadline - Date.now());
         if (timeout <= 0) break;
-        const out = execFileSync('ps', ['-o', 'ppid=,args=', '-p', String(pid)], {
+        const out = execFile('ps', ['-o', 'ppid=,args=', '-p', String(pid)], {
           encoding: 'utf8',
           timeout,
         }).trim();
@@ -167,17 +170,17 @@ function defaultDetectParentCommandLine(remainingMs) {
         if (!m) break;
         lines.push(m[2].trim());
         const nextPid = Number(m[1]);
-        if (!Number.isInteger(nextPid) || nextPid <= 1 || nextPid === pid) break;
+        if (pid === 1 || !Number.isInteger(nextPid) || nextPid < 1 || nextPid === pid) break;
         pid = nextPid;
       }
     }
-    if (process.platform === 'win32') {
+    if (platform === 'win32') {
       // Reserve at least half the remaining time for the queue and answer.
       // A zero execFileSync timeout would disable the limit entirely.
       const timeout = Math.min(2500, Math.floor(remainingMs / 2));
       if (timeout <= 0) return '';
       const script = [
-        `$p = ${process.ppid};`,
+        `$p = ${ppid};`,
         '$out = @();',
         'for ($i = 0; $i -lt 6 -and $p -gt 0; $i++) {',
         '  $pr = Get-CimInstance Win32_Process -Filter "ProcessId=$p" -ErrorAction SilentlyContinue;',
@@ -188,7 +191,7 @@ function defaultDetectParentCommandLine(remainingMs) {
         '};',
         'ConvertTo-Json -InputObject $out -Compress',
       ].join(' ');
-      const result = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+      const result = execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
         encoding: 'utf8',
         timeout,
         windowsHide: true,

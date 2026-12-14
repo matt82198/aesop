@@ -14,12 +14,17 @@ import {
   approvalRequestDigest,
   enqueueApprovalRequest,
   formatRequestSummary,
+  isHeadlessAgyCommandLine,
   listPendingApprovals,
   normalizeHookPayload,
   resolveApprovalRequest,
 } from '../chat/agy_approvals.mjs';
 import { displayedApprovalRows, renderFrame } from '../chat/render.mjs';
-import { isHookMainModule, runApprovalHook } from '../chat/agy_approval_hook.mjs';
+import {
+  defaultDetectParentCommandLine,
+  isHookMainModule,
+  runApprovalHook,
+} from '../chat/agy_approval_hook.mjs';
 import {
   HOOK_SCRIPT, isolatedHookEnv, signer, otherSigner, verifier,
   freshDir,
@@ -519,4 +524,93 @@ test('Darwin ps calls share one deadline and stop before consuming the approval 
   assert.deepEqual(result.stderr.match(/ps:\d+/g), ['ps:500', 'ps:200']);
   assert.equal(result.json?.decision, 'deny');
   assert.equal(readAuditEntries(dir)[0]?.source, 'timeout');
+});
+
+test('Linux direct parent ppid === 1 inspects PID 1 and detects headless agy', () => {
+  const reads = [];
+  const proc = {
+    '/proc/1/cmdline': 'agy\0-p\0hello\0',
+    '/proc/1/stat': '1 (agy) S 0 1 1 0 -1 4194560 0 0 0 0',
+  };
+  const lines = defaultDetectParentCommandLine(2000, {
+    platform: 'linux',
+    ppid: 1,
+    readFile: (path) => {
+      reads.push(path);
+      if (!(path in proc)) throw Object.assign(new Error(`ENOENT: ${path}`), { code: 'ENOENT' });
+      return proc[path];
+    },
+  });
+  assert.deepEqual(lines, ['"agy" "-p" "hello"']);
+  assert.equal(isHeadlessAgyCommandLine(lines), true);
+  assert.deepEqual(reads, ['/proc/1/cmdline', '/proc/1/stat']);
+});
+
+test('Linux shell wrapper under PID 1 traverses to PID 1, stops cleanly, and detects headless agy', () => {
+  const reads = [];
+  const proc = {
+    '/proc/42/cmdline': '/bin/sh\0-c\0hook\0',
+    '/proc/42/stat': '42 (sh) S 1 1 1 0 -1 4194560 0 0 0 0',
+    '/proc/1/cmdline': 'agy\0-p\0run\0',
+    '/proc/1/stat': '1 (agy) S 0 1 1 0 -1 4194560 0 0 0 0',
+  };
+  const lines = defaultDetectParentCommandLine(2000, {
+    platform: 'linux',
+    ppid: 42,
+    readFile: (path) => {
+      reads.push(path);
+      if (!(path in proc)) throw Object.assign(new Error(`ENOENT: ${path}`), { code: 'ENOENT' });
+      return proc[path];
+    },
+  });
+  assert.deepEqual(lines, ['"/bin/sh" "-c" "hook"', '"agy" "-p" "run"']);
+  assert.equal(isHeadlessAgyCommandLine(lines), true);
+  assert.deepEqual(reads, [
+    '/proc/42/cmdline',
+    '/proc/42/stat',
+    '/proc/1/cmdline',
+    '/proc/1/stat',
+  ]);
+});
+
+test('Linux non-headless PID 1 inspects PID 1 once, stops cleanly, and returns false', () => {
+  const reads = [];
+  const proc = {
+    '/proc/1/cmdline': '/sbin/init\0',
+    '/proc/1/stat': '1 (init) S 0 1 1 0 -1 4194560 0 0 0 0',
+  };
+  const lines = defaultDetectParentCommandLine(2000, {
+    platform: 'linux',
+    ppid: 1,
+    readFile: (path) => {
+      reads.push(path);
+      if (!(path in proc)) throw Object.assign(new Error(`ENOENT: ${path}`), { code: 'ENOENT' });
+      return proc[path];
+    },
+  });
+  assert.deepEqual(lines, ['"/sbin/init"']);
+  assert.equal(isHeadlessAgyCommandLine(lines), false);
+  assert.deepEqual(reads, ['/proc/1/cmdline', '/proc/1/stat']);
+});
+
+test('Darwin ps path reaching PID 1 inspects PID 1, stops cleanly, and detects headless agy', () => {
+  const queriedPids = [];
+  const psTable = {
+    '42': '1 /bin/sh -c hook\n',
+    '1': '0 agy -p hello\n',
+  };
+  const lines = defaultDetectParentCommandLine(2000, {
+    platform: 'darwin',
+    ppid: 42,
+    execFile: (cmd, args) => {
+      assert.equal(cmd, 'ps');
+      const pid = args.at(-1);
+      queriedPids.push(pid);
+      if (!(pid in psTable)) throw new Error(`unexpected pid ${pid}`);
+      return psTable[pid];
+    },
+  });
+  assert.deepEqual(lines, ['/bin/sh -c hook', 'agy -p hello']);
+  assert.equal(isHeadlessAgyCommandLine(lines), true);
+  assert.deepEqual(queriedPids, ['42', '1']);
 });
