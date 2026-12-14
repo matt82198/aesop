@@ -18,7 +18,7 @@ See [HOW-THE-LOOP-WORKS.md](HOW-THE-LOOP-WORKS.md) for a concrete walkthrough.
 
 ## Dispatch Model: Cheap Subagents + Lean Orchestrator
 
-Aesop's superpower is **Haiku-first dispatch**: spawn 5–8 cheap Haiku subagents in parallel, not serial Opus.
+In a [buildsystem wave](../skills/buildsystem/SKILL.md), the orchestrator dispatches 3–8 Haiku agents in parallel. Each gets its own worktree and task brief.
 
 ### The rule: Subagents are ALWAYS cheap tier
 
@@ -80,13 +80,11 @@ Every push is gated by the pre-push hook, which enforces:
 
 ### Branch discipline
 
-- **Feature branches only**: Never push directly to `main` or `master`
-- **Naming**: All branches must be `feature/*` or `fix/*`
-- **Consequence**: Attempt to push to main is rejected locally
+The hook rejects pushes targeting `refs/heads/main` or `refs/heads/master`. Other branch names can use any prefix, including `feature/` and `fix/`.
 
 ### Secret scanning
 
-- **Pre-push check**: `tools/secret_scan.py` scans staged files for detected credentials (API keys, tokens, passwords)
+- **Pre-push check**: `tools/secret_scan.py --range` scans outgoing commits for credentials (API keys, tokens, passwords).
 - **Blocks on detection**: Push fails if credentials are found
 - **No bypass**: `--no-verify` skips the hook but is not recommended (use GitHub branch protection for real enforcement)
 
@@ -140,7 +138,7 @@ See [GOVERNANCE.md](GOVERNANCE.md) for single-instance loops, inbox patterns, an
 
 - **Daemons emit heartbeats** every cycle (even on error)
 - **Logs are append-only** with timestamps
-- **Hung agents**: Watchdog detects stalls >200s and respawns (max 3 retries)
+- **Hung agents**: After five minutes without a heartbeat, the orchestrator inspects the transcript. At ten minutes without a heartbeat it treats the agent as stalled, stops it and reports the failure. It may retry the work item up to twice.
 - **Orchestrator briefs user** while delegating to agents (never idle)
 
 ### The pride bar

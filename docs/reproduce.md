@@ -4,18 +4,18 @@ This document explains how to reproduce the project's claims from a clean checko
 
 ## Quick Start: One-Command Verification
 
-Run the verification suite with automatic context detection:
+From the root of an Aesop checkout, run its CLI directly:
 
 ```bash
-aesop reproduce
+node bin/cli.js reproduce
 ```
 
-This command automatically detects your context (repository checkout or installed package) and runs the appropriate test suite:
+With the npm package installed on PATH, use `aesop reproduce`. The CLI inspects its own package root to select the suite.
 
-- **Repository checkout**: Runs the full test suite (Node syntax, shell syntax, Node tests, Python tests, benchmark, browser proofs)
+- **Repository checkout**: Checks Node and shell syntax, runs Node, shell, React component and Python tests, then runs the offline benchmark.
 - **Installed package**: Runs shipped self-checks (preflight checks, health score, secret-scan selftest, packaging assertions)
 
-Output includes per-step timing and a clear pass/fail summary. Exit code 0 = all checks passed.
+The output lists each step as `PASS`, `SKIP` or `FAIL` with its timing. Exit code 0 means no step reported failure. A `SKIP` row identifies a check that did not run.
 
 ## Overview
 
@@ -23,15 +23,15 @@ The Aesop project includes:
 1. **Full test suites** (Node.js + Python) that verify core functionality
 2. **An offline benchmark scorer** that proves the benchmark scoring logic works correctly
 
-Both can be reproduced entirely offline, without API keys or external dependencies, from any clean clone of the repository.
+The mock benchmark runs offline without model API keys. A clean checkout needs Node and Python test dependencies. Installing them can require network access.
 
 ## Reproducing from a Clean Clone
 
 ### Prerequisites
 
-- **Node.js**: 18 or later
+- **Node.js**: use the version in [`.nvmrc`](../.nvmrc) for the test suites
 - **Python**: 3.12 or later
-- **Git**: any recent version
+- **Git** and **Bash** on PATH
 
 ### Steps
 
@@ -47,12 +47,13 @@ Both can be reproduced entirely offline, without API keys or external dependenci
    python --version
    ```
 
-3. Install Node.js dependencies:
+3. Install the Node and Python test dependencies in the checkout. Use the Python environment that will run discovery.
    ```bash
    npm ci
+   python -m pip install -r requirements-ci.txt
    ```
 
-4. Run the full test suite (Python + Node.js):
+4. Run the Node and Python suites:
    ```bash
    # Run Node.js tests
    npm run test:node
@@ -70,18 +71,18 @@ Both can be reproduced entirely offline, without API keys or external dependenci
    python tools/bench_runner.py --runner mock
    ```
 
-## CI Equivalence: aesop reproduce vs. GitHub Actions
+## Local and GitHub Actions verification
 
-The `aesop reproduce` command mirrors `.github/workflows/reproduce.yml` for local execution.
+Local repo mode and `.github/workflows/reproduce.yml` both exercise the language suites and the mock benchmark. The workflow also runs Playwright browser proofs.
 
 ### GitHub Actions Workflow (`reproduce.yml`)
 
 The `reproduce` workflow in GitHub Actions automates testing:
 
 1. **Fresh checkout**: Uses a clean clone (no state reuse from other CI jobs)
-2. **Syntax checks**: Validates all Node.js (.mjs) and shell scripts (.sh)
+2. **Syntax checks**: Checks tracked `.sh` scripts with Bash and tracked `.mjs` files with Node, excluding `*.template.mjs` workflow templates from the Node check.
 3. **Node.js tests**: Runs the full test suite with `npm run test:node`
-4. **Python tests**: Runs the full test suite with `python -m unittest discover`
+4. **Python tests**: Selects Git-tracked `tests/test_*.py` modules, imports them and loads their tests with `unittest.TestLoader`.
 5. **Benchmark scorer**: Proves the offline mock benchmark reproduces (no external API calls)
 6. **Browser proofs**: Validates UI components with Playwright
 
@@ -91,24 +92,24 @@ The workflow is triggered:
 
 ### Local Reproduction
 
-To run the same tests locally from a clean clone:
+From the checkout root after installing the dependencies above:
 
 ```bash
-aesop reproduce
+node bin/cli.js reproduce
 ```
 
-This produces the same verification steps and provides immediate feedback before pushing.
+Local repo mode uses `unittest discover` for Python and Vitest for React components. Look at the `reproduce` workflow results for the Playwright browser proofs.
 
 ## What Is and Isn't Reproduced
 
-### Reproduced (offline, no API keys needed)
+### Covered by the local suite
 
-- ✓ All committed test suites (correctness, integration, governance)
+- ✓ Node, shell and Python suites, plus React component tests when their prerequisites are present
 - ✓ The benchmark **scorer logic** (matching, scoring, reporting)
 - ✓ The benchmark **mock runner** (deterministic offline accuracy score)
 - ✓ The committed benchmark files (`bench/tasks.jsonl`, `bench/ground_truth.jsonl`)
 
-### Not Reproduced (requires external APIs)
+### Outside the local suite
 
 - ✗ A real multi-model benchmark (calling Claude API, OpenAI, etc.)
 - ✗ The dashboard browser tests (Playwright, requires UI setup)

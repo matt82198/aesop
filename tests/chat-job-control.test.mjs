@@ -958,3 +958,106 @@ test('a probe that says alive and early is NOT enough on its own: the owner hand
   assert.equal(outcome.identity, 'unconfirmed');
   assert.equal(outcome.reason, 'owner-gone');
 });
+
+test('Windows real-probe clockSkewMs confirms owned child within skew, rejects beyond/unowned, and fails closed on invalid override', async () => {
+  const jc = await load();
+  assert.equal(jc.WINDOWS_CLOCK_SKEW_MS, 20);
+  assert.equal(jc.resolveConfirmClockSkewMs({ probeAll: jc.defaultProbeAll, platform: 'win32' }), jc.WINDOWS_CLOCK_SKEW_MS);
+  assert.equal(jc.resolveConfirmClockSkewMs({ probeAll: jc.defaultProbeAll, platform: 'linux' }), 0);
+  assert.equal(jc.resolveConfirmClockSkewMs({ probeAll: jc.defaultProbeAll, platform: 'darwin' }), 0);
+  assert.equal(jc.resolveConfirmClockSkewMs({ probeAll: () => {}, platform: 'win32' }), 0);
+  for (const valid of [0, 10, 20]) {
+    assert.equal(jc.resolveConfirmClockSkewMs({ probeAll: jc.defaultProbeAll, platform: 'win32', clockSkewMs: valid }), valid);
+  }
+  for (const invalid of [-1, Number.NaN, Number.POSITIVE_INFINITY, '20', null]) {
+    assert.throws(
+      () => jc.resolveConfirmClockSkewMs({ probeAll: jc.defaultProbeAll, platform: 'win32', clockSkewMs: invalid }),
+      RangeError,
+    );
+    assert.throws(
+      () => jc.decideIdentity(alive(isoAt(T0 + 8))(), { began: T0, owned, clockSkewMs: invalid }),
+      RangeError,
+    );
+  }
+
+  for (const delta of [0, 8, 16, jc.WINDOWS_CLOCK_SKEW_MS]) {
+    const ok = jc.decideIdentity(alive(isoAt(T0 + delta))(), { began: T0, owned, clockSkewMs: jc.WINDOWS_CLOCK_SKEW_MS });
+    assert.equal(ok.identity, 'confirmed');
+  }
+  const tooLate = jc.decideIdentity(alive(isoAt(T0 + jc.WINDOWS_CLOCK_SKEW_MS + 1))(), { began: T0, owned, clockSkewMs: jc.WINDOWS_CLOCK_SKEW_MS });
+  assert.deepEqual([tooLate.identity, tooLate.reason], ['unconfirmed', 'started-after-registration']);
+  const reused = jc.decideIdentity(alive(isoAt(T0 + 8))(), { began: T0, owned: () => false, clockSkewMs: jc.WINDOWS_CLOCK_SKEW_MS });
+  assert.deepEqual([reused.identity, reused.reason], ['unconfirmed', 'owner-gone']);
+});
+
+test('Windows single clock allowance: live Date.now registration ignores performance.now drift, avoids fractional-tick false precision, and register forwards clockSkewMs', async () => {
+  const jc = await load();
+  const file = join(tmp(), 'jobs-single-allowance.jsonl');
+  const liveJob = jc.registerPending(
+    { pid: 4243, kind: 'agy', logFile: 'x', startedAt: Date.now(), title: 'live-clock-no-false-precision' },
+    { file },
+  );
+  assert.equal(liveJob.registeredAtPrecise, undefined);
+  const originalNow = globalThis.performance.now;
+  const originalOrigin = globalThis.performance.timeOrigin;
+  const restorePerf = () => {
+    Object.defineProperty(globalThis.performance, 'now', { value: originalNow, configurable: true });
+    Object.defineProperty(globalThis.performance, 'timeOrigin', { value: originalOrigin, configurable: true });
+  };
+  const realDateNow = Date.now;
+  try {
+    // Backward wall-clock step: Date.now() is T0 while startup-anchored performance.timeOrigin + performance.now()
+    // stays 14.2ms ahead. registerPending must record live Date.now() (T0) and never mark registeredAtPrecise: true
+    // (even on a fractional 15.625ms coarse NTFS tick), so confirm() applies WINDOWS_CLOCK_SKEW_MS exactly once.
+    Date.now = () => T0;
+    Object.defineProperty(globalThis.performance, 'timeOrigin', { value: T0, configurable: true });
+    Object.defineProperty(globalThis.performance, 'now', { value: () => 14.2, configurable: true });
+    const job = jc.registerPending(
+      { pid: 4244, kind: 'agy', logFile: 'x', startedAt: T0, title: 'live-date-now' },
+      { file },
+    );
+    assert.equal(job.registeredAt, T0);
+    assert.equal(job.registeredAtPrecise, undefined);
+    const skew = jc.resolveConfirmClockSkewMs({ probeAll: jc.defaultProbeAll, platform: 'win32' });
+    assert.equal(skew, jc.WINDOWS_CLOCK_SKEW_MS);
+    const within = await jc.confirm(job.id, { file, probeAll: batch(alive(isoAt(T0 + 8))), now: () => T0, stillOwned: owned, clockSkewMs: skew });
+    assert.equal(within.identity, 'confirmed');
+
+    const job2 = jc.registerPending(
+      { pid: 4245, kind: 'agy', logFile: 'x', startedAt: T0, title: 'single-allowance-cap' },
+      { file },
+    );
+    const beyond = await jc.confirm(job2.id, { file, probeAll: batch(alive(isoAt(T0 + jc.WINDOWS_CLOCK_SKEW_MS + 1))), now: () => T0, stillOwned: owned, clockSkewMs: skew });
+    assert.deepEqual([beyond.identity, beyond.reason], ['unconfirmed', 'started-after-registration']);
+
+    // register() forwards clockSkewMs to confirm() identically to registerPending() + confirm().
+    const regFile = join(tmp(), 'jobs-register-skew.jsonl');
+    const regOk = await jc.register(
+      { pid: 4247, kind: 'agy', logFile: 'x', startedAt: T0, title: 'register-skew-ok' },
+      { file: regFile, probeAll: batch(alive(isoAt(T0 + 8))), now: () => T0, stillOwned: owned, clockSkewMs: 10 },
+    );
+    assert.equal(regOk.identity, 'confirmed');
+    const regLate = await jc.register(
+      { pid: 4248, kind: 'agy', logFile: 'x', startedAt: T0, title: 'register-skew-late' },
+      { file: regFile, probeAll: batch(alive(isoAt(T0 + 11))), now: () => T0, stillOwned: owned, clockSkewMs: 10 },
+    );
+    assert.deepEqual([regLate.identity, regLate.identityReason], ['unconfirmed', 'started-after-registration']);
+    const regZero = await jc.register(
+      { pid: 4249, kind: 'agy', logFile: 'x', startedAt: T0, title: 'register-skew-zero' },
+      { file: regFile, probeAll: batch(alive(isoAt(T0 + 1))), now: () => T0, stillOwned: owned, clockSkewMs: 0 },
+    );
+    assert.deepEqual([regZero.identity, regZero.identityReason], ['unconfirmed', 'started-after-registration']);
+    const badRegFile = join(tmp(), 'jobs-register-invalid-skew.jsonl');
+    await assert.rejects(
+      () => jc.register(
+        { pid: 4250, kind: 'agy', logFile: 'x', startedAt: T0, title: 'register-skew-invalid' },
+        { file: badRegFile, probeAll: batch(alive(isoAt(T0))), now: () => T0, stillOwned: owned, clockSkewMs: -1 },
+      ),
+      RangeError,
+    );
+    assert.equal(existsSync(badRegFile), false);
+  } finally {
+    Date.now = realDateNow;
+    restorePerf();
+  }
+});

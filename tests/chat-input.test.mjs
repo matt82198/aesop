@@ -199,6 +199,12 @@ test('parse_slash_model_carries_provider_slash_model', async () => {
   assert.equal(parsed.arg, 'anthropic/claude-opus-5', 'the provider/model argument must be carried verbatim');
 });
 
+test('parseSlash accepts /status and /status all', async () => {
+  const { parseSlash } = await loadInput();
+  assert.deepEqual(parseSlash('/status'), { command: 'status' });
+  assert.deepEqual(parseSlash('/status all'), { command: 'status', arg: 'all' });
+});
+
 test('parse_slash_unknown_command_returns_error_object_without_throwing', async () => {
   const { parseSlash } = await loadInput();
   let result;

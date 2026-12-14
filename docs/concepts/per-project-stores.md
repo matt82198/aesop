@@ -1,7 +1,7 @@
 # Per-project stores
 
 Status: **partly built.** The repository already contains the store module, the registry, the
-`append`, `verify` and `project` commands, the append-only guard, an initializer and a one-time
+CLI commands `append`, `verify`, `project`, `record-merge` and `verify-claim`, the append-only guard, an initializer and a one-time
 migration tool. This page does not claim the live cutover. That cutover would move existing
 events into per-project stores and make them the only write path. Items marked *planned* are
 described by the plan and are not confirmed in code.
@@ -26,16 +26,14 @@ read on their own.
 |---|---|---|
 | Store | `tools/event_store/store.py` | Append, load, verify one store |
 | Registry | `tools/event_store/registry.py` | Maps project name to store path and goals |
-| CLI | `tools/event_store/cli.py` | Subcommands `append`, `verify`, `project` |
+| CLI | `tools/event_store/cli.py` | Append and verify events, project views, record merges and verify merge claims |
 | Projections | `tools/event_store/project.py` | Read-only views across stores |
 | Initializer | `tools/event_store/init.py` | Creates a store on an orphan branch, with a worktree and the guard |
 | Migration | `tools/event_store/migrate.py` | One-time split of a frozen single log into per-project stores |
 | Guard | `tools/event_store/guard/events_append_only.sh` | Pre-commit refusal of rewrites |
 | Tests | `tests/test_event_store_core.py`, `test_event_store_init.py`, `test_event_store_migrate.py`, `test_event_store_project.py` | Module tests |
 
-The CLI registers three subcommands only: `append`, `verify` and `project`
-(`tools/event_store/cli.py:152-172`). `init.py` and `migrate.py` each have their own entry
-point and are run as scripts (see below).
+Use `record-merge` to record evidence for a merged PR and `verify-claim` to check a claim against the recorded evidence. The [CLI parser](../../tools/event_store/cli.py) lists the arguments for each command.
 
 ## Registry
 
@@ -142,9 +140,7 @@ This page does not claim that the migration has been run against live data.
 
 - **Live cutover.** Moving the live log into per-project stores and making them the only write
   path. Not claimed here.
-- **`init`, `migrate` and `verify-run` as `cli.py` subcommands.** The planning document lists
-  them as CLI subcommands (`docs/plans/PER-PROJECT-EVENT-STORES.md:136`). `cli.py` does not
-  register them (`cli.py:152-172`), so they run as separate scripts today.
+- **Planned CLI subcommands.** The plan lists `init`, `migrate` and `verify-run` (`docs/plans/PER-PROJECT-EVENT-STORES.md:136`). Run the shipped initializer and migration tool as standalone scripts, as shown above. `verify-run` is still planned.
 - **Per-project hook behavior.** How hooks choose a project's store is not in this repository
   and is not described here.
 

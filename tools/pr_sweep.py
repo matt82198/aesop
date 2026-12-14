@@ -23,6 +23,8 @@ What it does, per open non-draft PR of the target repo:
       - auto-merge armed and the current head is NOT approved -> disarm:
         `gh pr merge <N> --disable-auto`, logged `DISARM #N (armed on a head with no
         review verdict)`. An unreadable or missing ledger counts as no verdict.
+      - A held-matt label in the listing or fresh state holds the PR and disarms
+        any current auto-merge request, even on an approved head.
       Arms use the literal PR number and never an admin-override merge.
       A stacked base (not the default branch) is refused on the list AND on the
       fresh read, so a PR armed in the list cannot be armed as a stack after its
@@ -86,6 +88,7 @@ decides an action failed (required-checks or zero-check state; nothing was acted
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -201,7 +204,7 @@ def default_queue_path():
 
 PR_LIST_FIELDS = (
     "number,title,isDraft,autoMergeRequest,mergeStateStatus,updatedAt,"
-    "createdAt,headRefOid,headRefName,baseRefName,url,mergeable"
+    "createdAt,headRefOid,headRefName,baseRefName,url,mergeable,labels"
 )
 
 
@@ -213,6 +216,160 @@ PR_LIST_LIMIT = 1000
 # gh's answer when a branch has no required checks configured. It is an
 # empty set, not a read failure.
 NO_REQUIRED_CHECKS_MARK = "no required checks"
+NO_CHECKS_MARK = "no checks reported"
+HELD_MATT_LABELS = frozenset({"held-matt", "held_matt"})
+_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_OWNER_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_MANIFEST_STATUSES = frozenset({"ACTIVE", "ARCHIVED", "REMOVED", "RETIRED", "HELD_MATT"})
+
+
+class ManifestError(Exception):
+    """Raised when --repos-manifest is missing, unreadable, malformed, or contradictory."""
+
+
+def _norm_repo_key(repo):
+    return repo.strip().lower() if isinstance(repo, str) else ""
+
+
+def _valid_repo_slug(slug):
+    if not isinstance(slug, str) or slug != slug.strip() or not _REPO_SLUG_RE.fullmatch(slug):
+        return False
+    return all(part not in (".", "..") for part in slug.split("/", 1))
+
+
+def _unique_json_pairs(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ManifestError("duplicate JSON object key")
+    return obj
+
+
+def _parse_pos_int(val, field):
+    if not isinstance(val, int) or isinstance(val, bool) or val < 1:
+        raise ManifestError("invalid %s: %r" % (field, val))
+    return val
+
+
+def _bool_group(entry, *keys):
+    vals = set()
+    for key in keys:
+        if key in entry:
+            val = entry[key]
+            if not isinstance(val, bool):
+                raise ManifestError("%s must be a boolean, got %r" % (key, val))
+            vals.add(val)
+    if len(vals) > 1:
+        raise ManifestError("conflicting boolean fields %r" % (keys,))
+    return next(iter(vals), None)
+
+
+def load_repos_manifest(path):
+    """Load and strictly validate a --repos-manifest JSON file (fail closed)."""
+    if not isinstance(path, (str, os.PathLike)) or not str(path).strip():
+        raise ManifestError("empty manifest path")
+    p = Path(path)
+    if not p.is_file():
+        raise ManifestError("manifest file not found or not a regular file: %s" % p)
+    try:
+        raw = p.read_bytes().decode("utf-8-sig")
+        doc = json.loads(raw, object_pairs_hook=_unique_json_pairs,
+                         parse_constant=lambda tok: (_ for _ in ()).throw(
+                             ManifestError("non-finite JSON constant: %s" % tok)))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        if isinstance(exc, ManifestError):
+            raise
+        raise ManifestError("invalid JSON in %s: %s" % (p, exc)) from exc
+    default_owner = None
+    if isinstance(doc, dict):
+        if "default_owner" in doc and doc["default_owner"] is not None:
+            owner_v = doc["default_owner"]
+            if not isinstance(owner_v, str) or not _OWNER_RE.fullmatch(owner_v) or owner_v in (".", ".."):
+                raise ManifestError("invalid default_owner: %r" % (owner_v,))
+            default_owner = owner_v
+        rows = doc.get("repos")
+        if not isinstance(rows, list):
+            raise ManifestError("manifest object must contain a 'repos' list")
+    elif isinstance(doc, list):
+        rows = doc
+    else:
+        raise ManifestError("manifest root must be a list or an object with 'repos'")
+    if not rows:
+        raise ManifestError("manifest must contain at least one repository")
+    active, excluded, held_repos, seen = [], [], [], set()
+    for idx, entry in enumerate(rows):
+        if not isinstance(entry, dict):
+            raise ManifestError("manifest entry %d is not an object" % idx)
+        raw_repo, raw_owner, raw_name = entry.get("repo"), entry.get("owner"), entry.get("name")
+        if raw_owner is not None and (not isinstance(raw_owner, str) or not _OWNER_RE.fullmatch(raw_owner) or raw_owner in (".", "..")):
+            raise ManifestError("manifest entry %d invalid owner: %r" % (idx, raw_owner))
+        if raw_name is not None and (not isinstance(raw_name, str) or not raw_name.strip() or raw_name != raw_name.strip()):
+            raise ManifestError("manifest entry %d invalid name: %r" % (idx, raw_name))
+        owner = raw_owner if raw_owner is not None else default_owner
+        name_slug = (raw_name if "/" in raw_name else ("%s/%s" % (owner, raw_name) if owner else None)) if raw_name else None
+        slug = raw_repo if raw_repo is not None else name_slug
+        if not _valid_repo_slug(slug):
+            raise ManifestError("manifest entry %d missing or invalid repo slug: %r" % (idx, slug))
+        s_owner, s_name = slug.split("/", 1)
+        if (name_slug and name_slug.lower() != slug.lower()) or (raw_name and "/" not in raw_name and raw_name.lower() != s_name.lower()):
+            raise ManifestError("manifest entry %d conflicting repo/name: %r vs %r" % (idx, slug, raw_name))
+        if raw_owner is not None and raw_owner.lower() != s_owner.lower():
+            raise ManifestError("manifest entry %d conflicting owner: %r vs %r" % (idx, slug, raw_owner))
+        key = slug.lower()
+        if key in seen:
+            raise ManifestError("duplicate repo in manifest: %s" % slug)
+        seen.add(key)
+        arch_b = _bool_group(entry, "archived", "isArchived")
+        rem_b = _bool_group(entry, "removed", "retired")
+        held_b = _bool_group(entry, "held_matt")
+        statuses = set()
+        for sf in ("status", "lifecycle_state", "state"):
+            sv = entry.get(sf)
+            if sv is not None:
+                if not isinstance(sv, str) or sv.strip().upper() not in _MANIFEST_STATUSES:
+                    raise ManifestError("manifest entry %s invalid %s: %r" % (slug, sf, sv))
+                statuses.add(sv.strip().upper())
+        if len(statuses) > 1:
+            raise ManifestError("manifest entry %s conflicting statuses: %r" % (slug, sorted(statuses)))
+        st_norm = "REMOVED" if statuses == {"RETIRED"} else next(iter(statuses), None)
+        modes = {m for m, flag in ((st_norm, bool(st_norm)), ("ARCHIVED", arch_b is True),
+                                   ("REMOVED", rem_b is True), ("HELD_MATT", held_b is True)) if flag}
+        if len(modes) > 1 or (arch_b is False and st_norm == "ARCHIVED") or (rem_b is False and st_norm == "REMOVED") or (held_b is False and st_norm == "HELD_MATT"):
+            raise ManifestError("manifest entry %s has contradictory lifecycle state" % slug)
+        mode = next(iter(modes), "ACTIVE")
+        held_prs = set()
+        for fld in ("held_matt_prs", "held_prs"):
+            if fld in entry:
+                if not isinstance(entry[fld], list):
+                    raise ManifestError("manifest entry %s %s must be a list" % (slug, fld))
+                for n in entry[fld]:
+                    held_prs.add(_parse_pos_int(n, fld))
+        if "prs" in entry:
+            if not isinstance(entry["prs"], list):
+                raise ManifestError("manifest entry %s prs must be a list" % slug)
+            for row in entry["prs"]:
+                if not isinstance(row, dict):
+                    raise ManifestError("manifest entry %s prs item is not an object" % slug)
+                ids = [_parse_pos_int(row[k], k) for k in ("pr", "number") if row.get(k) is not None]
+                if not ids or len(set(ids)) > 1:
+                    raise ManifestError("manifest entry %s prs item missing or conflicting pr/number" % slug)
+                p_held = _bool_group(row, "held_matt")
+                p_sts = set()
+                for sf in ("status", "lifecycle_state", "state"):
+                    if row.get(sf) is not None:
+                        if not isinstance(row[sf], str) or row[sf].strip().upper() not in _MANIFEST_STATUSES:
+                            raise ManifestError("manifest entry %s pr #%d invalid %s" % (slug, ids[0], sf))
+                        p_sts.add(row[sf].strip().upper())
+                if len(p_sts) > 1 or (p_held is True and p_sts - {"HELD_MATT"}) or (p_held is False and "HELD_MATT" in p_sts):
+                    raise ManifestError("manifest entry %s pr #%d conflicting hold state" % (slug, ids[0]))
+                if p_held is True or "HELD_MATT" in p_sts:
+                    held_prs.add(ids[0])
+        if mode in ("ARCHIVED", "REMOVED"):
+            excluded.append({"repo": slug, "reason": mode.lower()})
+        elif mode == "HELD_MATT":
+            held_repos.append(slug)
+        else:
+            active.append({"repo": slug, "held_matt_prs": frozenset(held_prs)})
+    return active, excluded, held_repos
 
 
 def list_open_prs(repo=None):
@@ -223,58 +380,97 @@ def list_open_prs(repo=None):
     result = gh(*args)
     if isinstance(result, dict) and "error" in result:
         raise GhError(result["error"])
-    if isinstance(result, list):
-        if len(result) >= PR_LIST_LIMIT:
-            raise GhError("PR listing reached the %d-row cap; refusing a partial sweep"
-                          % PR_LIST_LIMIT)
-        return result
-    return []
+    if not isinstance(result, list) or not all(
+            isinstance(r, dict) and isinstance(r.get("number"), int) and not isinstance(r.get("number"), bool)
+            for r in result):
+        raise GhError("pr list returned unexpected output: %r" % (result,))
+    if len(result) >= PR_LIST_LIMIT:
+        raise GhError("PR listing reached the %d-row cap; refusing a partial sweep"
+                      % PR_LIST_LIMIT)
+    for row in result:
+        labels = row.get("labels")
+        if not isinstance(labels, list) or not all(
+                isinstance(label, dict) and isinstance(label.get("name"), str)
+                for label in labels):
+            raise GhError("pr list #%s has malformed labels" % row["number"])
+        merge_state = row.get("mergeStateStatus")
+        if not isinstance(merge_state, str) or not merge_state.strip():
+            raise GhError("pr list #%s has missing or malformed mergeStateStatus" % row["number"])
+        if "autoMergeRequest" not in row or not isinstance(row["autoMergeRequest"], (dict, type(None))):
+            raise GhError("pr list #%s has missing or malformed autoMergeRequest" % row["number"])
+    return result
 
 
-def default_branch(repo=None):
+def default_branch(repo=None, *, reject_archived=False):
     """The repo's default branch name, the only base a lane PR may be armed
     against. Any read failure raises GhError: an unknown default must never
     let a stacked PR through, so the caller stops before any write."""
-    args = ["repo", "view", "--json", "defaultBranchRef"]
+    fields = "defaultBranchRef,isArchived" if reject_archived else "defaultBranchRef"
+    args = ["repo", "view", "--json", fields]
     if repo:
         args.insert(2, repo)
     result = gh(*args)
     if isinstance(result, dict) and "error" in result:
         raise GhError("repo view failed: %s" % result["error"])
-    ref = result.get("defaultBranchRef") if isinstance(result, dict) else None
+    if not isinstance(result, dict):
+        raise GhError("repo view returned non-object: %r" % (result,))
+    if reject_archived:
+        is_arch = result.get("isArchived")
+        if not isinstance(is_arch, bool):
+            raise GhError("repo view returned missing or non-boolean isArchived: %r" % (is_arch,))
+        if is_arch:
+            raise GhError("repo %s is archived on GitHub" % (repo or "(current)"))
+    ref = result.get("defaultBranchRef")
     name = ref.get("name") if isinstance(ref, dict) else None
     if not name:
         raise GhError("repo view returned no defaultBranchRef.name: %r" % (result,))
     return name
 
 
-def get_required_checks(pr_number, repo=None):
-    """Return the REQUIRED checks for pr_number. A branch with no required
-    checks configured yields []. Any other gh error (timeout, auth, 5xx,
-    unparseable output) raises GhError: an unreadable check state must never
-    be read as "no failing check", because the caller would then skip the
-    stuck-red signal on a guess. The caller turns GhError into exit 3 with
-    nothing acted on.
-    """
+def classify_required_checks(pr_number, repo=None):
+    """Return (checks_list, status) where status is 'ok', 'exempt' (verified no
+    required checks), or 'no_checks' (branch has zero checks reported). Any
+    systemic gh error (timeout, auth, 5xx, unexpected output) raises GhError."""
     args = ["pr", "checks", str(pr_number), "--required", "--json",
             "name,bucket,completedAt,startedAt"]
     if repo:
         args += ["--repo", repo]
     result = gh(*args)
     if isinstance(result, list):
-        return result
+        return result, ("ok" if result else "exempt")
     if isinstance(result, dict) and "error" in result:
-        if NO_REQUIRED_CHECKS_MARK in str(result["error"]).lower():
-            return []
+        low = str(result["error"]).lower()
+        if NO_REQUIRED_CHECKS_MARK in low:
+            return [], "exempt"
+        if NO_CHECKS_MARK in low:
+            return [], "no_checks"
         raise GhError("pr checks #%s failed: %s" % (pr_number, result["error"]))
-    if result == "":
-        return []
-    if isinstance(result, str) and NO_REQUIRED_CHECKS_MARK in result.lower():
-        return []
+    if isinstance(result, str):
+        low = result.lower()
+        if NO_REQUIRED_CHECKS_MARK in low:
+            return [], "exempt"
+        if NO_CHECKS_MARK in low:
+            return [], "no_checks"
     raise GhError("pr checks #%s returned unexpected output: %r" % (pr_number, result))
 
 
+def get_required_checks(pr_number, repo=None):
+    """Return the REQUIRED checks for pr_number (verified exemption yields [])."""
+    checks, status = classify_required_checks(pr_number, repo=repo)
+    if status == "no_checks":
+        raise GhError("pr checks #%s failed: no checks reported" % pr_number)
+    return checks
+
+
 _GIT_SCRUB_ENV_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE")
+
+
+class ReviewLedgerLookupError(Exception):
+    """Raised when resolving checkout/worktree review ledger paths fails."""
+
+
+def _scrubbed_git_env():
+    return {k: v for k, v in os.environ.items() if k not in _GIT_SCRUB_ENV_VARS}
 
 
 def default_review_ledger_path(checkout_root=None):
@@ -289,9 +485,12 @@ def default_review_ledger_path(checkout_root=None):
             if checkout_root is not None
             else Path(__file__).resolve().parent.parent)
     local = root / REVIEW_LEDGER_REL
-    if local.exists():
+    try:
+        local_exists = local.exists()
+    except OSError:
         return local
-    git_env = {k: v for k, v in os.environ.items() if k not in _GIT_SCRUB_ENV_VARS}
+    if local_exists:
+        return local
     try:
         proc = subprocess.run(
             ["git", "-C", str(root), "rev-parse", "--git-common-dir"],
@@ -299,7 +498,7 @@ def default_review_ledger_path(checkout_root=None):
             encoding="utf-8",
             errors="replace",
             stdin=subprocess.DEVNULL,
-            env=git_env,
+            env=_scrubbed_git_env(),
             timeout=10,
         )
     except (OSError, subprocess.TimeoutExpired):
@@ -311,9 +510,107 @@ def default_review_ledger_path(checkout_root=None):
             common_dir = raw_path.resolve() if raw_path.is_absolute() else (root / raw_path).resolve()
             if common_dir.name == ".git" and common_dir.parent != root:
                 primary_ledger = common_dir.parent / REVIEW_LEDGER_REL
-                if primary_ledger.exists():
+                try:
+                    primary_exists = primary_ledger.exists()
+                except OSError:
+                    return primary_ledger
+                if primary_exists:
                     return primary_ledger
     return local
+
+
+def _lexical_path_key(path):
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+def default_review_ledger_paths(checkout_root=None, home_dir=None):
+    """Ordered ACR outcome ledgers: explicit $AESOP_REVIEW_LEDGER (isolated; no fallback),
+    else lexically deduplicated [local checkout ledger, linked-worktree primary checkout
+    ledger, ~/.aesop-review/ledger.jsonl]. Candidates are classified before symlink
+    resolution so dangling symlinks cannot be deduplicated away. Fails closed by raising
+    ReviewLedgerLookupError if the scrubbed git common-dir lookup fails."""
+    env = os.environ.get(REVIEW_LEDGER_ENV)
+    if env:
+        return [Path(env)]
+    root = (Path(checkout_root).resolve()
+            if checkout_root is not None
+            else Path(__file__).resolve().parent.parent)
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--git-common-dir"],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            stdin=subprocess.DEVNULL,
+            env=_scrubbed_git_env(),
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ReviewLedgerLookupError(
+            "git common-dir lookup failed for %s: %s" % (root, exc)
+        ) from exc
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise ReviewLedgerLookupError(
+            "git common-dir lookup exited %d for %s%s"
+            % (proc.returncode, root, (": " + detail) if detail else "")
+        )
+    raw = (proc.stdout or "").strip()
+    if not raw:
+        raise ReviewLedgerLookupError("git common-dir lookup returned empty output for %s" % root)
+    raw_path = Path(raw)
+    common_dir = raw_path.resolve() if raw_path.is_absolute() else (root / raw_path).resolve()
+    candidates = [root / REVIEW_LEDGER_REL]
+    if common_dir.name == ".git" and common_dir.parent != root:
+        candidates.append(common_dir.parent / REVIEW_LEDGER_REL)
+    home_base = Path(home_dir).resolve() if home_dir is not None else Path.home().resolve()
+    candidates.append(home_base / REVIEW_LEDGER_REL)
+    paths = []
+    seen = set()
+    for cand in candidates:
+        key = _lexical_path_key(cand)
+        if key not in seen:
+            seen.add(key)
+            paths.append(cand)
+    return paths
+
+
+def _load_review_rows_classified(path):
+    """Parse one ACR ledger. Returns (rows, error, is_missing).
+
+    Only a path confirmed absent by os.lstat raising FileNotFoundError after
+    read_text raises FileNotFoundError has is_missing=True. Any unreadable existing
+    file or symlink race (PermissionError, directory, dangling symlink, lstat
+    succeeding or failing non-ENOENT, invalid UTF-8, malformed JSON, non-object JSON)
+    returns is_missing=False so callers fail closed.
+    """
+    if path is None:
+        return [], "no review ledger path configured", True
+    p = Path(path)
+    try:
+        text = p.read_text(encoding="utf-8")
+    except FileNotFoundError as exc:
+        try:
+            os.lstat(p)
+        except FileNotFoundError:
+            return [], "review ledger unreadable (%s): %s" % (path, exc), True
+        except OSError:
+            return [], "review ledger unreadable (%s): %s" % (path, exc), False
+        return [], "review ledger unreadable (%s): %s" % (path, exc), False
+    except (OSError, UnicodeDecodeError) as exc:
+        return [], "review ledger unreadable (%s): %s" % (path, exc), False
+    rows = []
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except (ValueError, RecursionError):
+            return [], "review ledger line %d is not JSON" % lineno, False
+        if not isinstance(row, dict):
+            return [], "review ledger line %d is not an object" % lineno, False
+        rows.append(row)
+    return rows, None, False
 
 
 def load_review_rows(path):
@@ -322,32 +619,67 @@ def load_review_rows(path):
     a missing ledger does. A damaged ledger is unreadable as a whole: if ANY line is
     not a JSON object, the good lines before or after it do NOT count (fail closed).
     Decode and parse errors are caught here so no ledger problem aborts planning."""
-    if path is None:
-        return [], "no review ledger path configured"
-    try:
-        text = Path(path).read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        return [], "review ledger unreadable (%s): %s" % (path, exc)
-    rows = []
-    for lineno, line in enumerate(text.splitlines(), 1):
-        if not line.strip():
-            continue
+    rows, err, _is_missing = _load_review_rows_classified(path)
+    return rows, err
+
+
+def _load_review_ledgers_with_paths(review_ledger):
+    """Classify every candidate ledger first, deduplicate readable targets by
+    resolved path afterward, and return (ledger_row_lists, error, examined_paths)."""
+    if callable(review_ledger):
         try:
-            row = json.loads(line)
-        except (ValueError, RecursionError):
-            return [], "review ledger line %d is not JSON" % lineno
-        if not isinstance(row, dict):
-            return [], "review ledger line %d is not an object" % lineno
-        rows.append(row)
-    return rows, None
+            review_ledger = review_ledger()
+        except ReviewLedgerLookupError as exc:
+            return [], str(exc), None
+    if review_ledger is None:
+        return [], "no review ledger path configured", None
+    paths = (list(review_ledger)
+             if isinstance(review_ledger, (list, tuple))
+             else [review_ledger])
+    if not paths:
+        return [], "no review ledger path configured", paths
+    loaded = []
+    missing_errors = []
+    for path in paths:
+        rows, err, is_missing = _load_review_rows_classified(path)
+        if err is None:
+            loaded.append((path, rows))
+        elif not is_missing:
+            return [], err, paths
+        else:
+            missing_errors.append(err)
+    if not loaded:
+        return [], missing_errors[0], paths
+    loaded_lists = []
+    seen_targets = set()
+    for path, rows in loaded:
+        try:
+            key = os.path.normcase(str(Path(path).resolve()))
+        except OSError:
+            key = _lexical_path_key(path)
+        if key not in seen_targets:
+            seen_targets.add(key)
+            loaded_lists.append(rows)
+    return loaded_lists, None, paths
 
 
-def head_has_approving_verdict(rows, repo, number, head):
-    """True only when the LATEST review_run row for this repo, PR number and head sha
-    says APPROVED. A missing repo or head never matches; a record for any other head
-    is not a verdict for this one."""
+def load_review_ledgers(review_ledger):
+    """Load one ledger path, a sequence of paths, or a resolver callable.
+
+    Resolver LookupErrors fail closed. Missing confirmed-absent ledgers do not block
+    reading later fallback ledgers unless every ledger is missing (fail closed). Any
+    unreadable or corrupt existing ledger fails closed immediately across all ledgers.
+    Returns (ledger_row_lists, error).
+    """
+    loaded_lists, err, _paths = _load_review_ledgers_with_paths(review_ledger)
+    return loaded_lists, err
+
+
+def _latest_verdict_for_head(rows, repo, number, head):
+    """Return (found, latest_verdict) for exact (repo, number, head) in `rows`."""
     if not repo or not head:
-        return False
+        return False, None
+    found = False
     verdict = None
     for row in rows:
         payload = row.get("payload")
@@ -357,8 +689,32 @@ def head_has_approving_verdict(rows, repo, number, head):
             continue
         if payload.get("head_sha") != head:
             continue
+        found = True
         verdict = payload.get("verdict")
-    return verdict == APPROVING_VERDICT
+    return found, verdict
+
+
+def head_has_approving_verdict(rows, repo, number, head):
+    """True only when the LATEST review_run row for this repo, PR number and head sha
+    says APPROVED. A missing repo or head never matches; a record for any other head
+    is not a verdict for this one."""
+    found, verdict = _latest_verdict_for_head(rows, repo, number, head)
+    return found and verdict == APPROVING_VERDICT
+
+
+def head_has_approving_verdict_in_ledgers(ledger_row_lists, repo, number, head):
+    """Evaluate all loaded ledgers for exact (repo, number, head). Any ledger whose
+    latest matching review_run row is non-approving blocks approval (fail closed on
+    ledger disagreement). True only when at least one ledger approves and none
+    disagree."""
+    any_approved = False
+    for rows in ledger_row_lists:
+        found, verdict = _latest_verdict_for_head(rows, repo, number, head)
+        if found:
+            if verdict != APPROVING_VERDICT:
+                return False
+            any_approved = True
+    return any_approved
 
 
 def read_pr_state(pr_number, repo=None):
@@ -391,6 +747,11 @@ def has_hold_label(state):
                for label in state.get("labels") or [])
 
 
+def has_held_matt_label(state):
+    return any(isinstance(label, dict) and str(label.get("name", "")).strip().lower() in HELD_MATT_LABELS
+               for label in state.get("labels") or [])
+
+
 def arm_auto_merge(pr_number, head, repo=None):
     """Arm native squash auto-merge pinned to `head`: GitHub refuses the arm if the
     PR head has moved since the sweep read it."""
@@ -403,7 +764,19 @@ def arm_auto_merge(pr_number, head, repo=None):
     return True, ""
 
 
-def recheck_before_arm(pr_number, planned_head, *, repo, trunk, ledger_path):
+def _manifest_hold_reason(path, repo, number):
+    try:
+        active, _, _ = load_repos_manifest(path)
+    except ManifestError as exc:
+        return "repos manifest invalid: %s" % exc
+    for entry in active:
+        if entry["repo"].lower() == _norm_repo_key(repo):
+            return "HELD_MATT" if number in entry["held_matt_prs"] else None
+    return "repo %s not active in manifest" % repo
+
+
+def recheck_before_arm(pr_number, planned_head, *, repo, trunk, ledger_path,
+                       held_matt_prs=None, manifest_path=None):
     """Re-read everything an arm depends on, immediately before that arm (rule b).
 
     Returns (ok, head, reason). ok is True only when the PR is still OPEN, not a
@@ -419,6 +792,8 @@ def recheck_before_arm(pr_number, planned_head, *, repo, trunk, ledger_path):
         return False, "", "gh read failed: %s" % exc
     head = state["headRefOid"]
     changes = []
+    if pr_number in (held_matt_prs or ()) or has_held_matt_label(state):
+        changes.append("HELD_MATT")
     if state.get("state") != "OPEN":
         changes.append("PR is %s" % state.get("state"))
     if state.get("isDraft"):
@@ -429,24 +804,42 @@ def recheck_before_arm(pr_number, planned_head, *, repo, trunk, ledger_path):
         changes.append("label %s added" % HOLD_LABEL)
     if state["baseRefName"] != trunk:
         changes.append("base is %r, not %r" % (state["baseRefName"], trunk))
-    if state.get("autoMergeRequest"):
+    if state["autoMergeRequest"] is not None:
         changes.append("auto-merge already armed")
-    rows, ledger_error = load_review_rows(ledger_path)
+    try:
+        _checks, check_state = classify_required_checks(pr_number, repo)
+    except GhError as exc:
+        return False, head, "gh read failed: %s" % exc
+    if check_state == "no_checks":
+        changes.append("no checks reported")
+    ledger_row_lists, ledger_error = load_review_ledgers(ledger_path)
     if ledger_error:
         changes.append("review ledger unreadable: %s" % ledger_error)
-    elif not head_has_approving_verdict(rows, repo, pr_number, head):
+    elif not head_has_approving_verdict_in_ledgers(ledger_row_lists, repo, pr_number, head):
         changes.append("no APPROVED verdict for head %s in the ledger" % head[:12])
+    if manifest_path is not None:
+        try:
+            live_trunk = default_branch(repo, reject_archived=True)
+            if live_trunk != trunk:
+                changes.append("default branch changed to %r" % live_trunk)
+            # A hold may have arrived during any of the preceding remote reads.
+            reason = _manifest_hold_reason(manifest_path, repo, pr_number)
+            if reason and reason not in changes:
+                changes.append(reason)
+        except GhError as exc:
+            changes.append("repo read failed: %s" % exc)
     if changes:
         return False, head, "; ".join(changes)
     return True, head, ""
 
 
-def make_arm_recheck(repo, trunk, ledger_path):
+def make_arm_recheck(repo, trunk, ledger_path, held_matt_prs=None, manifest_path=None):
     """Bind recheck_before_arm to one sweep's repo, trunk and ledger path, in the
     (pr_number, planned_head) shape execute_plan expects."""
     def arm_recheck(pr_number, planned_head):
         return recheck_before_arm(pr_number, planned_head, repo=repo, trunk=trunk,
-                                  ledger_path=ledger_path)
+                                  ledger_path=ledger_path, held_matt_prs=held_matt_prs,
+                                  manifest_path=manifest_path)
     return arm_recheck
 
 
@@ -580,24 +973,32 @@ def minutes_since(iso_ts, now):
     return (now - ts).total_seconds() / 60.0
 
 
-def read_existing_keys(queue_path, event_type):
-    """(pr, head) pairs already recorded for event_type -- the dedupe key."""
+def read_existing_keys(queue_path, event_type, repo=None):
+    """(pr, head) pairs already recorded for (repo, event_type) -- the dedupe key."""
     keys = set()
     if not queue_path.exists():
         return keys
     try:
-        text = queue_path.read_text(encoding="utf-8", errors="replace")
+        text = queue_path.read_text(encoding="utf-8", errors="replace").lstrip("\ufeff")
     except OSError:
         return keys
-    for line in text.splitlines():
-        line = line.strip()
+    target_repo = _norm_repo_key(repo)
+    for lineno, raw_line in enumerate(text.splitlines(), 1):
+        line = raw_line.strip()
         if not line:
             continue
         try:
             obj = json.loads(line)
         except (json.JSONDecodeError, ValueError):
             continue
-        if obj.get("type") == event_type:
+        if not isinstance(obj, dict) or obj.get("type") != event_type:
+            continue
+        row_repo = obj.get("repo")
+        if row_repo is not None and not isinstance(row_repo, str):
+            print("WARN: ignoring malformed repo field in %s line %d: %r"
+                  % (queue_path, lineno, row_repo), file=sys.stderr)
+            continue
+        if _norm_repo_key(row_repo) == target_repo:
             keys.add((obj.get("pr"), obj.get("head")))
     return keys
 
@@ -623,8 +1024,15 @@ def stacked_action(p, base, trunk, open_by_head):
             "parent": parent, "reason": reason}
 
 
+def _format_review_ledger_label(examined_paths):
+    if isinstance(examined_paths, (list, tuple)):
+        return (", ".join(" ".join(str(p).split()) for p in examined_paths)
+                or "(no path configured)")
+    return os.environ.get(REVIEW_LEDGER_ENV) or "(checkout review ledgers)"
+
+
 def build_plan(open_prs, repo, now, queue_path, behind_cap=DEFAULT_BEHIND_CAP,
-               review_ledger=None):
+               review_ledger=None, *, held_matt_prs=None, trunk=None, fail_closed_reads=False):
     """Pure(ish) planning pass: gh reads only, no mutation. Returns a list of action
     dicts consumed by execute_plan(). `review_ledger` is the ACR ledger path (None
     means no verdict can be found, so nothing is armed).
@@ -638,32 +1046,57 @@ def build_plan(open_prs, repo, now, queue_path, behind_cap=DEFAULT_BEHIND_CAP,
     # which has no protection and no CI, and `gh pr view` would then report MERGED
     # for content that never reached the trunk. A stacked PR found armed at the
     # fresh read with no approving verdict for its head is disarmed like any other.
-    trunk = default_branch(repo)
+    trunk = default_branch(repo) if trunk is None else trunk
     open_by_head = {p.get("headRefName"): p["number"] for p in open_prs
                     if p.get("headRefName")}
-    verdict_rows, verdict_error = load_review_rows(review_ledger)
+    ledger_row_lists, verdict_error, examined_paths = _load_review_ledgers_with_paths(review_ledger)
     if verdict_error:
-        ledger_text = " ".join(str(review_ledger or "(no path configured)").split())
+        if fail_closed_reads:
+            raise GhError("review ledger unreadable for %s: %s" % (repo, verdict_error))
+        if examined_paths is None:
+            ledger_text = (os.environ.get(REVIEW_LEDGER_ENV)
+                           or ("(no path configured)" if review_ledger is None else "(checkout review ledgers)"))
+        else:
+            ledger_text = _format_review_ledger_label(examined_paths)
         print("WARN: review ledger missing or unreadable at %s (%s); set %s to a readable "
               "ledger path. No head has a verdict: nothing is armed and armed PRs are "
               "disarmed." % (ledger_text, " ".join(verdict_error.split()),
                              REVIEW_LEDGER_ENV), file=sys.stderr)
     disarm_nums = set()
+    held_matt_nums = set(held_matt_prs or ())
     for p in open_prs:
         num = p["number"]
+        # Manifest exclusions are hands-off. GitHub labels still require the
+        # fresh-state disarm check introduced by the single-repo sweep.
+        if num in held_matt_nums:
+            actions.append({"kind": "hold", "pr": num, "url": p.get("url", ""),
+                            "head": p.get("headRefOid", ""), "reason": "HELD_MATT: manifest"})
+            continue
+        if has_held_matt_label(p):
+            held_matt_nums.add(num)
         try:
             state = read_pr_state(num, repo)
         except GhError as exc:
+            if fail_closed_reads:
+                raise
             actions.append({"kind": "hold", "pr": num, "url": p.get("url", ""), "head": "",
                             "reason": "gh read failed: %s" % exc})
             continue
         head = state["headRefOid"]
-        approved = head_has_approving_verdict(verdict_rows, repo, num, head)
-        if state.get("autoMergeRequest"):
-            if not approved:
+        if num in held_matt_nums or has_held_matt_label(state):
+            held_matt_nums.add(num)
+            actions.append({"kind": "hold", "pr": num, "url": p.get("url", ""), "head": head,
+                            "reason": "HELD_MATT: label held-matt"})
+        approved = head_has_approving_verdict_in_ledgers(ledger_row_lists, repo, num, head)
+        if state["autoMergeRequest"] is not None:
+            if num in held_matt_nums or not approved:
+                reason = ("HELD_MATT: label held-matt" if num in held_matt_nums
+                          else "armed on a head with no review verdict")
                 disarm_nums.add(num)
                 actions.append({"kind": "disarm", "pr": num, "url": p.get("url", ""),
-                                "head": head})
+                                "head": head, "reason": reason})
+            continue
+        if num in held_matt_nums:
             continue
         fresh_base = state["baseRefName"]
         if fresh_base != trunk:
@@ -679,31 +1112,46 @@ def build_plan(open_prs, repo, now, queue_path, behind_cap=DEFAULT_BEHIND_CAP,
             actions.append({"kind": "hold", "pr": num, "url": p.get("url", ""), "head": head,
                             "reason": "no review verdict for head %s" % head[:12]})
 
-    # (b) BEHIND, cap behind_cap, oldest (by createdAt) first, 20-min throttle
-    behind_eligible = []
-    for p in open_prs:
-        if p.get("mergeStateStatus") != "BEHIND":
-            continue
-        age = minutes_since(p.get("updatedAt"), now)
-        if age is not None and age < BEHIND_THROTTLE_MIN:
-            continue
-        behind_eligible.append(p)
-    behind_eligible.sort(key=lambda p: p.get("createdAt") or "")
-    for p in behind_eligible[:behind_cap]:
-        actions.append({"kind": "behind", "pr": p["number"], "url": p.get("url", "")})
-
-    # (c) stuck red, (d) DIRTY
-    red_keys = read_existing_keys(queue_path, "pr.red")
-    dirty_keys = read_existing_keys(queue_path, "pr.dirty")
+    # (c) stuck red, (d) DIRTY -- classified before (b) BEHIND so held PRs
+    # (including no-checks holds) never consume behind_cap slots.
+    red_keys = read_existing_keys(queue_path, "pr.red", repo=repo)
+    dirty_keys = read_existing_keys(queue_path, "pr.dirty", repo=repo)
+    signal_actions = []
+    no_checks_nums = set()
     for p in open_prs:
         num = p["number"]
+        if num in held_matt_nums:
+            continue
         head = p.get("headRefOid", "") or ""
 
         if p.get("mergeStateStatus") == "DIRTY" and (num, head) not in dirty_keys:
-            actions.append({"kind": "signal", "type": "pr.dirty", "pr": num,
-                             "head": head, "url": p.get("url", ""), "checks": []})
+            signal_actions.append({"kind": "signal", "type": "pr.dirty", "pr": num,
+                                   "head": head, "url": p.get("url", ""), "checks": []})
 
-        checks = get_required_checks(num, repo)
+        checks, check_state = classify_required_checks(num, repo)
+        if check_state == "no_checks":
+            no_checks_nums.add(num)
+            handled = False
+            for idx, act in enumerate(actions):
+                if act.get("pr") != num:
+                    continue
+                if act["kind"] == "arm":
+                    actions[idx] = {"kind": "hold", "pr": num, "url": p.get("url", ""),
+                                    "head": head, "reason": "no checks reported"}
+                    handled = True
+                    break
+                if act["kind"] == "hold":
+                    if "no checks reported" not in act.get("reason", ""):
+                        act["reason"] = act["reason"] + "; no checks reported"
+                    handled = True
+                    break
+                if act["kind"] in ("disarm", "stacked"):
+                    handled = True
+                    break
+            if not handled:
+                actions.append({"kind": "hold", "pr": num, "url": p.get("url", ""),
+                                "head": head, "reason": "no checks reported"})
+            continue
         failing = [c for c in checks if c.get("bucket") == "fail"]
         if not failing:
             continue
@@ -713,13 +1161,28 @@ def build_plan(open_prs, repo, now, queue_path, behind_cap=DEFAULT_BEHIND_CAP,
             continue
         if (num, head) in red_keys:
             continue
-        actions.append({"kind": "signal", "type": "pr.red", "pr": num, "head": head,
-                         "url": p.get("url", ""), "checks": [c.get("name", "") for c in failing]})
+        signal_actions.append({"kind": "signal", "type": "pr.red", "pr": num, "head": head,
+                               "url": p.get("url", ""), "checks": [c.get("name", "") for c in failing]})
+
+    # (b) BEHIND, cap behind_cap, oldest (by createdAt) first, 20-min throttle
+    held_nums = no_checks_nums | {a["pr"] for a in actions if a["kind"] == "hold"}
+    behind_eligible = []
+    for p in open_prs:
+        if p["number"] in held_nums or p.get("mergeStateStatus") != "BEHIND":
+            continue
+        age = minutes_since(p.get("updatedAt"), now)
+        if age is not None and age < BEHIND_THROTTLE_MIN:
+            continue
+        behind_eligible.append(p)
+    behind_eligible.sort(key=lambda p: p.get("createdAt") or "")
+    for p in behind_eligible[:behind_cap]:
+        actions.append({"kind": "behind", "pr": p["number"], "url": p.get("url", "")})
+    actions.extend(signal_actions)
 
     # (e) zero-check armed PRs: reads only here, writes happen in execute_plan.
     # A PR being disarmed by the review gate is not also zero-check handled.
     for p in open_prs:
-        if not p.get("autoMergeRequest") or p["number"] in disarm_nums:
+        if p["number"] in held_matt_nums or p["autoMergeRequest"] is None or p["number"] in disarm_nums:
             continue
         state = read_zero_check_state(p["number"], repo)
         decision = decide_zero_check(p, state, now)
@@ -744,7 +1207,7 @@ def record_pr_failure(results, lines, log_path, pr_number, kind, reason, err):
     append_sweep_log(log_path, pr_number, kind, reason, "failed: %s" % err)
 
 
-def execute_plan(actions, repo, dry_run, queue_path, log_path=None, arm_recheck=None):
+def execute_plan(actions, repo, dry_run, queue_path, log_path=None, arm_recheck=None, manifest_path=None):
     """Carry out the plan. `arm_recheck(pr_number, planned_head) -> (ok, head, reason)`
     runs immediately before every real arm and the arm is pinned to the head it
     returns. None (no re-check wired) holds every arm, so the default fails closed.
@@ -752,7 +1215,20 @@ def execute_plan(actions, repo, dry_run, queue_path, log_path=None, arm_recheck=
     lines = []
     results = {"armed": 0, "stacked_refused": 0, "behind_refused": 0, "signaled": 0,
                "retriggered": 0, "disarmed": 0, "held": 0, "errors": []}
+
+    def held(number):
+        if dry_run or manifest_path is None:
+            return False
+        reason = _manifest_hold_reason(manifest_path, repo, number)
+        if not reason:
+            return False
+        lines.append("HOLD #%s (%s)" % (number, reason))
+        results["held"] += 1
+        return True
+
     for a in actions:
+        if a["kind"] not in ("arm", "hold") and held(a["pr"]):
+            continue
         if a["kind"] == "arm":
             if dry_run:
                 lines.append("ARM #%s (auto-merge missing) %s" % (a["pr"], a.get("url", "")))
@@ -780,7 +1256,7 @@ def execute_plan(actions, repo, dry_run, queue_path, log_path=None, arm_recheck=
             lines.append("HOLD #%s (%s)" % (a["pr"], a["reason"]))
             results["held"] += 1
         elif a["kind"] == "disarm":
-            reason = "armed on a head with no review verdict"
+            reason = a["reason"]
             lines.append("DISARM #%s (%s)" % (a["pr"], reason))
             if not dry_run:
                 disarm_args = ["pr", "merge", str(a["pr"]), "--disable-auto"]
@@ -793,8 +1269,7 @@ def execute_plan(actions, repo, dry_run, queue_path, log_path=None, arm_recheck=
                     continue
                 results["disarmed"] += 1
                 append_sweep_log(log_path, a["pr"], "disarm", reason,
-                                 "auto-merge disarmed; head %s had no review verdict"
-                                 % (a.get("head") or "")[:12])
+                                 "auto-merge disarmed; head %s" % (a.get("head") or "")[:12])
         elif a["kind"] == "stacked":
             lines.append("STACKED #%s (not armed: %s) %s" % (a["pr"], a["reason"], a.get("url", "")))
             if not dry_run:
@@ -830,6 +1305,8 @@ def execute_plan(actions, repo, dry_run, queue_path, log_path=None, arm_recheck=
                     if repo:
                         gh_write_args += ["--repo", repo]
                     gh_write(*gh_write_args)
+                    if held(a["pr"]):
+                        continue
                     body = (RETRY_MARK % a["head"]) + "\n" + (
                         "pr-sweep: head `%s` had zero check runs after %d+ min; dispatched "
                         "`%s` on `%s`. If still no check runs 24h from now, auto-merge is "
@@ -847,10 +1324,14 @@ def execute_plan(actions, repo, dry_run, queue_path, log_path=None, arm_recheck=
                     if repo:
                         label_args += ["--repo", repo]
                     gh_write(*label_args)
+                    if held(a["pr"]):
+                        continue
                     edit_args = ["pr", "edit", str(a["pr"]), "--add-label", LABEL_NEEDS_REBASE]
                     if repo:
                         edit_args += ["--repo", repo]
                     gh_write(*edit_args)
+                    if held(a["pr"]):
+                        continue
                     body = (REBASE_MARK % a["head"]) + "\n" + (
                         "pr-sweep: head `%s` conflicts with the base branch, so GitHub creates no "
                         "CI run for it. Labelled `%s`; rebase onto main to resolve the conflict. "
@@ -865,16 +1346,22 @@ def execute_plan(actions, repo, dry_run, queue_path, log_path=None, arm_recheck=
                     if repo:
                         disarm_args += ["--repo", repo]
                     gh_write(*disarm_args)
+                    if held(a["pr"]):
+                        continue
                     label_args = ["label", "create", ZERO_CHECK_LABEL, "--force",
                                   "--color", "FBCA04",
                                   "--description", "PR has zero CI runs; auto-merge disarmed"]
                     if repo:
                         label_args += ["--repo", repo]
                     gh_write(*label_args)
+                    if held(a["pr"]):
+                        continue
                     edit_args = ["pr", "edit", str(a["pr"]), "--add-label", ZERO_CHECK_LABEL]
                     if repo:
                         edit_args += ["--repo", repo]
                     gh_write(*edit_args)
+                    if held(a["pr"]):
+                        continue
                     body = (DISARM_MARK % a["head"]) + "\n" + (
                         "pr-sweep: no check runs for head `%s` 24h after CI dispatch; "
                         "auto-merge disarmed and labelled `%s`. Re-arm with "
@@ -891,16 +1378,107 @@ def execute_plan(actions, repo, dry_run, queue_path, log_path=None, arm_recheck=
     return lines, results
 
 
+def _run_multi_repo_manifest(args, parsed_manifest, queue_path, log_path, now, ledger_resolver):
+    active_entries, excluded_repos, held_repos = parsed_manifest
+    # Phase 1: all reads and planning across every active repo before any write.
+    planned = []
+    for entry in active_entries:
+        repo = entry["repo"]
+        try:
+            trunk = default_branch(repo, reject_archived=True)
+        except GhError as exc:
+            print("ERROR: read failed, acted on nothing: %s" % exc, file=sys.stderr)
+            return 3
+        try:
+            prs = list_open_prs(repo)
+        except GhError as exc:
+            print("ERROR: failed to list PRs for %s: %s" % (repo, exc), file=sys.stderr)
+            return 2
+        draft_count = sum(1 for p in prs if p.get("isDraft"))
+        open_prs = [p for p in prs if not p.get("isDraft")]
+        try:
+            actions = build_plan(open_prs, repo, now, queue_path, behind_cap=args.behind_cap,
+                                 review_ledger=ledger_resolver, held_matt_prs=entry["held_matt_prs"],
+                                 trunk=trunk, fail_closed_reads=True)
+        except GhError as exc:
+            print("ERROR: read failed, acted on nothing: %s" % exc, file=sys.stderr)
+            return 3
+        planned.append((repo, trunk, entry["held_matt_prs"], open_prs, draft_count, actions))
+    # The oldest candidates from each repo suffice to select the oldest fleet-wide.
+    created = {(repo, p["number"]): p.get("createdAt") or ""
+               for repo, _, _, prs, _, _ in planned for p in prs}
+    behind = [(repo, a["pr"]) for repo, *_, actions in planned for a in actions if a["kind"] == "behind"]
+    selected = set(sorted(behind, key=created.__getitem__)[:max(0, args.behind_cap)])
+    # Phase 2: preflight succeeded across all repos; flush pending receipts then execute.
+    if not args.dry_run:
+        _flush_receipts_if_possible()
+    all_lines, per_repo = [], {}
+    totals = {"armed": 0, "stacked_refused": 0, "behind_refused": 0, "signaled": 0,
+              "retriggered": 0, "disarmed": 0, "held": 0, "rebase_flagged": 0, "errors": []}
+    total_open, total_drafts = 0, 0
+    for ex in excluded_repos:
+        all_lines.append("SKIP-REPO %s (%s)" % (ex["repo"], ex["reason"]))
+    for hrepo in held_repos:
+        all_lines.append("HOLD-REPO %s (HELD_MATT)" % hrepo)
+    for repo, trunk, held_prs, open_prs, draft_count, actions in planned:
+        actions = [a for a in actions if a["kind"] != "behind" or (repo, a["pr"]) in selected]
+        total_open += len(open_prs)
+        total_drafts += draft_count
+        arm_recheck = (None if args.dry_run or not any(a["kind"] == "arm" for a in actions)
+                       else make_arm_recheck(repo, trunk, ledger_resolver, held_matt_prs=held_prs,
+                                             manifest_path=args.repos_manifest))
+        try:
+            lines, res = execute_plan(actions, repo, args.dry_run, queue_path, log_path,
+                                      arm_recheck=arm_recheck, manifest_path=args.repos_manifest)
+        except GhError as exc:
+            print("ERROR: write failed, sweep stopped: %s" % exc, file=sys.stderr)
+            return 1
+        all_lines.extend("[%s] %s" % (repo, ln) for ln in lines)
+        per_repo[repo] = {"open_prs": len(open_prs), "draft_skipped": draft_count, "results": res}
+        for k in ("armed", "stacked_refused", "behind_refused", "signaled", "retriggered", "disarmed", "held", "rebase_flagged"):
+            totals[k] += res.get(k, 0)
+        totals["errors"].extend("[%s] %s" % (repo, e) for e in res["errors"])
+    prefix = "[DRY-RUN] " if args.dry_run else ""
+    for line in all_lines:
+        print(prefix + line)
+    if args.json:
+        print(json.dumps({
+            "dry_run": args.dry_run, "repos_swept": [r[0] for r in planned],
+            "excluded_repos": excluded_repos, "held_repos": held_repos,
+            "open_prs": total_open, "draft_skipped": total_drafts,
+            "plan": all_lines, "per_repo": per_repo, "results": totals,
+        }, indent=2))
+    if totals["errors"]:
+        print("ERROR: %d PR action(s) failed:" % len(totals["errors"]), file=sys.stderr)
+        for message in totals["errors"]:
+            print("ERROR: " + message, file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--dry-run", action="store_true", help="print the plan, act on nothing")
     parser.add_argument("--json", action="store_true", help="also print a JSON summary")
     parser.add_argument("--repo", help="owner/name (default: resolved via `gh repo view`)")
+    parser.add_argument("--repos-manifest", help="JSON manifest of fleet repos (mutually exclusive with --repo)")
     parser.add_argument("--queue-path", help="override signal-hub queue path (testing)")
     parser.add_argument("--behind-cap", type=int, default=DEFAULT_BEHIND_CAP,
                          help="max BEHIND PRs reported per run (default 2; never server-updated)")
     parser.add_argument("--log-path", help="override sweep log path (testing)")
     args = parser.parse_args(argv)
+
+    if args.repo is not None and args.repos_manifest is not None:
+        print("ERROR: --repo and --repos-manifest are mutually exclusive", file=sys.stderr)
+        return 2
+
+    parsed_manifest = None
+    if args.repos_manifest is not None:
+        try:
+            parsed_manifest = load_repos_manifest(args.repos_manifest)
+        except ManifestError as exc:
+            print("ERROR: invalid repos manifest: %s" % exc, file=sys.stderr)
+            return 2
 
     if not gh_auth_ok():
         print("ERROR: gh auth missing or invalid -- run `gh auth login` first", file=sys.stderr)
@@ -910,10 +1488,9 @@ def main(argv=None):
     # session-independent actor that completes receipt publication.
     # Errors are logged but do not block the sweep. A dry run posts
     # nothing, so it skips the flush (receipts post to GitHub commits).
-    if not args.dry_run:
+    if args.repos_manifest is None and not args.dry_run:
         _flush_receipts_if_possible()
 
-    repo = resolve_repo(args.repo)
     # Fail closed before any write: a default queue/log path needs the conductor root,
     # and an unresolved root must never be guessed (exit 2, nothing acted on).
     try:
@@ -922,6 +1499,14 @@ def main(argv=None):
     except ConductorRootUnresolved as exc:
         print("ERROR: %s" % exc, file=sys.stderr)
         return 2
+
+    if args.repos_manifest is not None:
+        return _run_multi_repo_manifest(
+            args, parsed_manifest, queue_path,
+            Path(args.log_path) if args.log_path else default_log,
+            datetime.now(timezone.utc), default_review_ledger_paths)
+
+    repo = resolve_repo(args.repo)
 
     try:
         prs = list_open_prs(repo)
@@ -937,15 +1522,16 @@ def main(argv=None):
 
     # All gh reads happen inside build_plan; a failed read stops here, before
     # any write (fail closed: exit 3, nothing acted on).
-    ledger_path = default_review_ledger_path()
+    # Pass the resolver callable so recheck_before_arm re-resolves ledger paths right before arming.
+    ledger_resolver = default_review_ledger_paths
     try:
         actions = build_plan(open_prs, repo, now, queue_path, behind_cap=args.behind_cap,
-                             review_ledger=ledger_path)
+                             review_ledger=ledger_resolver)
     except GhError as exc:
         print("ERROR: read failed, acted on nothing: %s" % exc, file=sys.stderr)
         return 3
 
-    # Rule (b): every real arm re-reads the PR and the ledger first. The trunk is
+    # Rule (b): every real arm re-reads the PR and re-resolves the ledgers first. The trunk is
     # read here only when an arm is possible, and a failed read acts on nothing.
     arm_recheck = None
     if not args.dry_run and any(a["kind"] == "arm" for a in actions):
@@ -954,7 +1540,7 @@ def main(argv=None):
         except GhError as exc:
             print("ERROR: read failed, acted on nothing: %s" % exc, file=sys.stderr)
             return 3
-        arm_recheck = make_arm_recheck(repo, trunk, ledger_path)
+        arm_recheck = make_arm_recheck(repo, trunk, ledger_resolver)
     try:
         lines, results = execute_plan(actions, repo, args.dry_run, queue_path, log_path,
                                       arm_recheck=arm_recheck)
