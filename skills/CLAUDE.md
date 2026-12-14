@@ -8,6 +8,8 @@
 
 ## Module layout
 
+Flat dispatch accepts raw wave arguments or the envelope from `aesop wave evidence prepare`. Build workers receive the initial test excerpt. Repair workers receive their test excerpt and owned-file diff excerpt, each with a recovery command.
+
 Five orchestration skills, each invoked via CLI (e.g., `/buildsystem`, `/power`, `/dashboard`):
 
 - **power/** — prime the filesystem brain (load CLAUDE.md rules, dispatch model, memory, state); init-prime or fast-path for already-primed repos

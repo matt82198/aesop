@@ -76,15 +76,17 @@ function prepare(operation, context) {
   }
   if (operation !== 'proof-receipt') throw new Error(usage);
   const choices = proofReceiptSchema(context).enum.filter(value => value !== 'NONE');
-  return { choices, abstain: 'NONE',
-    prompt: 'Select an eligible proof receipt.',
-    render: value => value };
+  return { choices, abstain: 'NONE', render: value => value };
 }
 
 export async function makeReport(operation, raw, { root, fallback = false, qwen = localQwen, haiku = headlessHaiku }) {
   const spec = prepare(operation, new TextDecoder('utf-8', { fatal: true }).decode(raw));
   const source = await sealSource(raw, root);
   const result = (backend, status, choice) => ({ operation, source, backend, status, result: spec.render(choice) });
+  if (operation === 'proof-receipt') {
+    const [receipt] = spec.choices;
+    return result('source', receipt === undefined ? 'no-options' : 'deterministic', receipt ?? spec.abstain);
+  }
   const selected = await selectOption(spec, { fallback, qwen, haiku });
   return result(selected.backend, selected.status, selected.choice);
 }
