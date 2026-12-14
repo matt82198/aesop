@@ -414,6 +414,11 @@ class TestSubmitInboxWire(unittest.TestCase):
         from unittest.mock import patch
         stack, inbox, seen, _, inbox_drain = self._wire_env()
         with stack:
+            for sep in (b"\r", b"\r\n", b"\n"):
+                with self.subTest(separator=sep):
+                    inbox.write_bytes(b"- [2026-12-12] old" + sep + b"- [2026-12-13] new\n")
+                    seen.write_bytes(b"2026-12-12\n")
+                    self.assertEqual(inbox_drain.get_pending(), [("2026-12-13", "new")])
             for name, payload, seen_txt, want_line in (
                 ("partial-dash-after-seen", b"- [2026-12-13T10:00:00Z] done\n- [2026-12-13T12:00:00Z] torn", "2026-12-13T10:00:00Z\n", ":2"),
                 ("partial-encoded-line-1", b'+ [2026-12-13T12:00:00Z] TEXT-JSON "a\\nb"', "", ":1"),
@@ -444,6 +449,8 @@ class TestSubmitInboxWire(unittest.TestCase):
                 with redirect_stdout(buf): inbox_drain.cmd_pending(count=True)
                 self.assertEqual(buf.getvalue(), "3\n")
             for name, payload in (
+                ("lone-high-surrogate", b'+ [2026-12-13] TEXT-JSON "\\ud800"\n'),
+                ("lone-low-surrogate", b'+ [2026-12-13] TEXT-JSON "\\udfff"\n'),
                 ("empty-stamp", b'+ [] TEXT-JSON "a\\nb"\n'), ("blank-stamp", b'+ [   ] TEXT-JSON "a\\nb"\n'),
                 ("missing-plus-space", b'+[] TEXT-JSON "a\\nb"\n'), ("extra-plus-space", b'+  [2026-12-13T10:00:00Z] TEXT-JSON "a\\nb"\n'),
                 ("non-iso-encoded-stamp", b'+ [corrupt-ts] TEXT-JSON "a\\nb"\n'), ("bare-tag-no-json", b"+ [2026-12-13T10:00:00Z] TEXT-JSON\n"),

@@ -58,6 +58,7 @@ def parse_row(line):
             if not rest.startswith('"', 1 + len(_PREFIX)): raise ValueError("non-canonical encoded inbox row")
             text = json.loads(rest[1 + len(_PREFIX):])
             if not isinstance(text, str) or not text.strip() or json.dumps(text, ensure_ascii=True) != rest[1 + len(_PREFIX):] or (text.isascii() and text.isprintable() and not text.startswith(_PREFIX)): raise ValueError("non-canonical encoded inbox row")
+            text.encode("utf-8")  # json.loads accepts escaped unpaired surrogates.
             return stamp, text
         before, bsep, after = head.partition("]"); tok, _, tail = head.partition(" ")
         if _is_wire_body(head) or (bsep and (_is_wire_body(after.lstrip("]")) or (_looks_iso_prefix(before) and not any(c.isspace() for c in before)))) or (_looks_iso_prefix(tok) and (_is_wire_body(tail) or (len(tok) > 10 and tok[10] in "Tt" and '"' in tail))): raise ValueError("invalid inbox timestamp")

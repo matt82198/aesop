@@ -118,7 +118,8 @@ def is_iso_stamp(value):
 def _read_raw_lines():
     try:
         with INBOX_PATH.open("rb") as source:
-            return list(source)
+            # Restore legacy CR-delimited records without splitting encoded text.
+            return [part for raw in source for part in re.split(rb"(?<=\r)(?=[+-] \[)", raw)]
     except FileNotFoundError:
         return []
     except OSError as exc:
