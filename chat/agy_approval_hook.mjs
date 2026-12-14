@@ -52,7 +52,7 @@ function readAnswerFile(file) {
   }
 }
 
-function waitForAnswer({ answerFile, answersDir, deadlineMs, pollMs, now }) {
+function enqueueAndWaitForAnswer({ enqueue, answerFile, answersDir, deadlineMs, pollMs, now }) {
   return new Promise((resolveWait) => {
     let settled = false;
     let watcher = null;
@@ -72,6 +72,16 @@ function waitForAnswer({ answerFile, answersDir, deadlineMs, pollMs, now }) {
     const cancel = () => finish({ cancelled: true });
     process.on('SIGINT', cancel);
     process.on('SIGTERM', cancel);
+
+    // A POSIX caller can signal the hook as soon as the pending file is visible.
+    // Install both handlers before publishing it.
+    try {
+      enqueue();
+    } catch (err) {
+      finish({ enqueueError: err?.code || 'write error' });
+      return;
+    }
+    if (settled) return;
 
     const check = () => {
       if (settled) return;
@@ -265,15 +275,8 @@ export async function runApprovalHook({
   const answerFile = join(answersDir, `${req.id}.json`);
 
   try {
-    enqueueApprovalRequest(req, { env, dir: root });
-  } catch (err) {
-    return deny(`aesop agy approval hook: failed to enqueue request (${err && err.code ? err.code : 'write error'}; default deny)`, {
-      id: req.id, session: req.session, cwd: req.cwd, tool: req.tool, request: req.request, source: 'error',
-    });
-  }
-
-  try {
-    const result = await waitForAnswer({
+    const result = await enqueueAndWaitForAnswer({
+      enqueue: () => enqueueApprovalRequest(req, { env, dir: root }),
       answerFile,
       answersDir,
       deadlineMs: req.expiresAtMs,
@@ -281,6 +284,11 @@ export async function runApprovalHook({
       now,
     });
 
+    if (result.enqueueError) {
+      return deny(`aesop agy approval hook: failed to enqueue request (${result.enqueueError}; default deny)`, {
+        id: req.id, session: req.session, cwd: req.cwd, tool: req.tool, request: req.request, source: 'error',
+      });
+    }
     removePendingRequest(req.id, { env, dir: root });
     try { rmSync(answerFile, { force: true }); } catch { /* ignore */ }
 
