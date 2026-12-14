@@ -238,8 +238,11 @@ export function recommendedHooksConfig({
   platform = process.platform,
 }) {
   const raw = String(hookScriptPath);
+  // Normalize Windows separators first. A doubled quote keeps cmd.exe in
+  // quoted mode and passes a literal quote to Node. POSIX single quotes
+  // already preserve backslashes, so only apostrophes need special handling.
   const command = platform === 'win32'
-    ? `node "${raw.replace(/\\/g, '/').replace(/"/g, '\\"')}"`
+    ? `node "${raw.replaceAll('\\', '/').replaceAll('"', '""')}"`
     : `node '${raw.replace(/'/g, `'\\''`)}'`;
   return {
     'aesop-tui-approvals': {

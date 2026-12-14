@@ -3,6 +3,7 @@
 
 import { test } from 'node:test';
 import { strict as assert } from 'node:assert';
+import { execSync } from 'node:child_process';
 import { existsSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 
@@ -72,6 +73,36 @@ test('p2_fixes_cmd_alias_missing_session_audit_log_path_and_posix_hook_quoting',
   } finally {
     safeRm(dir);
   }
+});
+
+function hookCommand(platform, hookScriptPath) {
+  const config = recommendedHooksConfig({ platform, hookScriptPath });
+  return config['aesop-tui-approvals'].PreToolUse[0].hooks[0].command;
+}
+
+test('hook commands keep shell metacharacters quoted after a backslash and quote', () => {
+  assert.equal(hookCommand('win32', 'C:\\tools\\"& busy\\"hook.mjs'), 'node "C:/tools/""& busy/""hook.mjs"');
+  assert.equal(hookCommand('linux', "/tmp/\\'& busy/hook.mjs"), "node '/tmp/\\'\\''& busy/hook.mjs'");
+});
+
+test('the host shell passes the quoted hook path to node as one argument', () => {
+  const windows = process.platform === 'win32';
+  const path = windows ? 'C:\\tools\\"& echo check' : "/tmp/\\'& echo check";
+  // Inspect argv instead of loading a script. Only use the fixed fixtures above.
+  const probe = hookCommand(process.platform, path)
+    .replace(/^node /, 'node -p "JSON.stringify(process.argv.slice(1))" -- ');
+  const output = execSync(probe, { encoding: 'utf8' });
+  assert.equal(output.trim(), JSON.stringify([windows ? 'C:/tools/"& echo check' : path]));
+});
+
+test('hook commands handle a trailing backslash without losing the closing quote', () => {
+  assert.equal(hookCommand('win32', 'C:\\my tools\\'), 'node "C:/my tools/"');
+  assert.equal(hookCommand('linux', '/tmp/my tools\\'), "node '/tmp/my tools\\'");
+});
+
+test('hook commands preserve paths with spaces and no backslashes', () => {
+  assert.equal(hookCommand('win32', 'C:/my tools/hook.mjs'), 'node "C:/my tools/hook.mjs"');
+  assert.equal(hookCommand('linux', "/tmp/user's tools/hook.mjs"), "node '/tmp/user'\\''s tools/hook.mjs'");
 });
 
 function scopeFor(input, settings = {}) {
