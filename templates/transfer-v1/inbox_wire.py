@@ -29,6 +29,7 @@ def _strip_ws_ctrl(s):
     while i < len(s) and (s[i].isspace() or not s[i].isprintable()): i += 1
     return s[i:]
 def _is_wire_body(body): return _strip_ws_ctrl(body).startswith(_TAG)
+def _looks_iso_prefix(s): return len(s) >= 10 and s[:4].isdigit() and s[4] == "-" and s[5:7].isdigit() and s[7] == "-" and s[8:10].isdigit()
 def _has_wire_tag(s):
     i = s.find(_TAG)
     while i != -1:
@@ -43,22 +44,23 @@ def parse_row(line):
             stamp, sep, rest = head[1:].partition("]")
             if not sep or (rest and not rest.startswith(" ")) or not valid_stamp(stamp) or not rest[1:].strip(): raise ValueError("malformed legacy inbox row")
             return stamp, rest[1:]
-        if "]" in head and "[" not in head.partition("]")[0]: raise ValueError("malformed legacy inbox row")
+        before, sep, _ = head.partition("]")
+        if sep and _looks_iso_prefix(before) and not any(c.isspace() for c in before): raise ValueError("malformed legacy inbox row")
     if line.startswith("+"):
         head = _strip_ws_ctrl(line[1:])
         if head.startswith("["):
             stamp, sep, rest = head[1:].partition("]")
             if _has_wire_tag(stamp): raise ValueError("unclosed encoded inbox timestamp")
+            if sep and not _is_wire_body(rest) and (_is_wire_body(rest.lstrip("]")) or (_looks_iso_prefix(stamp) and _has_wire_tag(rest))): raise ValueError("invalid inbox timestamp")
             if not sep or not _is_wire_body(rest): return None
             if not line.startswith("+ [") or not valid_stamp(stamp): raise ValueError("invalid inbox timestamp")
             if not rest.startswith(" " + _PREFIX): raise ValueError(f"encoded inbox row missing {' ' + _PREFIX!r} separator")
-            raw_json = rest[1 + len(_PREFIX):]
-            if not raw_json.startswith('"'): raise ValueError("non-canonical encoded inbox row")
-            text = json.loads(raw_json)
+            if not rest.startswith('"', 1 + len(_PREFIX)): raise ValueError("non-canonical encoded inbox row")
+            text = json.loads(rest[1 + len(_PREFIX):])
             if not isinstance(text, str) or wire_body(text) != rest[1:]: raise ValueError("non-canonical encoded inbox row")
             return stamp, text
         tok, _, tail = head.partition(" ")
-        if _is_wire_body(head) or ("]" in head and _is_wire_body(head.partition("]")[2])) or (_is_wire_body(tail) and len(tok) >= 10 and tok[:4].isdigit() and tok[4] == "-" and tok[7] == "-"): raise ValueError("invalid inbox timestamp")
+        if _is_wire_body(head) or ("]" in head and _is_wire_body(head.partition("]")[2].lstrip("]"))) or (_is_wire_body(tail) and _looks_iso_prefix(tok)): raise ValueError("invalid inbox timestamp")
     return None
 @contextmanager
 def inbox_lock(path, timeout=10.0, *, is_link=None):
