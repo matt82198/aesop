@@ -273,7 +273,7 @@ def _open_and_scan(jsonl_path: Path, cursor_path: Path, max_bytes: int = 0):
     except FileNotFoundError: return None
     with fh:
         st = os.fstat(fh.fileno()); fid, size = _stat_file_id(st), st.st_size
-        cur = _read_json_dict(cursor_path); off = _effective_offset_for_fid(cur, fid)
+        cur = _read_json_dict(cursor_path); off = _effective_offset_for_fid(cur, fid, size=size)
         return (cur, fid, off, size, None if off > size else _scan_fh(fh, off, max_bytes, size=size)[0])
 
 
@@ -317,7 +317,7 @@ def status(jsonl_path, state_dir, now=None, stale_after_s=STALE_HEARTBEAT_SECOND
             "line": f"INGEST: NO-SOURCE (no task-events source at {jsonl_path})",
         }
     st = jsonl_path.stat(); size = st.st_size
-    cursor = _effective_offset_for_fid(_read_json_dict(state_dir / CURSOR_FILENAME), _stat_file_id(st))
+    cursor = _effective_offset_for_fid(_read_json_dict(state_dir / CURSOR_FILENAME), _stat_file_id(st), size=size)
     lag = size - cursor
     reasons = []
     if cursor > size:
@@ -468,11 +468,12 @@ def _stat_file_id(st):
 def _file_id(p: Path):
     try: return _stat_file_id(Path(p).stat())
     except OSError: return None
-def _effective_offset_for_fid(cur: dict, cur_fid) -> int:
+def _effective_offset_for_fid(cur: dict, cur_fid, size: int | None = None) -> int:
     if "offset" not in cur: return 0
     raw_off, fid = cur["offset"], cur.get("file_id")
     if not isinstance(raw_off, int) or isinstance(raw_off, bool) or raw_off < 0: raise ValueError("invalid cursor offset")
-    return 0 if (fid and cur_fid and fid != cur_fid) else raw_off
+    if fid is not None and not isinstance(fid, str): raise ValueError("invalid cursor file_id")
+    return 0 if ((fid and cur_fid and fid != cur_fid) or (not fid and cur_fid and (size is None or raw_off <= size))) else raw_off
 def _effective_offset(cur: dict, qp: Path) -> int:
     return _effective_offset_for_fid(cur, _file_id(qp))
 def _atomic_json(path: Path, doc: dict) -> None:
@@ -594,25 +595,33 @@ def _queue_bounds(jsonl_path: Path) -> tuple[int, int]: return _queue_snap(jsonl
 def _complete_bytes(jsonl_path: Path) -> int: return _queue_snap(jsonl_path)[0]
 def _live(alive: bool, status: str, pid, lag, reason: str, hid=None) -> dict:
     return {"alive": alive, "status": status, "pid": pid, "lag_bytes": lag, "reason": reason, "holder_id": hid}
-def _ts_num(v) -> float:
+MAX_CLOCK_SKEW_S = 5.0
+def _ts_num(v, max_ts=None) -> float:
     if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0: raise ValueError("invalid timestamp")
-    return float(v)
+    f = float(v)
+    if max_ts is not None and f > max_ts: raise ValueError("future timestamp")
+    return f
 def consumer_liveness(jsonl_path, state_dir, sla_s: float = 30.0) -> dict:
-    sdir, qp = Path(state_dir), Path(jsonl_path); cur_p = sdir / CURSOR_FILENAME
+    sdir, qp, now = Path(state_dir), Path(jsonl_path), time.time(); cur_p = sdir / CURSOR_FILENAME
     try:
         cur, lease = _read_json_dict(cur_p), read_lease(sdir)
-        tot, fsz, cur_fid, q_mtime = _queue_snap(qp); off = _effective_offset_for_fid(cur, cur_fid)
+        tot, fsz, cur_fid, q_mtime = _queue_snap(qp); off = _effective_offset_for_fid(cur, cur_fid, size=tot)
         lag, torn = (None if off > tot else tot - off), max(0, fsz - tot)
     except (OSError, ValueError, TypeError) as exc: return _live(False, "ERROR", None, None, f"unhealthy_state:{type(exc).__name__}")
     hid = lease.get("holder_id")
     if not lease.get("pid") or not lease.get("birth"): return _live(False, "DEAD", None, lag, "no_lease")
     if lease.get("released"): return _live(False, "DEAD", lease["pid"], lag, "lease_released", hid)
+    try: exp = _ts_num(lease["expires_at"])
+    except (KeyError, ValueError, TypeError): return _live(False, "ERROR", lease["pid"], lag, "invalid_lease:expires_at", hid)
+    if exp <= now: return _live(False, "DEAD", lease["pid"], lag, "lease_expired", hid)
     if not process_alive(lease["pid"], lease["birth"]): return _live(False, "DEAD", lease["pid"], lag, "process_dead", hid)
     lqp = lease.get("queue_path")
     if not isinstance(lqp, str) or not lqp.strip(): return _live(False, "ERROR", lease["pid"], lag, "invalid_lease:queue_path", hid)
     if _norm_qpath(lqp) != _norm_qpath(qp): return _live(False, "DEAD", lease["pid"], lag, "queue_mismatch", hid)
     if off > tot: return _live(False, "ERROR", lease["pid"], None, "cursor_past_eof", hid)
-    bp, now = sdir / "task-events-ingest.backlog.json", time.time()
+    bp, max_ts = sdir / "task-events-ingest.backlog.json", now + MAX_CLOCK_SKEW_S
+    try: cur_ts, armed_ts = (_ts_num(cur["updated_at"], max_ts) if "updated_at" in cur else 0.0), (_ts_num(lease["armed_at"], max_ts) if "armed_at" in lease else 0.0)
+    except (ValueError, TypeError) as exc: return _live(False, "ERROR", lease["pid"], lag or torn, f"invalid_state:{type(exc).__name__}", hid)
     if lag == 0 and torn == 0:
         try: bp.unlink(missing_ok=True)
         except OSError as exc: return _live(False, "ERROR", lease["pid"], 0, f"backlog_unlink:{type(exc).__name__}", hid)
@@ -621,14 +630,11 @@ def consumer_liveness(jsonl_path, state_dir, sla_s: float = 30.0) -> dict:
     try:
         b = _read_json_dict(bp)
         if "key" in b and not isinstance(b["key"], str): raise ValueError("invalid backlog key")
-        bps = _ts_num(b["pending_since"]) if "pending_since" in b else None
+        bps = _ts_num(b["pending_since"], max_ts) if "pending_since" in b else None
         ps = bps if (b.get("key") == key and bps is not None) else (min(now, q_mtime) if q_mtime is not None else now)
         if b.get("key") != key or bps is None: _atomic_json(bp, {"key": key, "pending_since": ps})
     except (OSError, ValueError, TypeError) as exc: return _live(False, "ERROR", lease["pid"], lag or torn, f"backlog_state:{type(exc).__name__}", hid)
-    try:
-        ref = max(ps, _ts_num(cur["updated_at"]) if "updated_at" in cur else 0.0, _ts_num(lease["armed_at"]) if "armed_at" in lease else 0.0)
-    except (ValueError, TypeError) as exc: return _live(False, "ERROR", lease["pid"], lag or torn, f"invalid_state:{type(exc).__name__}", hid)
-    ok = now - ref <= sla_s
+    ok = now - max(ps, cur_ts, armed_ts) <= sla_s
     if lag == 0: return _live(ok, "ALIVE" if ok else "ERROR", lease["pid"], 0 if ok else torn, "partial_tail_within_sla" if ok else "torn_tail_stalled", hid)
     return _live(ok, "ALIVE" if ok else "STALE", lease["pid"], lag, "draining_within_sla" if ok else "lag_sla_exceeded", hid)
 
