@@ -305,6 +305,19 @@ class _ObservedExporter:
                     if self._label == "metrics" and self._series is not None:
                         for sm_m, dp in ((m, dp) for rm in (getattr(batch, "resource_metrics", None) or ()) for sm in (getattr(rm, "scope_metrics", None) or ()) for m in (getattr(sm, "metrics", None) or ()) for dp in (getattr(getattr(m, "data", None), "data_points", None) or ())): k = _metric_series_key(sm_m.name, getattr(dp, "attributes", None)); self._series[k] = self._series.get(k, 0) + int(getattr(dp, "count", 1) or 1)
             return res
+    def force_flush(self, *args: Any, **kwargs: Any) -> Any:
+        # A provider can report success even if its reader discarded a failed flush.
+        try:
+            result = self._inner.force_flush(*args, **kwargs)
+        except Exception as exc:
+            with self._lock:
+                self._failures.append(f"{self._label}: force_flush failed: {exc}")
+            raise
+        if _export_failed(result):
+            with self._lock:
+                self._failures.append(f"{self._label}: force_flush failed: {result}")
+        return result
+
     def __getattr__(self, name: str) -> Any: return getattr(self._inner, name)
 class _PostRedirectHandler(urllib_request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -491,7 +504,7 @@ class OTelSink:
             endpoint: OTLP endpoint (default: env OTEL_EXPORTER_OTLP_ENDPOINT)
             dry_run: If True, print preview span tree instead of exporting
             exporter: Optional exporter implementing export_spans/export_metrics/force_flush/shutdown
-            protocol: OTLP protocol ('grpc' or 'http/json'; default: env OTEL_EXPORTER_OTLP_PROTOCOL)
+            protocol: 'grpc' or 'http/json'. Defaults to OTEL_EXPORTER_OTLP_PROTOCOL, then 'grpc'.
         """
         self.state_dir = Path(state_dir) if state_dir else get_state_dir()
         self.state_dir.mkdir(parents=True, exist_ok=True)
@@ -501,8 +514,9 @@ class OTelSink:
 
         # Get endpoint and protocol from parameters or env vars
         self.endpoint = endpoint or os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT")
-        raw_protocol = protocol if protocol is not None else os.environ.get("OTEL_EXPORTER_OTLP_PROTOCOL")
-        self.protocol: Optional[str] = raw_protocol.strip().lower() if raw_protocol and raw_protocol.strip() else None
+        if protocol is None:
+            protocol = os.environ.get("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc")
+        self.protocol = protocol.strip().lower()
 
         self.dry_run = dry_run
         self._exporter, self.last_export_ok = exporter, False
@@ -511,8 +525,9 @@ class OTelSink:
         self._sdk_available = False
         self._sdk_export_failures: List[str] = []; self._sdk_export_counts: Dict[str, int] = {}; self._sdk_export_calls: Dict[str, int] = {}; self._sdk_metric_series: Dict[tuple, int] = {}; self._sdk_export_lock = threading.Lock(); self._span_exporter: Optional[Any] = None; self._metric_exporter: Optional[Any] = None; self._sdk_shut_down = True
 
-        # Check if SDK is available (don't fail if not)
-        self._check_sdk_availability()
+        # An injected exporter handles delivery even when an endpoint is configured.
+        if self._exporter is None:
+            self._check_sdk_availability()
 
     def _is_http_endpoint(self) -> bool:
         p = urllib_parse.urlparse(self.endpoint) if self.endpoint else None; return bool(p and p.scheme in ("http", "https") and p.netloc)
@@ -524,14 +539,7 @@ class OTelSink:
             if not self._is_http_endpoint():
                 raise ValueError(f"OTLP http/json protocol requires an http/https endpoint, got {self.endpoint!r}")
             return "http/json"
-        if self.protocol is not None:
-            raise ValueError(f"Unsupported OTLP protocol {self.protocol!r}; expected 'grpc' or 'http/json'")
-        if self._is_http_endpoint():
-            p = urllib_parse.urlparse(self.endpoint)
-            if p.port == 4317 and p.path in ("", "/"):
-                return "grpc"
-            return "http/json"
-        return "grpc"
+        raise ValueError(f"Unsupported OTLP protocol {self.protocol!r}; expected 'grpc' or 'http/json'")
 
     def _check_sdk_availability(self):
         """Check if opentelemetry-sdk is available."""

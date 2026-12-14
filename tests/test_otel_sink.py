@@ -14,6 +14,7 @@ import time
 import unittest
 from pathlib import Path
 from datetime import datetime, timezone
+from unittest.mock import patch
 
 # Ensure tools module is importable
 repo_root = Path(__file__).parent.parent
@@ -267,6 +268,55 @@ class TestFakeExporter(unittest.TestCase):
     def tearDown(self):
         self.temp_dir.cleanup()
 
+    def test_injected_exporter_delivers_and_flushes_without_sdk(self):
+        from io import StringIO
+        from unittest.mock import patch
+        from tools.otel_sink import FakeExporter
+
+        for endpoint in (None, "grpc://collector:4317"):
+            with self.subTest(endpoint=endpoint), patch.dict(os.environ), patch.dict(
+                sys.modules, {"opentelemetry.sdk.trace": None}
+            ), patch("sys.stderr", new_callable=StringIO) as stderr:
+                os.environ.pop("OTEL_EXPORTER_OTLP_ENDPOINT", None)
+                os.environ.pop("OTEL_EXPORTER_OTLP_PROTOCOL", None)
+                exporter = FakeExporter()
+                sink = OTelSink(state_dir=self.state_dir, endpoint=endpoint, exporter=exporter)
+                span = SpanContext("wave", 1.0, 2.0)
+                metric = Metric("agents", 3, "gauge", 2.0)
+                sink.add_span(span)
+                sink.add_metric(metric)
+
+                result = sink.export()
+                self.assertTrue(sink.last_export_ok, result)
+                self.assertTrue(result.startswith("VERIFIED:"), result)
+                self.assertEqual(exporter.spans, [span])
+                self.assertEqual(exporter.metrics, [metric])
+                self.assertTrue(exporter.flushed)
+                self.assertTrue(exporter.shut_down)
+                self.assertNotIn("opentelemetry-sdk", stderr.getvalue())
+
+    def test_injected_export_failure_without_endpoint(self):
+        from unittest.mock import patch
+        from tools.otel_sink import FakeExporter
+
+        class FailingExporter(FakeExporter):
+            def export_spans(self, spans):
+                super().export_spans(spans)
+                return False
+
+        exporter = FailingExporter()
+        with patch.dict(os.environ):
+            os.environ.pop("OTEL_EXPORTER_OTLP_ENDPOINT", None)
+            sink = OTelSink(state_dir=self.state_dir, exporter=exporter)
+        span = SpanContext("wave", 1.0, 2.0)
+        sink.add_span(span)
+        result = sink.export()
+        self.assertEqual(exporter.spans, [span])
+        self.assertFalse(sink.last_export_ok)
+        self.assertTrue(result.startswith("ERROR:"), result)
+        self.assertIn("export_spans", result)
+        self.assertTrue(exporter.shut_down)
+
     def test_fake_exporter_collects_spans(self):
         """Verify fake exporter captures spans."""
         from tools.otel_sink import FakeExporter
@@ -387,6 +437,10 @@ class _LocalOTLPCollector:
     def close(self): self._server.shutdown(); self._server.server_close(); self._thread.join(timeout=5)
 class TestOTLPRealDeliveryAndFailureModes(unittest.TestCase):
     def setUp(self):
+        env = patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("OTEL_EXPORTER_OTLP_PROTOCOL", None)
         self.temp_dir = tempfile.TemporaryDirectory(); self.state_dir = Path(self.temp_dir.name) / "state"; (self.state_dir / "heartbeats").mkdir(parents=True, exist_ok=True)
         (self.state_dir / "heartbeats" / "watchdog").write_text(f"{int(time.time())}\n", encoding="utf-8"); (self.state_dir / "tracker.json").write_text(json.dumps({"items": [{"id": "i1", "status": "done"}]}), encoding="utf-8"); (self.state_dir / "orchestrator-status.json").write_text(json.dumps({"phase": "verify", "activity": "otlp", "updated_at": datetime.now(timezone.utc).isoformat()}), encoding="utf-8")
     def tearDown(self): self.temp_dir.cleanup()
@@ -405,17 +459,20 @@ class TestOTLPRealDeliveryAndFailureModes(unittest.TestCase):
         with patch.dict(sys.modules, _mk_mods("m_exp_imp", (sh := dict.fromkeys(("tp", "mp", "mr", "me", "se"), 0)), made, starts)): out2 = s0.export(); self.assertTrue(out2.startswith("ERROR:") and not s0.last_export_ok and sh["tp"] == 1 and starts == [], (out2, sh, starts))
         for stage in ("bsp", "m_exp", "m_rdr", "m_prov", "m_get"):
             with patch.dict(sys.modules, _mk_mods(stage, (sh := dict.fromkeys(("tp", "mp", "mr", "me", "se"), 0)), made, starts)): s = OTelSink(state_dir=self.state_dir, endpoint="grpc://collector:4317", dry_run=False); out = s.export(); self.assertTrue(out.startswith("ERROR:") and not s.last_export_ok and not hasattr(s, "_tracer") and sh == {"tp": 1, "mp": int(stage == "m_get"), "mr": int(stage == "m_prov"), "me": int(stage == "m_rdr"), "se": int(stage == "bsp")}, (stage, out, sh))
+    @patch.dict(os.environ, OTEL_EXPORTER_OTLP_PROTOCOL="http/json")
     def test_local_collector_receives_spans_events_and_metrics_and_cli_exits_0(self):
         collector = _LocalOTLPCollector(200); self.addCleanup(collector.close); sink = OTelSink(state_dir=self.state_dir, endpoint=collector.url, dry_run=False); sink.ingest_all()
         parent = SpanContext("wave.run", 1700000000.0, 1700000002.5, {"wave": 4, "ok": True}); parent.add_event(SpanContext("lane.done", 1700000001.0, 1700000001.5, {"lane": "a"})); sink.add_span(parent); sink.add_metric(Metric("gate.runs", 3, "counter", 1700000002.0, {"gate": "py"})); sink.add_metric(Metric("phase.sec", 1.5, "histogram", 1700000002.0, {"phase": "fix"})); out = sink.export(); self.assertTrue(sink.last_export_ok and out.startswith("VERIFIED:"), out); by_path = {r["path"]: r for r in collector.requests}
         spans, metrics = {s["name"]: s for s in by_path["/v1/traces"]["body"]["resourceSpans"][0]["scopeSpans"][0]["spans"]}, {m["name"]: m for m in by_path["/v1/metrics"]["body"]["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]}; self.assertTrue(spans["wave.run"]["events"][0]["name"] == "lane.done" and "sum" in metrics["gate.runs"] and "histogram" in metrics["phase.sec"])
         collector.requests.clear(); proc = self._run_cli(["--endpoint", collector.url, "--state-dir", str(self.state_dir)]); self.assertTrue(proc.returncode == 0 and "VERIFIED:" in proc.stdout and {r["path"] for r in collector.requests} == {"/v1/traces", "/v1/metrics"}, proc.stderr)
+    @patch.dict(os.environ, OTEL_EXPORTER_OTLP_PROTOCOL="http/json")
     def test_cli_exits_nonzero_and_dry_run_sdk_checks(self):
         import socket, types; from unittest.mock import patch; bad_collector, ok_collector = _LocalOTLPCollector(503), _LocalOTLPCollector(200); self.addCleanup(bad_collector.close); self.addCleanup(ok_collector.close)
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock: sock.bind(("127.0.0.1", 0)); closed_url = f"http://127.0.0.1:{sock.getsockname()[1]}"
         for extra in ([], ["--endpoint", closed_url], ["--endpoint", bad_collector.url]): proc = self._run_cli(extra + ["--state-dir", str(self.state_dir)]); self.assertTrue(proc.returncode != 0 and "ERROR:" in proc.stderr + proc.stdout, (extra, proc.stderr))
         dry = self._run_cli(["--dry-run", "--state-dir", str(self.state_dir)], env_extra={"OTEL_EXPORTER_OTLP_ENDPOINT": ok_collector.url}); self.assertTrue(dry.returncode == 0 and "PREVIEW" in dry.stdout and ok_collector.requests == [])
         with patch.dict(sys.modules, {"opentelemetry": types.ModuleType("opentelemetry"), "opentelemetry.sdk": None, "opentelemetry.sdk.trace": None}): self.assertFalse(OTelSink(state_dir=self.state_dir, dry_run=True)._sdk_available)
+    @patch.dict(os.environ, OTEL_EXPORTER_OTLP_PROTOCOL="http/json")
     def test_delivery_failure_modes_and_sdk_parity_table(self):
         import enum, errno, socket, threading, types; from urllib import error as urllib_error, parse as urllib_parse, request as urllib_request; from unittest.mock import patch; from tools import otel_sink; from tools.otel_sink import FakeExporter, _PostRedirectHandler
         class Result(enum.Enum): SUCCESS = 0; FAILURE = 1
@@ -482,7 +539,7 @@ class TestOTLPRealDeliveryAndFailureModes(unittest.TestCase):
                 calls["mb"].append(batch); return Result.SUCCESS
             mods = {**{n: types.ModuleType(n) for n in ("opentelemetry", "opentelemetry.sdk", "opentelemetry.exporter", "opentelemetry.exporter.otlp", "opentelemetry.exporter.otlp.proto", "opentelemetry.exporter.otlp.proto.grpc")}, "opentelemetry.trace": types.SimpleNamespace(set_span_in_context=lambda sp: f"ctx:{sp.name}"), "opentelemetry.sdk.trace": types.SimpleNamespace(TracerProvider=_mk_tracer), "opentelemetry.sdk.trace.export": types.SimpleNamespace(BatchSpanProcessor=lambda e: types.SimpleNamespace(exporter=e)), "opentelemetry.exporter.otlp.proto.grpc.trace_exporter": types.SimpleNamespace(OTLPSpanExporter=lambda endpoint: types.SimpleNamespace(export=lambda b: Result.FAILURE if mode == "span_fail" else Result.SUCCESS)), "opentelemetry.sdk.metrics": types.SimpleNamespace(MeterProvider=_mk_meter), "opentelemetry.sdk.metrics.export": types.SimpleNamespace(PeriodicExportingMetricReader=lambda e: types.SimpleNamespace(exporter=e)), "opentelemetry.exporter.otlp.proto.grpc.metric_exporter": types.SimpleNamespace(OTLPMetricExporter=lambda endpoint: types.SimpleNamespace(export=_m_exp))}
             bmd_ctx = patch.object(otel_sink, "_build_sdk_metrics_data", side_effect=lambda ms: orig_bmd(ms[:1])) if mode == "partial_metric" else patch.dict(sys.modules, {})
-            with patch.dict(sys.modules, mods), bmd_ctx:
+            with patch.dict(os.environ, OTEL_EXPORTER_OTLP_PROTOCOL="grpc"), patch.dict(sys.modules, mods), bmd_ctx:
                 s = OTelSink(state_dir=self.state_dir, endpoint="grpc://collector:4317", dry_run=False); p = SpanContext("root", 10.0, 12.0); p.add_event(SpanContext("ev1", 10.5, 10.6)); s.add_span(SpanContext("child", 11.0, 11.5, parent_span=p)); s.add_span(p); s.add_metric(Metric("g1", 1, "gauge", 1700000002.0, {"k": "a"})); s.add_metric(Metric("c1", 2, "counter", 1700000005.0, {"k": "b"})); out = s.export()
                 if mode == "ok":
                     got_ts = {(m.name, dp.time_unix_nano) for b in calls["mb"] for rm in getattr(b, "resource_metrics", ()) for sm in getattr(rm, "scope_metrics", ()) for m in getattr(sm, "metrics", ()) for dp in getattr(getattr(m, "data", None), "data_points", ())}; self.assertTrue(got_ts == {("g1", 1700000002000000000), ("c1", 1700000005000000000)} and len(calls["res"]) >= 2 and calls["res"][0] == calls["res"][1] and getattr(calls["res"][0], "attributes", {}).get("service.name") == "aesop", (calls["mb"], calls["res"]))
@@ -585,6 +642,7 @@ class TestOTLPRealDeliveryAndFailureModes(unittest.TestCase):
             with self.assertRaises(socket.gaierror):
                 conn.connect()
 
+    @patch.dict(os.environ, OTEL_EXPORTER_OTLP_PROTOCOL="http/json")
     def test_http_response_requires_otlp_json_content_type(self):
         plain_col = _LocalOTLPCollector(200, response_body=b"{}", content_type="text/plain")
         self.addCleanup(plain_col.close)
@@ -700,6 +758,126 @@ class TestOTLPRealDeliveryAndFailureModes(unittest.TestCase):
                 OTLPMetricExporter=metric_exporter_factory
             ),
         }
+
+    @patch.dict(os.environ, OTEL_EXPORTER_OTLP_PROTOCOL="grpc")
+    def test_sdk_initialization_attaches_observed_exporters(self):
+        from types import SimpleNamespace
+        from tools.otel_sink import _ObservedExporter
+
+        mods = self._make_grpc_sdk_modules(SimpleNamespace, SimpleNamespace)
+        trace = mods["opentelemetry.sdk.trace.export"]
+        metrics = mods["opentelemetry.sdk.metrics.export"]
+        with patch.dict(sys.modules, mods), patch.object(
+            trace, "BatchSpanProcessor", wraps=trace.BatchSpanProcessor
+        ) as processor, patch.object(
+            metrics, "PeriodicExportingMetricReader", wraps=metrics.PeriodicExportingMetricReader
+        ) as reader:
+            sink = OTelSink(state_dir=self.state_dir, endpoint="http://collector:4317")
+            sink._init_exporter()
+        for factory, exporter in ((processor, sink._span_exporter), (reader, sink._metric_exporter)):
+            factory.assert_called_once_with(exporter)
+            self.assertIsInstance(exporter, _ObservedExporter)
+            self.assertIs(exporter._failures, sink._sdk_export_failures)
+
+    def _delivery_cli(self):
+        from io import StringIO
+        from tools import otel_sink
+
+        argv = ["otel_sink.py", "--endpoint", "http://collector:4317", "--state-dir", str(self.state_dir)]
+        with patch.object(sys, "argv", argv), patch.object(sys, "stdout", StringIO()) as out, \
+                patch.object(sys, "stderr", StringIO()) as err, self.assertRaises(SystemExit) as exit_cli:
+            otel_sink.main()
+        return exit_cli.exception.code, out.getvalue(), err.getvalue()
+
+    @patch.dict(os.environ, OTEL_EXPORTER_OTLP_PROTOCOL="grpc")
+    def test_delivery_cli_grpc_rejection_and_success(self):
+        from types import SimpleNamespace
+
+        def exporter(response):
+            class GrpcExporter:
+                __module__ = "opentelemetry.exporter.otlp.proto.grpc"
+
+                def __init__(self, endpoint):
+                    self._client = SimpleNamespace(Export=lambda batch: response)
+
+                def export(self, batch):
+                    self._client.Export(batch)
+                    return True
+
+            return GrpcExporter
+
+        for signal in ("spans", "metrics", None):
+            rejected = {"partial_success": {"rejected_spans": 1}}
+            points = {"partial_success": {"rejected_data_points": 1}}
+            mods = self._make_grpc_sdk_modules(
+                exporter(rejected if signal == "spans" else {}),
+                exporter(points if signal == "metrics" else {}),
+            )
+            with self.subTest(signal=signal), patch.dict(sys.modules, mods):
+                code, out, err = self._delivery_cli()
+                if signal is None:
+                    self.assertEqual(code, 0, err)
+                    self.assertIn("VERIFIED:", out)
+                else:
+                    self.assertEqual(code, 1, out)
+                    self.assertIn(f"ERROR: OTLP SDK export failed: {signal}:", err)
+                    self.assertIn("rejected=1", err)
+                    self.assertNotIn("VERIFIED:", out)
+
+    @patch.dict(os.environ, OTEL_EXPORTER_OTLP_PROTOCOL="grpc")
+    def test_delivery_cli_failed_flush(self):
+        from types import SimpleNamespace
+
+        for failure in ("provider", "exporter", "exception", None):
+            def flush_exporter(timeout_millis):
+                if failure == "exception":
+                    raise TimeoutError("flush timeout")
+                return failure != "exporter"
+
+            def exporter(endpoint):
+                return SimpleNamespace(export=lambda batch: True, force_flush=flush_exporter)
+
+            def meter(metric_readers, resource):
+                def flush():
+                    # A reader can discard the exporter's result and report success.
+                    try:
+                        metric_readers[0].exporter.force_flush(timeout_millis=1000)
+                    except TimeoutError:
+                        pass
+                    return failure != "provider"
+
+                return SimpleNamespace(get_meter=lambda _: None, force_flush=flush, shutdown=lambda: True)
+
+            mods = self._make_grpc_sdk_modules(exporter, exporter)
+            mods["opentelemetry.sdk.metrics"].MeterProvider = meter
+            with self.subTest(failure=failure), patch.dict(sys.modules, mods):
+                code, out, err = self._delivery_cli()
+                if failure is None:
+                    self.assertEqual(code, 0, err)
+                    self.assertIn("VERIFIED:", out)
+                    continue
+                self.assertEqual(code, 1, out)
+                self.assertIn("ERROR: OTLP SDK", err)
+                self.assertIn("flush", err)
+                if failure != "provider":
+                    self.assertIn("metrics:", err)
+                self.assertNotIn("VERIFIED:", out)
+
+    @patch.dict(os.environ, OTEL_EXPORTER_OTLP_PROTOCOL="http/json")
+    def test_delivery_cli_http_rejection(self):
+        from io import BytesIO
+
+        def response(body):
+            stream = BytesIO(body)
+            stream.headers = {"Content-Type": "application/json"}
+            return stream
+
+        replies = [response(b"{}"), response(b'{"partialSuccess":{"rejectedDataPoints":1}}')]
+        with patch("tools.otel_sink._OTLP_OPENER.open", side_effect=replies):
+            code, out, err = self._delivery_cli()
+        self.assertEqual(code, 1, out)
+        self.assertIn("OTLP collector partialSuccess rejected=1", err)
+        self.assertNotIn("VERIFIED:", out)
 
     def test_grpc_span_partial_success_rejected_fails_closed(self):
         import types
@@ -1144,6 +1322,69 @@ class TestOTLPRealDeliveryAndFailureModes(unittest.TestCase):
                 OTLPMetricExporter=_mk_metric_exporter
             ),
         }
+
+    def test_http_json_protocol_selection_posts_both_signals(self):
+        from io import BytesIO
+        from tools import otel_sink
+
+        def response(*args, **kwargs):
+            body = BytesIO(b"{}")
+            body.headers = {"Content-Type": "application/json"}
+            return body
+
+        endpoint = "http://localhost:4317"
+        for env, kwargs in (
+            ({}, {"protocol": "http/json"}),
+            ({"OTEL_EXPORTER_OTLP_PROTOCOL": "http/json"}, {}),
+            ({"OTEL_EXPORTER_OTLP_PROTOCOL": "grpc"}, {"protocol": "http/json"}),
+        ):
+            with self.subTest(env=env, kwargs=kwargs), patch.dict(os.environ, env), patch.object(
+                otel_sink._OTLP_OPENER, "open", side_effect=response
+            ) as opened, patch.object(OTelSink, "_init_exporter") as init_grpc:
+                sink = OTelSink(state_dir=self.state_dir, endpoint=endpoint, **kwargs)
+                sink.add_span(SpanContext("wave", 1.0, 2.0))
+                sink.add_metric(Metric("agents", 3, "gauge", 2.0))
+                result = sink.export()
+                self.assertTrue(sink.last_export_ok, result)
+                init_grpc.assert_not_called()
+                traces, metrics = [call.args[0] for call in opened.call_args_list]
+                for request, signal in ((traces, "traces"), (metrics, "metrics")):
+                    self.assertEqual(request.get_method(), "POST")
+                    self.assertEqual(request.full_url, f"{endpoint}/v1/{signal}")
+                    self.assertEqual(request.get_header("Content-type"), "application/json")
+                spans = json.loads(traces.data)["resourceSpans"][0]["scopeSpans"][0]["spans"]
+                points = json.loads(metrics.data)["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]
+                self.assertEqual(spans[0]["name"], "wave")
+                self.assertEqual(points[0]["name"], "agents")
+
+    def test_default_protocol_is_grpc_even_on_http_endpoint(self):
+        endpoint = "http://localhost:4318"
+        captured = {"span_endpoints": [], "metric_endpoints": []}
+        with patch.dict(sys.modules, self._make_fake_grpc_sdk(captured)), patch(
+            "tools.otel_sink._post_otlp_json"
+        ) as post:
+            sink = OTelSink(state_dir=self.state_dir, endpoint=endpoint)
+            sink.add_span(SpanContext("wave", 1.0, 2.0))
+            result = sink.export()
+            self.assertTrue(sink.last_export_ok, result)
+            post.assert_not_called()
+            self.assertEqual(captured["span_endpoints"], [endpoint])
+            self.assertEqual(captured["metric_endpoints"], [endpoint])
+
+    def test_unsupported_protocol_argument_never_falls_back(self):
+        for protocol in ("http/protobuf", "  "):
+            with self.subTest(protocol=protocol), patch.dict(
+                os.environ, OTEL_EXPORTER_OTLP_PROTOCOL="grpc"
+            ), patch.object(OTelSink, "_init_exporter") as init_grpc, patch(
+                "tools.otel_sink._post_otlp_json"
+            ) as post:
+                sink = OTelSink(state_dir=self.state_dir, endpoint="http://localhost:4317", protocol=protocol)
+                result = sink.export()
+                self.assertFalse(sink.last_export_ok, result)
+                self.assertTrue(result.startswith("ERROR:"), result)
+                self.assertIn("Unsupported OTLP protocol", result)
+                init_grpc.assert_not_called()
+                post.assert_not_called()
 
     def test_grpc_http_scheme_routing_and_scheme_preservation(self):
         """http://localhost:4317 routes to gRPC SDK preserving scheme verbatim."""
