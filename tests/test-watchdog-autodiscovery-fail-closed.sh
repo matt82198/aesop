@@ -3,8 +3,7 @@ set -uo pipefail
 
 # Behavioral regression test: when autodiscovery setup (mktemp) or execution
 # (discover_repos) fails or times out in daemons/backup-fleet.sh, the cycle
-# fails closed (exit 1, skipping the end-of-cycle write_heartbeat while retaining
-# the cycle-start heartbeat from line 416) so daemons/run-watchdog.sh --once
+# fails closed (exit 1, heartbeat unchanged) so daemons/run-watchdog.sh --once
 # prints "WATCHDOG SMOKE: FAILED", never "WATCHDOG SMOKE: PASSED".
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -105,7 +104,14 @@ run_watchdog_case() {
 test_autodiscovery_exit_127_fails_watchdog_smoke() {
   log "TEST 1: discover_repos failure (exit 127) must fail run-watchdog --once"
   setup_fixture "case127"
+  local heartbeat="$TEST_DIR/case127/conductor-fixture/state/.watchdog-heartbeat"
+  echo 1234567890 > "$heartbeat"
   run_watchdog_case "case127" "127"
+
+  if ! grep -qx 1234567890 "$heartbeat"; then
+    fail "discover_repos exit 127 changed the last good heartbeat"
+    return 1
+  fi
 
   if [ "$LAST_RC" -eq 0 ]; then
     fail "run-watchdog.sh --once exited 0 on discover_repos exit 127"
@@ -135,6 +141,11 @@ test_autodiscovery_timeout_124_fails_watchdog_smoke() {
   setup_fixture "case124"
   run_watchdog_case "case124" "124"
 
+  if [ -e "$TEST_DIR/case124/conductor-fixture/state/.watchdog-heartbeat" ]; then
+    fail "discover_repos timeout created a heartbeat"
+    return 1
+  fi
+
   if [ "$LAST_RC" -eq 0 ]; then
     fail "run-watchdog.sh --once exited 0 on discover_repos timeout (124)"
     cat "$LAST_OUT" >&2
@@ -157,6 +168,11 @@ test_autodiscovery_success_still_passes_watchdog_smoke() {
   log "TEST 3: clean autodiscovery cycle still passes run-watchdog --once"
   setup_fixture "case_ok"
   run_watchdog_case "case_ok" "0"
+
+  if [ ! -s "$TEST_DIR/case_ok/conductor-fixture/state/.watchdog-heartbeat" ]; then
+    fail "clean autodiscovery did not write a heartbeat"
+    return 1
+  fi
 
   if [ "$LAST_RC" -ne 0 ]; then
     fail "run-watchdog.sh --once exited $LAST_RC on clean autodiscovery"
@@ -191,7 +207,15 @@ exec "$REAL_MKTEMP" "\$@"
 EOF
   chmod +x "$case_dir/bin/mktemp"
 
+  local snapshot="$case_dir/aesop-fixture/state/.watchdog-repos.json"
+  echo '[{"repo":"prior","state":"CLEAN","age":"2026-01-01T00:00:00Z"}]' > "$case_dir/prior.json"
+  cp "$case_dir/prior.json" "$snapshot"
   run_watchdog_case "case_mktemp" ""
+
+  if ! cmp -s "$case_dir/prior.json" "$snapshot"; then
+    fail "autodiscovery mktemp failure replaced the last good repo snapshot"
+    return 1
+  fi
 
   if [ "$LAST_RC" -eq 0 ]; then
     fail "run-watchdog.sh --once exited 0 on discovery_file mktemp failure"
@@ -239,6 +263,11 @@ EOF
   chmod +x "$case_dir/bin/mktemp"
 
   run_watchdog_case "case_mktemp_marker" ""
+
+  if [ -e "$case_dir/conductor-fixture/state/.watchdog-heartbeat" ]; then
+    fail "autodiscovery mktemp failure created a heartbeat"
+    return 1
+  fi
 
   if [ "$LAST_RC" -eq 0 ]; then
     fail "run-watchdog.sh --once exited 0 on discovery_file mktemp failure with existing marker"

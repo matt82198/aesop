@@ -68,8 +68,8 @@ log() { echo "[$(ts)] $*" | tee -a "$LOG"; }
 # these go to the log file and stderr only (SEM-6).
 log_err() { echo "[$(ts)] $*" | tee -a "$LOG" >&2; }
 
-# Heartbeat = attestation that a cycle COMPLETED (exit 0 or the WARN exit 3).
-# Hard failure paths (exit 1/2) never call this, so their staleness stays visible.
+# Signal liveness before the first repo scan and again on completion (0 or 3).
+# A failed discovery must leave the previous heartbeat untouched.
 write_heartbeat() {
   if [ -n "$HEARTBEAT" ]; then
     date +%s > "$HEARTBEAT" 2>/dev/null
@@ -425,11 +425,6 @@ main() {
     exit 1
   }
   echo "[" > "$temp_json"
-  # Write heartbeat after pre-flight validation succeeds (mktemp) and before
-  # first repo is processed. This ensures: (a) failed cycles (exit 1) read as stale
-  # (no heartbeat written); (b) the heartbeat exists when the first repo's scanner
-  # is invoked, satisfying the "written at cycle start" test invariant.
-  write_heartbeat
   blocked_names=""
   first=1
   processed_paths=""
@@ -480,6 +475,7 @@ except Exception:
   if [ -n "$repos_to_scan" ]; then
     # AUDIT FIX 1: Use explicit repos from config
     log "Loading repos from config file"
+    write_heartbeat
     while IFS= read -r dir; do
       [ -z "$dir" ] && continue
       # Validate repo path exists
@@ -528,12 +524,7 @@ $real_dir"
     local discovery_file
     discovery_file=$(mktemp) || {
       log "ERROR: cannot create autodiscovery scratch file; failing closed"
-      echo "" >> "$temp_json"
-      echo "]" >> "$temp_json"
-      mv "$temp_json" "$REPOS_STATUS" || rm -f "$temp_json"
-      if [ "$any_blocked" -eq 1 ]; then
-        write_blocked_marker "$blocked_names"
-      fi
+      # No discovery ran. Leave the last snapshot and blocked marker intact.
       log "=== cycle end (FAILED: autodiscovery scratch file creation failed) ==="
       exit 1
     }
@@ -546,7 +537,7 @@ $real_dir"
     if timeout -k 1 1 true >/dev/null 2>&1; then
       timeout_cmd=(timeout -k "$outer_kill_after" "$AUTODISCOVERY_TIMEOUT")
     fi
-    "${timeout_cmd[@]}" bash -c "$(declare -f discover_repos is_touched discovery_group_active);
+    if "${timeout_cmd[@]}" bash -c "$(declare -f discover_repos is_touched discovery_group_active);
       child_pid=\"\"
       interrupted=0
       kill_pg_and_wait() {
@@ -584,7 +575,9 @@ $real_dir"
         kill_pg_and_wait \"\$3\"
       fi
       exit \"\$rc\"
-    " _ "$processed_paths" "$discovery_file" "$kill_after" 2>&1 || {
+    " _ "$processed_paths" "$discovery_file" "$kill_after" 2>&1; then
+      write_heartbeat
+    else
       local disc_exit=$?
       autodiscovery_failed=1
       autodiscovery_exit=$disc_exit
@@ -593,7 +586,7 @@ $real_dir"
       else
         log "WARN: autodiscovery failed (exit $disc_exit)"
       fi
-    }
+    fi
     while IFS= read -r dir; do
       [ -z "$dir" ] && continue
       real_dir=$(cd "$dir" && pwd 2>/dev/null)
@@ -628,9 +621,7 @@ $real_dir"
   echo "" >> "$temp_json"
   echo "]" >> "$temp_json"
   if ! mv "$temp_json" "$REPOS_STATUS"; then
-    # Hard failure: the per-repo snapshot could not be persisted. Exit 1 with no
-    # heartbeat -- a cycle whose state was not recorded did not complete.
-    log "ERROR: cannot persist $REPOS_STATUS; cycle aborted (exit 1, no heartbeat)"
+    log "ERROR: cannot persist $REPOS_STATUS; cycle aborted (exit 1, no completion heartbeat)"
     exit 1
   fi
 
@@ -658,13 +649,6 @@ $real_dir"
 
   clear_blocked_marker
   log "=== cycle end ==="
-  # Heartbeat is written HERE, after the cycle actually completed -- not before
-  # main() runs. Written up front, a crash or hang inside main() still left a fresh
-  # timestamp, so selfheal.sh saw a healthy age, never restarted the daemon, and
-  # fleet backups halted silently. A heartbeat must attest to work DONE, not work
-  # attempted. Hard failure paths (exit 1/2) deliberately do not write it.
-  # write_heartbeat is a no-op when CONDUCTOR_ROOT could not be safely resolved
-  # (see the heartbeat-pollution guard above).
   write_heartbeat
   exit 0
 }
