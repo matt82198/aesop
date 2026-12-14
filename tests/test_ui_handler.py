@@ -507,6 +507,22 @@ class TestSubmitInboxWire(unittest.TestCase):
                 with self.assertRaises(SystemExit) as ctx: inbox_drain.cmd_mark_all()
                 self.assertIn("mark-all refused: '42' is not an ISO timestamp", str(ctx.exception))
                 self.assertEqual(seen.read_text(encoding="utf-8"), "")
+            for name, payload in (
+                ("cr-extra-dash-space", b"- [2026-12-13] valid\r-  [2026-12-14] broken\r"),
+                ("cr-missing-dash-space", b"- [2026-12-13] valid\r-[2026-12-14] broken\r"),
+                ("cr-extra-plus-space", b'- [2026-12-13] valid\r+  [2026-12-14T10:00:00Z] TEXT-JSON "a\\nb"\r'),
+            ):
+                with self.subTest(case=name):
+                    inbox.write_bytes(payload); seen.write_text("", encoding="utf-8")
+                    for fn in (inbox_drain.read_inbox, inbox_drain.cmd_pending, inbox_drain.cmd_mark_all):
+                        with self.assertRaises(SystemExit) as ctx: fn()
+                        self.assertIn("Corrupt inbox row", str(ctx.exception)); self.assertIn(":2", str(ctx.exception))
+                    self.assertEqual(seen.read_text(encoding="utf-8"), "")
+            with self.subTest(case="cr-unterminated-tail"):
+                inbox.write_bytes(b"- [2026-12-13] valid\r- [2026-12-14] torn"); seen.write_text("", encoding="utf-8")
+                for fn in (inbox_drain.read_inbox, inbox_drain.cmd_pending):
+                    with self.assertRaises(SystemExit) as ctx: fn()
+                    self.assertIn("Unterminated inbox tail row", str(ctx.exception)); self.assertIn(":2", str(ctx.exception))
 
     def test_new_inbox_creation_passes_0o666_mode_not_executable_0o777(self):
         from unittest.mock import patch
