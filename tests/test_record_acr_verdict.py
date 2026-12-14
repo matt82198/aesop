@@ -1005,19 +1005,18 @@ class TestRecordAcrVerdict(unittest.TestCase):
             self.assertTrue(pr_sweep.head_has_approving_verdict(rows, "MATT82198/AESOP", 1565, HEAD_A.upper()))
             self.assertFalse(pr_sweep.head_has_approving_verdict([*rows, {"kind": "review_run", "actor": "aesop-review", "payload": {**pl, "pr_number": 1565.0, "verdict": "CHANGES_REQUESTED"}}], "matt82198/aesop", 1565, HEAD_A))
             self.assertEqual(mod.evaluate_review_run_verdict({"kind": "review_run", "actor": "aesop-review", "payload": {**pl, "pr_number": 1565.5}}), (None, None))
+            self.assertEqual(mod.evaluate_review_run_verdict({"kind": "review_run", "actor": "aesop-review", "payload": {**pl, "verdict": "CHANGES_REQUESTED", "p0_count": 1, "layer1_passed": False}})[1], "CHANGES_REQUESTED")
 
-            for bad_row in (
-                {"kind": "review_run", "actor": "aesop-review", "payload": {**pl, "trusted": False}}, {"kind": "review_run", "actor": "aesop-review", "payload": {k: v for k, v in pl.items() if k != "trusted"}},
-                {"kind": "review_run", "actor": "aesop-review", "payload": {**pl, "trusted": "true"}}, {"kind": "review_run", "actor": "aesop-review", "payload": {**pl, "schema_version": 2}},
-                {"kind": "review_run", "actor": "aesop-review", "payload": {**pl, "schema_version": None}}, {"kind": "review_run", "actor": "aesop-review", "payload": {**pl, "trust_level": "untrusted"}},
-                {"kind": "review_run", "actor": "aesop-review", "payload": {**pl, "trust_level": ["untrusted"]}}, {"kind": "review_run", "actor": "aesop-review", "payload": {**pl, "grade_source": ["external_s5"]}},
-                {"kind": "review_run", "actor": "aesop-review", "payload": {**pl, "grade_source": "EXTERNAL_S5"}}, {"kind": "review_run", "actor": "aesop-review", "payload": {**pl, "defect_id": "S5:123"}},
-                {"kind": "review_run", "actor": "aesop-review", "payload": {**pl, "defect_id": 123}}, {"kind": "review_run", "actor": "Reconcile-PR", "payload": {**pl}},
-                {"kind": "review_run", "actor": ["reconcile-pr"], "payload": {**pl}}, {"kind": "review_run", "actor": "reconcile-pr", "payload": {**pl}},
-                {"kind": "review_run", "actor": "aesop-review", "payload": {**pl, "provenance": {"trusted": False}}}, {"kind": "review_run", "actor": "aesop-review", "payload": {**pl, "provenance": {"trusted": None}}},
-                {"kind": "review_run", "actor": "aesop-review", "payload": {**pl, "provenance": {"trusted": 0}}}, {"kind": "review_run", "actor": "aesop-review", "payload": {**pl, "provenance": {"trusted": "false"}}},
+            for act, ov in (
+                ("aesop-review", {"trusted": False}), ("aesop-review", {"trusted": "true"}), ("aesop-review", {"schema_version": 2}), ("aesop-review", {"schema_version": None}),
+                ("aesop-review", {"trust_level": "untrusted"}), ("aesop-review", {"trust_level": ["untrusted"]}), ("aesop-review", {"grade_source": ["external_s5"]}),
+                ("aesop-review", {"grade_source": "EXTERNAL_S5"}), ("aesop-review", {"defect_id": "S5:123"}), ("aesop-review", {"defect_id": 123}),
+                ("Reconcile-PR", {}), (["reconcile-pr"], {}), ("reconcile-pr", {}), ("\ufeffreconcile-pr", {}), ("aesop-review", {"layer1_passed": False}),
+                ("aesop-review", {"p0_count": 1}), ("aesop-review", {"p1_count": False}), ("aesop-review", {"provenance": {"trusted": False}}),
+                ("aesop-review", {"provenance": {"trusted": None}}), ("aesop-review", {"provenance": {"trusted": 0}}), ("aesop-review", {"provenance": {"trusted": "false"}}),
             ):
-                self.assertEqual(mod.evaluate_review_run_verdict(bad_row)[1], "UNTRUSTED")
+                self.assertEqual(mod.evaluate_review_run_verdict({"kind": "review_run", "actor": act, "payload": {**pl, **ov}})[1], "UNTRUSTED")
+            self.assertEqual(mod.evaluate_review_run_verdict({"kind": "review_run", "actor": "aesop-review", "payload": {k: v for k, v in pl.items() if k != "trusted"}})[1], "UNTRUSTED")
 
             rid8 = uuid.uuid4().hex
             _write_verdict(_FIXTURE_STATE_DIR / "runs" / rid8 / "verdict.json", pr_number=1568, run_id=rid8)
@@ -1046,15 +1045,12 @@ class TestRecordAcrVerdict(unittest.TestCase):
 
             pre_rows, _ = pr_sweep.load_review_rows(mig)
             self.assertFalse(pr_sweep.head_has_approving_verdict(pre_rows, "matt82198/aesop", 1565, HEAD_A))
-            self.assertEqual(mod.main(["--migrate-legacy", "--actor", "Reconcile-PR", "--ledger", str(mig)]), 1)
-            self.assertEqual(mod.main(["--migrate-legacy", "--chunk-diff", "x.diff", "--ledger", str(mig)]), 1)
+            for args in (["--actor", "Reconcile-PR", "--ledger", str(mig)], ["--actor", "\ufeffreconcile-pr", "--ledger", str(mig)], ["--chunk-diff", "x.diff", "--ledger", str(mig)], ["--ledger", str(tmp_path / "missing.jsonl")]):
+                self.assertEqual(mod.main(["--migrate-legacy", *args]), 1)
             self.assertEqual(mod.main(["--migrate-legacy", "--ledger", str(mig), "--repo-root", str(_FIXTURE_REPO)]), 0)
             post_rows, _ = pr_sweep.load_review_rows(mig)
             self.assertEqual(len(post_rows), 13)
-            for ok_pr in (1565, 1568):
-                self.assertTrue(pr_sweep.head_has_approving_verdict(post_rows, "matt82198/aesop", ok_pr, HEAD_A))
-            for bad_pr in (1566, 1567, 1569, 1571, 1572, 1573, 1574, 1575):
-                self.assertFalse(pr_sweep.head_has_approving_verdict(post_rows, "matt82198/aesop", bad_pr, HEAD_A))
+            self.assertEqual([pr_sweep.head_has_approving_verdict(post_rows, "matt82198/aesop", n, HEAD_A) for n in (1565, 1568, 1566, 1567, 1569, 1571, 1572, 1573, 1574, 1575)], [True] * 2 + [False] * 8)
             self.assertEqual(mod.main(["--migrate-legacy", "--ledger", str(mig), "--repo-root", str(_FIXTURE_REPO)]), 0)
             self.assertEqual(len(pr_sweep.load_review_rows(mig)[0]), 13)
 

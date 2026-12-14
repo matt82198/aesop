@@ -135,7 +135,9 @@ function evaluateReviewRunVerdict(obj) {
   if ('provenance' in p && (!prov || ('trusted' in prov && prov.trusted !== true))) return 'UNTRUSTED';
   const isExt = actor === 'reconcile-pr' || gradeSrc === 'external_s5' || defectId.startsWith('s5:');
   if (isExt && (!prov || prov.trusted !== true)) return 'UNTRUSTED';
-  return typeof p.verdict === 'string' && p.verdict.trim() ? cleanField(p.verdict) : 'NO_VERDICT';
+  const verdict = typeof p.verdict === 'string' && p.verdict.trim() ? cleanField(p.verdict) : 'NO_VERDICT';
+  if (verdict.toUpperCase() === 'APPROVED' && (('layer1_passed' in p && p.layer1_passed !== true) || ['p0_count', 'p1_count'].some((k) => k in p && (!Number.isSafeInteger(p[k]) || p[k] !== 0)))) return 'UNTRUSTED';
+  return verdict;
 }
 
 async function loadOneReviewFile(path) {

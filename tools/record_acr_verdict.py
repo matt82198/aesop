@@ -47,6 +47,7 @@ _REQUIRED_LEDGER_KEYS = frozenset(
 _SEAT_CHUNK_FIELDS = (
     "index", "files", "diff_sha256", "status", "raw_output_path", "output_bytes", "output_sha256"
 )
+_JS_TRIM = " \t\n\r\v\f\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
 
 
 class VerdictRecordError(ValueError):
@@ -65,20 +66,23 @@ def evaluate_review_run_verdict(row, *, allow_sha_prefix=False):
     if not isinstance(payload, dict):
         return None, None
     repo_slug, pr_norm, head_sha = payload.get("repo_slug"), _json_safe_int(payload.get("pr_number")), payload.get("head_sha")
-    if not isinstance(repo_slug, str) or "/" not in repo_slug or not repo_slug.strip() or pr_norm is None or pr_norm <= 0 or not isinstance(head_sha, str):
+    if not isinstance(repo_slug, str) or "/" not in repo_slug or not repo_slug.strip(_JS_TRIM) or pr_norm is None or pr_norm <= 0 or not isinstance(head_sha, str):
         return None, None
-    head_norm = head_sha.strip().lower()
+    head_norm = head_sha.strip(_JS_TRIM).lower()
     if not (re.compile(r"^[0-9a-f]{7,40}$") if allow_sha_prefix else _HEX40_RE).fullmatch(head_norm):
         return None, None
-    key, prov = (repo_slug.strip().lower(), pr_norm, head_norm), payload.get("provenance")
-    vals = tuple("" if v is None else (v.strip().lower() if isinstance(v, str) else None) for v in (row.get("actor"), payload.get("trust_level"), payload.get("grade_source"), payload.get("defect_id")))
+    key, prov = (repo_slug.strip(_JS_TRIM).lower(), pr_norm, head_norm), payload.get("provenance")
+    vals = tuple("" if v is None else (v.strip(_JS_TRIM).lower() if isinstance(v, str) else None) for v in (row.get("actor"), payload.get("trust_level"), payload.get("grade_source"), payload.get("defect_id")))
     if None in vals:
         return key, "UNTRUSTED"
     is_ext = vals[0] == "reconcile-pr" or vals[2] == "external_s5" or vals[3].startswith("s5:")
     if ("schema_version" in payload and _json_safe_int(payload["schema_version"]) != ACR_VERDICT_SCHEMA_VERSION) or payload.get("trusted") is not True or vals[1] == "untrusted" or ("provenance" in payload and (not isinstance(prov, dict) or ("trusted" in prov and prov["trusted"] is not True))) or (is_ext and (not isinstance(prov, dict) or prov.get("trusted") is not True)):
         return key, "UNTRUSTED"
     raw_v = payload.get("verdict")
-    return key, (raw_v.strip() if isinstance(raw_v, str) and raw_v.strip() else "NO_VERDICT")
+    verdict = raw_v.strip(_JS_TRIM) if isinstance(raw_v, str) and raw_v.strip(_JS_TRIM) else "NO_VERDICT"
+    if verdict.upper() == "APPROVED" and (("layer1_passed" in payload and payload["layer1_passed"] is not True) or any(k in payload and _json_safe_int(payload[k]) != 0 for k in ("p0_count", "p1_count"))):
+        return key, "UNTRUSTED"
+    return key, verdict
 
 
 def resolve_ledger_path(ledger_arg=None, checkout_root=None):
@@ -1050,8 +1054,6 @@ def _verify_legacy_row_provenance(row, root, state_dir):
         raise VerdictRecordError("unverified actor or stage on seq=%s" % row.get("seq"))
     if evaluate_review_run_verdict({**row, "payload": {**payload, "trusted": True}})[1] != "APPROVED":
         raise VerdictRecordError("legacy row rejected by trust/provenance check on seq=%s" % row.get("seq"))
-    if ("layer1_passed" in payload and payload["layer1_passed"] is not True) or any(k in payload and (isinstance(payload[k], bool) or not isinstance(payload[k], int) or payload[k] != 0) for k in ("p0_count", "p1_count")):
-        raise VerdictRecordError("legacy row carries non-passing counts/layer1 on seq=%s" % row.get("seq"))
     raw_base, raw_head, raw_diff = payload.get("base_sha"), payload.get("head_sha"), payload.get("diff_sha256")
     base_sha = raw_base.strip().lower() if isinstance(raw_base, str) else ""
     head_sha = raw_head.strip().lower() if isinstance(raw_head, str) else ""
@@ -1103,14 +1105,16 @@ def _verify_legacy_row_provenance(row, root, state_dir):
 
 def migrate_legacy_verdict_rows(ledger_path, actor="aesop-review", repo_root=None, state_dir=None):
     """Verify provenance on latest unflagged APPROVED review_run rows and append trusted v1 rows."""
-    if not isinstance(actor, str) or not actor.strip() or actor.strip().lower() == "reconcile-pr":
+    if not isinstance(actor, str) or not actor.strip(_JS_TRIM) or actor.strip(_JS_TRIM).lower() == "reconcile-pr":
         raise VerdictRecordError("invalid migration actor")
-    clean_actor = actor.strip()
+    clean_actor = actor.strip(_JS_TRIM)
     target = Path(ledger_path)
     root = _resolve_repo_root(repo_root)
     migrated, skipped = [], []
     try:
         with _append_lock(target.parent):
+            if not target.exists():
+                raise VerdictRecordError("ledger does not exist: %s" % target)
             next_seq, prev_sha, rows = _read_verified_ledger_rows(target)
             latest = {}
             for r in rows:
