@@ -14,12 +14,13 @@ export const canon = (v) => (Array.isArray(v) ? v.map(canon) : (v && typeof v ==
 export const isQualifiedAbs = (p, pf = process.platform) => (typeof p === 'string' && (pf === 'win32' ? path.win32.isAbsolute(p) && /^(?:[A-Za-z]:[\\/]|[\\/]{2}(?![.?](?:[\\/]|$))[^\\/]+(?:[\\/][^\\/]+)+|[\\/]{2}[.?][\\/](?:UNC[\\/][^\\/]+[\\/][^\\/]+|[A-Za-z]:[\\/]))/.test(p) : path.posix.isAbsolute(p)));
 const trimSep = (p, pf = process.platform) => { const root = (pf === 'win32' ? path.win32 : path.posix).parse(p).root; let s = p; while (s.length > root.length && (s.endsWith('/') || (pf === 'win32' && s.endsWith('\\')))) s = s.slice(0, -1); return s; };
 export class CasIntegrityError extends Error { constructor(m) { super(m); this.name = 'CasIntegrityError'; } }
-export function resolveCasRoot(env = process.env, pf = process.platform) {
+export function resolveCasRoot(env = process.env, pf = process.platform, homeFn = homedir) {
   const mod = pf === 'win32' ? path.win32 : path.posix;
   if (env.AESOP_CAS_ROOT) { if (!isQualifiedAbs(env.AESOP_CAS_ROOT, pf)) throw new Error(`AESOP_CAS_ROOT must be absolute: ${env.AESOP_CAS_ROOT}`); return trimSep(env.AESOP_CAS_ROOT, pf); }
   if (env.AESOP_STATE_ROOT) { if (!isQualifiedAbs(env.AESOP_STATE_ROOT, pf)) throw new Error(`AESOP_STATE_ROOT must be absolute: ${env.AESOP_STATE_ROOT}`); return mod.join(trimSep(env.AESOP_STATE_ROOT, pf), 'cas'); }
-  const cands = pf === 'win32' ? [env.USERPROFILE, env.HOME, homedir()] : [env.HOME, env.USERPROFILE, homedir()];
-  return mod.join(trimSep(cands.find((c) => isQualifiedAbs(c, pf)) || homedir(), pf), '.aesop', 'state', 'cas');
+  const home = (pf === 'win32' ? [env.USERPROFILE, env.HOME, homeFn()] : [env.HOME, env.USERPROFILE, homeFn()]).find((c) => isQualifiedAbs(c, pf));
+  if (!home) throw new Error('unable to resolve absolute home directory for CAS root');
+  return mod.join(trimSep(home, pf), '.aesop', 'state', 'cas');
 }
 const noAncSym = (raw) => { let cur = trimSep(path.normalize(String(raw))); while (true) { noSymlink(cur); const par = path.dirname(cur); if (par === cur || fs.existsSync(cur)) break; cur = par; } };
 const rootOf = (o = {}) => {
@@ -116,6 +117,7 @@ export function rawBytes(ptrId, { field = 'body', casRoot, env } = {}) {
   const fmeta = fields && typeof fields === 'object' && Object.hasOwn(fields, field) ? fields[field] : null; if (!fmeta) throw new Error(`unknown field: ${field}`);
   const bsha = String(fmeta.blob_sha256); if (!HEX64_RE.test(bsha) || (field === 'body' && envObj.payload_sha256 !== bsha)) throw new CasIntegrityError('invalid blob sha');
   const total = fmeta.byte_len, chunks = fmeta.chunks ?? [];
+  if (!Number.isSafeInteger(total) || total < 0 || !Array.isArray(chunks)) throw new CasIntegrityError('invalid field metadata');
   const sh = path.join(root, 'blobs', bsha.slice(0, 2)); noSymlink(root, path.join(root, 'blobs'), sh);
   const blob = verifyFile(path.join(sh, `${bsha}.blob`), bsha); if (blob.length !== total) throw new CasIntegrityError('blob byte_len mismatch');
   if (chunks.length > 0) {

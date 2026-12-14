@@ -11,6 +11,8 @@ const FIXTURES = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'tests/fixtures
 const withCas = (fn) => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'cas-js-')); try { return fn(path.join(d, 'cas')); } finally { fs.rmSync(d, { recursive: true, force: true }); } };
 
 test('resolveCasRoot, fixture vectors, resolveShortPtr, and ACR P1/P2 edge cases', () => withCas((casRoot) => {
+  assert.throws(() => resolveCasRoot({ HOME: 'rel/home' }, 'linux', () => 'rel/home'), /absolute home/);
+  assert.throws(() => resolveCasRoot({ USERPROFILE: 'C:rel', HOME: '/rel' }, 'win32', () => 'rel'), /absolute home/);
   assert.throws(() => resolveCasRoot({ AESOP_CAS_ROOT: 'rel/cas' }));
   if (process.platform === 'win32') {
     assert.throws(() => resolveCasRoot({ AESOP_CAS_ROOT: '\\cas' }));
@@ -54,6 +56,10 @@ test('resolveCasRoot, fixture vectors, resolveShortPtr, and ACR P1/P2 edge cases
   const forgedEnvObj = { ...validEnv, fields: { body: { ...fmeta, chunks: chunksCopy } } }; delete forgedEnvObj.ptr_id;
   const forgedDigest = putCas(casRoot, 'envelopes', 'json', Buffer.from(JSON.stringify(canon(forgedEnvObj)), 'utf8'));
   assert.throws(() => slicePtr(forgedDigest, { offset: 0, limit: 16, casRoot }), CasIntegrityError);
+  const badChunksObj = { ...validEnv, fields: { body: { ...fmeta, chunks: { bad: 1 } } } }; delete badChunksObj.ptr_id;
+  const badChunksId = putCas(casRoot, 'envelopes', 'json', Buffer.from(JSON.stringify(canon(badChunksObj)), 'utf8'));
+  assert.throws(() => rawBytes(badChunksId, { casRoot }), CasIntegrityError);
+  assert.throws(() => slicePtr(badChunksId, { offset: 0, limit: 16, casRoot }), CasIntegrityError);
   const oneCharRoot = path.join(path.dirname(casRoot), 'cas-ds');
   const solo = pinEnvelope({ body: 'ds-store-safe', created_utc: '2026-12-05T00:00:00Z' }, { casRoot: oneCharRoot });
   fs.writeFileSync(path.join(oneCharRoot, 'envelopes', '.DS_Store'), 'junk');
