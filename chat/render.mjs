@@ -459,7 +459,7 @@ function approvalPanel(pendingApprovals, columns, color, unicode, budget) {
   return { lines, visible };
 }
 
-function classicLayout(state, { columns, rows, color, unicode }) {
+function classicLayout(state, columns, color, unicode) {
   const status = state.status ?? {};
   const divider = (unicode ? '─' : '-').repeat(columns);
   const footer = [];
@@ -481,12 +481,27 @@ function classicLayout(state, { columns, rows, color, unicode }) {
     footer.push(...block(idx === 0 ? INPUT_PREFIX : '  ', '  ', seg, columns, (s) => s));
   });
 
-  return { footer, ...approvalPanel(state.pendingApprovals, columns, color, unicode, rows - footer.length) };
+  return footer;
+}
+
+function frameLayout(state, opts = {}) {
+  const columns = Math.max(1, Math.trunc(opts.columns ?? 80));
+  const rows = Math.max(1, Math.trunc(opts.rows ?? 24));
+  const color = opts.color === true;
+  const unicode = opts.unicode === true;
+  const agy = state.chrome === 'claude-agy';
+  const footer = agy ? [] : classicLayout(state, columns, color, unicode);
+  // The agy composer has three fixed rows plus input, hint and up to six boxed completions.
+  const reserved = agy
+    ? 3 + (state.inputBuffer ?? '').split('\n').length + Number(!!state.hint) + (state.popup ? 8 : 0)
+    : footer.length;
+  const panel = approvalPanel(state.pendingApprovals, columns, color, unicode, rows - reserved);
+  return { columns, rows, color, unicode, agy, footer, panel };
 }
 
 /** Same layout as the CLI frame. Hidden or partially visible requests are never selectable. */
 export function displayedApprovalRows(state, opts) {
-  return classicLayout(state, opts).visible;
+  return frameLayout(state, opts).panel.visible;
 }
 
 /**
@@ -499,18 +514,12 @@ export function displayedApprovalRows(state, opts) {
  * @param {{columns?: number, rows?: number, color?: boolean, unicode?: boolean}} [opts]
  * @returns {string}
  */
-export function renderFrame(state, opts = {}) {
-  const columns = Math.max(1, Math.trunc(opts.columns ?? 80));
-  const rows = Math.max(1, Math.trunc(opts.rows ?? 24));
-  const color = opts.color === true;
-  const unicode = opts.unicode === true;
-  if (state.chrome === 'claude-agy') {
-    // The composer has three fixed rows plus input, hint and up to six boxed completions.
-    const reserved = 3 + (state.inputBuffer ?? '').split('\n').length + Number(!!state.hint) + (state.popup ? 8 : 0);
-    const { lines } = approvalPanel(state.pendingApprovals, columns, color, unicode, rows - reserved);
-    return renderClaudeAgyFrame(state, { columns, rows, color, unicode, version: VERSION, approvalRows: lines });
+export function renderFrame(state, opts) {
+  const { columns, rows, color, unicode, agy, footer, panel } = frameLayout(state, opts);
+  const approvals = panel.lines;
+  if (agy) {
+    return renderClaudeAgyFrame(state, { columns, rows, color, unicode, version: VERSION, approvalRows: approvals });
   }
-  const { footer, lines: approvals } = classicLayout(state, { columns, rows, color, unicode });
   const banner = block('', '', `aesop ${VERSION} - chat (type /help for commands)`, columns, painter('bold', color));
   const spinner = spinnerGlyph(state.status?.spinnerTick ?? 0);
   const header = [...banner, ...approvals];

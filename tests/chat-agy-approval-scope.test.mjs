@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import { strict as assert } from 'node:assert';
 import { execSync } from 'node:child_process';
-import { existsSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 
 import {
@@ -108,6 +108,47 @@ test('hook commands preserve paths with spaces and no backslashes', () => {
 function scopeFor(input, settings = {}) {
   return classifyApprovalScope(makePayload(input), { env: {}, settings, parentCommandLine: 'agy' });
 }
+
+function linkedWorkspace(t) {
+  const dir = freshDir();
+  t.after(() => safeRm(dir));
+  const cwd = join(dir, 'workspace');
+  const outside = join(dir, 'workspace-sibling');
+  const alias = join(dir, 'alias');
+  mkdirSync(cwd);
+  mkdirSync(outside);
+  writeFileSync(join(outside, 'existing.txt'), 'outside');
+  const kind = process.platform === 'win32' ? 'junction' : 'dir';
+  symlinkSync(outside, join(cwd, 'external'), kind);
+  symlinkSync(cwd, alias, kind);
+  return { cwd, alias, outside, kind };
+}
+
+test('workspace links to outside files require approval for existing and new targets', (t) => {
+  const { cwd } = linkedWorkspace(t);
+  for (const Path of [join(cwd, 'external', 'existing.txt'), 'external/new/file.txt', 'external/../file.txt']) {
+    assert.equal(scopeFor({ toolName: 'write_file', cwd, args: { Path } }).queue, true, Path);
+  }
+});
+
+test('dangling links cannot pass as new workspace files even with non-workspace access', (t) => {
+  const { cwd, outside, kind } = linkedWorkspace(t);
+  symlinkSync(join(outside, 'missing'), join(cwd, 'dangling'), kind);
+  for (const settings of [{}, { allowNonWorkspaceAccess: true }]) {
+    for (const Path of ['dangling', 'dangling/file', 'dangling//file']) {
+      assert.equal(scopeFor({ toolName: 'edit_file', cwd, args: { Path } }, settings).queue, true, Path);
+    }
+  }
+});
+
+test('canonical workspace and trusted roots allow edits via aliases and real paths', (t) => {
+  const { cwd, alias, outside } = linkedWorkspace(t);
+  for (const [root, Path] of [[alias, join(cwd, 'new/file')], [cwd, join(alias, 'file')]]) {
+    const input = { toolName: 'edit_file', cwd: root, args: { Path } };
+    assert.equal(scopeFor(input).queue, false, Path);
+    assert.equal(scopeFor({ ...input, cwd: outside }, { trustedWorkspaces: [root] }).queue, false, Path);
+  }
+});
 
 test('a literal POSIX backslash cannot turn a sibling into a workspace child', () => {
   const cwd = '/work/project';

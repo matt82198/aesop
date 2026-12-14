@@ -2,6 +2,8 @@
 // Run: node --import ./tests/helpers/isolated-env.mjs --test --test-force-exit tests/chat-agy-approvals.test.mjs
 
 import { test } from 'node:test';
+import { execSync } from 'node:child_process';
+import { runApprovalHook } from '../chat/agy_approval_hook.mjs';
 import { strict as assert } from 'node:assert';
 import fs, { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
@@ -19,7 +21,7 @@ import {
   resolveApprovalRequest,
   watchPendingApprovals,
 } from '../chat/agy_approvals.mjs';
-import { displayWidth, renderFrame } from '../chat/render.mjs';
+import { displayedApprovalRows, displayWidth, renderFrame } from '../chat/render.mjs';
 import { runChat } from '../chat/cli.mjs';
 import {
   HOOK_SCRIPT,
@@ -172,6 +174,88 @@ test('render_pending_approvals_and_claude_agy_forwarding_are_bounded_and_clockle
     assert.match(formatRequestSummary('run_command', { CommandLine: 'echo hi', BypassSandbox: true }), /run_command.*BypassSandbox.*echo hi/);
   } finally {
     Date.now = realNow;
+  }
+});
+
+test('displayed approvals exclude wrapped commands hidden by the claude-agy popup', () => {
+  const state = {
+    chrome: 'claude-agy', inputBuffer: 'first\n/', hint: 'choose a command',
+    popup: ['/approve', '/deny', '/help', '/exit', '/clear', '/status'],
+    pendingApprovals: [
+      { rowNum: 4, id: 'first', request: 'echo shown' },
+      { rowNum: 7, id: 'second', request: 'echo wrapped ' + 'x'.repeat(100) },
+    ],
+  };
+  const opts = { columns: 96, rows: 17 };
+  const frame = renderFrame(state, opts);
+  assert.match(frame, /\[4\].*echo shown/);
+  assert.match(frame, /\[7\].*hidden/);
+  assert.doesNotMatch(frame, /echo wrapped/);
+  assert.deepEqual([...displayedApprovalRows(state, opts).keys()], [4]);
+
+  const closed = { ...state, popup: null };
+  assert.match(renderFrame(closed, opts), /echo wrapped/);
+  assert.deepEqual([...displayedApprovalRows(closed, opts).keys()], [4, 7]);
+});
+
+for (const opts of [undefined, { columns: 80 }]) {
+  test('displayed approvals honor default dimensions with ' + (opts ? 'only columns' : 'no options'), () => {
+    const pendingApprovals = Array.from({ length: 24 }, (_, i) => ({ request: 'echo cmd' + i }));
+    const state = { pendingApprovals };
+    const frame = renderFrame(state, opts);
+    const shown = [...frame.matchAll(/\[(\d+)\] session=/g)].map((match) => Number(match[1]));
+    assert.ok(shown.length > 0 && shown.length < pendingApprovals.length);
+    assert.deepEqual([...displayedApprovalRows(state, opts).keys()], shown);
+  });
+}
+
+test('approval deadline reserves time for denial before the runner timeout', async (t) => {
+  for (const timeout of ['310000', '300000', '270001', undefined]) {
+    const dir = freshDir();
+    t.after(() => safeRm(dir));
+    const env = { AESOP_AGY_APPROVAL_DIR: dir, AESOP_AGY_APPROVAL_TIMEOUT_MS: timeout };
+    let tick = 1000;
+    const hook = runApprovalHook({
+      stdinText: JSON.stringify(makePayload()), env, now: () => tick, parentCommandLine: 'agy', settings: {},
+    });
+    const pending = listPendingApprovals({ env, nowMs: tick });
+    tick += 320000;
+    const result = await hook;
+    assert.equal(result.decision, 'deny');
+    if (timeout === undefined) {
+      assert.equal(pending[0].expiresAtMs - pending[0].createdAtMs, 270000);
+      assert.match(result.reason, /timed out/);
+    } else {
+      assert.equal(pending.length, 0, timeout + 'ms must never enqueue');
+      assert.match(result.reason, /AESOP_AGY_APPROVAL_TIMEOUT_MS/);
+      assert.equal(readAuditEntries(dir)[0].source, 'error');
+    }
+  }
+});
+
+test('generated command enforces a custom runner timeout before publishing', (t) => {
+  const dir = freshDir();
+  t.after(() => safeRm(dir));
+  const config = recommendedHooksConfig({ hookScriptPath: HOOK_SCRIPT, timeoutSec: 2 });
+  const hook = config['aesop-tui-approvals'].PreToolUse[0].hooks[0];
+  assert.equal(hook.timeout, 2);
+  const run = (timeout) => JSON.parse(execSync(hook.command, {
+    input: JSON.stringify(makePayload()), encoding: 'utf8', timeout: 5000, windowsHide: true,
+    env: {
+      ...process.env, AESOP_AGY_APPROVAL_DIR: dir, AESOP_AGY_PARENT_CMDLINE: 'agy',
+      AESOP_AGY_SETTINGS_PATH: join(dir, 'settings.json'), AESOP_AGY_APPROVAL_TIMEOUT_MS: timeout,
+    },
+  }));
+  assert.equal(run('1900').decision, 'deny');
+  assert.equal(existsSync(join(dir, 'pending')), false);
+  assert.equal(readAuditEntries(dir)[0].source, 'error');
+  assert.match(run('100').reason, /timed out/);
+  assert.equal(readAuditEntries(dir)[1].source, 'timeout');
+});
+
+test('hook configuration rejects invalid runner timeout values', () => {
+  for (const timeoutSec of [0, -1, 1.5, Infinity, '2 extra']) {
+    assert.throws(() => recommendedHooksConfig({ hookScriptPath: HOOK_SCRIPT, timeoutSec }), RangeError);
   }
 });
 

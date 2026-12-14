@@ -228,6 +228,14 @@ export function watchPendingApprovals({
   };
 }
 
+// Reserve 10% (30s with the default runner), at least 1s, for process
+// startup, cleanup and writing the denial. Node timers use signed 32-bit ms.
+export function maxApprovalTimeoutMs(timeoutSec) {
+  if (!Number.isSafeInteger(timeoutSec) || timeoutSec < 2 || timeoutSec * 1000 > 0x7fffffff) return 0;
+  const runnerMs = timeoutSec * 1000;
+  return runnerMs - Math.max(1000, runnerMs / 10);
+}
+
 /**
  * Builds the ~/.gemini/config/hooks.json object for one-time global agy setup.
  */
@@ -237,6 +245,7 @@ export function recommendedHooksConfig({
   timeoutSec = DEFAULT_HOOK_TIMEOUT_SEC,
   platform = process.platform,
 }) {
+  if (!maxApprovalTimeoutMs(timeoutSec)) throw new RangeError('invalid hook runner timeoutSec');
   const raw = String(hookScriptPath);
   // Normalize Windows separators first. A doubled quote keeps cmd.exe in
   // quoted mode and passes a literal quote to Node. POSIX single quotes
@@ -252,7 +261,8 @@ export function recommendedHooksConfig({
           hooks: [
             {
               type: 'command',
-              command,
+              command: timeoutSec === DEFAULT_HOOK_TIMEOUT_SEC
+                ? command : command + ' --runner-timeout-sec=' + timeoutSec,
               timeout: timeoutSec,
             },
           ],

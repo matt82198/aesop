@@ -7,7 +7,14 @@ import { mkdirSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-import { listPendingApprovals } from '../chat/agy_approvals.mjs';
+import {
+  enqueueApprovalRequest,
+  formatRequestSummary,
+  listPendingApprovals,
+  normalizeHookPayload,
+  resolveApprovalRequest,
+} from '../chat/agy_approvals.mjs';
+import { displayedApprovalRows, renderFrame } from '../chat/render.mjs';
 import { isHookMainModule, runApprovalHook } from '../chat/agy_approval_hook.mjs';
 import {
   HOOK_SCRIPT,
@@ -18,6 +25,36 @@ import {
   spawnHook,
   waitUntil,
 } from './helpers/agy-approvals-helper.mjs';
+
+test('file approvals distinguish whitespace, controls and literal escapes in the panel', () => {
+  const paths = ['file', ' file ', '   ', 'a\nb', 'a\\nb', 'a\tb', 'a\x1b[31mb', '"\u202e\u200b\u0085'];
+  const requests = paths.map((TargetFile) => formatRequestSummary('edit_file', { TargetFile }));
+  assert.notEqual(requests[0], requests[1]);
+  for (const [i, request] of requests.entries()) {
+    const encoded = request.slice('edit_file: '.length);
+    assert.match(encoded, /^"[\x21-\x7e]*"$/);
+    assert.equal(JSON.parse(encoded), paths[i]);
+    assert.ok(renderFrame({ pendingApprovals: [{ request }] }, { columns: 140, rows: 12 }).includes(request));
+  }
+});
+
+test('file approvals retain the full target for overflow refusal and audit', (t) => {
+  const dir = freshDir();
+  t.after(() => safeRm(dir));
+  const path = '/folder'.repeat(160) + '/final name\n';
+  const payload = makePayload({ toolName: 'write_file', args: { Path: path } });
+  enqueueApprovalRequest(normalizeHookPayload(payload), { dir });
+  const state = { pendingApprovals: listPendingApprovals({ dir }) };
+  const small = displayedApprovalRows(state, { columns: 80, rows: 16 });
+  assert.equal(small.size, 0);
+  assert.equal(resolveApprovalRequest({ dir, displayedRowMap: small, decision: 'allow' }).ok, false);
+  const large = displayedApprovalRows(state, { columns: 80, rows: 32 });
+  assert.equal(large.size, 1);
+  assert.equal(resolveApprovalRequest({ dir, displayedRowMap: large, decision: 'deny' }).ok, true);
+  const [entry] = readAuditEntries(dir);
+  assert.equal(entry.request, state.pendingApprovals[0].request);
+  assert.equal(JSON.parse(entry.request.slice('write_file: '.length)), path);
+});
 
 // Keep process and built-in overrides confined to the hook subprocess.
 function hookEnv(dir, preload = '') {

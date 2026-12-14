@@ -122,8 +122,12 @@ export function formatRequestSummary(toolName, args = {}) {
     return cleanCmd ? `${name}${bypass}: ${cleanCmd}` : `${name}${bypass}`;
   }
   const pathArg = a.Path ?? a.TargetFile ?? a.AbsolutePath ?? a.path ?? a.file_path ?? a.url ?? a.Url;
-  if (typeof pathArg === 'string' && pathArg.trim() !== '') {
-    return `${name}: ${sanitizeApprovalText(pathArg, 420)}`;
+  if (typeof pathArg === 'string') {
+    // Keep the entire target as one reversible JSON token. Spaces can disappear
+    // at wrap boundaries, and the panel already refuses rows that do not fit.
+    const target = JSON.stringify(pathArg).replace(/[^\x21-\x7e]/g,
+      (ch) => '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0'));
+    return `${name}: ${target}`;
   }
   const keys = Object.keys(a);
   if (keys.length === 0) return name;

@@ -7,9 +7,9 @@
  * @module chat/agy_approval_scope
  */
 
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, posix, win32 } from 'node:path';
+import { basename, dirname, join, sep, win32 } from 'node:path';
 
 const PATH_APPROVAL_TOOLS = new Set([
   'write_file',
@@ -137,23 +137,61 @@ export function isHeadlessAgyCommandLine(cmdline) {
     .some((line) => isHeadlessAgySingleLine(line.trim()));
 }
 
-function normalizeScopePath(rawPath, cwd = '') {
+function absoluteScopePath(rawPath, cwd = '') {
   if (!rawPath || rawPath !== rawPath.trim() || rawPath.includes('\0')) return '';
   // A drive-relative path depends on per-drive state. Rooted backslashes and
   // UNC/device paths also cannot be resolved against a workspace directory.
   if (/^[A-Za-z]:(?![\\/])|^\\|^\/[\\/]/.test(rawPath)) return '';
   let path = rawPath;
   if (!win32.isAbsolute(path)) {
-    const base = normalizeScopePath(cwd);
+    const base = absoluteScopePath(cwd);
     if (!base) return '';
     path = `${base}/${path}`;
   }
-  if (/^[A-Za-z]:[\\/]/.test(path)) {
+  // A literal POSIX backslash must never create a directory boundary.
+  if (!/^[A-Za-z]:/.test(path) && path.includes('\\')) return '';
+  return path;
+}
+
+function normalizeScopePath(rawPath, cwd = '') {
+  let path = absoluteScopePath(rawPath, cwd);
+  if (!path) return '';
+  const drive = /^[A-Za-z]:/.test(path);
+  // A Windows payload on POSIX has no corresponding local drive.
+  if (drive && process.platform !== 'win32') {
     return win32.normalize(path).replace(/\\/g, '/').toLowerCase();
   }
-  // A literal POSIX backslash must never create a directory boundary.
-  // Queue ambiguous mixed syntax instead of guessing from the hook host.
-  return path.includes('\\') ? '' : posix.normalize(path);
+
+  try {
+    // POSIX follows links before '..'. Windows can collapse the pair first,
+    // so queue ambiguous junction traversals before normalizing them away.
+    if (process.platform === 'win32') {
+      for (const match of path.matchAll(/[\\/]\.\.(?=[\\/]|$)/g)) {
+        if (lstatSync(path.slice(0, match.index)).isSymbolicLink()) return '';
+      }
+      path = win32.normalize(path);
+    } else {
+      // A trailing slash makes lstat follow the final symlink. Strip empty
+      // components so the same holds for each ancestor of 'link//new'.
+      path = '/' + path.split('/').filter(Boolean).join('/');
+    }
+    const missing = [];
+    while (!lstatSync(path, { throwIfNoEntry: false })) {
+      const parent = dirname(path);
+      const name = basename(path);
+      if (parent === path || name === '..') return '';
+      missing.push(name);
+      path = parent;
+    }
+    // lstat sees a dangling link. Its failed realpath must queue the edit
+    // instead of treating that link as another missing component.
+    const real = realpathSync.native(path);
+    if (missing.length && !statSync(real).isDirectory()) return '';
+    const target = join(real, ...missing.reverse()).split(sep).join('/');
+    return drive ? target.toLowerCase() : target;
+  } catch {
+    return '';
+  }
 }
 
 function isPathInsideRoot(targetPath, rootPath) {
