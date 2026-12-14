@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CasIntegrityError, inspectPtr, isQualifiedAbs, pinEnvelope, rawBytes, resolveCasRoot, resolveShortPtr, slicePtr } from '../chat/cas_store.mjs';
+import { canon, CasIntegrityError, inspectPtr, isQualifiedAbs, pinEnvelope, putCas, rawBytes, resolveCasRoot, resolveShortPtr, slicePtr } from '../chat/cas_store.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const FIXTURES = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'tests/fixtures/cas-envelope-cases.json'), 'utf8'));
@@ -48,8 +48,30 @@ test('resolveCasRoot, fixture vectors, resolveShortPtr, and ACR P1/P2 edge cases
   assert.equal(bomSlice.bytes, 3);
   assert.deepEqual(Buffer.from(bomSlice.data, 'utf8'), bomBuf);
   // ACR P2 (:9): Windows backslash paths are extracted and normalized
-  const winEnv = pinEnvelope({ body: 'failed in src\\main.js and lib/util.mjs\n', created_utc: '2026-12-05T00:00:00Z' }, { casRoot });
-  assert.deepEqual(winEnv.facts_extract.paths, ['src/main.js', 'lib/util.mjs']);
+  const winEnv = pinEnvelope({ body: 'C:\\src\\main.js and D:\\src\\main.js\n', created_utc: '2026-12-05T00:00:00Z' }, { casRoot });
+  assert.deepEqual(winEnv.facts_extract.paths, ['C:/src/main.js', 'D:/src/main.js']);
+  // a) Symlink/junction AESOP_STATE_ROOT
+  const symBase = path.dirname(casRoot), realTarget = path.join(symBase, 'real-target'), symState = path.join(symBase, 'sym-state');
+  fs.mkdirSync(realTarget, { recursive: true });
+  fs.symlinkSync(realTarget, symState, process.platform === 'win32' ? 'junction' : 'dir');
+  for (const stPath of [symState, `${symState}/`, `${symState}/.`]) {
+    assert.throws(() => pinEnvelope({ body: 'x' }, { env: { AESOP_STATE_ROOT: stPath } }), CasIntegrityError);
+  }
+  assert.deepEqual(fs.readdirSync(realTarget), []);
+
+  // b) Forged chunked envelope with swapped chunks
+  const parts = []; for (let i = 0; i < 5; i += 1) parts.push(Buffer.alloc(65536, i + 65));
+  const largeBody = Buffer.concat(parts);
+  const validEnv = pinEnvelope({ body: largeBody, created_utc: '2026-12-05T00:00:00Z' }, { casRoot });
+  const fmeta = validEnv.fields.body;
+  const chunksCopy = [...fmeta.chunks];
+  const tmpC = chunksCopy[0];
+  chunksCopy[0] = chunksCopy[1];
+  chunksCopy[1] = tmpC;
+  const forgedEnvObj = { ...validEnv, fields: { body: { ...fmeta, chunks: chunksCopy } } };
+  delete forgedEnvObj.ptr_id;
+  const forgedDigest = putCas(casRoot, 'envelopes', 'json', Buffer.from(JSON.stringify(canon(forgedEnvObj)), 'utf8'));
+  assert.throws(() => slicePtr(forgedDigest, { offset: 0, limit: 16, casRoot }), CasIntegrityError);
   // ACR P2 (:82): Finder .DS_Store file inside envelopes/ does not break 1-char prefix lookup
   const oneCharRoot = path.join(path.dirname(casRoot), 'cas-ds');
   const solo = pinEnvelope({ body: 'ds-store-safe', created_utc: '2026-12-05T00:00:00Z' }, { casRoot: oneCharRoot });

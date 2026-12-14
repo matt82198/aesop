@@ -7,10 +7,10 @@ import { TextDecoder } from 'node:util';
 const SCHEMA = 'aesop-pointer-envelope-v1', CHUNK_THRESHOLD = 262144, CHUNK_BYTES = 65536, MAX_SLICE_BYTES = 4096;
 const HEX_RE = /^[0-9a-f]+$/, HEX2_RE = /^[0-9a-f]{2}$/, HEX64_RE = /^[0-9a-f]{64}$/, HD_RE = /^[ \t]{0,3}#{1,6}[ \t]+[^ \t]/;
 const EC_RE = /(?<![A-Za-z0-9_])[Ee][Xx][Ii][Tt](?:ed)?(?:[ \t]+with)?(?:[ \t]+code)?[_=:\t ]+(-?[0-9]{1,3})(?![A-Za-z0-9_])/, SW_RE = /(?<![A-Za-z0-9_])(PASS|PASSED|FAIL|FAILED|OK|ERROR|GREEN|RED|MERGED|BLOCKED)(?![A-Za-z0-9_])/;
-const NUM_RE = /(?<![A-Za-z0-9_#./-])(-?[0-9]+(?:\.[0-9]+)?)(?![A-Za-z0-9_./])/g, PATH_RE = /(?<![A-Za-z0-9_.-])((?:[A-Za-z0-9_.-]+[/\\])+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,8})(?![A-Za-z0-9_/\\])/g;
+const NUM_RE = /(?<![A-Za-z0-9_#./-])(-?[0-9]+(?:\.[0-9]+)?)(?![A-Za-z0-9_./])/g, PATH_RE = /(?<![A-Za-z0-9_.:\\-])([A-Za-z]:[/\\](?:[A-Za-z0-9_.-]+[/\\])*[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,8}|(?:[A-Za-z0-9_.-]+[/\\])+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,8})(?![A-Za-z0-9_/\\])/g;
 const PR_RE = /(?:(?<![A-Za-z0-9_])PR[ \t]*#?|(?<![A-Za-z0-9_])#)([1-9][0-9]{0,6})(?![A-Za-z0-9_])/g, SHA_RE = /(?<![A-Za-z0-9_])([0-9a-f]{7,64})(?![A-Za-z0-9_])/g;
 const sha256 = (buf) => createHash('sha256').update(buf).digest('hex'), utf8Strict = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-const canon = (v) => (Array.isArray(v) ? v.map(canon) : (v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, canon(v[k])])) : v));
+export const canon = (v) => (Array.isArray(v) ? v.map(canon) : (v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, canon(v[k])])) : v));
 export const isQualifiedAbs = (p, platform = process.platform) => (typeof p === 'string' && (platform === 'win32' ? path.win32.isAbsolute(p) && /^(?:[A-Za-z]:[\\/]|[\\/]{2}(?![.?](?:[\\/]|$))[^\\/]+(?:[\\/][^\\/]+)+|[\\/]{2}[.?][\\/](?:UNC[\\/][^\\/]+[\\/][^\\/]+|[A-Za-z]:[\\/]))/.test(p) : path.posix.isAbsolute(p)));
 const trimSep = (p, platform = process.platform) => {
   const root = (platform === 'win32' ? path.win32 : path.posix).parse(p).root;
@@ -27,7 +27,34 @@ export function resolveCasRoot(env = process.env, platform = process.platform) {
   const home = cands.find((c) => isQualifiedAbs(c, platform)) || homedir();
   return mod.join(trimSep(home, platform), '.aesop', 'state', 'cas');
 }
-const rootOf = (o = {}) => { const r = o.casRoot ?? resolveCasRoot(o.env); if (!isQualifiedAbs(r)) throw new Error(`casRoot must be absolute: ${r}`); return trimSep(path.normalize(r)); };
+const noAncSym = (raw) => {
+  let cur = trimSep(path.normalize(String(raw)));
+  while (true) {
+    noSymlink(cur);
+    const par = path.dirname(cur);
+    if (par === cur || fs.existsSync(cur)) break;
+    cur = par;
+  }
+};
+const rootOf = (o = {}) => {
+  const env = o.env ?? process.env;
+  let r;
+  if (o.casRoot == null) {
+    r = resolveCasRoot(env);
+    if (!env.AESOP_CAS_ROOT && env.AESOP_STATE_ROOT) {
+      noAncSym(env.AESOP_STATE_ROOT);
+    } else if (!env.AESOP_CAS_ROOT && !env.AESOP_STATE_ROOT) {
+      noAncSym(path.dirname(r));
+      noAncSym(path.dirname(path.dirname(r)));
+    }
+  } else {
+    r = o.casRoot;
+    if (!isQualifiedAbs(r)) throw new Error(`casRoot must be absolute: ${r}`);
+  }
+  const norm = trimSep(path.normalize(r));
+  noAncSym(norm);
+  return norm;
+};
 const noSymlink = (...ps) => { for (const raw of ps) { const p = trimSep(path.normalize(String(raw))); try { if (fs.lstatSync(p).isSymbolicLink()) throw new CasIntegrityError(`symlink refused: ${p}`); } catch (e) { if (e instanceof CasIntegrityError || e.code !== 'ENOENT') throw e; } } };
 function verifyFile(p, expected) {
   noSymlink(p); let raw;
@@ -35,7 +62,7 @@ function verifyFile(p, expected) {
   if (sha256(raw) !== expected) throw new CasIntegrityError(`sha256 mismatch for ${p}`);
   return raw;
 }
-function putCas(root, sub, ext, buf) {
+export function putCas(root, sub, ext, buf) {
   const digest = sha256(buf), subD = path.join(root, sub), tmpD = path.join(root, 'tmp'), shard = path.join(subD, digest.slice(0, 2)), target = path.join(shard, `${digest}.${ext}`), tmp = path.join(tmpD, `${process.pid}-${randomBytes(8).toString('hex')}.tmp`);
   noSymlink(root, tmpD, subD, shard, target); fs.mkdirSync(tmpD, { recursive: true }); fs.mkdirSync(shard, { recursive: true }); noSymlink(root, tmpD, subD, shard, target);
   try {
@@ -131,11 +158,25 @@ export function inspectPtr(ptrId, opts = {}) {
   return { ...obj, ptr_id: full };
 }
 export function rawBytes(ptrId, { field = 'body', casRoot, env } = {}) {
-  const root = rootOf({ casRoot, env }), fields = inspectPtr(ptrId, { casRoot: root }).fields;
+  const root = rootOf({ casRoot, env }), envObj = inspectPtr(ptrId, { casRoot: root }), fields = envObj.fields;
   const fmeta = fields && typeof fields === 'object' && Object.hasOwn(fields, field) ? fields[field] : null; if (!fmeta) throw new Error(`unknown field: ${field}`);
-  const bsha = String(fmeta.blob_sha256); if (!HEX64_RE.test(bsha)) throw new CasIntegrityError('invalid blob sha');
+  const bsha = String(fmeta.blob_sha256); if (!HEX64_RE.test(bsha) || (field === 'body' && envObj.payload_sha256 !== bsha)) throw new CasIntegrityError('invalid blob sha');
+  const total = fmeta.byte_len, chunks = fmeta.chunks ?? [];
   const sh = path.join(root, 'blobs', bsha.slice(0, 2)); noSymlink(root, path.join(root, 'blobs'), sh);
-  const blob = verifyFile(path.join(sh, `${bsha}.blob`), bsha); if (blob.length !== fmeta.byte_len) throw new CasIntegrityError('blob byte_len mismatch');
+  const blob = verifyFile(path.join(sh, `${bsha}.blob`), bsha); if (blob.length !== total) throw new CasIntegrityError('blob byte_len mismatch');
+  if (chunks.length > 0) {
+    if (chunks.length !== Math.ceil(total / CHUNK_BYTES)) throw new CasIntegrityError('chunk table length mismatch');
+    const h = createHash('sha256');
+    for (let i = 0; i < chunks.length; i += 1) {
+      const csha = String(chunks[i]); if (!HEX64_RE.test(csha)) throw new CasIntegrityError('invalid chunk sha');
+      const csh = path.join(root, 'chunks', csha.slice(0, 2)); noSymlink(root, path.join(root, 'chunks'), csh);
+      const blk = verifyFile(path.join(csh, `${csha}.blk`), csha);
+      const expLen = i === chunks.length - 1 ? total - i * CHUNK_BYTES : CHUNK_BYTES;
+      if (blk.length !== expLen) throw new CasIntegrityError('chunk byte_len mismatch');
+      h.update(blk);
+    }
+    if (h.digest('hex') !== bsha) throw new CasIntegrityError('chunk stream sha256 mismatch');
+  }
   return blob;
 }
 export function slicePtr(ptrId, { field = 'body', offset = 0, limit = MAX_SLICE_BYTES, casRoot, env } = {}) {
@@ -147,16 +188,26 @@ export function slicePtr(ptrId, { field = 'body', offset = 0, limit = MAX_SLICE_
   const end = Math.min(total, offset + limit); if (offset > total) throw new RangeError(`offset ${offset} > byte_len ${total}`);
   let part;
   if (chunks.length > 0) {
+    const bsha = String(fmeta.blob_sha256);
+    if (!HEX64_RE.test(bsha) || (field === 'body' && envObj.payload_sha256 !== bsha)) throw new CasIntegrityError('invalid blob sha');
+    const bsh = path.join(root, 'blobs', bsha.slice(0, 2));
+    noSymlink(root, path.join(root, 'blobs'), bsh);
+    if (verifyFile(path.join(bsh, `${bsha}.blob`), bsha).length !== total) throw new CasIntegrityError('blob byte_len mismatch');
     if (chunks.length !== Math.ceil(total / CHUNK_BYTES)) throw new CasIntegrityError('chunk table length mismatch');
     const c0 = offset === end ? Math.floor((total - 1) / CHUNK_BYTES) : Math.floor(offset / CHUNK_BYTES), c1 = offset === end ? c0 : Math.floor((end - 1) / CHUNK_BYTES), blks = [];
-    for (let i = c0; i <= c1; i += 1) {
-      const csha = String(chunks[i]); if (!HEX64_RE.test(csha)) throw new CasIntegrityError('invalid chunk sha');
-      const sh = path.join(root, 'chunks', csha.slice(0, 2)); noSymlink(root, path.join(root, 'chunks'), sh);
+    const h = createHash('sha256');
+    for (let i = 0; i < chunks.length; i += 1) {
+      const csha = String(chunks[i]);
+      if (!HEX64_RE.test(csha)) throw new CasIntegrityError('invalid chunk sha');
+      const sh = path.join(root, 'chunks', csha.slice(0, 2));
+      noSymlink(root, path.join(root, 'chunks'), sh);
       const blk = verifyFile(path.join(sh, `${csha}.blk`), csha);
       const expLen = i === chunks.length - 1 ? total - i * CHUNK_BYTES : CHUNK_BYTES;
       if (blk.length !== expLen) throw new CasIntegrityError('chunk byte_len mismatch');
-      blks.push(blk);
+      h.update(blk);
+      if (i >= c0 && i <= c1) blks.push(blk);
     }
+    if (h.digest('hex') !== bsha) throw new CasIntegrityError('chunk stream sha256 mismatch');
     part = offset === end ? Buffer.alloc(0) : Buffer.concat(blks).subarray(offset - c0 * CHUNK_BYTES, end - c0 * CHUNK_BYTES);
   } else { part = rawBytes(envObj.ptr_id, { field, casRoot: root }).subarray(offset, end); }
   let encoding = 'utf-8', data; try { data = utf8Strict.decode(part); } catch { encoding = 'base64'; data = part.toString('base64'); }
