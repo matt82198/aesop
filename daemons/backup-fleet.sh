@@ -60,6 +60,7 @@ AUTODISCOVERY_TIMEOUT="${AUTODISCOVERY_TIMEOUT:-240}"
 temp_json=""
 temp_result=""
 saved_heartbeat=""; heartbeat_pending=0
+saved_blocked_marker=""; blocked_marker_pending=0
 temp_diag=""; temp_push=""; temp_health=""; temp_sub=""
 cleanup_temp_files() {
   if [ "$heartbeat_pending" = 1 ]; then
@@ -67,6 +68,12 @@ cleanup_temp_files() {
     else rm -f "$HEARTBEAT"; fi
     heartbeat_pending=0
   elif [ -n "$saved_heartbeat" ]; then rm -f "$saved_heartbeat"; fi
+  if [ "$blocked_marker_pending" = 1 ]; then
+    if [ -n "$saved_blocked_marker" ]; then mv -f "$saved_blocked_marker" "$BLOCKED_MARKER" 2>/dev/null || rm -f "$saved_blocked_marker"
+    else rm -f "$BLOCKED_MARKER"; fi
+    saved_blocked_marker=""
+    blocked_marker_pending=0
+  elif [ -n "$saved_blocked_marker" ]; then rm -f "$saved_blocked_marker"; saved_blocked_marker=""; fi
   rm -f "$temp_json" "$temp_result" "$temp_diag" "$temp_push" "$temp_health"; [ -n "$temp_sub" ] && rm -rf "$temp_sub"
 }
 trap cleanup_temp_files EXIT INT TERM
@@ -720,16 +727,28 @@ $real_dir"
 
   echo "" >> "$temp_json"
   echo "]" >> "$temp_json"
-  if ! mv "$temp_json" "$REPOS_STATUS"; then
+  if [ -d "$REPOS_STATUS" ] || ! mv "$temp_json" "$REPOS_STATUS"; then
     log "ERROR: cannot persist $REPOS_STATUS; cycle aborted (exit 1, no completion heartbeat)"
     write_health_status "false" "FAILED" || true
     exit 1
   fi
+  temp_json=""
 
   local cycle_health="HEALTHY" persist_ok=1; if [ "$cnt_failed" -gt 0 ] || [ "$cnt_timeout" -gt 0 ]; then cycle_health="DEGRADED"; elif [ "$cnt_blocked" -gt 0 ]; then cycle_health="BLOCKED"; fi
-  if [ "$any_blocked" -eq 1 ]; then write_blocked_marker "$blocked_names" || persist_ok=0; else clear_blocked_marker || persist_ok=0; fi
+  if [ -n "$BLOCKED_MARKER" ]; then
+    if [ -f "$BLOCKED_MARKER" ]; then
+      saved_blocked_marker=$(mktemp "$BLOCKED_MARKER.XXXXXX" 2>/dev/null) && cp -p "$BLOCKED_MARKER" "$saved_blocked_marker" 2>/dev/null || persist_ok=0
+    fi
+    if [ "$persist_ok" -eq 1 ] && { [ ! -e "$BLOCKED_MARKER" ] || [ -f "$BLOCKED_MARKER" ]; }; then
+      blocked_marker_pending=1
+    fi
+  fi
+  if [ "$persist_ok" -eq 1 ]; then
+    if [ "$any_blocked" -eq 1 ]; then write_blocked_marker "$blocked_names" || persist_ok=0; else clear_blocked_marker || persist_ok=0; fi
+  fi
   if [ "$persist_ok" -eq 0 ] || ! write_health_status "true" "$cycle_health" || ! write_heartbeat; then log "ERROR: cannot persist cycle marker/heartbeat/health; aborting (exit 1)"; write_health_status "false" "FAILED" || true; exit 1; fi
   heartbeat_pending=0
+  blocked_marker_pending=0
   if [ "$any_blocked" -eq 1 ]; then log "=== cycle end (BLOCKED: >=1 repo blocked by secret-scan gate; exit 3) ==="; exit 3; fi
   log "=== cycle end (backup_health=$cycle_health) ==="; exit 0
 }

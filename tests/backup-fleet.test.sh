@@ -1480,6 +1480,106 @@ EOF
   fi
 }
 
+test_p1_repos_status_directory_aborts_cycle() {
+  setup_fixture; create_mock_scanner
+  local cond="$TEST_DIR/cond-repos-dir"
+  mkdir -p "$cond/state"
+  printf '{"repos":[{"path":"%s","name":"repo1"}]}\n' "$REPO_DIR" > "$AESOP_FIXTURE/aesop.config.json"
+  rm -rf "$AESOP_FIXTURE/state/.watchdog-repos.json"
+  mkdir -p "$AESOP_FIXTURE/state/.watchdog-repos.json"
+  printf '1234567890\n' > "$cond/state/.watchdog-heartbeat"
+  printf 'prev-blocked\n' > "$cond/state/.watchdog-blocked"
+
+  AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$cond" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/repos-dir.log" 2>&1
+  local ec=$?
+  local dir_entries health_json hb_after blk_after
+  dir_entries=$(find "$AESOP_FIXTURE/state/.watchdog-repos.json" -mindepth 1 2>/dev/null | wc -l | tr -d ' ')
+  health_json=$(cat "$AESOP_FIXTURE/state/.watchdog-health.json" 2>/dev/null || true)
+  hb_after=$(cat "$cond/state/.watchdog-heartbeat" 2>/dev/null || true)
+  blk_after=$(cat "$cond/state/.watchdog-blocked" 2>/dev/null || true)
+
+  if [ "$ec" -eq 1 ] &&
+     [ -d "$AESOP_FIXTURE/state/.watchdog-repos.json" ] && [ "$dir_entries" -eq 0 ] &&
+     printf '%s\n' "$health_json" | grep -Fq '"cycle_completed":false' &&
+     printf '%s\n' "$health_json" | grep -Fq '"backup_health":"FAILED"' &&
+     [ "$hb_after" = "1234567890" ] && [ "$blk_after" = "prev-blocked" ]; then
+    pass "R-AESOP-BACKUP-HEALTH: directory at .watchdog-repos.json aborts cycle (exit 1), leaves dir empty, reports FAILED health, and preserves heartbeat/blocked markers"
+  else
+    fail "R-AESOP-BACKUP-HEALTH: directory at .watchdog-repos.json was not rejected cleanly (ec=$ec dir_entries='$dir_entries' hb_after='$hb_after' blk_after='$blk_after' health_json='$health_json')"
+  fi
+}
+
+test_p1_failed_health_restores_prev_blocked_marker_on_clean_cycle() {
+  setup_fixture; create_mock_scanner
+  local cond="$TEST_DIR/cond-hclean" bare="$TEST_DIR/hclean.git" repo="$TEST_DIR/hclean-repo" py="$(_a11_py)"
+  mkdir -p "$cond/state/.watchdog-health.json"
+  git init -q --bare "$bare"
+  _a11_git_init "$repo" "$bare" && echo ok > "$repo/r" && git -C "$repo" add r && git -C "$repo" commit -q -m init && git -C "$repo" push -q -u origin HEAD:main
+  printf 'prev-blocked-repo' > "$cond/state/.watchdog-blocked"
+  printf '1234567890\n' > "$cond/state/.watchdog-heartbeat"
+  printf '{"repos":[{"path":"%s"}]}\n' "$repo" > "$AESOP_FIXTURE/aesop.config.json"
+
+  AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$cond" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/hclean.log" 2>&1
+  local ec=$?
+  local blk_exact="" hb_after="" leftover=0 health_ok=0
+  [ -f "$cond/state/.watchdog-blocked" ] && blk_exact=$("$py" -c 'import sys; print(open(sys.argv[1]).read(), end="")' "$cond/state/.watchdog-blocked" 2>/dev/null || true)
+  hb_after=$(cat "$cond/state/.watchdog-heartbeat" 2>/dev/null || true)
+  leftover=$(find "$cond/state" -maxdepth 1 -name '.watchdog-blocked.*' 2>/dev/null | wc -l | tr -d ' ')
+  if "$py" -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d.get("cycle_completed") is False and d.get("backup_health") == "FAILED"' "$AESOP_FIXTURE/state/.watchdog-health.json" 2>/dev/null; then
+    health_ok=1
+  fi
+
+  if [ "$ec" -eq 1 ] && [ "$blk_exact" = "prev-blocked-repo" ] && [ "$hb_after" = "1234567890" ] && [ "$health_ok" -eq 1 ] && [ "$leftover" -eq 0 ]; then
+    pass "R-AESOP-BACKUP-HEALTH: failed health on clean cycle restores prior blocked marker and heartbeat with no temp leaks"
+  else
+    fail "R-AESOP-BACKUP-HEALTH: clean cycle health failure did not restore marker/heartbeat (ec=$ec blk_exact='$blk_exact' hb_after='$hb_after' health_ok=$health_ok leftover=$leftover)"
+  fi
+}
+
+test_p1_failed_health_removes_new_blocked_marker_when_none_existed() {
+  setup_fixture; create_mock_scanner
+  local cond="$TEST_DIR/cond-hblk-new" bare="$TEST_DIR/hblk-new.git" repo="$TEST_DIR/hblk-new-repo"
+  mkdir -p "$cond/state/.watchdog-health.json"
+  git init -q --bare "$bare"
+  _a11_git_init "$repo" "$bare" && echo ok > "$repo/r" && git -C "$repo" add r && git -C "$repo" commit -q -m init && git -C "$repo" push -q -u origin HEAD:main
+  printf 'KEY=%s\n' "AK""IA1234567890FAKEKEY1" > "$repo/s.env"
+  printf '{"repos":[{"path":"%s"}]}\n' "$repo" > "$AESOP_FIXTURE/aesop.config.json"
+
+  AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$cond" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/hblk-new.log" 2>&1
+  local ec=$?
+  local leftover=0
+  leftover=$(find "$cond/state" -maxdepth 1 -name '.watchdog-blocked.*' 2>/dev/null | wc -l | tr -d ' ')
+
+  if [ "$ec" -eq 1 ] && [ ! -e "$cond/state/.watchdog-blocked" ] && [ "$leftover" -eq 0 ]; then
+    pass "R-AESOP-BACKUP-HEALTH: failed health on blocked cycle with no prior marker removes new blocked marker and leaves no temp files"
+  else
+    fail "R-AESOP-BACKUP-HEALTH: blocked cycle health failure leaked marker or temp file (ec=$ec exists=$( [ -e "$cond/state/.watchdog-blocked" ] && echo 1 || echo 0 ) leftover=$leftover)"
+  fi
+}
+
+test_p1_failed_health_restores_prev_blocked_marker_on_blocked_cycle() {
+  setup_fixture; create_mock_scanner
+  local cond="$TEST_DIR/cond-hblk-prev" bare="$TEST_DIR/hblk-prev.git" repo="$TEST_DIR/hblk-prev-repo" py="$(_a11_py)"
+  mkdir -p "$cond/state/.watchdog-health.json"
+  git init -q --bare "$bare"
+  _a11_git_init "$repo" "$bare" && echo ok > "$repo/r" && git -C "$repo" add r && git -C "$repo" commit -q -m init && git -C "$repo" push -q -u origin HEAD:main
+  printf 'KEY=%s\n' "AK""IA1234567890FAKEKEY1" > "$repo/s.env"
+  printf 'old-blocked-repo' > "$cond/state/.watchdog-blocked"
+  printf '{"repos":[{"path":"%s"}]}\n' "$repo" > "$AESOP_FIXTURE/aesop.config.json"
+
+  AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$cond" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/hblk-prev.log" 2>&1
+  local ec=$?
+  local blk_exact="" leftover=0
+  [ -f "$cond/state/.watchdog-blocked" ] && blk_exact=$("$py" -c 'import sys; print(open(sys.argv[1]).read(), end="")' "$cond/state/.watchdog-blocked" 2>/dev/null || true)
+  leftover=$(find "$cond/state" -maxdepth 1 -name '.watchdog-blocked.*' 2>/dev/null | wc -l | tr -d ' ')
+
+  if [ "$ec" -eq 1 ] && [ "$blk_exact" = "old-blocked-repo" ] && [ "$leftover" -eq 0 ]; then
+    pass "R-AESOP-BACKUP-HEALTH: failed health on blocked cycle restores prior blocked marker instead of overwriting it"
+  else
+    fail "R-AESOP-BACKUP-HEALTH: blocked cycle health failure clobbered prior marker (ec=$ec blk_exact='$blk_exact' leftover=$leftover)"
+  fi
+}
+
 # ===== Run all tests =====
 
 echo "=================================================="
@@ -1567,7 +1667,8 @@ log "Running AUDIT #11 table tests (Classes a, b, c)..."
 test_backup_boundaries
 test_audit11_class_a_allowlisted_diag_and_push_cleanup; test_audit11_class_b_pinned_tuple_and_push_url_scan; test_audit11_class_c_health_last_blocked_id_and_local_mirror; test_wip_per_dest_isolation; test_secondary_push_retry_after_primary_advances
 test_p1_add_delete_and_wip_secret_scan; test_p1_pushinsteadof_destination_parity; test_p1_ahead_primary_pushes_missing_secondary; test_p1_portable_nul_parse_no_gawk
-test_p1_push_dest_default_branch_protection; test_p1_multi_push_dest_mixed_default_branches; test_p1_unresolved_detached_head_push_dest_fails_closed; test_p1_incomplete_autodiscovery_preserves_snapshot_and_blocked_marker
+test_p1_push_dest_default_branch_protection; test_p1_multi_push_dest_mixed_default_branches; test_p1_unresolved_detached_head_push_dest_fails_closed; test_p1_incomplete_autodiscovery_preserves_snapshot_and_blocked_marker; test_p1_repos_status_directory_aborts_cycle
+test_p1_failed_health_restores_prev_blocked_marker_on_clean_cycle; test_p1_failed_health_removes_new_blocked_marker_when_none_existed; test_p1_failed_health_restores_prev_blocked_marker_on_blocked_cycle
 echo ""
 
 echo "=================================================="
