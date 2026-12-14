@@ -899,6 +899,181 @@ class TestOTLPRealDeliveryAndFailureModes(unittest.TestCase):
         self.assertFalse(sink.last_export_ok, out)
         self.assertTrue(out.startswith("ERROR:"), out)
 
+    def test_grpc_success_without_observed_response_fails_closed(self):
+        import types
+        from unittest.mock import patch
+        from tools.otel_sink import _ObservedExporter
+
+        # 1. Direct _ObservedExporter: gRPC exporter returns SUCCESS while _rpc_responses is empty
+        class _BypassGrpcSpanExporter:
+            __module__ = "opentelemetry.exporter.otlp.proto.grpc.trace_exporter"
+
+            def __init__(self, endpoint=None):
+                self._client = types.SimpleNamespace(
+                    Export=lambda req, *a, **kw: types.SimpleNamespace(
+                        partial_success=types.SimpleNamespace(rejected_spans=0, error_message="")
+                    )
+                )
+
+            def export(self, batch):
+                # Simulates client replacement bypassing wrapper (e.g. __dict__ swap during retry)
+                self.__dict__["_client"] = types.SimpleNamespace(
+                    Export=lambda req, *a, **kw: types.SimpleNamespace(
+                        partial_success=types.SimpleNamespace(rejected_spans=1, error_message="silent drop")
+                    )
+                )
+                self._client.Export(batch)
+                return types.SimpleNamespace(name="SUCCESS")
+
+        failures, counts, calls = [], {}, {}
+        obs = _ObservedExporter(_BypassGrpcSpanExporter(), failures, counts, "spans", calls)
+        obs.export([types.SimpleNamespace(events=[])])
+        self.assertEqual(counts.get("spans", 0), 0, f"unobserved gRPC batch must not be credited: {counts}")
+        self.assertEqual(calls.get("spans", 0), 0, f"unobserved gRPC call must not be credited: {calls}")
+        self.assertTrue(failures, "expected failure recorded when gRPC export has no observed collector response")
+
+        # 2. End-to-end OTelSink: both span and metric gRPC exporters returning SUCCESS without observed response
+        class _CleanGrpcSpanExporter:
+            __module__ = "opentelemetry.exporter.otlp.proto.grpc.trace_exporter"
+
+            def __init__(self, endpoint=None):
+                self._client = types.SimpleNamespace(
+                    Export=lambda req, *a, **kw: types.SimpleNamespace(
+                        partial_success=types.SimpleNamespace(rejected_spans=0, error_message="")
+                    )
+                )
+
+            def export(self, batch):
+                self._client.Export(batch)
+                return types.SimpleNamespace(name="SUCCESS")
+
+        class _BypassGrpcMetricExporter:
+            __module__ = "opentelemetry.exporter.otlp.proto.grpc.metric_exporter"
+
+            def __init__(self, endpoint=None):
+                self._client = types.SimpleNamespace(
+                    Export=lambda req, *a, **kw: types.SimpleNamespace(
+                        partial_success=types.SimpleNamespace(rejected_data_points=0, error_message="")
+                    )
+                )
+
+            def export(self, batch):
+                # Returns SUCCESS without calling wrapped _client.Export
+                return types.SimpleNamespace(name="SUCCESS")
+
+        mods_span = self._make_grpc_sdk_modules(_BypassGrpcSpanExporter, _BypassGrpcMetricExporter)
+        with patch.dict(sys.modules, mods_span):
+            sink = OTelSink(state_dir=self.state_dir, endpoint="grpc://collector:4317", dry_run=False)
+            sink.add_span(SpanContext("span.unobserved", 1.0, 2.0))
+            out = sink.export()
+        self.assertFalse(sink.last_export_ok, out)
+        self.assertTrue(out.startswith("ERROR:"), out)
+
+        mods_metric = self._make_grpc_sdk_modules(_CleanGrpcSpanExporter, _BypassGrpcMetricExporter)
+        with patch.dict(sys.modules, mods_metric):
+            sink_m = OTelSink(state_dir=self.state_dir, endpoint="grpc://collector:4317", dry_run=False)
+            sink_m.add_metric(Metric("metric.unobserved", 1, "gauge", 1700000000.0))
+            out_m = sink_m.export()
+        self.assertFalse(sink_m.last_export_ok, out_m)
+        self.assertTrue(out_m.startswith("ERROR:"), out_m)
+
+    def test_grpc_client_replacement_during_retry_retains_observation(self):
+        import types
+        from unittest.mock import patch
+        from tools.otel_sink import _ObservedExporter
+
+        def _make_retry_span_exporter(retry_ps):
+            class _RetryGrpcSpanExporter:
+                __module__ = "opentelemetry.exporter.otlp.proto.grpc.trace_exporter"
+
+                def __init__(self, endpoint=None):
+                    def _fail_first(req, *a, **kw):
+                        raise RuntimeError("transient UNAVAILABLE")
+
+                    self._client = types.SimpleNamespace(Export=_fail_first)
+
+                def export(self, batch):
+                    try:
+                        self._client.Export(batch)
+                    except RuntimeError:
+                        self._client = types.SimpleNamespace(
+                            Export=lambda req, *a, **kw: types.SimpleNamespace(partial_success=retry_ps)
+                        )
+                        self._client.Export(batch)
+                    return types.SimpleNamespace(name="SUCCESS")
+
+            return _RetryGrpcSpanExporter
+
+        class _CleanGrpcMetricExporter:
+            __module__ = "opentelemetry.exporter.otlp.proto.grpc.metric_exporter"
+
+            def __init__(self, endpoint=None):
+                self._client = types.SimpleNamespace(
+                    Export=lambda req, *a, **kw: types.SimpleNamespace(
+                        partial_success=types.SimpleNamespace(rejected_data_points=0, error_message="")
+                    )
+                )
+
+            def export(self, batch):
+                self._client.Export(batch)
+                return types.SimpleNamespace(name="SUCCESS")
+
+        # 1. Retry after client replacement with partial_success rejection must fail closed with partial_success
+        mods_rej = self._make_grpc_sdk_modules(
+            _make_retry_span_exporter(types.SimpleNamespace(rejected_spans=1, error_message="dropped on retry")),
+            _CleanGrpcMetricExporter,
+        )
+        with patch.dict(sys.modules, mods_rej):
+            sink_rej = OTelSink(state_dir=self.state_dir, endpoint="grpc://collector:4317", dry_run=False)
+            sink_rej.add_span(SpanContext("span.retry.rej", 1.0, 2.0))
+            out_rej = sink_rej.export()
+        self.assertFalse(sink_rej.last_export_ok, out_rej)
+        self.assertTrue(out_rej.startswith("ERROR:"), out_rej)
+        self.assertIn("partial_success", out_rej)
+        self.assertIn("dropped on retry", out_rej)
+
+        # 2. Retry after client replacement with clean collector response verifies
+        mods_ok = self._make_grpc_sdk_modules(
+            _make_retry_span_exporter(types.SimpleNamespace(rejected_spans=0, error_message="")),
+            _CleanGrpcMetricExporter,
+        )
+        with patch.dict(sys.modules, mods_ok):
+            sink_ok = OTelSink(state_dir=self.state_dir, endpoint="grpc://collector:4317", dry_run=False)
+            sink_ok.add_span(SpanContext("span.retry.ok", 1.0, 2.0))
+            out_ok = sink_ok.export()
+        self.assertTrue(sink_ok.last_export_ok, out_ok)
+        self.assertTrue(out_ok.startswith("VERIFIED:"), out_ok)
+
+        # 3. Client replaced via __dict__ between exports is re-wrapped on next export
+        class _SwappableGrpcExporter:
+            __module__ = "opentelemetry.exporter.otlp.proto.grpc.trace_exporter"
+
+            def __init__(self):
+                self._client = types.SimpleNamespace(
+                    Export=lambda req, *a, **kw: types.SimpleNamespace(
+                        partial_success=types.SimpleNamespace(rejected_spans=0, error_message="")
+                    )
+                )
+
+            def export(self, batch):
+                self._client.Export(batch)
+                return types.SimpleNamespace(name="SUCCESS")
+
+        inner = _SwappableGrpcExporter()
+        failures, counts, calls = [], {}, {}
+        obs = _ObservedExporter(inner, failures, counts, "spans", calls)
+        obs.export([types.SimpleNamespace(events=[])])
+        self.assertEqual((counts.get("spans"), calls.get("spans"), failures), (1, 1, []))
+
+        inner.__dict__["_client"] = types.SimpleNamespace(
+            Export=lambda req, *a, **kw: types.SimpleNamespace(
+                partial_success=types.SimpleNamespace(rejected_spans=2, error_message="replaced client drop")
+            )
+        )
+        obs.export([types.SimpleNamespace(events=[])])
+        self.assertEqual(counts.get("spans"), 1, f"rejected batch must not be credited: {counts}")
+        self.assertTrue(any("partial_success" in f and "replaced client drop" in f for f in failures), failures)
+
     def _make_fake_grpc_sdk(self, captured):
         import types
         Result = types.SimpleNamespace(SUCCESS=types.SimpleNamespace(name="SUCCESS"))

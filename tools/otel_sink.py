@@ -226,22 +226,57 @@ class _ObservedExporter:
         self._inner, self._failures, self._counts, self._label, self._calls, self._series = inner, failures, counts, label, ({} if calls is None else calls), series
         self._lock, self._call_lock = (threading.Lock() if lock is None else lock), threading.Lock()
         self._rpc_responses: List[Any] = []
+        self._is_grpc = getattr(type(inner), "__module__", "").startswith("opentelemetry.exporter.otlp.proto.grpc")
         self._uninspectable_grpc = False
-        client = getattr(inner, "_client", None)
-        is_grpc = getattr(type(inner), "__module__", "").startswith("opentelemetry.exporter.otlp.proto.grpc")
-        if client is not None and callable(getattr(client, "Export", None)):
-            if isinstance(client, _ObservedGrpcClient):
-                self._rpc_responses = client._responses
-            else:
-                try:
-                    inner._client = _ObservedGrpcClient(client, self._rpc_responses)
-                except Exception:
-                    if is_grpc:
-                        self._uninspectable_grpc = True
-        elif is_grpc:
+        if not self._wrap_grpc_client() and self._is_grpc:
             self._uninspectable_grpc = True
+        elif self._is_grpc:
+            self._track_grpc_client_replacement()
+    def _wrap_grpc_client(self) -> bool:
+        client = getattr(self._inner, "_client", None)
+        if client is None or not callable(getattr(client, "Export", None)):
+            return False
+        if isinstance(client, _ObservedGrpcClient):
+            self._rpc_responses = client._responses
+            return True
+        try:
+            self._inner._client = _ObservedGrpcClient(client, self._rpc_responses)
+        except Exception:
+            return False
+        return isinstance(getattr(self._inner, "_client", None), _ObservedGrpcClient)
+    def _track_grpc_client_replacement(self) -> None:
+        inner = self._inner
+        cls = type(inner)
+        if getattr(cls, "_aesop_grpc_client_tracked", False):
+            return
+        responses = self._rpc_responses
+        try:
+            class _TrackedGrpcExporter(cls):
+                __slots__ = ()
+                _aesop_grpc_client_tracked = True
+                def __setattr__(self, name: str, value: Any) -> None:
+                    if (
+                        name == "_client"
+                        and value is not None
+                        and not isinstance(value, _ObservedGrpcClient)
+                        and callable(getattr(value, "Export", None))
+                    ):
+                        value = _ObservedGrpcClient(value, responses)
+                    super().__setattr__(name, value)
+            _TrackedGrpcExporter.__name__ = cls.__name__
+            _TrackedGrpcExporter.__qualname__ = cls.__qualname__
+            _TrackedGrpcExporter.__module__ = cls.__module__
+            inner.__class__ = _TrackedGrpcExporter
+        except Exception:
+            pass
     def export(self, batch: Any, *args: Any, **kwargs: Any) -> Any:
         with self._call_lock:
+            if self._is_grpc:
+                if self._wrap_grpc_client():
+                    self._uninspectable_grpc = False
+                    self._track_grpc_client_replacement()
+                else:
+                    self._uninspectable_grpc = True
             self._rpc_responses.clear()
             try: res = self._inner.export(batch, *args, **kwargs)
             except Exception as exc:
@@ -250,6 +285,8 @@ class _ObservedExporter:
             ps_errs: List[str] = []
             if self._uninspectable_grpc:
                 ps_errs.append(f"{self._label}: OTLP gRPC exporter lacks inspectable _client.Export")
+            elif self._is_grpc and not _export_failed(res) and not any(r is not None for r in self._rpc_responses):
+                ps_errs.append(f"{self._label}: OTLP gRPC export completed without observed collector response")
             for candidate in (
                 *self._rpc_responses,
                 res,
