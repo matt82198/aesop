@@ -18,9 +18,9 @@ class WaveChecksTests(unittest.TestCase):
     def _git(self, repo, *args):
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         return subprocess.check_output(["git", *args], cwd=repo, env=env, encoding="utf-8", errors="replace", timeout=20).strip()
-    def _init_repo(self, repo):
+    def _init_repo(self, repo, *init_args):
         repo.mkdir(exist_ok=True)
-        for cmd in (["init", "-b", "fixture"], ["config", "user.name", "Fixture"], ["config", "user.email", "fixture@example.invalid"], ["commit", "--allow-empty", "-m", "baseline"]):
+        for cmd in (["init", *init_args, "-b", "fixture"], ["config", "user.name", "Fixture"], ["config", "user.email", "fixture@example.invalid"], ["commit", "--allow-empty", "-m", "baseline"]):
             self._git(repo, *cmd)
         return self._git(repo, "rev-parse", "HEAD")
     def _cli(self, *args):
@@ -47,7 +47,7 @@ class WaveChecksTests(unittest.TestCase):
         later = git_facts(self.repo, base, self._git(self.repo, "rev-parse", "HEAD"))
         self.assertEqual((later["fileCount"], later["newCommitCount"], later["oneCommit"]), (0, 2, False))
         self._git(self.repo, "tag", "-a", "v0", "-m", "tag", base); tag_oid = self._git(self.repo, "rev-parse", "v0"); self.assertEqual(self._git(self.repo, "cat-file", "-t", tag_oid), "tag"); self.assertRaises(ValueError, git_facts, self.repo, tag_oid, head)
-        s256 = self.root / "s256"; s256.mkdir(); [self._git(s256, *c) for c in (["init", "--object-format=sha256", "-b", "fixture"], ["config", "user.name", "Fixture"], ["config", "user.email", "fixture@example.invalid"], ["commit", "--allow-empty", "-m", "b"])]; b64 = self._git(s256, "rev-parse", "HEAD")
+        s256 = self.root / "s256"; b64 = self._init_repo(s256, "--object-format=sha256")
         self._git(s256, "commit", "--allow-empty", "-m", "h"); h64 = self._git(s256, "rev-parse", "HEAD"); self.assertEqual((len(b64), len(h64)), (64, 64)); self.assertIs(git_facts(s256, b64, h64)["oneCommit"], True); self.assertRaises(ValueError, git_facts, s256, b64, h64[:40]); self.assertRaises(ValueError, git_facts, s256, b64[:40], h64)
     def test_singular_integration_cmd_failure_without_owners_returns_exit_1_not_keyerror(self):
         manifest = {"workDir": str(self.repo),
