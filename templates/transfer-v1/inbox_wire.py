@@ -95,8 +95,10 @@ def inbox_lock(path, timeout=10.0, *, is_link=None):
     root = Path(path).parent
     root.mkdir(parents=True, exist_ok=True)
     _check_not_link(root / LOCK_NAME, is_link)
+    def _lock():
+        return _append_lock(root, limit=timeout)
     try:
-        with _append_lock(root, limit=timeout):
+        with _lock():
             yield
     except StoreError as exc:
         raise OSError(str(exc)) from exc
