@@ -25,15 +25,13 @@ CLI:
 """
 
 import argparse
-import json
 import os
-import secrets
 import sys
 import time
 from datetime import datetime
 from pathlib import Path
 from typing import List, Dict, Any, Optional
-import collections, http.client, io, socket, types
+import collections, http.client, io, json, secrets, socket, threading, types
 from urllib import error as urllib_error, parse as urllib_parse, request as urllib_request
 
 # Ensure tools module is importable
@@ -116,8 +114,7 @@ class FakeExporter:
     def __init__(self):
         self.spans: List[SpanContext] = []
         self.metrics: List[Metric] = []
-        self.flushed: bool = False
-        self.shut_down: bool = False
+        self.flushed = self.shut_down = False
 
     def export_spans(self, spans: List[SpanContext]):
         """Collect spans for inspection."""
@@ -127,13 +124,9 @@ class FakeExporter:
         """Collect metrics for inspection."""
         self.metrics.extend(metrics)
 
-    def force_flush(self) -> bool:
-        """Record flush and succeed."""
-        self.flushed = True
-        return True
+    def force_flush(self) -> bool: self.flushed = True; return True
 
     def shutdown(self):
-        """Record shutdown."""
         self.shut_down = True
 
 
@@ -181,18 +174,23 @@ def _batch_items(batch: Any, label: str) -> int:
     if label == "metrics" and hasattr(batch, "resource_metrics"): return sum(len(getattr(sm, "metrics", None) or ()) for rm in (batch.resource_metrics or ()) for sm in (getattr(rm, "scope_metrics", None) or ()))
     return len(batch) if hasattr(batch, "__len__") else int(batch is not None)
 class _ObservedExporter:
-    def __init__(self, inner: Any, failures: List[str], counts: Dict[str, int], label: str, calls: Optional[Dict[str, int]] = None, series: Optional[Dict[tuple, int]] = None):
+    def __init__(self, inner: Any, failures: List[str], counts: Dict[str, int], label: str, calls: Optional[Dict[str, int]] = None, series: Optional[Dict[tuple, int]] = None, lock: Optional[Any] = None):
         self._inner, self._failures, self._counts, self._label, self._calls, self._series = inner, failures, counts, label, ({} if calls is None else calls), series
+        self._lock, self._call_lock = (threading.Lock() if lock is None else lock), threading.Lock()
     def export(self, batch: Any, *args: Any, **kwargs: Any) -> Any:
-        try: res = self._inner.export(batch, *args, **kwargs)
-        except Exception as exc: self._failures.append(f"{self._label}: {exc}"); raise
-        if _export_failed(res): self._failures.append(f"{self._label}: {res}")
-        else:
-            self._calls[self._label] = self._calls.get(self._label, 0) + 1; self._counts[self._label] = self._counts.get(self._label, 0) + _batch_items(batch, self._label)
-            if self._label == "spans": self._counts["events"] = self._counts.get("events", 0) + sum(len(ev) if (ev := getattr(x, "events", None)) is not None else 0 for x in (batch or ())); self._counts["dropped"] = self._counts.get("dropped", 0) + sum(int(getattr(x, "dropped_events", 0) or 0) + int(getattr(x, "dropped_attributes", 0) or 0) for x in (batch or ()))
-            if self._label == "metrics" and self._series is not None:
-                for sm_m, dp in ((m, dp) for rm in (getattr(batch, "resource_metrics", None) or ()) for sm in (getattr(rm, "scope_metrics", None) or ()) for m in (getattr(sm, "metrics", None) or ()) for dp in (getattr(getattr(m, "data", None), "data_points", None) or ())): k = _metric_series_key(sm_m.name, getattr(dp, "attributes", None)); self._series[k] = self._series.get(k, 0) + int(getattr(dp, "count", 1) or 1)
-        return res
+        with self._call_lock:
+            try: res = self._inner.export(batch, *args, **kwargs)
+            except Exception as exc:
+                with self._lock: self._failures.append(f"{self._label}: {exc}")
+                raise
+            with self._lock:
+                if _export_failed(res): self._failures.append(f"{self._label}: {res}")
+                else:
+                    self._calls[self._label] = self._calls.get(self._label, 0) + 1; self._counts[self._label] = self._counts.get(self._label, 0) + _batch_items(batch, self._label)
+                    if self._label == "spans": self._counts["events"] = self._counts.get("events", 0) + sum(len(ev) if (ev := getattr(x, "events", None)) is not None else 0 for x in (batch or ())); self._counts["dropped"] = self._counts.get("dropped", 0) + sum(max(int(getattr(x, "dropped_events", 0) or 0), int(getattr(getattr(x, "_events", None), "dropped", 0) or 0)) + max(int(getattr(x, "dropped_attributes", 0) or 0), int(getattr(getattr(x, "_attributes", None), "dropped", 0) or 0)) for x in (batch or ()))
+                    if self._label == "metrics" and self._series is not None:
+                        for sm_m, dp in ((m, dp) for rm in (getattr(batch, "resource_metrics", None) or ()) for sm in (getattr(rm, "scope_metrics", None) or ()) for m in (getattr(sm, "metrics", None) or ()) for dp in (getattr(getattr(m, "data", None), "data_points", None) or ())): k = _metric_series_key(sm_m.name, getattr(dp, "attributes", None)); self._series[k] = self._series.get(k, 0) + int(getattr(dp, "count", 1) or 1)
+            return res
     def __getattr__(self, name: str) -> Any: return getattr(self._inner, name)
 class _PostRedirectHandler(urllib_request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -299,25 +297,28 @@ class OTelSink:
         """
         self.state_dir = Path(state_dir) if state_dir else get_state_dir()
         self.state_dir.mkdir(parents=True, exist_ok=True)
+
+        # Initialize read API facade for state surfaces
         self.api = ReadAPI(self.state_dir)
+
+        # Get endpoint from parameter or env var
         self.endpoint = endpoint or os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT")
+
         self.dry_run = dry_run
-        self._exporter = exporter
-        self.last_export_ok = False
+        self._exporter, self.last_export_ok = exporter, False
         self.spans: List[SpanContext] = []
         self.metrics: List[Metric] = []
         self._sdk_available = False
-        self._sdk_export_failures: List[str] = []; self._sdk_export_counts: Dict[str, int] = {}; self._sdk_export_calls: Dict[str, int] = {}; self._sdk_metric_series: Dict[tuple, int] = {}; self._span_exporter: Optional[Any] = None; self._metric_exporter: Optional[Any] = None; self._sdk_shut_down = False
+        self._sdk_export_failures: List[str] = []; self._sdk_export_counts: Dict[str, int] = {}; self._sdk_export_calls: Dict[str, int] = {}; self._sdk_metric_series: Dict[tuple, int] = {}; self._sdk_export_lock = threading.Lock(); self._span_exporter: Optional[Any] = None; self._metric_exporter: Optional[Any] = None; self._sdk_shut_down = True
 
+        # Check if SDK is available (don't fail if not)
         self._check_sdk_availability()
-        if not dry_run and not exporter and self.endpoint and not self._is_http_endpoint() and self._sdk_available:
-            self._init_exporter()
 
     def _is_http_endpoint(self) -> bool:
         p = urllib_parse.urlparse(self.endpoint) if self.endpoint else None; return bool(p and p.scheme in ("http", "https") and p.netloc)
 
     def _check_sdk_availability(self):
-        """Check if opentelemetry-sdk (not just API namespace) is installed."""
+        """Check if opentelemetry-sdk is available."""
         try:
             import opentelemetry.sdk.trace  # noqa: F401 -- import-success check
             self._sdk_available = True
@@ -339,19 +340,20 @@ class OTelSink:
             from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
             from opentelemetry.exporter.otlp.proto.grpc.metric_exporter import OTLPMetricExporter
 
-            # Initialize tracing
-            res = _sdk_resource(); self._trace_provider = TracerProvider(resource=res)
-            self._span_exporter = _ObservedExporter(OTLPSpanExporter(endpoint=self.endpoint), self._sdk_export_failures, self._sdk_export_counts, "spans", self._sdk_export_calls)
-            self._trace_provider.add_span_processor(BatchSpanProcessor(self._span_exporter))
-
-            # Initialize metrics
-            self._metric_exporter = _ObservedExporter(OTLPMetricExporter(endpoint=self.endpoint), self._sdk_export_failures, self._sdk_export_counts, "metrics", self._sdk_export_calls, self._sdk_metric_series)
-            self._metrics_reader = PeriodicExportingMetricReader(self._metric_exporter)
-            self._meter_provider = MeterProvider(resource=res, metric_readers=[self._metrics_reader])
-
-            self._tracer = self._trace_provider.get_tracer(__name__)
-            self._meter = self._meter_provider.get_meter(__name__)
-            self._sdk_shut_down = False
+            tp = mp = se = me = mr = None; attached = False
+            try:
+                res = _sdk_resource(); tp = TracerProvider(resource=res)
+                se = _ObservedExporter(OTLPSpanExporter(endpoint=self.endpoint), self._sdk_export_failures, self._sdk_export_counts, "spans", self._sdk_export_calls, lock=self._sdk_export_lock)
+                tp.add_span_processor(BatchSpanProcessor(se)); attached = True
+                me = _ObservedExporter(OTLPMetricExporter(endpoint=self.endpoint), self._sdk_export_failures, self._sdk_export_counts, "metrics", self._sdk_export_calls, self._sdk_metric_series, lock=self._sdk_export_lock)
+                mr = PeriodicExportingMetricReader(me); mp = MeterProvider(resource=res, metric_readers=[mr])
+                self._trace_provider, self._span_exporter, self._metric_exporter, self._metrics_reader, self._meter_provider, self._tracer, self._meter, self._sdk_shut_down = tp, se, me, mr, mp, tp.get_tracer(__name__), mp.get_meter(__name__), False
+            except BaseException:
+                for obj in (mp, tp, None if mp else mr, None if mr else me, None if attached else se):
+                    if obj is not None and callable(getattr(obj, "shutdown", None)):
+                        try: obj.shutdown()
+                        except Exception: pass
+                raise
         except ImportError as e:
             print(
                 f"WARNING: Failed to initialize OTLP exporter: {e}",
@@ -555,7 +557,14 @@ class OTelSink:
         self.metrics.append(metric)
 
     def export(self) -> str:
-        """Export spans/metrics or render dry-run preview."""
+        """Export spans/metrics.
+
+        In --dry-run mode, returns a formatted string representation of the span tree.
+        In normal mode, exports via OTLP/HTTP, injected exporter, or SDK.
+
+        Returns:
+            str: In dry-run mode, span tree as string. In normal mode, status message.
+        """
         if self.dry_run:
             self.last_export_ok = True
             return self._export_dry_run()
@@ -633,9 +642,10 @@ class OTelSink:
                 if self.spans or not self.metrics: _post_otlp_json(_otlp_signal_url(self.endpoint, "/v1/traces"), _build_otlp_traces_payload(self.spans))
                 if self.metrics: _post_otlp_json(_otlp_signal_url(self.endpoint, "/v1/metrics"), _build_otlp_metrics_payload(self.metrics))
                 self.last_export_ok = True; return f"VERIFIED: Exported {len(self.spans)} spans and {len(self.metrics)} metrics to {self.endpoint}"
-            if self._sdk_shut_down: self._init_exporter()
-            if not self._sdk_available or not hasattr(self, "_tracer"): return "ERROR: SDK not available for non-HTTP OTLP export"
-            self._sdk_export_failures.clear(); self._sdk_export_counts.clear(); self._sdk_export_calls.clear(); self._sdk_metric_series.clear(); sdk_spans, flushed_t, flushed_m, shut_t, shut_m = {}, None, None, None, None
+            with self._sdk_export_lock: self._sdk_export_failures.clear(); self._sdk_export_counts.clear(); self._sdk_export_calls.clear(); self._sdk_metric_series.clear()
+            if self._sdk_shut_down or not hasattr(self, "_tracer"): self._init_exporter()
+            if not self._sdk_available or self._sdk_shut_down or not hasattr(self, "_tracer"): return "ERROR: SDK not available for non-HTTP OTLP export"
+            sdk_spans, flushed_t, flushed_m, shut_t, shut_m = {}, None, None, None, None
             try: from opentelemetry.trace import set_span_in_context
             except ImportError: set_span_in_context = None
             try:
@@ -653,9 +663,10 @@ class OTelSink:
                 try: shut_t = self._trace_provider.shutdown()
                 finally: shut_m = self._meter_provider.shutdown()
             if any(_export_failed(r) for r in (flushed_t, flushed_m, shut_t, shut_m)): return "ERROR: OTLP SDK flush/shutdown failed"
-            if self._sdk_export_failures: return f"ERROR: OTLP SDK export failed: {'; '.join(self._sdk_export_failures)}"
+            with self._sdk_export_lock: failures, counts, calls, series = list(self._sdk_export_failures), dict(self._sdk_export_counts), dict(self._sdk_export_calls), dict(self._sdk_metric_series)
+            if failures: return f"ERROR: OTLP SDK export failed: {'; '.join(failures)}"
             expected = collections.Counter(_metric_series_key(m.name, m.attributes) for m in self.metrics)
-            if (self.spans and self._sdk_export_counts.get("spans", 0) != len(self.spans)) or self._sdk_export_counts.get("dropped", 0) > 0 or self._sdk_export_counts.get("events", 0) < sum(len(s.events) for s in self.spans) or any(self._sdk_metric_series.get(k, 0) < c for k, c in expected.items()) or (not self.spans and not self.metrics and self._sdk_export_calls.get("spans", 0) <= 0): return "ERROR: OTLP SDK completed without observed signal delivery"
+            if (self.spans and counts.get("spans", 0) != len(self.spans)) or counts.get("dropped", 0) > 0 or counts.get("events", 0) < sum(len(s.events) for s in self.spans) or any(series.get(k, 0) < c for k, c in expected.items()) or (not self.spans and not self.metrics and calls.get("spans", 0) <= 0): return "ERROR: OTLP SDK completed without observed signal delivery"
             self.last_export_ok = True; return f"VERIFIED: Exported {len(self.spans)} spans and {len(self.metrics)} metrics to {self.endpoint}"
         except Exception as e:
             self.last_export_ok = False; return f"ERROR: Export failed: {e}"
