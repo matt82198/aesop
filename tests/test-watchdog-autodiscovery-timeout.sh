@@ -339,12 +339,56 @@ EOF
   pass "post-SIGKILL wait is bounded despite persistent kill -0 (elapsed=${elapsed}s)"
 }
 
+test_autodiscovery_term_zombie_is_reaped() {
+  log "TEST 7: TERM-responsive discovery must be reaped even when kill -0 still succeeds"
+  setup_fixture "case_term_zombie"
+  local z_dir="$TEST_DIR/case_term_zombie"
+  mkdir -p "$z_dir/home/hang-repo/.git"
+  printf '%s\n' '#!/usr/bin/env bash' 'exec sleep 8' > "$z_dir/bin/git"
+  chmod +x "$z_dir/bin/git"
+
+  # Model a zombie leader alongside the real process table. Keep all live
+  # members visible so the wrapper must still let the group finish.
+  (
+    kill() {
+      case "$1" in
+        -TERM) zombie_pid="$child_pid" ;;
+        -0) [ -z "${zombie_pid:-}" ] || return 0 ;;
+        -KILL) touch "$TRACE_DIR/escalated" ;;
+      esac
+      builtin kill "$@"
+    }
+    ps() {
+      command ps "$@" 2>/dev/null || true
+      [ -z "${zombie_pid:-}" ] || printf '%s %s Z\n' "$zombie_pid" "$zombie_pid"
+    }
+    wait() {
+      local rc=0
+      builtin wait "$@" || rc=$?
+      if [ -n "${zombie_pid:-}" ] && [ "$1" = "$zombie_pid" ]; then
+        touch "$TRACE_DIR/reaped"
+      fi
+      return "$rc"
+    }
+    export -f kill ps wait
+    export TRACE_DIR="$z_dir"
+    AUTODISCOVERY_TIMEOUT=1 AUTODISCOVERY_KILL_AFTER=1 run_watchdog_case case_term_zombie ""
+    [ "$LAST_RC" -ne 0 ] && grep -q "autodiscovery timed out after 1s" "$LAST_LOG"
+  ) || { fail "TERM-responsive discovery lost the timeout (124) result"; return 1; }
+  if [ -f "$z_dir/escalated" ] || [ ! -f "$z_dir/reaped" ]; then
+    fail "TERM-responsive discovery was escalated or left unreaped"
+    return 1
+  fi
+  pass "TERM-responsive discovery is reaped without SIGKILL and reports timeout 124"
+}
+
 test_autodiscovery_timeout_passes_kill_escalation
 test_autodiscovery_real_timeout_reaps_sigterm_ignorer
 test_autodiscovery_kill_after_leading_zero_decimal
 test_autodiscovery_busybox_timeout_without_k_flag
 test_autodiscovery_early_term_trap_installed_before_fork
 test_autodiscovery_post_sigkill_wait_is_bounded
+test_autodiscovery_term_zombie_is_reaped
 
 echo "Summary: $PASSED passed, $FAILED failed"
 [ "$FAILED" -eq 0 ]

@@ -275,6 +275,22 @@ get_default_branch() {
   (cd "$repo" && git symbolic-ref refs/remotes/origin/HEAD 2>/dev/null | sed 's/refs\/remotes\/origin\///' || echo "master")
 }
 
+# A zombie still answers kill -0. Only stop polling early when the entire
+# discovery group is defunct; a live descendant may still need SIGKILL.
+discovery_group_active() {
+  local target="$1" snapshot
+  kill -0 -- -"$target" 2>/dev/null || kill -0 "$target" 2>/dev/null || return 1
+  # Keep the bounded signal probe on systems without this ps format.
+  snapshot=$(ps -eo pid=,pgid=,stat= 2>/dev/null) || return 0
+  ! awk -v target="$target" '
+    $1 == target || $2 == target {
+      if ($3 ~ /^Z/) zombie = 1
+      else live = 1
+    }
+    END { exit !(zombie && !live) }
+  ' <<< "$snapshot"
+}
+
 discover_repos() {
   local processed_paths="$1"
   local discovery_file="$2"
@@ -530,7 +546,7 @@ $real_dir"
     if timeout -k 1 1 true >/dev/null 2>&1; then
       timeout_cmd=(timeout -k "$outer_kill_after" "$AUTODISCOVERY_TIMEOUT")
     fi
-    "${timeout_cmd[@]}" bash -c "$(declare -f discover_repos is_touched);
+    "${timeout_cmd[@]}" bash -c "$(declare -f discover_repos is_touched discovery_group_active);
       child_pid=\"\"
       interrupted=0
       kill_pg_and_wait() {
@@ -539,23 +555,20 @@ $real_dir"
         [ -n \"\$target\" ] || return 0
         kill -TERM -- -\"\$target\" 2>/dev/null || kill -TERM \"\$target\" 2>/dev/null || true
         local deadline=\$((SECONDS + grace))
-        while kill -0 -- -\"\$target\" 2>/dev/null || kill -0 \"\$target\" 2>/dev/null; do
+        while discovery_group_active \"\$target\"; do
           if [ \"\$SECONDS\" -ge \"\$deadline\" ]; then
             kill -KILL -- -\"\$target\" 2>/dev/null || kill -KILL \"\$target\" 2>/dev/null || true
             break
           fi
           sleep 0.1
         done
-        local reap_deadline=\$((SECONDS + 2))
-        while kill -0 -- -\"\$target\" 2>/dev/null || kill -0 \"\$target\" 2>/dev/null; do
-          if [ \"\$SECONDS\" -ge \"\$reap_deadline\" ]; then
-            break
-          fi
+        # Reserve a second before timeout -k can kill the wrapper.
+        local reap_deadline=\$((SECONDS + 1))
+        while discovery_group_active \"\$target\"; do
+          [ \"\$SECONDS\" -lt \"\$reap_deadline\" ] || return 0
           sleep 0.05
         done
-        if ! kill -0 -- -\"\$target\" 2>/dev/null && ! kill -0 \"\$target\" 2>/dev/null; then
-          wait \"\$target\" 2>/dev/null || true
-        fi
+        wait \"\$target\" 2>/dev/null || true
       }
       trap 'interrupted=1; [ -n \"\${child_pid:-\$!}\" ] && kill_pg_and_wait \"\$3\"; exit 124' TERM INT
       set -m
