@@ -1541,6 +1541,120 @@ class TestFinding2DeliveryStatesAndPushVerify(unittest.TestCase):
             self.assertEqual(second["sha"], sha)
             self.assertEqual(tracker.call_args.args[1], ["id-approved"])
 
+    def test_resumed_pushed_requires_phase7_shipped_confirmation(self):
+        tmp = Path(tempfile.mkdtemp(dir=_MODULE_TMP, prefix="resumed-pushed-gate-"))
+        repo_a = tmp / "repo_a"
+        repo_b = tmp / "repo_b"
+        repo_a.mkdir()
+        repo_b.mkdir()
+        sha = "a" * 40
+
+        def _built(slug):
+            return {
+                "slug": slug,
+                "verified": True,
+                "testExit": 0,
+                "delivery_state": "PUSHED",
+                "commit_sha": sha,
+            }
+
+        item_s1 = {"id": "id-s1", "slug": "s1", "repo": str(repo_a)}
+        item_s2 = {"id": "id-s2", "slug": "s2", "repo": str(repo_a)}
+        item_a = {"id": "id-a", "slug": "a", "repo": str(repo_a)}
+        item_b = {"id": "id-b", "slug": "a", "repo": str(repo_b)}
+
+        with self.subTest("toplevel_error_early_return"):
+            b1 = _built("s1")
+            wr = {
+                "preflight_ok": True,
+                "aborted": False,
+                "built": [b1],
+                "shipped": [],
+                "shipped_repos": [{"repo": str(repo_a), "committed": False, "error": "git_toplevel_mismatch"}],
+            }
+            self.assertEqual(ws._match_item_repo_ship(item_s1, b1, wr), (False, "git_toplevel_mismatch"))
+            outcomes = ws._reconcile_selected_items([item_s1], {}, wr, [], [], None, [], False)
+            self.assertEqual(len(outcomes), 1)
+            self.assertEqual(outcomes[0]["outcome"], "FAILED")
+            self.assertEqual(outcomes[0]["stage"], "git_ship")
+            self.assertEqual(outcomes[0]["reason"], "git_toplevel_mismatch")
+            self.assertFalse(outcomes[0]["shipped"])
+            self.assertEqual(outcomes[0]["tracker_status"], "todo")
+
+        with self.subTest("phase7_claim_loss_solo"):
+            b1 = _built("s1")
+            wr = {
+                "preflight_ok": True,
+                "aborted": False,
+                "built": [b1],
+                "shipped": [],
+                "shipped_repos": [],
+            }
+            self.assertEqual(ws._match_item_repo_ship(item_s1, b1, wr), (False, "missing_shipped_repo_result"))
+
+        with self.subTest("phase7_claim_loss_with_sibling_shipped_same_repo"):
+            b1, b2 = _built("s1"), _built("s2")
+            wr = {
+                "preflight_ok": True,
+                "aborted": False,
+                "built": [b1, b2],
+                "shipped": ["s2"],
+                "shipped_repos": [{"repo": str(repo_a), "committed": True, "pushed": True}],
+            }
+            self.assertEqual(ws._match_item_repo_ship(item_s1, b1, wr), (False, "resumed_pushed_not_verified"))
+            self.assertEqual(ws._match_item_repo_ship(item_s2, b2, wr), (True, None))
+
+        with self.subTest("pre_phase7_wave_abort"):
+            b1 = _built("s1")
+            wr_pre = {
+                "preflight_ok": True,
+                "aborted": True,
+                "abort_reason": "halted",
+                "built": [b1],
+                "shipped": [],
+                "shipped_repos": [],
+            }
+            ok_pre, err_pre = ws._match_item_repo_ship(item_s1, b1, wr_pre)
+            self.assertFalse(ok_pre)
+            self.assertEqual(err_pre, "missing_shipped_repo_result")
+            outcomes = ws._reconcile_selected_items([item_s1], {}, wr_pre, [], [], None, [], False)
+            self.assertEqual(len(outcomes), 1)
+            self.assertEqual(outcomes[0]["outcome"], "FAILED")
+            self.assertEqual(outcomes[0]["stage"], "wave_abort")
+            self.assertEqual(outcomes[0]["reason"], "halted")
+            self.assertFalse(outcomes[0]["shipped"])
+            self.assertEqual(outcomes[0]["tracker_status"], "todo")
+
+            wr_synth = {
+                "preflight_ok": True,
+                "aborted": True,
+                "abort_reason": "halted",
+                "built": [b1],
+                "shipped": ["s1"],
+                "shipped_repos": [{"repo": str(repo_a), "committed": True, "pushed": True}],
+            }
+            ok_synth, err_synth = ws._match_item_repo_ship(item_s1, b1, wr_synth)
+            self.assertFalse(ok_synth)
+            self.assertEqual(err_synth, "resumed_pushed_not_verified")
+
+        with self.subTest("positive_partial_recovery_and_mismatched_repo"):
+            ba = _built("a")
+            for shipped_val in (["a"], [{"slug": "a"}]):
+                wr_ok = {
+                    "preflight_ok": True,
+                    "aborted": False,
+                    "built": [ba],
+                    "shipped": shipped_val,
+                    "shipped_repos": [{
+                        "repo": str(repo_a),
+                        "committed": False,
+                        "pushed": False,
+                        "error": "committed_recovery_deferred",
+                    }],
+                }
+                self.assertEqual(ws._match_item_repo_ship(item_a, ba, wr_ok), (True, None))
+                self.assertEqual(ws._match_item_repo_ship(item_b, ba, wr_ok), (False, "missing_shipped_repo_result"))
+
     def test_delivery_states_lifecycle_and_guards(self):
         self.assertEqual(wave_loop.DELIVERY_STATES, ("BUILT", "VERIFIED", "COMMITTED", "PUSHED", "PR_OPEN", "APPROVED", "MERGED", "LANDING_VERIFIED"))
         tmp, repo_dir, bare_dir, sd, rr, init_sha, branch = self._fixture("f2-life-"); r1 = self._run(self._pfail(), [self._seed(sd, repo_dir, rr, "f2-item", ["feat.py"], "x=1\n")], sd, repo_dir)

@@ -725,7 +725,6 @@ def _match_item_repo_ship(
     item: Optional[Dict[str, Any]], built: Dict[str, Any], wave_result: Dict[str, Any],
 ) -> Tuple[bool, Optional[str]]:
     if built.get("ship_error") or built.get("ship_warning"): return False, str(built.get("ship_error") or built.get("ship_warning"))
-    if built.get("delivery_state") in _PUSHED_STATES and built.get("commit_sha"): return True, None
     repos = [r for r in (wave_result.get("shipped_repos") or []) if isinstance(r, dict) and r.get("repo")]
     if not repos: return False, "missing_shipped_repo_result"
     raw_repo = item.get("repo") if isinstance(item, dict) else None
@@ -733,9 +732,15 @@ def _match_item_repo_ship(
     if kerr or not target_keys: return False, kerr or "invalid_repo_path"
     matches = [rec for rec in repos if (rkeys := _norm_repo_keys(rec.get("repo"))[0]) and (rkeys & target_keys)]
     if not matches: return False, "missing_shipped_repo_result"
+    slug = built.get("slug")
+    shipped_slugs = {(s.get("slug") if isinstance(s, dict) else s) for s in (wave_result.get("shipped") or [])}
+    is_pushed = built.get("delivery_state") in _PUSHED_STATES
+    if is_pushed and built.get("commit_sha") and isinstance(slug, str) and slug and slug in shipped_slugs and not wave_result.get("aborted"):
+        return True, None
     err = next((str(rec["error"]) for rec in matches if rec.get("error")), None)
     if err: return False, err
     if any(rec.get("pushed") is False for rec in matches): return False, "repository_not_pushed"
+    if is_pushed: return False, "resumed_pushed_not_verified"
     return ((True, None) if all((rec.get("committed") is True) or (rec.get("no_changes") is True) for rec in matches) else (False, "repo_not_committed"))
 
 
