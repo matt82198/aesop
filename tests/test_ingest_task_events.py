@@ -279,6 +279,25 @@ class TaskEventIngestTests(unittest.TestCase):
         self.assertEqual(result["quarantined"], 1)
         self.assertEqual(len(self._quarantine_rows()), 1)
 
+    def test_bounded_legacy_cursor_migration_deduplicates_later_quarantine(self):
+        prefix = (_rec("first") + "\n").encode("utf-8")
+        replay = prefix + b"old-bad\n"
+        self.jsonl.write_bytes(replay + b"new-bad\n" + (_rec("last") + "\n").encode("utf-8"))
+        self.cursor.write_text(json.dumps({"offset": len(replay)}), encoding="utf-8")
+        legacy = {"offset": len(prefix), "raw": "old-bad", "error": "legacy"}
+        self._quarantine_path().write_text(json.dumps(legacy) + "\n", encoding="utf-8")
+
+        first = ite.ingest(self.jsonl, self.state, max_bytes=len(prefix))
+        self.assertEqual((first["cursor"], first["quarantined"]), (len(prefix), 0))
+        second = ite.ingest(self.jsonl, self.state, max_bytes=len(b"old-bad\n"))
+        self.assertEqual(second["cursor"], len(replay))
+        self.assertEqual(self._quarantine_rows(), [legacy])
+        self.assertEqual(second["quarantined"], 0)
+
+        self.assertEqual(self._ingest()["quarantined"], 1)
+        self.assertEqual(self._ingest()["quarantined"], 0)
+        self.assertEqual([row["raw"] for row in self._quarantine_rows()], ["old-bad", "new-bad"])
+
     def test_quarantine_is_idempotent_when_cursor_is_lost(self):
         self._write(['{"ts":"2026-10-15T01:0' + _rec("glued", "general-purpose"), _rec("a3", "general-purpose")])
         self._ingest()
@@ -403,6 +422,21 @@ class TaskEventIngestLeaseLivenessTests(unittest.TestCase):
         cur_p = self.state / ite.CURSOR_FILENAME; cur = json.loads(cur_p.read_text(encoding="utf-8")); cur["updated_at"] = old; cur_p.write_text(json.dumps(cur), encoding="utf-8"); self.assertEqual(ite.consumer_liveness(self.jsonl, self.state, sla_s=30.0)["reason"], "draining_within_sla")
         (self.state / "task-events-ingest.backlog.json").unlink(missing_ok=True); os.utime(self.jsonl, (old, old)); stale = ite.consumer_liveness(self.jsonl, self.state, sla_s=30.0); self.assertEqual((stale["alive"], stale["status"]), (False, "STALE"))
         self.jsonl.unlink(); missing = ite.consumer_liveness(self.jsonl, self.state, sla_s=30.0); self.assertEqual((missing["alive"], missing["status"], missing["reason"]), (False, "ERROR", "cursor_past_eof")); qdir = self.root / "qdir"; qdir.mkdir(); self.assertEqual(ite.consumer_liveness(qdir, self.state)["status"], "ERROR")
+    def test_ps_lstart_requests_separate_columns_and_returns_start_time(self):
+        start = "Mon Dec  7 09:08:07 2026"
+        result = subprocess.CompletedProcess([], 0, stdout=f"Ss+    {start}\n")
+        with mock.patch.object(ite.subprocess, "run", return_value=result) as run:
+            self.assertEqual(ite._ps_lstart(42), start)
+        self.assertEqual(run.call_args.args[0], ["ps", "-p", "42", "-o", "stat=", "-o", "lstart="])
+
+    def test_ps_lstart_rejects_missing_or_invalid_start_time(self):
+        for output in (",lstart=\nSs\n", "Ss\n", "STAT STARTED\n", "S unknown\n",
+                       "S Mon Feb 30 09:08:07 2026\n", "Z+ Mon Dec  7 09:08:07 2026\n"):
+            with self.subTest(output=output):
+                result = subprocess.CompletedProcess([], 0, stdout=output)
+                with mock.patch.object(ite.subprocess, "run", return_value=result):
+                    self.assertIsNone(ite._ps_lstart(42))
+
     def test_birth_macos_terminate_bounds_and_mutually_exclusive_cli(self):
         proc, tail = self.root / "proc", " ".join(["0"] * 18 + ["88888", "0"])
         for pid_s, st in (("42", "Z"), ("43", "S")): (proc / pid_s).mkdir(parents=True); (proc / pid_s / "stat").write_text(f"{pid_s} (py) {st} {tail}\n", encoding="utf-8")

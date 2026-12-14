@@ -209,12 +209,13 @@ def _append_quarantine(path: Path, rows: list) -> None:
             fh.write(json.dumps(row, ensure_ascii=True) + "\n")
         fh.flush()
         os.fsync(fh.fileno())
-def _quarantine_locked(qp: Path, fid, prev_fid, source: str, cands: list) -> int:
+def _quarantine_locked(qp: Path, fid, prev_fid, source: str, cands: list, legacy_end: int = 0) -> int:
     if not cands and not qp.exists(): return 0
     with _os_lock(qp, wait_s=10.0, max_attempts=500):
         qk, rows = _quarantined_keys(qp), []
         for s, rt, err in cands:
-            if (fid, s) not in qk and (prev_fid is not None or (None, s, rt) not in qk):
+            check_legacy = prev_fid is None or s < legacy_end
+            if (fid, s) not in qk and not (check_legacy and (None, s, rt) in qk):
                 qk.add((fid, s)); rows.append({"offset": s, "file_id": fid, "ts": datetime.now(timezone.utc).isoformat(), "error": err, "raw": rt, "source": source})
         if rows: _append_quarantine(qp, rows)
         return len(rows)
@@ -227,7 +228,8 @@ def _read_cursor(cursor_path: Path) -> int:
     return int(data.get("offset", 0))
 
 
-def _write_cursor(cursor_path: Path, offset: int, source: str, file_id=None, updated_at=None) -> None:
+def _write_cursor(cursor_path: Path, offset: int, source: str, file_id=None, updated_at=None,
+                  *, legacy_end: int = 0) -> None:
     tmp = cursor_path.with_suffix(".json.tmp")
     body = {
         "offset": offset,
@@ -236,6 +238,8 @@ def _write_cursor(cursor_path: Path, offset: int, source: str, file_id=None, upd
         "updated_at": time.time() if updated_at is None else float(updated_at),
     }
     if file_id: body["file_id"] = file_id
+    if file_id and offset < legacy_end:
+        body["legacy_end"] = legacy_end
     tmp.write_text(json.dumps(body, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, cursor_path)
 
@@ -385,6 +389,13 @@ def _ingest_locked(jsonl_path, state_dir: Path, max_bytes: int = 0, max_events: 
         return result
     cur_doc, fid, offset, size, complete = snap
     prev_fid = cur_doc.get("file_id")
+    # A bounded replay can acquire a file ID before reaching the old cursor.
+    # Keep its original boundary across batches, but never across rotation.
+    legacy_end = 0
+    if prev_fid is None:
+        legacy_end = cur_doc.get("offset", 0)
+    elif prev_fid == fid:
+        legacy_end = cur_doc.get("legacy_end", 0)
     if offset > size:
         result.update(
             exit_code=EXIT_FAIL_CLOSED,
@@ -434,10 +445,13 @@ def _ingest_locked(jsonl_path, state_dir: Path, max_bytes: int = 0, max_events: 
                     _append_lifecycle(api, record, event_id, seen_lifecycle, result)
             if contiguous:
                 cursor = end
-        result["quarantined"] = _quarantine_locked(quarantine_path, fid, prev_fid, str(jsonl_path), cand_quarantine) if cand_quarantine else 0
+        if cand_quarantine:
+            result["quarantined"] = _quarantine_locked(
+                quarantine_path, fid, prev_fid, str(jsonl_path), cand_quarantine, legacy_end=legacy_end
+            )
         result["cursor"] = cursor
         if (cursor != cur_doc.get("offset")) or (fid != prev_fid) or ("offset" not in cur_doc):
-            _write_cursor(cursor_path, cursor, str(jsonl_path), fid)
+            _write_cursor(cursor_path, cursor, str(jsonl_path), fid, legacy_end=legacy_end)
     finally:
         api.close()
 
@@ -492,10 +506,21 @@ def _read_json_dict(path: Path) -> dict:
     return d
 def _ps_lstart(pid: int):
     try:
-        r = subprocess.run(["ps", "-p", str(pid), "-o", "stat=,lstart="], capture_output=True, encoding="utf-8", errors="replace", timeout=5)
-        p = ((r.stdout or "").strip() if r.returncode == 0 else "").split(None, 1)
-        return p[1].strip() if (len(p) == 2 and not p[0].startswith("Z") and p[1].strip()) else None
-    except (OSError, subprocess.SubprocessError): return None
+        r = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "stat=", "-o", "lstart="],
+            capture_output=True, encoding="utf-8", errors="replace", timeout=5,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+        lines = (r.stdout or "").strip().splitlines()
+        if r.returncode != 0 or len(lines) != 1:
+            return None
+        state, start = lines[0].split(None, 1)
+        if state.startswith("Z"):
+            return None
+        datetime.strptime(start, "%a %b %d %H:%M:%S %Y")
+        return start
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
 def _unix_process_birth(pid: int):
     try:
         txt = (_PROC_ROOT / str(pid) / "stat").read_text(encoding="utf-8", errors="replace")
