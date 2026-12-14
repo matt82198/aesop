@@ -17,23 +17,21 @@ SHARD_COMMAND = re.compile(
     r"(?:([\"']?)(?:(?:[A-Za-z0-9_.:/\\-]*[/\\])?python(?:3(?:\.\d+)?)?(?:\.exe)?|py)\1"
     r"(?:[ \t]+(?:([\"']?)-(?:3(?:\.\d+)?(?:-\d+)?|[BbEdIiOqSsUuVv]+|--check-hash-based-pycs=[A-Za-z]+)\2|([\"']?)-[WX][A-Za-z0-9_.:=-]+\3|(?:-[WX]|--check-hash-based-pycs)[ \t]+([\"']?)[A-Za-z0-9_.:=-]+\4))*)"
     r"[ \t]+(?:([\"']?)(?:(?:[A-Za-z0-9_.:/\\-]*[/\\])?tools[/\\]ci_shard_runner\.py|-mtools\.ci_shard_runner)\5|([\"']?)-m\6[ \t]+([\"']?)tools\.ci_shard_runner\7)"
-    r"[ \t]+([\"']?)\d+\8[ \t]+([\"']?)\d+\9(?:[ \t]+(?P<aq>[\"']?)[A-Za-z0-9_.:/\\=-]+(?P=aq))*"
+    r"[ \t]+([\"']?)\d+\8[ \t]+([\"']?)\d+\9(?:[ \t]+(?P<aq>[\"']?)[A-Za-z0-9_.:/\\=-]+(?P=aq))*", re.I
 )
-SHARD_REF = re.compile(r"(?<![A-Za-z0-9_])ci_shard_runner(?:\.py)?(?![A-Za-z0-9_])")
+SHARD_REF = re.compile(r"(?<![A-Za-z0-9_])ci_shard_runner(?:\.py)?(?![A-Za-z0-9_])", re.I)
 OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 _SCRUBBED_GIT_ENV = frozenset({"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
                                "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX"})
 def _scrubbed_env(): return {k: v for k, v in os.environ.items() if k not in _SCRUBBED_GIT_ENV}
-
-
 def _req(cond, msg):
     if not cond:
         raise ValueError(msg)
-
-
-def shard_facts(stdout, exit_code, mode, expected=None):
+def _check_shard_opts(mode, expected):
     _req(mode in ("unittest", "pytest"), "unknown shard mode")
     _req(expected is None or (type(expected) is int and expected >= 0), "expectedTests must be a nonnegative integer")
+def shard_facts(stdout, exit_code, mode, expected=None):
+    _check_shard_opts(mode, expected)
     code, reason, record = judge_shard_count(stdout, mode == "pytest")
     if expected is not None and record and record[1] != expected:
         reason, code = "completion record disagrees with collection count", 1
@@ -41,16 +39,13 @@ def shard_facts(stdout, exit_code, mode, expected=None):
     return {"green": green, "passed": record[2] if green else None, "skipped": record[3] if green else None,
             "failed": 0 if green else None, "exitCode": exit_code,
             "reason": f"process exited {exit_code}" if exit_code else reason}
-
-
 def run_item_gate(driver, item, cwd):
-    command = item["testCmd"]
-    _req("shardMode" in item or SHARD_COMMAND.fullmatch(command.strip()) or not SHARD_REF.search(command), "ambiguous ci_shard_runner.py invocation requires explicit shardMode")
-    result = driver.run_command(command, cwd=cwd)
+    command, expected = item["testCmd"], item.get("expectedTests")
     mode = item.get("shardMode", "pytest" if "PYTEST_TIMEOUT" in os.environ else "unittest")
-    return result, shard_facts(result.stdout, result.exit_code, mode, item.get("expectedTests"))
-
-
+    _req("shardMode" in item or SHARD_COMMAND.fullmatch(command.strip()) or not SHARD_REF.search(command), "ambiguous ci_shard_runner.py invocation requires explicit shardMode")
+    _check_shard_opts(mode, expected)
+    result = driver.run_command(command, cwd=cwd)
+    return result, shard_facts(result.stdout, result.exit_code, mode, expected)
 def owner_paths(log, items):
     _req(isinstance(items, list), "items must be an array")
     owners = {}
@@ -68,20 +63,14 @@ def owner_paths(log, items):
     hits = [owners.get(path.replace("\\", "/"), set()) for path in paths]
     unique = set().union(*(hit for hit in hits if len(hit) == 1))
     return sorted(unique) if len(unique) == 1 else []
-
-
 def git_output(repo, *args):
     return subprocess.run(["git", "-C", str(repo), *args], check=True, env=_scrubbed_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20).stdout
-
-
 def repo_head(repo):
     try:
         value = git_output(repo, "rev-parse", "--verify", "HEAD^{commit}").decode("ascii").strip()
     except (OSError, subprocess.SubprocessError, UnicodeError):
         return None
     return value if OID.fullmatch(value) else None
-
-
 def git_facts(repo, base, head):
     _req(OID.fullmatch(head or "") and (base is None or OID.fullmatch(base)), "expected full commit object ID")
     _req(git_output(repo, "cat-file", "-t", head).strip() == b"commit", "head must identify a commit")
@@ -90,17 +79,16 @@ def git_facts(repo, base, head):
     names = git_output(repo, "diff", "--no-renames", "--name-only", "-z", parents[0].decode("ascii"), head) if parents else git_output(repo, "ls-tree", "-r", "--name-only", "-z", head)
     count = None
     if base is not None:
+        _req(git_output(repo, "cat-file", "-t", base).strip() == b"commit", "base must identify a commit")
         git_output(repo, "merge-base", "--is-ancestor", base, head)
         count = int(git_output(repo, "rev-list", "--count", f"{base}..{head}"))
     return {"base": base, "sha": head, "fileCount": names.count(b"\0"),
             "newCommitCount": count, "oneCommit": count == 1 if count is not None else None}
-
-
 def item_self_check(item, root, run_command=run_shell_bounded):
     _req("workDir" not in item or (isinstance(item["workDir"], str) and item["workDir"].strip()), "item workDir must be a nonempty string")
-    cwd, files, missing, error = root / item.get("workDir", "."), item.get("filesWritten"), [], None
+    (cmd, shard_mode, expected), cwd, files, missing, error = _check_item_shard(item), root / item.get("workDir", "."), item.get("filesWritten"), [], None
     try:
-        code = run_command(item["selfCheckCmd"], cwd=str(cwd)).exit_code
+        proc = run_command(cmd, cwd=str(cwd))
     except (OSError, subprocess.SubprocessError) as exc:
         return {"exitCode": None, "missingFiles": [], "error": str(exc)}
     if not isinstance(files, list) or not all(isinstance(f, str) and f for f in files):
@@ -113,24 +101,22 @@ def item_self_check(item, root, run_command=run_shell_bounded):
                     missing.append(name)
             except (OSError, ValueError, RuntimeError):
                 missing.append(name)
-    return {"exitCode": code, "missingFiles": missing, "error": error}
-
-
+    sf = shard_facts(proc.stdout, proc.exit_code, shard_mode, expected) if error is None and shard_mode else None
+    return {"exitCode": proc.exit_code, "missingFiles": missing, "error": sf["reason"] if sf and not sf["green"] else error}
 def self_check_passed(facts):
     return facts["exitCode"] == 0 and not facts["missingFiles"] and facts["error"] is None
-
-
 def _manifest_owners(manifest):
     _req(isinstance(manifest, dict), "manifest must be a JSON object")
     rows = manifest["owners"] if "owners" in manifest else manifest["items"]
     _req(isinstance(rows, list), "owners must be an array")
     return rows
-
-
 def _check_shard_cmd(command, shard_mode):
     _req(shard_mode is not None or SHARD_COMMAND.fullmatch(command.strip()) or not SHARD_REF.search(command), "ambiguous ci_shard_runner.py invocation requires explicit integrationShardMode")
-
-
+def _check_item_shard(item):
+    cmd, mode, exp = item["selfCheckCmd"], item.get("shardMode"), item.get("expectedTests")
+    _check_shard_opts(mode if "shardMode" in item else "unittest", exp)
+    _check_shard_cmd(cmd, mode)
+    return cmd, (mode or ("pytest" if "PYTEST_TIMEOUT" in os.environ else "unittest")) if (mode is not None or SHARD_COMMAND.fullmatch(cmd.strip())) else None, exp
 def grade_suite(process, command, manifest):
     shard_mode = manifest.get("integrationShardMode") if isinstance(manifest, dict) else None
     _check_shard_cmd(command, shard_mode)
@@ -167,6 +153,7 @@ def batch_self_checks(manifest, bash=None):
     _req(not any(not isinstance(s, str) or not s for s in slugs) and len(set(slugs)) == len(items)
          and not any(not isinstance(i.get("selfCheckCmd"), str) or not i["selfCheckCmd"].strip() or ("workDir" in i and (not isinstance(i["workDir"], str) or not i["workDir"].strip())) for i in items),
          "self-checks require unique manifest slugs and nonempty commands")
+    for i in items: _check_item_shard(i)
     post = manifest.get("postBuild")
     _req("postBuild" not in manifest or (isinstance(post, dict) and isinstance(post.get("cmd"), str) and post["cmd"].strip()
          and isinstance(post.get("afterItems"), list) and post["afterItems"]
