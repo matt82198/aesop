@@ -739,13 +739,27 @@ def _match_item_repo_ship(
 def _is_verified_build(b: Any) -> bool:
     """Shared verification predicate: exact gate pass only.
 
-    An explicit gate failure (fake_green, or gate_test_exit != 0 from the exact-gate rerun)
+    An explicit gate failure (gate_exception, fake_green, or a nonzero gate_test_exit)
     overrides any worker-claimed verified/testExit=0 and is never shipped.
     """
     if not (isinstance(b, dict) and b.get("verified") is True and type(b.get("testExit")) is int and b.get("testExit") == 0):
         return False
+    if b.get("gate_exception"):
+        return False
     gate = b.get("gate_test_exit")
     return not b.get("fake_green") and (gate is None or (type(gate) is int and gate == 0))
+
+
+def _index_builds(wave_result: Dict[str, Any]) -> Dict[str, Optional[Dict[str, Any]]]:
+    """Builds identify only their slug. None marks ambiguous evidence."""
+    builds: Dict[str, Optional[Dict[str, Any]]] = {}
+    for build in wave_result.get("built") or []:
+        if not isinstance(build, dict) or not build.get("slug"):
+            continue
+        slug = build["slug"]
+        builds[slug] = None if slug in builds else build
+    return builds
+
 
 def _build_items_shipped(
     wave_result: Dict[str, Any],
@@ -758,9 +772,7 @@ def _build_items_shipped(
     Returns:
         (items_shipped, shipped_slugs)
     """
-    built_by_slug = {
-        b.get("slug"): b for b in (wave_result.get("built") or []) if isinstance(b, dict)
-    }
+    built_by_slug = _index_builds(wave_result)
     # Keep every item per slug: a shared slug across repos must not let the last selected item
     # decide the repo filter. A slug ships if ANY of its items has committed repo evidence.
     items_by_slug: Dict[Any, List[Optional[Dict[str, Any]]]] = {}
@@ -773,7 +785,9 @@ def _build_items_shipped(
     for slug in wave_result.get("shipped", []) or []:
         if isinstance(slug, dict):  # tolerate dict-shaped fakes
             slug = slug.get("slug", "unknown")
-        b = built_by_slug.get(slug, {})
+        b = built_by_slug.get(slug)
+        if b is None:
+            continue
         slug_items = items_by_slug.get(slug) or [None]
         repo_ok = any(_match_item_repo_ship(it, b, wave_result)[0] for it in slug_items)
         if slug in blocked_set or not _is_verified_build(b) or not repo_ok:
@@ -793,7 +807,7 @@ def _build_items_shipped(
 def _build_blocked_lane_entry(
     slug: str,
     reason_by_slug: Dict[str, Any],
-    built_by_slug: Dict[str, Any],
+    built_by_slug: Dict[str, Optional[Dict[str, Any]]],
 ) -> Dict[str, Any]:
     """Build one blocked lane entry with quarantine status.
 
@@ -833,11 +847,7 @@ def _build_blocked_lane(
     for d in review.get("blocked_detail") or []:
         if isinstance(d, dict) and d.get("slug"):
             reason_by_slug[d["slug"]] = d.get("reason")
-    built_by_slug = {
-        b_.get("slug"): b_
-        for b_ in (wave_result.get("built") or [])
-        if isinstance(b_, dict) and b_.get("slug")
-    }
+    built_by_slug = _index_builds(wave_result)
     blocked_lane = [
         _build_blocked_lane_entry(s, reason_by_slug, built_by_slug)
         for s in blocked_slugs
@@ -977,7 +987,7 @@ def _phase_update_tracker_and_derive_success(
 
 
 def _reconcile_selected_items(selected_items: List[Dict[str, Any]], failed_reasons: Dict[str, str], wave_result: Dict[str, Any], shipped_slugs: List[str], blocked_lane: List[Dict[str, Any]], tracker_write_error: Optional[str], tracker_unmapped: List[str], wave_ok: bool) -> List[Dict[str, Any]]:
-    built_map = {b.get("slug"): b for b in (wave_result.get("built") or []) if isinstance(b, dict) and b.get("slug")}
+    built_map = _index_builds(wave_result)
     raw_shipped = {(s.get("slug", "unknown") if isinstance(s, dict) else s) for s in (wave_result.get("shipped") or [])}
     dup_slugs = {s for s in (it.get("slug") for it in selected_items) if s and sum(1 for x in selected_items if x.get("slug") == s) > 1}
     shipped_set, unmapped_set = set(shipped_slugs), set(tracker_unmapped or [])
@@ -985,18 +995,39 @@ def _reconcile_selected_items(selected_items: List[Dict[str, Any]], failed_reaso
     out = []
     for it in selected_items:
         item_id, slug = it.get("id", "unknown"), it.get("slug", "unknown")
-        is_unmapped = (not it.get("id")) or (slug in unmapped_set) or (slug in dup_slugs)
+        is_unmapped = (not it.get("id")) or (slug in unmapped_set)
         if item_id in failed_reasons:
             rec = (OUTCOME_FAILED, "manifest_build", failed_reasons[item_id], False, None, False, "todo")
+        elif slug in dup_slugs:
+            rec = (OUTCOME_FAILED, "tracker", "ambiguous_duplicate_slug", False, None, False, "unmapped")
+        elif slug in built_map and built_map[slug] is None:
+            rec = (OUTCOME_FAILED, "verify", "ambiguous_build_records", False, None, False, "todo")
         else:
             b = built_map.get(slug)
-            te = b.get("gate_test_exit") if (isinstance(b, dict) and b.get("fake_green") and b.get("gate_test_exit") is not None) else (b.get("testExit") if isinstance(b, dict) else None)
+            gate = b.get("gate_test_exit") if b else None
+            gate_failed = type(gate) is int and gate != 0
+            te = gate if gate_failed else (b.get("testExit") if b else None)
             ver = _is_verified_build(b)
             if slug in blocked_map:
-                rec = (OUTCOME_FAILED, "tracker", ("ambiguous_duplicate_slug" if slug in dup_slugs else "unmapped_slug") if is_unmapped else tracker_write_error, ver, te, False, "unmapped" if is_unmapped else "update_failed") if (is_unmapped or tracker_write_error is not None) else (OUTCOME_BLOCKED, "orchestrator_gate", blocked_map[slug], ver, te, False, "blocked")
+                rec = (OUTCOME_FAILED, "tracker", "unmapped_slug" if is_unmapped else tracker_write_error, ver, te, False, "unmapped" if is_unmapped else "update_failed") if (is_unmapped or tracker_write_error is not None) else (OUTCOME_BLOCKED, "orchestrator_gate", blocked_map[slug], ver, te, False, "blocked")
             elif not ver:
                 stg = ("wave_abort" if wave_result.get("aborted") else "preflight") if (not wave_ok and not b) else "verify"
-                rsn = (b.get("error") or b.get("review_error") or ("exact_gate_exception" if b.get("gate_exception") else None) or (f"fake_green_gate_exit_{b.get('gate_test_exit')}" if b.get("fake_green") else None) if isinstance(b, dict) else None) or (f"test_exit_{te}" if (te is not None and te != 0) else None) or (wave_result.get("abort_reason") if not wave_ok else None) or ("unverified_build" if isinstance(b, dict) else ("unbuilt_shipped_slug" if slug in raw_shipped else "missing_build_record"))
+                rsn = None
+                if b:
+                    if b.get("gate_exception"):
+                        rsn = "exact_gate_exception"
+                    elif b.get("fake_green"):
+                        rsn = f"fake_green_gate_exit_{gate}"
+                    elif gate_failed:
+                        rsn = f"exact_gate_exit_{gate}"
+                    else:
+                        rsn = b.get("error") or b.get("review_error")
+                if not rsn and te is not None and te != 0:
+                    rsn = f"test_exit_{te}"
+                if not rsn and not wave_ok:
+                    rsn = wave_result.get("abort_reason")
+                if not rsn:
+                    rsn = "unverified_build" if b else ("unbuilt_shipped_slug" if slug in raw_shipped else "missing_build_record")
                 rec = (OUTCOME_FAILED, stg, rsn, False, te, False, "todo")
             else:
                 ok_ship, gerr = _match_item_repo_ship(it, b, wave_result)
@@ -1004,7 +1035,7 @@ def _reconcile_selected_items(selected_items: List[Dict[str, Any]], failed_reaso
                     pre_abort = bool(wave_result.get("aborted")) and not (wave_result.get("shipped_repos") or []) and not (b.get("ship_error") or b.get("ship_warning"))
                     rec = (OUTCOME_FAILED, "wave_abort" if pre_abort else "git_ship", (wave_result.get("abort_reason") or "wave_aborted_before_ship") if pre_abort else (gerr or "verified_item_not_shipped"), True, te, False, "todo")
                 elif is_unmapped or tracker_write_error is not None:
-                    rec = (OUTCOME_FAILED, "tracker", ("ambiguous_duplicate_slug" if slug in dup_slugs else "unmapped_slug") if is_unmapped else tracker_write_error, True, te, True, "unmapped" if is_unmapped else "update_failed")
+                    rec = (OUTCOME_FAILED, "tracker", "unmapped_slug" if is_unmapped else tracker_write_error, True, te, True, "unmapped" if is_unmapped else "update_failed")
                 else:
                     rec = (OUTCOME_SUCCESS, "shipped", None, True, te, True, "in_progress")
         out.append({"id": item_id, "slug": slug, "outcome": rec[0], "stage": rec[1], "reason": rec[2], "verified": rec[3], "testExit": rec[4], "shipped": rec[5], "tracker_status": rec[6]})
@@ -1084,6 +1115,9 @@ def _phase_run_wave_and_process(
         item_outcomes = _reconcile_selected_items(selected_items, fail_reasons, wave_result, shipped_slugs, blocked_lane, tracker_write_error, tracker_unmapped, wave_ok)
         wave_outcome = _derive_wave_outcome(item_outcomes, wave_ok, tracker_update_error, tracker_unmapped)
         ok_slugs = {o["slug"] for o in item_outcomes if o.get("shipped") is True}
+        # A single verified build can establish a wave SHA without identifying an item.
+        ok_slugs.update(o["slug"] for o in item_outcomes
+                        if o["reason"] == "ambiguous_duplicate_slug" and o["slug"] in shipped_slugs)
         ok_keys: Set[str] = set().union(*[(_norm_repo_keys(it.get("repo"))[0] or set()) if it.get("repo") not in (None, "", ".") else {".", str(REPO), str(REPO.resolve())} for it in selected_items if it.get("slug") in ok_slugs])
         sha = next((r.get("sha") for r in (wave_result.get("shipped_repos") or []) if isinstance(r, dict) and r.get("sha") and not r.get("error") and ((_norm_repo_keys(r.get("repo"))[0] or set()) & ok_keys)), None)
         branch = None  # run_wave ships on the current branch; scheduler does not switch branches

@@ -969,6 +969,76 @@ class TestWaveSchedulerOutcomeReconciliation(unittest.TestCase):
         p.write_text(json.dumps({"items": items}), encoding="utf-8")
         return p
 
+    def test_gate_exception_prevents_shipment_and_tracker_advance(self):
+        from unittest.mock import patch
+        import wave_scheduler as ws
+        build = {"slug": "feat/ok", "verified": True, "testExit": 0, "gate_exception": True}
+        wave = {"preflight_ok": True, "aborted": False, "built": [build],
+                "shipped": ["feat/ok"],
+                "shipped_repos": [{"repo": str(REPO), "committed": True, "sha": "a" * 40}]}
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            tracker = self._tracker(td, [self._item("id-ok", "feat/ok", "ok.py", td)])
+            with patch.object(ws, "run_wave", return_value=wave):
+                rep = ws.run_wave_scheduler(
+                    tracker_path=str(tracker), max_items=1, dry_run=False,
+                    driver=self._ScriptedDriver(), state_dir=Path(td) / "st")
+            self.assertEqual((rep["success"], rep["outcome"], rep["items_shipped"]),
+                             (False, "FAILED", []))
+            rec = rep["item_outcomes"][0]
+            self.assertEqual((rec["verified"], rec["shipped"], rec["stage"], rec["reason"]),
+                             (False, False, "verify", "exact_gate_exception"))
+            self.assertEqual(json.loads(tracker.read_text(encoding="utf-8"))["items"][0]["status"],
+                             "todo")
+
+    def test_failed_gate_exit_without_fake_green_is_reported(self):
+        import wave_scheduler as ws
+        item = {"id": "id-1", "slug": "feat/x", "repo": "."}
+        for worker, gate, expected, reason in (
+            (0, 1, 1, "exact_gate_exit_1"),
+            (7, 0, 7, "test_exit_7"),
+        ):
+            with self.subTest(worker=worker, gate=gate):
+                build = {"slug": "feat/x", "verified": True, "testExit": worker, "gate_test_exit": gate}
+                rec, = ws._reconcile_selected_items([item], {}, {"built": [build]}, [], [], None, [], True)
+                self.assertEqual((rec["stage"], rec["verified"], rec["testExit"], rec["reason"]),
+                                 ("verify", False, expected, reason))
+
+    def test_duplicate_slug_builds_never_borrow_verification_or_exit(self):
+        import wave_scheduler as ws
+        slug = "feat/shared"
+        items = [{"id": "id-a", "slug": slug, "repo": "repoA"},
+                 {"id": "id-b", "slug": slug, "repo": "repoB"}]
+        passed = {"slug": slug, "verified": True, "testExit": 0}
+        failed = {"slug": slug, "verified": False, "testExit": 7}
+        for builds in ([failed, passed], [passed, failed], [passed]):
+            with self.subTest(exits=[b["testExit"] for b in builds]):
+                wave = {"built": builds, "shipped": [slug],
+                        "shipped_repos": [{"repo": i["repo"], "committed": True} for i in items]}
+                shipped, slugs = ws._build_items_shipped(wave, "fake", items)
+                if len(builds) > 1:
+                    self.assertEqual((shipped, slugs), ([], []))
+                else:
+                    self.assertEqual(slugs, [slug])
+                rows = ws._reconcile_selected_items(items, {}, wave, slugs, [], None, [slug], True)
+                self.assertEqual([row["id"] for row in rows], ["id-a", "id-b"])
+                for row in rows:
+                    self.assertEqual(row["reason"], "ambiguous_duplicate_slug")
+                    self.assertEqual(row["outcome"], "FAILED")
+                    self.assertFalse(row["verified"])
+                    self.assertIsNone(row["testExit"])
+                    self.assertFalse(row["shipped"])
+
+    def test_multiple_builds_for_one_selection_are_ambiguous(self):
+        import wave_scheduler as ws
+        item = {"id": "id-a", "slug": "feat/shared", "repo": "."}
+        build = {"slug": item["slug"], "verified": True, "testExit": 0}
+        wave = {"built": [build, build], "shipped": [item["slug"]],
+                "shipped_repos": [{"repo": ".", "committed": True}]}
+        self.assertEqual(ws._build_items_shipped(wave, "fake", [item]), ([], []))
+        row, = ws._reconcile_selected_items([item], {}, wave, [], [], None, [], True)
+        self.assertEqual((row["reason"], row["verified"], row["testExit"], row["shipped"]),
+                         ("ambiguous_build_records", False, None, False))
+
     def test_all_red_green_and_partial_verify_outcomes(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             d0, d1, d2 = Path(td) / "d0", Path(td) / "d1", Path(td) / "d2"
