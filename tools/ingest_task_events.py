@@ -64,7 +64,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import ctypes, signal, socket, subprocess, tempfile, uuid
+import ctypes, math, signal, socket, subprocess, tempfile, uuid
 import hashlib
 import json
 import os
@@ -377,7 +377,6 @@ def _ingest_locked(jsonl_path, state_dir: Path, max_bytes: int = 0, max_events: 
         return result
     cur_doc, fid, offset, size, complete = snap
     prev_fid = cur_doc.get("file_id")
-    rotated = bool(prev_fid and fid and prev_fid != fid)
     if offset > size:
         result.update(
             exit_code=EXIT_FAIL_CLOSED,
@@ -408,7 +407,7 @@ def _ingest_locked(jsonl_path, state_dir: Path, max_bytes: int = 0, max_events: 
                     continue
                 # Bytes follow the malformed line, so it can never become valid
                 # (a torn record glued to the next one). Quarantine it and move on.
-                if (fid, start) not in quarantined_keys and (rotated or (None, start) not in quarantined_keys):
+                if (fid, start) not in quarantined_keys and (prev_fid is not None or (None, start) not in quarantined_keys):
                     quarantined_keys.add((fid, start))
                     new_quarantine_rows.append({
                         "offset": start,
@@ -470,10 +469,10 @@ def _file_id(p: Path):
     try: return _stat_file_id(Path(p).stat())
     except OSError: return None
 def _effective_offset_for_fid(cur: dict, cur_fid) -> int:
-    raw_off, fid = cur.get("offset", 0), cur.get("file_id")
-    if isinstance(raw_off, bool): raise ValueError("bool offset")
-    off = int(raw_off or 0)
-    return 0 if (fid and cur_fid and fid != cur_fid) else off
+    if "offset" not in cur: return 0
+    raw_off, fid = cur["offset"], cur.get("file_id")
+    if not isinstance(raw_off, int) or isinstance(raw_off, bool) or raw_off < 0: raise ValueError("invalid cursor offset")
+    return 0 if (fid and cur_fid and fid != cur_fid) else raw_off
 def _effective_offset(cur: dict, qp: Path) -> int:
     return _effective_offset_for_fid(cur, _file_id(qp))
 def _atomic_json(path: Path, doc: dict) -> None:
@@ -501,9 +500,24 @@ def _ps_lstart(pid: int):
     except (OSError, subprocess.SubprocessError): return None
 def _unix_process_birth(pid: int):
     try:
-        f = (_PROC_ROOT / str(pid) / "stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()
+        txt = (_PROC_ROOT / str(pid) / "stat").read_text(encoding="utf-8", errors="replace")
+        if ")" not in txt: return None
+        f = txt.rsplit(")", 1)[1].split()
         return None if not f or f[0] in ("Z", "X", "x") or len(f) <= 19 else f[19]
     except OSError: return _ps_lstart(pid)
+_WIN_K32 = None
+def _win_k32():
+    global _WIN_K32
+    if _WIN_K32 is None:
+        from ctypes import wintypes
+        k32, pft = ctypes.WinDLL("kernel32", use_last_error=True), ctypes.POINTER(wintypes.FILETIME)
+        k32.OpenProcess.argtypes, k32.OpenProcess.restype = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD], wintypes.HANDLE
+        k32.GetExitCodeProcess.argtypes, k32.GetExitCodeProcess.restype = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)], wintypes.BOOL
+        k32.GetProcessTimes.argtypes, k32.GetProcessTimes.restype = [wintypes.HANDLE, pft, pft, pft, pft], wintypes.BOOL
+        k32.TerminateProcess.argtypes, k32.TerminateProcess.restype = [wintypes.HANDLE, wintypes.UINT], wintypes.BOOL
+        k32.CloseHandle.argtypes, k32.CloseHandle.restype = [wintypes.HANDLE], wintypes.BOOL
+        _WIN_K32 = k32
+    return _WIN_K32
 def _win_handle_birth(k32, h):
     from ctypes import wintypes
     code, ts = wintypes.DWORD(), [wintypes.FILETIME() for _ in range(4)]
@@ -512,7 +526,7 @@ def _win_handle_birth(k32, h):
 def process_birth(pid: int):
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0: return None
     if os.name == "nt":
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True); h = k32.OpenProcess(0x1000, False, pid)
+        k32 = _win_k32(); h = k32.OpenProcess(0x1000, False, pid)
         if not h: return None
         try: return _win_handle_birth(k32, h)
         finally: k32.CloseHandle(h)
@@ -523,7 +537,7 @@ def process_alive(pid, birth) -> bool:
 def terminate_verified(pid, birth) -> bool:
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0 or pid == os.getpid() or not birth or str(birth).startswith("posix:"): return False
     if os.name == "nt":
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True); h = k32.OpenProcess(0x1001, False, pid)
+        k32 = _win_k32(); h = k32.OpenProcess(0x1001, False, pid)
         if not h: return False
         try: return bool(_win_handle_birth(k32, h) == str(birth) and k32.TerminateProcess(h, 1))
         finally: k32.CloseHandle(h)
@@ -567,48 +581,52 @@ def write_lease(state_dir, jsonl_path, pid: int, birth, armed_at=None, reclaimed
                "acquired_at": t, "armed_at": t, "expires_at": t + 14400.0, "generation": gen, "reclaimed_from": reclaimed_from or prev.get("reclaimed_from"), "released": False}
         if startup_nonce: doc["startup_nonce"] = str(startup_nonce)
         _atomic_json(sdir / LEASE_FILENAME, doc); return doc
-def _queue_bounds(jsonl_path: Path) -> tuple[int, int]:
+def _queue_snap(jsonl_path: Path):
     try:
         with Path(jsonl_path).open("rb") as fh:
-            size = pos = fh.seek(0, os.SEEK_END)
+            st = os.fstat(fh.fileno()); size = pos = fh.seek(0, os.SEEK_END); fid = _stat_file_id(st)
             while pos > 0:
-                step = min(65536, pos); pos -= step; fh.seek(pos)
-                idx = fh.read(step).rfind(b"\n")
-                if idx >= 0: return pos + idx + 1, size
-            return 0, size
-    except FileNotFoundError: return 0, 0
-def _complete_bytes(jsonl_path: Path) -> int: return _queue_bounds(jsonl_path)[0]
+                step = min(65536, pos); pos -= step; fh.seek(pos); idx = fh.read(step).rfind(b"\n")
+                if idx >= 0: return pos + idx + 1, size, fid, st.st_mtime
+            return 0, size, fid, st.st_mtime
+    except FileNotFoundError: return 0, 0, None, None
+def _queue_bounds(jsonl_path: Path) -> tuple[int, int]: return _queue_snap(jsonl_path)[:2]
+def _complete_bytes(jsonl_path: Path) -> int: return _queue_snap(jsonl_path)[0]
 def _live(alive: bool, status: str, pid, lag, reason: str, hid=None) -> dict:
     return {"alive": alive, "status": status, "pid": pid, "lag_bytes": lag, "reason": reason, "holder_id": hid}
+def _ts_num(v) -> float:
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0: raise ValueError("invalid timestamp")
+    return float(v)
 def consumer_liveness(jsonl_path, state_dir, sla_s: float = 30.0) -> dict:
     sdir, qp = Path(state_dir), Path(jsonl_path); cur_p = sdir / CURSOR_FILENAME
     try:
         cur, lease = _read_json_dict(cur_p), read_lease(sdir)
-        tot, fsz = _queue_bounds(qp); off = _effective_offset(cur, qp)
-        lag, torn = (tot if off > tot else max(0, tot - off)), max(0, fsz - tot)
+        tot, fsz, cur_fid, q_mtime = _queue_snap(qp); off = _effective_offset_for_fid(cur, cur_fid)
+        lag, torn = (None if off > tot else tot - off), max(0, fsz - tot)
     except (OSError, ValueError, TypeError) as exc: return _live(False, "ERROR", None, None, f"unhealthy_state:{type(exc).__name__}")
     hid = lease.get("holder_id")
     if not lease.get("pid") or not lease.get("birth"): return _live(False, "DEAD", None, lag, "no_lease")
     if lease.get("released"): return _live(False, "DEAD", lease["pid"], lag, "lease_released", hid)
     if not process_alive(lease["pid"], lease["birth"]): return _live(False, "DEAD", lease["pid"], lag, "process_dead", hid)
-    if lease.get("queue_path") and _norm_qpath(lease["queue_path"]) != _norm_qpath(qp): return _live(False, "DEAD", lease["pid"], lag, "queue_mismatch", hid)
-    if off > fsz: return _live(False, "ERROR", lease["pid"], None, "cursor_past_eof", hid)
+    lqp = lease.get("queue_path")
+    if not isinstance(lqp, str) or not lqp.strip(): return _live(False, "ERROR", lease["pid"], lag, "invalid_lease:queue_path", hid)
+    if _norm_qpath(lqp) != _norm_qpath(qp): return _live(False, "DEAD", lease["pid"], lag, "queue_mismatch", hid)
+    if off > tot: return _live(False, "ERROR", lease["pid"], None, "cursor_past_eof", hid)
     bp, now = sdir / "task-events-ingest.backlog.json", time.time()
     if lag == 0 and torn == 0:
         try: bp.unlink(missing_ok=True)
         except OSError as exc: return _live(False, "ERROR", lease["pid"], 0, f"backlog_unlink:{type(exc).__name__}", hid)
         return _live(True, "ALIVE", lease["pid"], 0, "armed_zero_lag", hid)
-    cur_fid = _file_id(qp)
     key = f"lag:{_norm_qpath(qp)}:{cur_fid}:{off}" if lag > 0 else f"torn:{_norm_qpath(qp)}:{cur_fid}:{tot}:{fsz}"
     try:
         b = _read_json_dict(bp)
-        ps = float(b["pending_since"]) if (b.get("key") == key and isinstance(b.get("pending_since"), (int, float))) else (min(now, qp.stat().st_mtime) if qp.exists() else now)
-        if b.get("key") != key: _atomic_json(bp, {"key": key, "pending_since": ps})
+        if "key" in b and not isinstance(b["key"], str): raise ValueError("invalid backlog key")
+        bps = _ts_num(b["pending_since"]) if "pending_since" in b else None
+        ps = bps if (b.get("key") == key and bps is not None) else (min(now, q_mtime) if q_mtime is not None else now)
+        if b.get("key") != key or bps is None: _atomic_json(bp, {"key": key, "pending_since": ps})
     except (OSError, ValueError, TypeError) as exc: return _live(False, "ERROR", lease["pid"], lag or torn, f"backlog_state:{type(exc).__name__}", hid)
     try:
-        upd, arm = cur.get("updated_at"), lease.get("armed_at", 0)
-        if isinstance(upd, bool) or isinstance(arm, bool): raise TypeError("bool timestamp")
-        ref = max(ps, float(upd) if isinstance(upd, (int, float)) else 0.0, float(arm or 0))
+        ref = max(ps, _ts_num(cur["updated_at"]) if "updated_at" in cur else 0.0, _ts_num(lease["armed_at"]) if "armed_at" in lease else 0.0)
     except (ValueError, TypeError) as exc: return _live(False, "ERROR", lease["pid"], lag or torn, f"invalid_state:{type(exc).__name__}", hid)
     ok = now - ref <= sla_s
     if lag == 0: return _live(ok, "ALIVE" if ok else "ERROR", lease["pid"], 0 if ok else torn, "partial_tail_within_sla" if ok else "torn_tail_stalled", hid)
