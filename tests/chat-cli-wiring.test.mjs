@@ -610,3 +610,54 @@ test('chat_bracketed_paste_coalesces_intermediate_repaints_and_flushes_if_paste_
     safeRm(dir);
   }
 });
+
+test('filterSigningEnv_case_insensitive_preserves_lookups_and_strips_signing_key', async () => {
+  const { filterSigningEnv } = await import(pathToFileURL(chatCliPath).href);
+  const { signingKey, chatEnv } = filterSigningEnv(
+    {
+      aesop_chat_backend: 'pipe',
+      aesop_agy_approval_signing_key_file: '/k.pem',
+      HOME: '/h',
+    },
+    { caseInsensitive: true },
+  );
+
+  assert.equal(signingKey, '/k.pem');
+  assert.equal(chatEnv.AESOP_CHAT_BACKEND, 'pipe');
+  assert.equal(chatEnv.aesop_chat_backend, 'pipe');
+  assert.equal(chatEnv.AESOP_AGY_APPROVAL_SIGNING_KEY_FILE, undefined);
+  assert.equal(chatEnv.aesop_agy_approval_signing_key_file, undefined);
+  assert.equal('AESOP_AGY_APPROVAL_SIGNING_KEY_FILE' in chatEnv, false);
+  assert.equal(Object.keys(chatEnv).includes('aesop_agy_approval_signing_key_file'), false);
+});
+
+test('filterSigningEnv_case_sensitive_preserves_posix_behavior', async () => {
+  const { filterSigningEnv } = await import(pathToFileURL(chatCliPath).href);
+  const { signingKey, chatEnv } = filterSigningEnv(
+    {
+      aesop_chat_backend: 'pipe',
+      AESOP_AGY_APPROVAL_SIGNING_KEY_FILE: '/k.pem',
+    },
+    { caseInsensitive: false },
+  );
+
+  assert.equal(signingKey, '/k.pem');
+  assert.equal(chatEnv.AESOP_CHAT_BACKEND, undefined);
+  assert.equal(chatEnv.aesop_chat_backend, 'pipe');
+});
+
+test('withSigningKey_case_insensitive_preserves_env_and_restores_signing_key', async () => {
+  const { filterSigningEnv, withSigningKey } = await import(pathToFileURL(chatCliPath).href);
+  const { chatEnv } = filterSigningEnv(
+    {
+      aesop_chat_backend: 'pipe',
+      aesop_agy_approval_signing_key_file: '/k.pem',
+      HOME: '/h',
+    },
+    { caseInsensitive: true },
+  );
+
+  const restored = withSigningKey(chatEnv, '/k.pem', { caseInsensitive: true });
+  assert.equal(restored.AESOP_CHAT_BACKEND, 'pipe');
+  assert.equal(restored.AESOP_AGY_APPROVAL_SIGNING_KEY_FILE, '/k.pem');
+});

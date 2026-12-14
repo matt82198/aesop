@@ -178,6 +178,92 @@ function toKey(str, key) {
  *          env?: Record<string, string|undefined>, source?: (line: string) => AsyncIterable<string>}} [io]
  * @returns {Promise<number>} exit code
  */
+const SIGNING_KEY_ENV = 'AESOP_AGY_APPROVAL_SIGNING_KEY_FILE';
+const SIGNING_KEY_ENV_LOWER = SIGNING_KEY_ENV.toLowerCase();
+
+function wrapCaseInsensitiveEnv(target) {
+  const findKey = (prop) => {
+    if (typeof prop !== 'string') return prop;
+    if (Object.prototype.hasOwnProperty.call(target, prop)) return prop;
+    const lower = prop.toLowerCase();
+    for (const k of Object.keys(target)) {
+      if (k.toLowerCase() === lower) return k;
+    }
+    return undefined;
+  };
+
+  return new Proxy(target, {
+    get(t, prop, receiver) {
+      if (typeof prop !== 'string') return Reflect.get(t, prop, receiver);
+      const key = findKey(prop);
+      if (key !== undefined) return t[key];
+      return Reflect.get(t, prop, receiver);
+    },
+    has(t, prop) {
+      if (typeof prop !== 'string') return Reflect.has(t, prop);
+      const key = findKey(prop);
+      return key !== undefined ? true : Reflect.has(t, prop);
+    },
+    getOwnPropertyDescriptor(t, prop) {
+      if (typeof prop !== 'string') return Reflect.getOwnPropertyDescriptor(t, prop);
+      const key = findKey(prop);
+      if (key !== undefined) return Reflect.getOwnPropertyDescriptor(t, key);
+      return undefined;
+    },
+    ownKeys(t) {
+      return Reflect.ownKeys(t);
+    },
+    set(t, prop, value, receiver) {
+      if (typeof prop !== 'string') return Reflect.set(t, prop, value, receiver);
+      const key = findKey(prop);
+      t[key ?? prop] = value;
+      return true;
+    },
+    deleteProperty(t, prop) {
+      if (typeof prop !== 'string') return Reflect.deleteProperty(t, prop);
+      const lower = prop.toLowerCase();
+      let ok = true;
+      for (const k of Object.keys(t)) {
+        if (k.toLowerCase() === lower) {
+          ok = Reflect.deleteProperty(t, k) && ok;
+        }
+      }
+      return ok;
+    },
+  });
+}
+
+export function filterSigningEnv(env = {}, { caseInsensitive = process.platform === 'win32' } = {}) {
+  const source = env ?? {};
+  const target = {};
+  let signingKey;
+  for (const key of Object.keys(source)) {
+    const isSigningKey = caseInsensitive
+      ? key.toLowerCase() === SIGNING_KEY_ENV_LOWER
+      : key === SIGNING_KEY_ENV;
+    if (isSigningKey) {
+      if (signingKey === undefined || key === SIGNING_KEY_ENV) {
+        signingKey = source[key];
+      }
+      continue;
+    }
+    target[key] = source[key];
+  }
+  const chatEnv = caseInsensitive ? wrapCaseInsensitiveEnv(target) : target;
+  return { signingKey, chatEnv };
+}
+
+export function withSigningKey(env = {}, signingKey, { caseInsensitive = process.platform === 'win32' } = {}) {
+  const source = env ?? {};
+  const target = {};
+  for (const key of Object.keys(source)) {
+    if (caseInsensitive && key.toLowerCase() === SIGNING_KEY_ENV_LOWER) continue;
+    target[key] = source[key];
+  }
+  target[SIGNING_KEY_ENV] = signingKey;
+  return caseInsensitive ? wrapCaseInsensitiveEnv(target) : target;
+}
+
 export async function runChat({
   argv = [],
   stdin = process.stdin,
@@ -205,13 +291,24 @@ export async function runChat({
     return 2;
   }
   // Keep signing configuration out of backend options and spawned processes.
-  const { AESOP_AGY_APPROVAL_SIGNING_KEY_FILE: signingKey, ...chatEnv } = env;
-  const inherited = process.env.AESOP_AGY_APPROVAL_SIGNING_KEY_FILE;
-  if (inherited !== undefined) delete process.env.AESOP_AGY_APPROVAL_SIGNING_KEY_FILE;
+  const { signingKey, chatEnv } = filterSigningEnv(env);
+  const caseInsensitive = process.platform === 'win32';
+  const savedProcessEnv = [];
+  for (const [key, value] of Object.entries(process.env)) {
+    const matches = caseInsensitive
+      ? key.toLowerCase() === SIGNING_KEY_ENV_LOWER
+      : key === SIGNING_KEY_ENV;
+    if (matches) {
+      savedProcessEnv.push([key, value]);
+      Reflect.deleteProperty(process.env, key);
+    }
+  }
   try {
     return await runInteractive({ argv, stdin, stdout, env: chatEnv, source, signingKey });
   } finally {
-    if (inherited !== undefined) process.env.AESOP_AGY_APPROVAL_SIGNING_KEY_FILE = inherited;
+    for (const [key, value] of savedProcessEnv) {
+      if (value !== undefined) Reflect.set(process.env, key, value);
+    }
   }
 }
 
@@ -409,7 +506,7 @@ function runInteractive({ argv, stdin, stdout, env, source, signingKey }) {
       try {
         res = resolveApprovalRequest({
           idOrIndex, decision, reason, displayedRowMap: currentApprovalRowMap,
-          env: { ...env, AESOP_AGY_APPROVAL_SIGNING_KEY_FILE: signingKey },
+          env: withSigningKey(env, signingKey),
         });
       } catch (error) {
         res = { ok: false, error: 'approvals: could not publish answer (' + (error.code || 'write error') + ')' };
