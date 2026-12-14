@@ -711,20 +711,18 @@ $real_dir"
     printf '{"repo":"%s","checkout":"%s","state":"%s","recovery_ref":"%s","diagnostic":"%s","age":"%s"}' "$(json_escape "$disp")" "$(json_escape "${row_checkouts[$i]}")" "$(json_escape "${row_states[$i]}")" "$(json_escape "${row_refs[$i]}")" "$(json_escape "${row_diags[$i]}")" "${row_ages[$i]}" >> "$temp_json"
   done
 
+  if [ "$autodiscovery_failed" -eq 1 ]; then
+    rm -f "$temp_json"
+    write_health_status "false" "FAILED" || true
+    log "=== cycle end (FAILED: autodiscovery exit $autodiscovery_exit; no end heartbeat) ==="
+    exit 1
+  fi
+
   echo "" >> "$temp_json"
   echo "]" >> "$temp_json"
   if ! mv "$temp_json" "$REPOS_STATUS"; then
     log "ERROR: cannot persist $REPOS_STATUS; cycle aborted (exit 1, no completion heartbeat)"
     write_health_status "false" "FAILED" || true
-    exit 1
-  fi
-
-  if [ "$autodiscovery_failed" -eq 1 ]; then
-    if [ "$any_blocked" -eq 1 ]; then
-      write_blocked_marker "$blocked_names" || true
-    fi
-    write_health_status "false" "FAILED" || true
-    log "=== cycle end (FAILED: autodiscovery exit $autodiscovery_exit; no end heartbeat) ==="
     exit 1
   fi
 

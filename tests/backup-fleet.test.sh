@@ -1443,6 +1443,43 @@ test_p1_unresolved_detached_head_push_dest_fails_closed() {
   fi
 }
 
+test_p1_incomplete_autodiscovery_preserves_snapshot_and_blocked_marker() {
+  setup_fixture; create_mock_scanner
+  local cond="$TEST_DIR/cond-inc" o_inc="$TEST_DIR/o-inc.git" partial_repo="$TEST_DIR/partial-blocked-repo" fbin="$TEST_DIR/fbin-inc" fhome="$TEST_DIR/fhome-inc" real_timeout="$(command -v timeout)"
+  mkdir -p "$cond/state" "$fbin" "$fhome"
+  git init -q --bare "$o_inc"
+  _a11_git_init "$partial_repo" "$o_inc" && echo i > "$partial_repo/r" && git -C "$partial_repo" add r && git -C "$partial_repo" commit -q -m i
+  printf 'KEY=%s\n' "AK""IA1234567890FAKEKEY1" > "$partial_repo/s.env"
+
+  printf '[{"repo":"prev-repo","state":"CLEAN"}]\n' > "$AESOP_FIXTURE/state/.watchdog-repos.json"
+  printf 'prev-blocked-repo\n' > "$cond/state/.watchdog-blocked"
+  rm -f "$AESOP_FIXTURE/aesop.config.json"
+
+  cat > "$fbin/timeout" <<EOF
+#!/usr/bin/env bash
+case "\$*" in
+  *discover_repos*)
+    printf '%s\n' "$partial_repo" > "\${@: -2:1}"
+    exit 124
+    ;;
+esac
+exec "$real_timeout" "\$@"
+EOF
+  chmod +x "$fbin/timeout"
+
+  PATH="$fbin:$PATH" HOME="$fhome" AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$cond" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/inc.log" 2>&1
+  local ec=$?
+  local snap_after blk_after
+  snap_after=$(cat "$AESOP_FIXTURE/state/.watchdog-repos.json" 2>/dev/null || true)
+  blk_after=$(cat "$cond/state/.watchdog-blocked" 2>/dev/null || true)
+
+  if [ "$ec" -eq 1 ] && printf '%s\n' "$snap_after" | grep -Fq '"repo":"prev-repo"' && ! printf '%s\n' "$snap_after" | grep -Fq 'partial-blocked-repo' && [ "$blk_after" = "prev-blocked-repo" ]; then
+    pass "R-AESOP-BACKUP-FLEET-HEALTH: incomplete autodiscovery with partial blocked repo preserves prior snapshot and blocked marker"
+  else
+    fail "R-AESOP-BACKUP-FLEET-HEALTH: incomplete autodiscovery clobbered prior artifacts (ec=$ec blk_after='$blk_after' snap_after='$snap_after')"
+  fi
+}
+
 # ===== Run all tests =====
 
 echo "=================================================="
@@ -1530,7 +1567,7 @@ log "Running AUDIT #11 table tests (Classes a, b, c)..."
 test_backup_boundaries
 test_audit11_class_a_allowlisted_diag_and_push_cleanup; test_audit11_class_b_pinned_tuple_and_push_url_scan; test_audit11_class_c_health_last_blocked_id_and_local_mirror; test_wip_per_dest_isolation; test_secondary_push_retry_after_primary_advances
 test_p1_add_delete_and_wip_secret_scan; test_p1_pushinsteadof_destination_parity; test_p1_ahead_primary_pushes_missing_secondary; test_p1_portable_nul_parse_no_gawk
-test_p1_push_dest_default_branch_protection; test_p1_multi_push_dest_mixed_default_branches; test_p1_unresolved_detached_head_push_dest_fails_closed
+test_p1_push_dest_default_branch_protection; test_p1_multi_push_dest_mixed_default_branches; test_p1_unresolved_detached_head_push_dest_fails_closed; test_p1_incomplete_autodiscovery_preserves_snapshot_and_blocked_marker
 echo ""
 
 echo "=================================================="
