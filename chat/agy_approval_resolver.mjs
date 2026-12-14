@@ -5,7 +5,7 @@
  * @module chat/agy_approval_resolver
  */
 
-import { existsSync, watch } from 'node:fs';
+import { existsSync, mkdirSync, rmdirSync, watch } from 'node:fs';
 import { join } from 'node:path';
 import {
   APPROVAL_SCHEMA_VERSION,
@@ -23,74 +23,61 @@ import {
 
 const VALID_DECISIONS = new Set(['allow', 'deny']);
 
-function resolveNumericTarget({ idx, pending, displayedIds, displayedRowMap }) {
-  if (displayedRowMap && typeof displayedRowMap === 'object') {
-    const expectedId = displayedRowMap instanceof Map ? displayedRowMap.get(idx) : displayedRowMap[idx];
-    if (!expectedId) {
-      return { ok: false, error: `approvals: row #${idx} is not in the displayed list; run /approvals to refresh` };
+// Only programmatic callers without a snapshot may address the live queue directly.
+// TUI rows carry the original record so even a reused ID cannot change session or command.
+function displayedRows(pending, displayedIds, displayedRowMap) {
+  if (displayedRowMap !== undefined) {
+    const rows = displayedRowMap instanceof Map
+      ? displayedRowMap
+      : new Map(Object.entries(displayedRowMap ?? {}).map(([n, value]) => [Number(n), value]));
+    if (displayedIds !== undefined) {
+      const ids = [...rows.values()].map((value) => value?.id ?? value);
+      if (!Array.isArray(displayedIds) || ids.length !== displayedIds.length ||
+          ids.some((id, i) => id !== displayedIds[i])) return new Map();
     }
-    const foundIdx = pending.findIndex((r) => r.id === expectedId);
-    if (foundIdx === -1) {
-      return { ok: false, error: `approvals: row #${idx} (${expectedId}) is no longer pending; run /approvals to refresh` };
-    }
-    return { ok: true, target: pending[foundIdx], rowIndex: idx };
+    return rows;
   }
-  if (Array.isArray(displayedIds) && displayedIds.length > 0) {
-    if (idx < 1 || idx > displayedIds.length) {
-      return { ok: false, error: `approvals: row #${idx} out of range (1..${displayedIds.length})` };
-    }
-    const expectedId = displayedIds[idx - 1];
-    const foundIdx = pending.findIndex((r) => r.id === expectedId);
-    if (foundIdx === -1) {
-      return { ok: false, error: `approvals: row #${idx} (${expectedId}) is no longer pending; run /approvals to refresh` };
-    }
-    return { ok: true, target: pending[foundIdx], rowIndex: idx };
-  }
-  if (idx >= 1 && idx <= pending.length) {
-    return { ok: true, target: pending[idx - 1], rowIndex: idx };
-  }
-  return { ok: false, error: `approvals: row #${idx} out of range (1..${pending.length})` };
+  const items = displayedIds === undefined ? pending : displayedIds;
+  return new Map(Array.isArray(items) ? items.map((item, i) => [i + 1, item]) : []);
 }
 
-function resolveEmptyKeyTarget({ pending, displayedIds, displayedRowMap, decision }) {
-  if (displayedRowMap && typeof displayedRowMap === 'object') {
-    const entries = displayedRowMap instanceof Map
-      ? [...displayedRowMap.entries()]
-      : Object.entries(displayedRowMap).map(([k, v]) => [Number(k), v]);
-    if (entries.length === 1) {
-      const [rowNum, expectedId] = entries[0];
-      const foundIdx = pending.findIndex((r) => r.id === expectedId);
-      if (foundIdx === -1) {
-        return { ok: false, error: `approvals: displayed request (${expectedId}) is no longer pending; run /approvals to refresh` };
-      }
-      return { ok: true, target: pending[foundIdx], rowIndex: rowNum };
-    }
-    if (entries.length > 1) {
+function selectApproval(key, pending, rows, decision) {
+  const stale = { ok: false, error: 'approvals: request not displayed or no longer pending; run /approvals to refresh' };
+  if (!rows.size) return stale;
+  // A disappeared row could turn an ambiguous prefix into a unique match.
+  const byId = new Map(pending.map((r) => [r.id, r]));
+  const displayed = new Map();
+  for (const [row, expected] of rows) {
+    const current = byId.get(expected?.id ?? expected);
+    if (!current || !Number.isSafeInteger(row) || row < 1) return stale;
+    if (typeof expected !== 'string' && JSON.stringify(expected) !== JSON.stringify(current)) return stale;
+    displayed.set(row, current);
+  }
+  let rowIndex;
+  if (!key) {
+    if (rows.size !== 1) {
       const verb = decision === 'allow' ? '/approve' : '/deny';
-      return { ok: false, error: `approvals: multiple pending requests (${entries.length}); specify ${verb} <#|id>` };
+      return { ok: false, error: `approvals: multiple pending requests (${rows.size}); specify ${verb} <#|id>` };
     }
-  }
-  if (Array.isArray(displayedIds) && displayedIds.length === 1) {
-    const expectedId = displayedIds[0];
-    const foundIdx = pending.findIndex((r) => r.id === expectedId);
-    if (foundIdx === -1) {
-      return { ok: false, error: `approvals: displayed request (${expectedId}) is no longer pending; run /approvals to refresh` };
+    rowIndex = rows.keys().next().value;
+  } else if (/^\d+$/.test(key)) {
+    rowIndex = Number(key);
+  } else {
+    const exact = pending.find((r) => r.id === key);
+    const matches = exact ? [exact] : pending.filter((r) =>
+      r.id.startsWith(key) || (typeof r.session === 'string' && r.session.startsWith(key)));
+    if (matches.length > 1) {
+      return { ok: false, error: `approvals: "${key}" matches ${matches.length} pending requests; be more specific` };
     }
-    return { ok: true, target: pending[foundIdx], rowIndex: foundIdx + 1 };
+    if (!matches.length) return stale;
+    rowIndex = [...displayed].find(([, value]) => value === matches[0])?.[0];
   }
-  if (Array.isArray(displayedIds) && displayedIds.length > 1) {
-    const verb = decision === 'allow' ? '/approve' : '/deny';
-    return { ok: false, error: `approvals: multiple pending requests (${displayedIds.length}); specify ${verb} <#|id>` };
-  }
-  if (pending.length === 1) return { ok: true, target: pending[0], rowIndex: 1 };
-  const verb = decision === 'allow' ? '/approve' : '/deny';
-  return { ok: false, error: `approvals: multiple pending requests (${pending.length}); specify ${verb} <#|id>` };
+  const target = displayed.get(rowIndex);
+  if (typeof target?.session !== 'string' || !target.session.trim()) return stale;
+  return { ok: true, target, rowIndex };
 }
 
-/**
- * Resolves a pending request by displayed row number, exact id, or unique id prefix.
- * When `displayedRowMap` / `displayedIds` is provided, numeric row lookups bind strictly to the displayed snapshot ID.
- */
+/** Resolve by displayed row, exact ID or unique ID/session prefix. */
 export function resolveApprovalRequest({
   idOrIndex = '',
   decision,
@@ -112,53 +99,47 @@ export function resolveApprovalRequest({
     return { ok: false, error: 'approvals: no pending agy requests' };
   }
   const key = String(idOrIndex ?? '').trim();
-  let target = null;
-  let rowIndex = -1;
-  if (key === '') {
-    const chosen = resolveEmptyKeyTarget({ pending, displayedIds, displayedRowMap, decision });
-    if (!chosen.ok) return chosen;
-    target = chosen.target;
-    rowIndex = chosen.rowIndex;
-  } else if (/^\d+$/.test(key)) {
-    const chosen = resolveNumericTarget({ idx: Number(key), pending, displayedIds, displayedRowMap });
-    if (!chosen.ok) return chosen;
-    target = chosen.target;
-    rowIndex = chosen.rowIndex;
-  } else {
-    const exactIdx = pending.findIndex((r) => r.id === key);
-    if (exactIdx >= 0) {
-      target = pending[exactIdx];
-      rowIndex = exactIdx + 1;
-    } else {
-      const prefixMatches = pending
-        .map((r, i) => ({ r, i }))
-        .filter(({ r }) => r.id.startsWith(key) || (typeof r.session === 'string' && r.session.startsWith(key)));
-      if (prefixMatches.length === 1) {
-        target = prefixMatches[0].r;
-        rowIndex = prefixMatches[0].i + 1;
-      } else if (prefixMatches.length > 1) {
-        return { ok: false, error: `approvals: "${key}" matches ${prefixMatches.length} pending requests; be more specific` };
-      } else {
-        return { ok: false, error: `approvals: no pending request matching "${key}"` };
-      }
-    }
-  }
+  const rows = displayedRows(pending, displayedIds, displayedRowMap);
+  const chosen = selectApproval(key, pending, rows, decision);
+  if (!chosen.ok) return chosen;
+  const { target, rowIndex } = chosen;
 
   const finalReason = sanitizeApprovalText(
     reason || (decision === 'allow' ? 'approved by user in aesop chat TUI' : 'denied by user in aesop chat TUI'),
     512,
   );
-  const ts = new Date(nowMs).toISOString();
   const answerPath = join(answersDirOf(root), `${target.id}.json`);
-  atomicWriteJson(answerPath, {
-    version: APPROVAL_SCHEMA_VERSION,
-    id: target.id,
-    decision,
-    reason: finalReason,
-    ts,
-    answeredAtMs: nowMs,
-  });
-  removePendingRequest(target.id, { env, dir: root });
+  // Serialize the recheck and publication across TUIs. The hook may consume
+  // and delete an answer before a stale resolver gets here.
+  const claim = join(pendingDirOf(root), `${target.id}.lock`);
+  try {
+    mkdirSync(claim);
+  } catch (err) {
+    if (err.code !== 'EEXIST') throw err;
+    return { ok: false, error: 'approvals: request is being resolved' };
+  }
+  let ts;
+  try {
+    const answeredAtMs = now();
+    const current = listPendingApprovals({ dir: root, nowMs: answeredAtMs });
+    const checked = selectApproval(key, current, rows, decision);
+    if (!checked.ok || JSON.stringify(checked.target) !== JSON.stringify(target)) {
+      return { ok: false, error: 'approvals: request changed or no longer pending' };
+    }
+    ts = new Date(answeredAtMs).toISOString();
+    atomicWriteJson(answerPath, {
+      version: APPROVAL_SCHEMA_VERSION,
+      id: target.id,
+      session: target.session,
+      decision,
+      reason: finalReason,
+      ts,
+      answeredAtMs,
+    });
+    removePendingRequest(target.id, { dir: root });
+  } finally {
+    try { rmdirSync(claim); } catch { /* stale claim fails closed */ }
+  }
   let loggedPath = null;
   let logError = null;
   try {
@@ -189,7 +170,7 @@ export function resolveApprovalRequest({
 }
 
 function fingerprint(list) {
-  return list.map((r) => `${r.id}:${r.createdAtMs ?? 0}:${r.expiresAtMs ?? 0}`).join('|');
+  return JSON.stringify(list);
 }
 
 /**

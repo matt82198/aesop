@@ -27,7 +27,7 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
-import { renderApprovalLines } from './render.mjs';
+import { escapeApprovalText, renderApprovalLines } from './render.mjs';
 export { renderApprovalLines };
 export {
   agySettingsPath,
@@ -117,7 +117,8 @@ export function formatRequestSummary(toolName, args = {}) {
   if (lower === 'run_command' || lower === 'run_shell_command' || lower === 'shell' || lower === 'bash') {
     const cmd = a.CommandLine ?? a.command ?? a.cmd ?? '';
     const bypass = a.BypassSandbox === true ? ' [BypassSandbox]' : '';
-    const cleanCmd = sanitizeApprovalText(cmd, 420);
+    // Escape literal backslashes first so a typed "\n" differs from a line break.
+    const cleanCmd = escapeApprovalText(String(cmd).replaceAll('\\', '\\\\'));
     return cleanCmd ? `${name}${bypass}: ${cleanCmd}` : `${name}${bypass}`;
   }
   const pathArg = a.Path ?? a.TargetFile ?? a.AbsolutePath ?? a.path ?? a.file_path ?? a.url ?? a.Url;
@@ -167,12 +168,11 @@ export function normalizeHookPayload(payload, {
   );
   const rootSession = sanitizeApprovalText(payload.rootConversationId || session, 128);
   const tool = sanitizeApprovalText(tc.name, 128);
-  const rawCommand = typeof args.CommandLine === 'string'
+  const command = typeof args.CommandLine === 'string'
     ? args.CommandLine
     : (typeof args.command === 'string'
       ? args.command
       : (typeof args.cmd === 'string' ? args.cmd : null));
-  const command = rawCommand !== null ? sanitizeApprovalText(rawCommand, 512) : null;
   const createdAtMs = Math.trunc(nowMs);
   const expiresAtMs = createdAtMs + Math.max(1, Math.trunc(timeoutMs));
   return {

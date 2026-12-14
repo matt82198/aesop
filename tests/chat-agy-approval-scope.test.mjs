@@ -74,6 +74,91 @@ test('p2_fixes_cmd_alias_missing_session_audit_log_path_and_posix_hook_quoting',
   }
 });
 
+function scopeFor(input, settings = {}) {
+  return classifyApprovalScope(makePayload(input), { env: {}, settings, parentCommandLine: 'agy' });
+}
+
+test('a literal POSIX backslash cannot turn a sibling into a workspace child', () => {
+  const cwd = '/work/project';
+  for (const Path of ['/work/project\\outside.txt', '../project\\outside.txt', '/work/Project/file']) {
+    assert.equal(scopeFor({ toolName: 'write_file', cwd, args: { Path } }).queue, true, Path);
+  }
+});
+
+test('a second command after an ampersand needs approval even with an allowed prefix', () => {
+  const settings = { permissions: { allow: ['command(echo:*)'] } };
+  const args = { CommandLine: 'echo ready & whoami', BypassSandbox: true };
+  assert.equal(scopeFor({ args }, settings).queue, true);
+});
+
+test('explicit approval takes precedence over command and workspace allowances', () => {
+  const settings = { permissions: { allow: ['command(git status)'] }, allowNonWorkspaceAccess: true };
+  for (const input of [
+    { toolName: 'edit_file', args: { TargetFile: 'src/index.js', requiresApproval: true } },
+    { toolName: 'run_command', args: { CommandLine: 'git status', BypassSandbox: true, requiresApproval: true } },
+  ]) {
+    for (const cfg of [{}, settings]) {
+      assert.equal(scopeFor(input, cfg).queue, true, input.toolName);
+    }
+  }
+});
+
+test('npm test wildcard permissions exclude a single ampersand chain', () => {
+  const settings = { permissions: { allow: ['command(npm test:*)'] } };
+  const args = { CommandLine: 'npm test & calc.exe', BypassSandbox: true };
+  assert.equal(scopeFor({ args }, settings).queue, true);
+});
+
+test('drive-relative targets cannot inherit the workspace drive', () => {
+  for (const Path of ['D:secret.txt', 'd:..\\outside.txt', 'C:file.txt', 'D:']) {
+    assert.equal(scopeFor({ toolName: 'write_file', args: { Path } }).queue, true, Path);
+  }
+});
+
+test('wildcard rules also reject adjacent ampersands in command aliases', () => {
+  const settings = { permissions: { allow: ['command(echo:*)'] } };
+  const args = { cmd: 'echo ready&whoami', SafeToAutoRun: false };
+  assert.equal(scopeFor({ toolName: 'shell', args }, settings).queue, true);
+});
+
+test('a drive-relative parent traversal is never resolved under cwd', () => {
+  const args = { TargetFile: 'C:../outside.txt' };
+  assert.equal(scopeFor({ toolName: 'edit_file', args }).queue, true);
+});
+
+test('command tools honor requiresApproval without sandbox flags', () => {
+  for (const toolName of ['run_command', 'run_shell_command', 'shell', 'bash']) {
+    const args = { command: 'echo ready', requiresApproval: true };
+    assert.equal(scopeFor({ toolName, args }).queue, true, toolName);
+  }
+});
+
+test('unresolved paths need approval even with non-workspace access enabled', () => {
+  const settings = { allowNonWorkspaceAccess: true };
+  for (const [cwd, Path] of [
+    ['C:/work', 'D:file'], ['C:/work', '\\rooted'], ['C:/work', ''],
+    ['', 'relative.txt'], ['D:work', 'relative.txt'], ['/work', '..\\outside'],
+  ]) {
+    assert.equal(scopeFor({ toolName: 'edit_file', cwd, args: { Path } }, settings).queue, true, Path);
+  }
+});
+
+test('missing and malformed commands cannot pass through or match a rule by coercion', () => {
+  const settings = { permissions: { allow: ['command(echo:*)'] } };
+  for (const args of [{}, { cmd: ' ' }, { command: ['echo ready'], BypassSandbox: true }]) {
+    assert.equal(scopeFor({ args }, settings).queue, true);
+  }
+});
+
+test('ordinary POSIX and Windows workspace edits still pass through', () => {
+  for (const [cwd, Path] of [
+    ['/work/project', 'sub/file'], ['C:\\work\\project', 'sub\\file'],
+    ['C:/work/project', 'c:\\work\\project\\file'],
+  ]) {
+    assert.equal(scopeFor({ toolName: 'edit_file', cwd, args: { Path } }).queue, false, Path);
+  }
+});
+
 test('scope_narrowing_headless_agy_print_passes_through_untouched', async () => {
   for (const cmdline of [
     'agy.exe -p "do work"',

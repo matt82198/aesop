@@ -3,7 +3,8 @@
 
 import { test } from 'node:test';
 import { strict as assert } from 'node:assert';
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 
 import {
@@ -92,12 +93,13 @@ test('queue_watcher_notifies_when_new_request_arrives_without_restart', async ()
   const dir = freshDir();
   const env = { AESOP_AGY_APPROVAL_DIR: dir };
   const snapshots = [];
-  const watcher = watchPendingApprovals({
-    env,
-    intervalMs: 40,
-    onChange: (list) => snapshots.push(list.map((r) => r.id)),
-  });
+  let watcher;
   try {
+    watcher = watchPendingApprovals({
+      env,
+      intervalMs: 40,
+      onChange: (list) => snapshots.push(list.map((r) => r.id)),
+    });
     const req = normalizeHookPayload(makePayload({ conversationId: 'sess-live', cwd: '/live/dir', args: { CommandLine: 'ls -la', BypassSandbox: true } }), {
       id: 'req-live1',
       nowMs: Date.now(),
@@ -108,8 +110,7 @@ test('queue_watcher_notifies_when_new_request_arrives_without_restart', async ()
     const seen = await waitUntil(() => snapshots.some((ids) => ids.includes('req-live1')), 2000);
     assert.equal(seen, true, `watcher must emit newly enqueued request; got ${JSON.stringify(snapshots)}`);
   } finally {
-    watcher.stop();
-    safeRm(dir);
+    try { watcher?.stop(); } finally { safeRm(dir); }
   }
 });
 
@@ -176,7 +177,7 @@ test('render_pending_approvals_and_claude_agy_forwarding_are_bounded_and_clockle
 
 test('approve_and_deny_paths_unblock_hooks_with_audit_log', async () => {
   const dir = freshDir();
-  const env = { AESOP_AGY_APPROVAL_DIR: dir, AESOP_AGY_APPROVAL_TIMEOUT_MS: '5000', AESOP_AGY_APPROVAL_POLL_MS: '25' };
+  const env = { AESOP_AGY_APPROVAL_DIR: dir, AESOP_AGY_SETTINGS_PATH: join(dir, 'settings.json'), AESOP_AGY_APPROVAL_TIMEOUT_MS: '5000', AESOP_AGY_APPROVAL_POLL_MS: '25' };
   let tui = null;
   const hooks = [];
   try {
@@ -203,6 +204,9 @@ test('approve_and_deny_paths_unblock_hooks_with_audit_log', async () => {
       hooks.push(h2);
       assert.equal(await waitUntil(() => tui.latestFrame().includes('rm -rf dangerous')), true);
       await tui.submit('/deny 1 too risky');
+      assert.match(tui.latestFrame(), /\[2\] session=sess-deny-02/);
+      assert.equal(readAuditEntries(dir).length, 1, 'stale deny must leave the second request pending');
+      await tui.submit('/deny 2 too risky');
       const r2 = await h2;
       assert.equal(r2.code, 0);
       assert.equal(r2.json?.decision, 'deny');
@@ -224,7 +228,7 @@ test('approve_and_deny_paths_unblock_hooks_with_audit_log', async () => {
 
 test('two_sessions_asking_at_once_both_appear_and_resolve_independently', async () => {
   const dir = freshDir();
-  const env = { AESOP_AGY_APPROVAL_DIR: dir, AESOP_AGY_APPROVAL_TIMEOUT_MS: '8000', AESOP_AGY_APPROVAL_POLL_MS: '25' };
+  const env = { AESOP_AGY_APPROVAL_DIR: dir, AESOP_AGY_SETTINGS_PATH: join(dir, 'settings.json'), AESOP_AGY_APPROVAL_TIMEOUT_MS: '8000', AESOP_AGY_APPROVAL_POLL_MS: '25' };
   let tui = null;
   const hooks = [];
   try {
@@ -318,6 +322,8 @@ test('p1_cli_external_resolution_keeps_panel_numbers_and_resolver_in_sync', asyn
 
       const f = tui.latestFrame().split('\n').filter((l) => !l.trimStart().startsWith('*')).join('\n');
       assert.ok(f.includes('[2]') && f.includes('[3]'), `B and C must retain panel numbers [2] and [3] matching resolver; frame:\n${f}`);
+      assert.match(f, /^ *\[2\] session=sess-sync-b .*echo SYNC_B/m);
+      assert.match(f, /^ *\[3\] session=sess-sync-c .*echo SYNC_C/m);
 
       // Stale row 1 must be refused, never approving B!
       await tui.submit('/approve 1');
@@ -334,6 +340,182 @@ test('p1_cli_external_resolution_keeps_panel_numbers_and_resolver_in_sync', asyn
     safeRm(dir);
   }
 });
+
+function pendingFixture(t, args) {
+  const dir = freshDir();
+  t.after(() => safeRm(dir));
+  const req = normalizeHookPayload(makePayload({ args }), { id: 'req-visible' });
+  const pending = enqueueApprovalRequest(req, { dir });
+  return { dir, req, pending, answer: join(dir, 'answers', req.id + '.json') };
+}
+
+for (const [name, idOrIndex, snapshot] of [
+  ['numeric row with empty IDs', '1', { displayedIds: [] }],
+  ['numeric row with conflicting snapshots', '1', { displayedIds: [], displayedRowMap: { 1: 'req-visible' } }],
+  ['bare approval with empty IDs', '', { displayedIds: [] }],
+  ['bare approval with empty object', '', { displayedRowMap: {} }],
+  ['bare approval with empty Map', '', { displayedRowMap: new Map() }],
+  ['exact ID outside snapshot', 'req-visible', { displayedRowMap: {} }],
+  ['ID prefix outside snapshot', 'req-vis', { displayedIds: ['req-gone'] }],
+  ['session prefix outside snapshot', 'sess-aaaa', { displayedRowMap: { 1: 'req-gone' } }],
+]) {
+  test('reject unseen request by ' + name, (t) => {
+    const { dir, answer, pending } = pendingFixture(t);
+    const result = resolveApprovalRequest({ dir, decision: 'allow', idOrIndex, ...snapshot });
+    assert.equal(result.ok, false);
+    assert.equal(existsSync(answer), false);
+    assert.equal(existsSync(pending), true);
+    assert.deepEqual(readAuditEntries(dir), []);
+  });
+}
+
+for (const key of ['req-visible', 'req-vis']) {
+  test('report stable displayed row for ' + key, (t) => {
+    const { dir, req } = pendingFixture(t);
+    const result = resolveApprovalRequest({ dir, decision: 'allow', idOrIndex: key, displayedRowMap: { 7: req.id } });
+    assert.equal(result.rowIndex, 7);
+  });
+}
+
+for (const consumed of [false, true]) {
+  test('only one resolver wins even when answer consumed = ' + consumed, (t) => {
+    const { dir, answer, req } = pendingFixture(t);
+    const options = { dir, displayedIds: [req.id] };
+    // Interleave deterministically after selection, while the outer resolver formats its reason.
+    const reason = {
+      toString() {
+        const winner = resolveApprovalRequest({ ...options, decision: 'deny' });
+        assert.equal(winner.ok, true);
+        if (consumed) rmSync(answer);
+        return 'late approval';
+      },
+    };
+    const late = resolveApprovalRequest({ ...options, decision: 'allow', reason });
+    assert.equal(late.ok, false);
+    if (consumed) assert.equal(existsSync(answer), false);
+    else assert.equal(JSON.parse(readFileSync(answer, 'utf8')).decision, 'deny');
+    assert.deepEqual(readAuditEntries(dir).map((entry) => entry.answer), ['deny']);
+  });
+}
+
+test('queue preserves the full command and visibly escapes separators in summaries', (t) => {
+  const command = 'echo ready\npwd\r\n' + 'x'.repeat(550) + '\techo END';
+  const { dir } = pendingFixture(t, { CommandLine: command });
+  const [stored] = listPendingApprovals({ dir });
+  assert.equal(stored.command, command);
+  assert.equal(stored.request, 'run_command: echo ready\\npwd\\r\\n' + 'x'.repeat(550) + '\\techo END');
+  const panel = renderApprovalLines([stored], 100, false, false).map((line) => line.trimStart()).join(' ');
+  assert.match(panel, /echo ready\\npwd\\r\\n/);
+  assert.match(panel, /\\techo END/);
+});
+
+test('panel distinguishes line breaks from spaces in raw approval requests', () => {
+  const panel = renderApprovalLines([{ request: 'echo done\ngit push\r\npwd' }], 100, false, false);
+  assert.match(panel.join('\n'), /echo done\\ngit push\\r\\npwd/);
+});
+
+test('stale typed row cannot resolve a replacement after an empty queue', async (t) => {
+  const { dir, pending } = pendingFixture(t);
+  const tui = await startTui({ dir });
+  t.after(() => tui.quit());
+  assert.match(tui.latestFrame(), /\[1\] session=sess-aaaa/);
+  tui.type('/approve 1');
+  rmSync(pending);
+  assert.ok(await waitUntil(() => !tui.latestFrame().includes('Pending agy approvals')));
+  const next = normalizeHookPayload(makePayload({ conversationId: 'replacement' }), { id: 'req-next' });
+  enqueueApprovalRequest(next, { dir });
+  assert.ok(await waitUntil(() => tui.latestFrame().includes('session=replacement')));
+  tui.enter();
+  assert.equal(existsSync(join(dir, 'answers', 'req-next.json')), false);
+  assert.match(tui.latestFrame(), /\[2\] session=replacement/);
+  await tui.submit('/approve 2');
+  assert.equal(readAuditEntries(dir)[0].session, 'replacement');
+});
+
+test('changed session under the same ID invalidates the displayed row', async (t) => {
+  const { dir, req, answer } = pendingFixture(t);
+  const tui = await startTui({ dir });
+  t.after(() => tui.quit());
+  assert.match(tui.latestFrame(), /\[1\] session=sess-aaaa/);
+  enqueueApprovalRequest({ ...req, session: 'replacement' }, { dir });
+  await tui.submit('/approve 1');
+  assert.equal(existsSync(answer), false);
+  assert.match(tui.latestFrame(), /\[2\] session=replacement/);
+});
+
+test('overflow identifies a wrapped request and blocks approval of its hidden command', async (t) => {
+  const { dir, answer } = pendingFixture(t, { CommandLine: 'echo ' + 'x'.repeat(360) + '\npwd' });
+  const tui = await startTui({ dir, columns: 60, rows: 8 });
+  t.after(() => tui.quit());
+  assert.match(tui.latestFrame(), /\[1\].*sess-aaaa.*hidden/i);
+  await tui.submit('/approve 1');
+  assert.equal(existsSync(answer), false);
+});
+
+
+test('bare approval typed before the first request cannot follow a watcher update', async (t) => {
+  const dir = freshDir();
+  t.after(() => safeRm(dir));
+  const tui = await startTui({ dir });
+  t.after(() => tui.quit());
+  tui.type('/approve');
+  const req = normalizeHookPayload(makePayload(), { id: 'req-late' });
+  enqueueApprovalRequest(req, { dir });
+  assert.ok(await waitUntil(() => tui.latestFrame().includes('git status')));
+  tui.enter();
+  assert.equal(existsSync(join(dir, 'answers', 'req-late.json')), false);
+  await tui.submit('/approve');
+  assert.equal(readAuditEntries(dir)[0].id, req.id);
+});
+
+test('literal backslash n is distinct from a shell newline', () => {
+  const summary = (cmd) => formatRequestSummary('run_command', { cmd });
+  assert.notEqual(summary('echo ready\\npwd'), summary('echo ready\npwd'));
+});
+
+test('callers without a snapshot can still resolve the only pending request', (t) => {
+  const { dir, req } = pendingFixture(t);
+  const result = resolveApprovalRequest({ dir, decision: 'deny' });
+  assert.equal(result.ok, true);
+  assert.equal(result.entry.id, req.id);
+});
+
+
+test('a second resolver cannot publish while the first is committing its answer', (t) => {
+  const { dir, answer, req } = pendingFixture(t);
+  const options = { dir, displayedIds: [req.id] };
+  const rename = fs.renameSync;
+  let competing;
+  try {
+    fs.renameSync = (from, to) => {
+      if (to === answer && !competing) {
+        competing = 'in progress';
+        competing = resolveApprovalRequest({ ...options, decision: 'allow' });
+      }
+      return rename(from, to);
+    };
+    syncBuiltinESMExports();
+    assert.equal(resolveApprovalRequest({ ...options, decision: 'deny' }).ok, true);
+    assert.equal(competing.ok, false);
+    assert.equal(JSON.parse(readFileSync(answer, 'utf8')).decision, 'deny');
+    assert.deepEqual(readAuditEntries(dir).map((entry) => entry.answer), ['deny']);
+  } finally {
+    fs.renameSync = rename;
+    syncBuiltinESMExports();
+  }
+});
+
+
+test('a prefix cannot become unambiguous because one displayed request disappeared', (t) => {
+  const { dir, req, answer } = pendingFixture(t);
+  const result = resolveApprovalRequest({
+    dir, decision: 'allow', idOrIndex: 'req-', displayedRowMap: { 1: 'req-gone', 2: req.id },
+  });
+  assert.equal(result.ok, false);
+  assert.equal(existsSync(answer), false);
+  assert.deepEqual(readAuditEntries(dir), []);
+});
+
 
 test('chat_help_lists_approval_commands', async () => {
   const chunks = [];

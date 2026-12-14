@@ -108,7 +108,7 @@ function saveHistory(file, line) {
     return (err && err.code) || 'unknown error';
   }
 }
-import { displayWidth, resolveColor, resolveUnicode } from './render.mjs';
+import { displayedApprovalRows, displayWidth, resolveColor, resolveUnicode } from './render.mjs';
 import { Session, pipeSource } from './session.mjs';
 import { selectBackend } from './backends/orchestrator_source.mjs';
 
@@ -307,33 +307,19 @@ function runInteractive({ argv, stdin, stdout, env, source }) {
     if (!selection) session.state.transcript.push({ role: 'system', text: 'no provider configured (see /help)' });
   }
 
-  const approvalRowById = new Map();
+  let approvalRows = new Map();
   let nextApprovalRow = 1;
-  let currentApprovalRowMap = {};
+  let currentApprovalRowMap = new Map();
   const syncApprovals = (list) => {
-    if (!Array.isArray(list) || list.length === 0) {
-      approvalRowById.clear();
-      nextApprovalRow = 1;
-      currentApprovalRowMap = {};
-      session.state.pendingApprovals = [];
-      return [];
-    }
-    const activeIds = new Set(list.map((r) => r.id));
-    for (const knownId of approvalRowById.keys()) {
-      if (!activeIds.has(knownId)) approvalRowById.delete(knownId);
-    }
-    const rowMap = {};
+    // Keep numbers only for unchanged requests. Never recycle a number in this TUI.
+    const active = new Map();
     const items = list.map((r) => {
-      let rowNum = approvalRowById.get(r.id);
-      if (!rowNum) {
-        rowNum = nextApprovalRow;
-        nextApprovalRow += 1;
-        approvalRowById.set(r.id, rowNum);
-      }
-      rowMap[rowNum] = r.id;
+      const key = JSON.stringify(r);
+      const rowNum = approvalRows.get(key) ?? nextApprovalRow++;
+      active.set(key, rowNum);
       return { ...r, rowNum };
     });
-    currentApprovalRowMap = rowMap;
+    approvalRows = active;
     session.state.pendingApprovals = items;
     return items;
   };
@@ -586,6 +572,10 @@ function runInteractive({ argv, stdin, stdout, env, source }) {
 
     const handleKey = (str, key) => {
       const result = applyKey(input, { ...toKey(str, key), now: Date.now() });
+      // Bind even a bare /approve to the panel visible when typing began.
+      if (!input.inputBuffer && result.state.inputBuffer) {
+        currentApprovalRowMap = displayedApprovalRows(session.state, session.opts);
+      }
       input = result.state;
       const effect = result.effect;
       if (effect && effect.type === 'quit') {

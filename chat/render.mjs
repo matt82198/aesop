@@ -395,18 +395,18 @@ function renderMessageLines(msg, spinner, columns, color, unicode) {
   return lines;
 }
 
-const ANSI_ESCAPE = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/g;
-
-function cleanApprovalText(text) {
-  return String(text ?? '')
-    .replace(ANSI_ESCAPE, '')
-    .replace(/[\r\n\t\v\f\u0085\u2028\u2029]/g, ' ')
-    .replace(/[\x00-\x1f\x7f-\x9f]/g, '')
-    .trim();
+/** Keep command boundaries visible without emitting terminal control sequences. */
+export function escapeApprovalText(text) {
+  return String(text ?? '').replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, (ch) => {
+    if (ch === '\n') return '\\n';
+    if (ch === '\r') return '\\r';
+    if (ch === '\t') return '\\t';
+    return '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0');
+  });
 }
 
 function shortSessionLabel(session) {
-  const s = cleanApprovalText(session || 'unknown');
+  const s = escapeApprovalText(session || 'unknown');
   if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s)) return s.slice(0, 8);
   return s.length > 24 ? s.slice(0, 24) : s;
 }
@@ -421,49 +421,47 @@ function shortSessionLabel(session) {
  * @returns {string[]}
  */
 export function renderApprovalLines(pendingApprovals, columns, color, unicode) {
-  if (!Array.isArray(pendingApprovals) || pendingApprovals.length === 0) return [];
+  return approvalPanel(pendingApprovals, columns, color, unicode, Infinity).lines;
+}
+
+function approvalPanel(pendingApprovals, columns, color, unicode, budget) {
+  const lines = [];
+  const visible = new Map();
+  if (!Array.isArray(pendingApprovals) || !pendingApprovals.length || budget <= 0) return { lines, visible };
   const bar = unicode ? '─' : '-';
   const sep = unicode ? '│' : '|';
   const title = `Pending agy approvals (${pendingApprovals.length}) [/approve <#|id> | /deny <#|id> [reason]]`;
   const headerText = `${bar}${bar} ${title} ${bar}${bar}`;
-  const out = [...block('', '', headerText, columns, painter('yellow', color))];
+  const heading = block('', '', headerText, columns, painter('yellow', color));
+  if (heading.length < budget) lines.push(...heading);
+  else if (budget > 1) lines.push(painter('yellow', color)(title.slice(0, columns)));
   for (let i = 0; i < pendingApprovals.length; i += 1) {
     const req = pendingApprovals[i] ?? {};
     const rowNum = Number.isInteger(req.rowNum) && req.rowNum > 0 ? req.rowNum : i + 1;
     const num = `[${rowNum}] `;
     const session = shortSessionLabel(req.session);
-    const dir = cleanApprovalText(req.cwd || '?');
-    const cmd = cleanApprovalText(req.request || req.tool || '?');
+    const dir = escapeApprovalText(req.cwd || '?');
+    const cmd = escapeApprovalText(req.request || req.tool || '?');
     const row = `session=${session} dir=${dir} ${sep} ${cmd}`;
-    out.push(...block(`  ${num}`, ' '.repeat(2 + num.length), row, columns, painter('cyan', color)));
+    const wrapped = block(`  ${num}`, ' '.repeat(2 + num.length), row, columns, painter('cyan', color));
+    const remaining = pendingApprovals.length - i;
+    // Reserve an overflow line if more requests follow. Never show just a command tail.
+    if (columns <= 2 + num.length || lines.length + wrapped.length + Number(remaining > 1) > budget) {
+      const warning = `${num}${session} | ${remaining} hidden - enlarge terminal`;
+      const compact = `${num}${remaining} hidden`;
+      lines.push(painter('yellow', color)((displayWidth(warning) <= columns ? warning : compact).slice(0, columns)));
+      break;
+    }
+    lines.push(...wrapped);
+    const { rowNum: label, ...record } = req;
+    visible.set(rowNum, record);
   }
-  return out;
+  return { lines, visible };
 }
 
-/**
- * Renders one full frame. Layout: banner, transcript, optional hint, divider, status bar,
- * input. When the frame is taller than `rows`, the oldest transcript lines are dropped first.
- * The streaming spinner sits on the streaming assistant line only, so a tick change never
- * touches any other line.
- *
- * @param {object} state {transcript, inputBuffer?, cursor?, status, mode?, hint?}
- * @param {{columns?: number, rows?: number, color?: boolean, unicode?: boolean}} [opts]
- * @returns {string}
- */
-export function renderFrame(state, opts = {}) {
-  const columns = Math.max(1, Math.trunc(opts.columns ?? 80));
-  const rows = Math.max(1, Math.trunc(opts.rows ?? 24));
-  const color = opts.color === true;
-  const unicode = opts.unicode === true;
-  const approvals = renderApprovalLines(state.pendingApprovals, columns, color, unicode);
-  if (state.chrome === 'claude-agy') return renderClaudeAgyFrame(state, { columns, rows, color, unicode, version: VERSION, approvalRows: approvals });
+function classicLayout(state, { columns, rows, color, unicode }) {
   const status = state.status ?? {};
   const divider = (unicode ? '─' : '-').repeat(columns);
-
-  const banner = block('', '', `aesop ${VERSION} - chat (type /help for commands)`, columns, painter('bold', color));
-
-  const spinner = spinnerGlyph(status.spinnerTick ?? 0);
-
   const footer = [];
   if (state.hint) footer.push(...block('  ', '  ', state.hint, columns, painter('dim', color)));
   footer.push(painter('dim', color)(divider));
@@ -483,6 +481,38 @@ export function renderFrame(state, opts = {}) {
     footer.push(...block(idx === 0 ? INPUT_PREFIX : '  ', '  ', seg, columns, (s) => s));
   });
 
+  return { footer, ...approvalPanel(state.pendingApprovals, columns, color, unicode, rows - footer.length) };
+}
+
+/** Same layout as the CLI frame. Hidden or partially visible requests are never selectable. */
+export function displayedApprovalRows(state, opts) {
+  return classicLayout(state, opts).visible;
+}
+
+/**
+ * Renders one full frame. Layout: banner, transcript, optional hint, divider, status bar,
+ * input. When the frame is taller than `rows`, the oldest transcript lines are dropped first.
+ * The streaming spinner sits on the streaming assistant line only, so a tick change never
+ * touches any other line.
+ *
+ * @param {object} state {transcript, inputBuffer?, cursor?, status, mode?, hint?}
+ * @param {{columns?: number, rows?: number, color?: boolean, unicode?: boolean}} [opts]
+ * @returns {string}
+ */
+export function renderFrame(state, opts = {}) {
+  const columns = Math.max(1, Math.trunc(opts.columns ?? 80));
+  const rows = Math.max(1, Math.trunc(opts.rows ?? 24));
+  const color = opts.color === true;
+  const unicode = opts.unicode === true;
+  if (state.chrome === 'claude-agy') {
+    // The composer has three fixed rows plus input, hint and up to six boxed completions.
+    const reserved = 3 + (state.inputBuffer ?? '').split('\n').length + Number(!!state.hint) + (state.popup ? 8 : 0);
+    const { lines } = approvalPanel(state.pendingApprovals, columns, color, unicode, rows - reserved);
+    return renderClaudeAgyFrame(state, { columns, rows, color, unicode, version: VERSION, approvalRows: lines });
+  }
+  const { footer, lines: approvals } = classicLayout(state, { columns, rows, color, unicode });
+  const banner = block('', '', `aesop ${VERSION} - chat (type /help for commands)`, columns, painter('bold', color));
+  const spinner = spinnerGlyph(state.status?.spinnerTick ?? 0);
   const header = [...banner, ...approvals];
   const room = rows - header.length - footer.length;
   // Oldest transcript lines go first. With no room left for the transcript, the banner goes too,

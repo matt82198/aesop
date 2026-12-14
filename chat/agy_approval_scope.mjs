@@ -9,7 +9,7 @@
 
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, posix, win32 } from 'node:path';
 
 const PATH_APPROVAL_TOOLS = new Set([
   'write_file',
@@ -19,7 +19,7 @@ const PATH_APPROVAL_TOOLS = new Set([
   'multi_replace_file_content',
 ]);
 const CMD_APPROVAL_TOOLS = new Set(['run_command', 'run_shell_command', 'shell', 'bash']);
-const SHELL_CHAIN_RE = /(?:&&|\|\||[;|`\r\n><]|\$\()/;
+const SHELL_CHAIN_RE = /[&;|`\r\n><]|\$\(/;
 const AGY_VALUE_FLAGS = new Set([
   '--add-dir', '--agent', '--conversation', '-r', '--resume', '--effort',
   '--input-format', '--json-schema', '--log-file', '--mode', '--model',
@@ -138,26 +138,22 @@ export function isHeadlessAgyCommandLine(cmdline) {
 }
 
 function normalizeScopePath(rawPath, cwd = '') {
-  let p = String(rawPath ?? '').trim().replace(/\\/g, '/');
-  if (!p) return '';
-  if (!/^(?:[A-Za-z]:\/|\/)/.test(p) && cwd) {
-    const base = String(cwd).trim().replace(/\\/g, '/').replace(/\/+$/, '');
-    p = `${base}/${p}`;
+  if (!rawPath || rawPath !== rawPath.trim() || rawPath.includes('\0')) return '';
+  // A drive-relative path depends on per-drive state. Rooted backslashes and
+  // UNC/device paths also cannot be resolved against a workspace directory.
+  if (/^[A-Za-z]:(?![\\/])|^\\|^\/[\\/]/.test(rawPath)) return '';
+  let path = rawPath;
+  if (!win32.isAbsolute(path)) {
+    const base = normalizeScopePath(cwd);
+    if (!base) return '';
+    path = `${base}/${path}`;
   }
-  const driveMatch = p.match(/^([A-Za-z]:)(\/.*)$/);
-  const prefix = driveMatch ? driveMatch[1].toLowerCase() : '';
-  const body = driveMatch ? driveMatch[2] : p;
-  const parts = [];
-  for (const seg of body.split('/')) {
-    if (!seg || seg === '.') continue;
-    if (seg === '..') {
-      if (parts.length > 0 && parts[parts.length - 1] !== '..') parts.pop();
-    } else {
-      parts.push(seg);
-    }
+  if (/^[A-Za-z]:[\\/]/.test(path)) {
+    return win32.normalize(path).replace(/\\/g, '/').toLowerCase();
   }
-  const normalized = `${prefix}/${parts.join('/')}`;
-  return (prefix || process.platform === 'win32') ? normalized.toLowerCase() : normalized;
+  // A literal POSIX backslash must never create a directory boundary.
+  // Queue ambiguous mixed syntax instead of guessing from the hook host.
+  return path.includes('\\') ? '' : posix.normalize(path);
 }
 
 function isPathInsideRoot(targetPath, rootPath) {
@@ -173,7 +169,7 @@ function matchesAllowCommandRule(rule, cmdline) {
   const m = rule.trim().match(/^command\((.*)\)$/s);
   if (!m) return false;
   const pattern = m[1].trim();
-  const cmd = String(cmdline ?? '').trim();
+  const cmd = cmdline.trim();
   if (!pattern || !cmd) return false;
   if (pattern.endsWith(':*')) {
     const prefix = pattern.slice(0, -2).trim();
@@ -217,12 +213,18 @@ export function classifyApprovalScope(payload, { env = process.env, settings, pa
   const tc = p.toolCall && typeof p.toolCall === 'object' ? p.toolCall : {};
   const toolName = String(tc.name ?? '').trim().toLowerCase();
   const args = tc.args && typeof tc.args === 'object' && !Array.isArray(tc.args) ? tc.args : {};
+  if (args.requiresApproval === true || (args.BypassSandbox === true && !CMD_APPROVAL_TOOLS.has(toolName))) {
+    return { queue: true, reason: 'explicit-approval-tool' };
+  }
   const cfg = settings && typeof settings === 'object' ? settings : loadAgySettings(env);
 
   if (CMD_APPROVAL_TOOLS.has(toolName)) {
+    const rawCmd = args.CommandLine ?? args.command ?? args.cmd;
+    if (typeof rawCmd !== 'string' || !rawCmd.trim() || rawCmd.includes('\0')) {
+      return { queue: true, reason: 'invalid-command' };
+    }
     const needsPrompt = args.BypassSandbox === true || args.SafeToAutoRun === false;
     if (!needsPrompt) return { queue: false, reason: 'sandboxed-command' };
-    const rawCmd = args.CommandLine ?? args.command ?? args.cmd ?? '';
     const allowList = Array.isArray(cfg.permissions?.allow) ? cfg.permissions.allow : [];
     if (allowList.some((rule) => matchesAllowCommandRule(rule, rawCmd))) {
       return { queue: false, reason: 'settings-allow' };
@@ -231,15 +233,16 @@ export function classifyApprovalScope(payload, { env = process.env, settings, pa
   }
 
   if (PATH_APPROVAL_TOOLS.has(toolName)) {
-    if (cfg.allowNonWorkspaceAccess === true) {
-      return { queue: false, reason: 'allow-non-workspace-access' };
-    }
     const targetRaw = args.Path ?? args.TargetFile ?? args.AbsolutePath ?? args.path ?? args.file_path ?? '';
     if (typeof targetRaw !== 'string' || targetRaw.trim() === '') {
       return { queue: true, reason: 'missing-target-path' };
     }
     const cwd = typeof p.cwd === 'string' ? p.cwd : '';
     const targetNorm = normalizeScopePath(targetRaw, cwd);
+    if (!targetNorm) return { queue: true, reason: 'unresolved-target-path' };
+    if (cfg.allowNonWorkspaceAccess === true) {
+      return { queue: false, reason: 'allow-non-workspace-access' };
+    }
     const rootsRaw = [];
     if (Array.isArray(p.workspacePaths) && p.workspacePaths.length > 0) {
       for (const wp of p.workspacePaths) {
@@ -260,8 +263,5 @@ export function classifyApprovalScope(payload, { env = process.env, settings, pa
     return { queue: true, reason: 'outside-workspace-edit' };
   }
 
-  if (args.BypassSandbox === true || args.requiresApproval === true) {
-    return { queue: true, reason: 'explicit-approval-tool' };
-  }
   return { queue: false, reason: 'non-prompting-tool' };
 }

@@ -3,7 +3,7 @@
 
 import { test } from 'node:test';
 import { strict as assert } from 'node:assert';
-import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -18,6 +18,153 @@ import {
   spawnHook,
   waitUntil,
 } from './helpers/agy-approvals-helper.mjs';
+
+// Keep process and built-in overrides confined to the hook subprocess.
+function hookEnv(dir, preload = '') {
+  return {
+    AESOP_AGY_APPROVAL_DIR: dir,
+    AESOP_AGY_APPROVAL_LOG: join(dir, 'audit.jsonl'),
+    AESOP_AGY_APPROVAL_TIMEOUT_MS: '500',
+    AESOP_AGY_SETTINGS_PATH: join(dir, 'settings.json'),
+    AESOP_AGY_PARENT_CMDLINE: 'agy',
+    NODE_OPTIONS: preload ? `--import=data:text/javascript;base64,${Buffer.from(preload).toString('base64')}` : '',
+  };
+}
+
+for (const [platform, interactive] of [['linux', false], ['darwin', false], ['linux', true]]) {
+  const scenario = interactive ? 'keeps -p inside a prompt argument' : 'keeps headless parent when the next ancestor exits';
+  test(`${platform} ${scenario}`, async (t) => {
+    const dir = freshDir();
+    t.after(() => safeRm(dir));
+    const argv = interactive ? ['agy', '--prompt-interactive', 'mention -p here'] : ['agy', '-p'];
+    const env = hookEnv(dir, `
+      import fs from 'node:fs';
+      import cp from 'node:child_process';
+      import { syncBuiltinESMExports } from 'node:module';
+      Object.defineProperty(process, 'platform', { value: '${platform}' });
+      Object.defineProperty(process, 'ppid', { value: 555 });
+      const read = fs.readFileSync;
+      fs.readFileSync = (path, ...args) => {
+        if (path === '/proc/555/cmdline') {
+          const raw = ${JSON.stringify(argv.join('\0') + '\0')};
+          return args[0] === 'utf8' ? raw : Buffer.from(raw);
+        }
+        if (path === '/proc/555/stat') return '555 (agy) S ${interactive ? 1 : 444}';
+        if (path === '/proc/444/cmdline') throw new Error('ancestor gone');
+        return read(path, ...args);
+      };
+      cp.execFileSync = (cmd, args) => {
+        if (cmd === 'ps' && args.at(-1) === '555') return '444 agy -p';
+        throw new Error('ancestor gone');
+      };
+      syncBuiltinESMExports();
+    `);
+    env.AESOP_AGY_PARENT_CMDLINE = '';
+    const result = await spawnHook(JSON.stringify(makePayload()), env);
+    assert.equal(result.code, 0, result.stderr);
+    if (interactive) {
+      assert.equal(result.json?.decision, 'deny');
+      assert.equal(readAuditEntries(dir)[0]?.source, 'timeout');
+      return;
+    }
+    assert.deepEqual(result.json, {});
+    assert.deepEqual(readAuditEntries(dir), []);
+  });
+}
+
+test('CLI flushes a buffered denial before exiting', async (t) => {
+  const dir = freshDir();
+  t.after(() => safeRm(dir));
+  const env = hookEnv(dir, `
+    const write = process.stdout.write.bind(process.stdout);
+    process.stdout.write = (...args) => {
+      setTimeout(() => write(...args), 25);
+      return false;
+    };
+  `);
+  const result = await spawnHook('{broken', env);
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.json?.decision, 'deny');
+});
+
+for (const persistent of [false, true]) {
+  test(`answer lock ${persistent ? 'denies at deadline' : 'retries on a later poll'}`, async (t) => {
+    const dir = freshDir();
+    t.after(() => safeRm(dir));
+    const env = hookEnv(dir, `
+      import fs from 'node:fs';
+      import { syncBuiltinESMExports } from 'node:module';
+      import { dirname, basename } from 'node:path';
+      const read = fs.readFileSync;
+      let locked = true;
+      fs.readFileSync = (path, ...args) => {
+        if (locked && typeof path === 'string' && basename(dirname(path)) === 'answers' && fs.existsSync(path)) {
+          if (!${persistent}) setImmediate(() => { locked = false; });
+          throw Object.assign(new Error('locked'), { code: 'EBUSY' });
+        }
+        return read(path, ...args);
+      };
+      syncBuiltinESMExports();
+    `);
+    env.AESOP_AGY_APPROVAL_TIMEOUT_MS = '1500';
+    const hook = spawnHook(JSON.stringify(makePayload()), env);
+    assert.ok(await waitUntil(() => listPendingApprovals({ env }).length === 1));
+    const [req] = listPendingApprovals({ env });
+    mkdirSync(join(dir, 'answers'), { recursive: true });
+    writeFileSync(join(dir, 'answers', `${req.id}.json`), JSON.stringify({ id: req.id, decision: 'allow' }));
+    const result = await hook;
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.json?.decision, persistent ? 'deny' : 'allow');
+    if (persistent) assert.match(result.json.reason, /timed out/i);
+  });
+}
+
+for (const problem of ['invalid UTF-8', 'missing id']) {
+  test(`an allow answer with ${problem} is denied`, async (t) => {
+    const dir = freshDir();
+    t.after(() => safeRm(dir));
+    const env = hookEnv(dir);
+    const hook = runApprovalHook({ stdinText: JSON.stringify(makePayload()), env });
+    const [req] = listPendingApprovals({ env });
+    const answer = problem === 'missing id'
+      ? '{"decision":"allow"}'
+      : Buffer.from(`{"id":"${req.id}","decision":"allow","reason":"\xff"}`, 'latin1');
+    writeFileSync(join(dir, 'answers', `${req.id}.json`), answer);
+    assert.equal((await hook).decision, 'deny');
+    assert.equal(readAuditEntries(dir)[0]?.answer, 'deny');
+  });
+}
+
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  test(`${signal} denies and exits promptly with no pending request`, async (t) => {
+    const dir = freshDir();
+    t.after(() => safeRm(dir));
+    // Windows kill() forcibly terminates the process. Deliver the Node event there.
+    const env = hookEnv(dir, process.platform === 'win32' ? `
+      process.on('newListener', name => {
+        if (name === '${signal}') setImmediate(() => process.emit(name, name));
+      });
+    ` : '');
+    env.AESOP_AGY_APPROVAL_TIMEOUT_MS = '6000';
+    const hook = spawnHook(JSON.stringify(makePayload()), env);
+    try {
+      if (process.platform !== 'win32') {
+        assert.ok(await waitUntil(() => listPendingApprovals({ env }).length === 1));
+        hook.proc.kill(signal);
+      }
+      assert.ok(await waitUntil(() => hook.proc.exitCode !== null, 2500), 'hook still running after cancellation');
+      const result = await hook;
+      assert.equal(result.code, 0, result.stderr);
+      assert.equal(result.json?.decision, 'deny');
+      assert.match(result.json.reason, /cancel|interrupt|signal/i);
+      assert.deepEqual(readdirSync(join(dir, 'pending')), []);
+      assert.equal(readAuditEntries(dir)[0]?.answer, 'deny');
+    } finally {
+      if (hook.proc.exitCode === null) hook.proc.kill('SIGKILL');
+      await hook;
+    }
+  });
+}
 
 test('timeout_and_malformed_input_default_to_deny_with_exit_0_and_audit_log', async () => {
   const dir = freshDir();
@@ -151,4 +298,37 @@ test('symlink_or_junction_cli_entry_runs_fail_closed_hook', async () => {
   } finally {
     safeRm(dir);
   }
+});
+
+test('a slow Windows ancestor lookup leaves time to queue before the approval deadline', async (t) => {
+  const dir = freshDir();
+  t.after(() => safeRm(dir));
+  const env = hookEnv(dir, `
+    import cp from 'node:child_process';
+    import { syncBuiltinESMExports } from 'node:module';
+    const platform = process.platform;
+    const start = Date.now();
+    let elapsed = 0;
+    Date.now = () => start + elapsed;
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    cp.execFileSync = (cmd, args, { timeout }) => {
+      // Simulate using the entire lookup budget, then use native queue paths.
+      Object.defineProperty(process, 'platform', { value: platform });
+      elapsed += timeout;
+      throw Object.assign(new Error('lookup timed out'), { code: 'ETIMEDOUT' });
+    };
+    syncBuiltinESMExports();
+  `);
+  env.AESOP_AGY_PARENT_CMDLINE = '';
+  env.AESOP_AGY_APPROVAL_TIMEOUT_MS = '2000';
+  const hook = spawnHook(JSON.stringify(makePayload()), env);
+  await waitUntil(() => hook.proc.exitCode !== null || listPendingApprovals({ env }).length === 1);
+  const [pending] = listPendingApprovals({ env });
+  const result = await hook;
+  assert.equal(result.code, 0, result.stderr);
+  assert.ok(pending, 'lookup consumed the entire approval deadline');
+  assert.equal(pending.expiresAtMs - pending.createdAtMs, 2000);
+  assert.equal(result.json?.decision, 'deny');
+  assert.match(result.json.reason, /timed out/i);
+  assert.deepEqual(listPendingApprovals({ env }), []);
 });

@@ -17,7 +17,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, watch } from 'node:fs';
+import { mkdirSync, readFileSync, realpathSync, rmSync, watch } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -41,18 +41,15 @@ function parsePositiveMs(raw, fallback) {
 }
 
 function readAnswerFile(file) {
-  if (!existsSync(file)) return null;
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    try {
-      const text = readFileSync(file, 'utf8');
-      if (text.trim() === '') continue;
-      return { ok: true, data: JSON.parse(text) };
-    } catch (err) {
-      if (err && err.code === 'ENOENT') return null;
-      if (attempt === 2) return { ok: false, error: err && err.message ? err.message : 'malformed answer file' };
-    }
+  try {
+    const bytes = readFileSync(file);
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    return { ok: true, data: JSON.parse(text) };
+  } catch (err) {
+    // A newly published answer can be briefly locked. Retry within the original deadline.
+    if (['ENOENT', 'EBUSY', 'EPERM', 'EACCES'].includes(err?.code)) return null;
+    return { ok: false, error: err?.message || 'malformed answer file' };
   }
-  return null;
 }
 
 function waitForAnswer({ answerFile, answersDir, deadlineMs, pollMs, now }) {
@@ -65,20 +62,26 @@ function waitForAnswer({ answerFile, answersDir, deadlineMs, pollMs, now }) {
     const finish = (result) => {
       if (settled) return;
       settled = true;
+      process.removeListener('SIGINT', cancel);
+      process.removeListener('SIGTERM', cancel);
       if (pollTimer) clearInterval(pollTimer);
       if (deadlineTimer) clearTimeout(deadlineTimer);
       try { watcher?.close(); } catch { /* ignore */ }
       resolveWait(result);
     };
+    const cancel = () => finish({ cancelled: true });
+    process.on('SIGINT', cancel);
+    process.on('SIGTERM', cancel);
 
     const check = () => {
+      if (settled) return;
       if (now() >= deadlineMs) {
         finish({ timedOut: true });
         return;
       }
       const read = readAnswerFile(answerFile);
       if (read !== null) {
-        finish(read);
+        finish(now() >= deadlineMs ? { timedOut: true } : read);
       }
     };
 
@@ -99,15 +102,15 @@ function waitForAnswer({ answerFile, answersDir, deadlineMs, pollMs, now }) {
   });
 }
 
-function defaultDetectParentCommandLine() {
+function defaultDetectParentCommandLine(remainingMs) {
+  const lines = [];
   try {
     if (process.platform === 'linux') {
-      const lines = [];
       let pid = process.ppid;
       for (let i = 0; i < 6 && pid > 1; i += 1) {
-        const rawCmd = readFileSync(`/proc/${pid}/cmdline`);
-        const text = rawCmd.toString('utf8').replace(/\0+/g, ' ').trim();
-        if (text) lines.push(text);
+        // Quote each argv entry for the scope tokenizer, including embedded quotes and newlines.
+        const rawCmd = readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+        if (rawCmd) lines.push(rawCmd.replace(/\0$/, '').split('\0').map(arg => JSON.stringify(arg)).join(' '));
         const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
         const rparen = stat.lastIndexOf(')');
         const fields = rparen >= 0 ? stat.slice(rparen + 2).split(' ') : [];
@@ -115,10 +118,8 @@ function defaultDetectParentCommandLine() {
         if (!Number.isInteger(nextPid) || nextPid <= 1 || nextPid === pid) break;
         pid = nextPid;
       }
-      return lines.join('\n');
     }
     if (process.platform === 'darwin') {
-      const lines = [];
       let pid = process.ppid;
       for (let i = 0; i < 6 && pid > 1; i += 1) {
         const out = execFileSync('ps', ['-o', 'ppid=,args=', '-p', String(pid)], {
@@ -132,9 +133,12 @@ function defaultDetectParentCommandLine() {
         if (!Number.isInteger(nextPid) || nextPid <= 1 || nextPid === pid) break;
         pid = nextPid;
       }
-      return lines.join('\n');
     }
     if (process.platform === 'win32') {
+      // Reserve at least half the remaining time for the queue and answer.
+      // A zero execFileSync timeout would disable the limit entirely.
+      const timeout = Math.min(2500, Math.floor(remainingMs / 2));
+      if (timeout <= 0) return '';
       const script = [
         `$p = ${process.ppid};`,
         '$out = @();',
@@ -149,14 +153,14 @@ function defaultDetectParentCommandLine() {
       ].join(' ');
       return execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
         encoding: 'utf8',
-        timeout: 2500,
+        timeout,
         windowsHide: true,
       }).trim();
     }
   } catch {
-    // Best-effort ancestor inspection never fails open when another error occurs.
+    // An older ancestor may have exited. Keep the command lines already read.
   }
-  return '';
+  return lines.join('\n');
 }
 
 function bestEffortAudit(record, env) {
@@ -180,7 +184,7 @@ export async function runApprovalHook({
   pid = process.pid,
   settings,
   parentCommandLine,
-  detectParentCommandLine = defaultDetectParentCommandLine,
+  detectParentCommandLine,
 } = {}) {
   const entryNowMs = now();
   const deny = (reason, meta = {}) => {
@@ -242,7 +246,9 @@ export async function runApprovalHook({
   }
 
   if (parentCommandLine === undefined && !env.AESOP_AGY_PARENT_CMDLINE) {
-    const ancestorCmds = detectParentCommandLine();
+    const ancestorCmds = detectParentCommandLine === undefined
+      ? defaultDetectParentCommandLine(deadlineMs - now())
+      : detectParentCommandLine();
     if (ancestorCmds && isHeadlessAgyCommandLine(ancestorCmds)) {
       return {};
     }
@@ -266,12 +272,6 @@ export async function runApprovalHook({
     });
   }
 
-  const cleanupSignal = () => {
-    removePendingRequest(req.id, { env, dir: root });
-  };
-  process.once('SIGINT', cleanupSignal);
-  process.once('SIGTERM', cleanupSignal);
-
   try {
     const result = await waitForAnswer({
       answerFile,
@@ -284,6 +284,11 @@ export async function runApprovalHook({
     removePendingRequest(req.id, { env, dir: root });
     try { rmSync(answerFile, { force: true }); } catch { /* ignore */ }
 
+    if (result.cancelled) {
+      return deny('aesop agy approval hook: cancelled by signal (default deny)', {
+        id: req.id, session: req.session, cwd: req.cwd, tool: req.tool, request: req.request, source: 'error',
+      });
+    }
     if (result.timedOut) {
       return deny(`aesop agy approval hook: timed out after ${timeoutParsed.value}ms waiting for TUI approval (default deny)`, {
         id: req.id, session: req.session, cwd: req.cwd, tool: req.tool, request: req.request, source: 'timeout',
@@ -294,7 +299,7 @@ export async function runApprovalHook({
         id: req.id, session: req.session, cwd: req.cwd, tool: req.tool, request: req.request, source: 'error',
       });
     }
-    if (result.data.id && result.data.id !== req.id) {
+    if (result.data.id !== req.id) {
       return deny('aesop agy approval hook: answer id mismatch (default deny)', {
         id: req.id, session: req.session, cwd: req.cwd, tool: req.tool, request: req.request, source: 'error',
       });
@@ -315,9 +320,6 @@ export async function runApprovalHook({
     return deny(`aesop agy approval hook: internal error (${err && err.message ? err.message : 'unknown'}; default deny)`, {
       id: req.id, session: req.session, cwd: req.cwd, tool: req.tool, request: req.request, source: 'error',
     });
-  } finally {
-    process.removeListener('SIGINT', cleanupSignal);
-    process.removeListener('SIGTERM', cleanupSignal);
   }
 }
 
@@ -346,13 +348,10 @@ if (isHookMainModule()) {
   } catch {
     stdinText = '';
   }
-  runApprovalHook({ stdinText, env: process.env })
-    .then((out) => {
-      process.stdout.write(`${JSON.stringify(out)}\n`);
-      process.exit(0);
-    })
-    .catch(() => {
-      process.stdout.write(`${JSON.stringify({ decision: 'deny', reason: 'aesop agy approval hook: fatal error (default deny)' })}\n`);
-      process.exit(0);
-    });
+  const out = await runApprovalHook({ stdinText, env: process.env }).catch(() => ({
+    decision: 'deny', reason: 'aesop agy approval hook: fatal error (default deny)',
+  }));
+  // Let Node drain piped stdout before exiting.
+  process.exitCode = 0;
+  process.stdout.write(`${JSON.stringify(out)}\n`);
 }
