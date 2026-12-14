@@ -8,7 +8,7 @@ import { canon, CasIntegrityError, inspectPtr, isQualifiedAbs, pinEnvelope, putC
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const FIXTURES = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'tests/fixtures/cas-envelope-cases.json'), 'utf8'));
-const withCas = (fn) => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'cas-js-')); try { return fn(path.join(d, 'cas')); } finally { fs.rmSync(d, { recursive: true, force: true }); } };
+const withCas = (fn) => { const d = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'cas-js-')); try { return fn(path.join(d, 'cas')); } finally { fs.rmSync(d, { recursive: true, force: true }); } };
 
 test('resolveCasRoot, fixture vectors, resolveShortPtr, and ACR P1/P2 edge cases', () => withCas((casRoot) => {
   assert.throws(() => resolveCasRoot({ HOME: 'rel/home' }, 'linux', () => 'rel/home'), /absolute home/);
@@ -169,4 +169,17 @@ test('ACR 612a3878 [P2]: resolveShortPtr ignores shard-mismatched envelope filen
   }
   assert.ok(aEnv, 'expected an envelope ptr_id starting with a');
   assert.equal(resolveShortPtr('a', null, { casRoot: shardRoot }), aEnv.ptr_id);
+}));
+
+test('R-BLIND-SYMLINK-ANCESTOR-BYPASS & R-BLIND-EAGER-HOMEDIR regressions', () => withCas((casRoot) => {
+  const base = path.dirname(casRoot), realTarget = path.join(base, 'real-anc'), symParent = path.join(base, 'sym-anc');
+  for (const sub of ['cas', 'state', '.aesop']) fs.mkdirSync(path.join(realTarget, sub), { recursive: true });
+  fs.symlinkSync(realTarget, symParent, process.platform === 'win32' ? 'junction' : 'dir');
+  const isSymRefused = (e) => e instanceof CasIntegrityError && /symlink refused/.test(e.message);
+  assert.throws(() => pinEnvelope({ body: 'x' }, { casRoot: path.join(symParent, 'cas') }), isSymRefused);
+  assert.throws(() => pinEnvelope({ body: 'x' }, { env: { AESOP_STATE_ROOT: path.join(symParent, 'state') } }), isSymRefused);
+  assert.throws(() => pinEnvelope({ body: 'x' }, { env: { HOME: symParent, USERPROFILE: symParent } }), isSymRefused);
+  const noHome = () => { throw new Error('homedir should not be called'); };
+  assert.equal(resolveCasRoot({ HOME: '/valid/home', USERPROFILE: 'C:\\valid\\home' }, 'linux', noHome), '/valid/home/.aesop/state/cas');
+  assert.equal(resolveCasRoot({ HOME: '/valid/home', USERPROFILE: 'C:\\valid\\home' }, 'win32', noHome), 'C:\\valid\\home\\.aesop\\state\\cas');
 }));

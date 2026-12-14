@@ -18,15 +18,15 @@ export function resolveCasRoot(env = process.env, pf = process.platform, homeFn 
   const mod = pf === 'win32' ? path.win32 : path.posix;
   if (env.AESOP_CAS_ROOT) { if (!isQualifiedAbs(env.AESOP_CAS_ROOT, pf)) throw new Error(`AESOP_CAS_ROOT must be absolute: ${env.AESOP_CAS_ROOT}`); return trimSep(env.AESOP_CAS_ROOT, pf); }
   if (env.AESOP_STATE_ROOT) { if (!isQualifiedAbs(env.AESOP_STATE_ROOT, pf)) throw new Error(`AESOP_STATE_ROOT must be absolute: ${env.AESOP_STATE_ROOT}`); return mod.join(trimSep(env.AESOP_STATE_ROOT, pf), 'cas'); }
-  const home = (pf === 'win32' ? [env.USERPROFILE, env.HOME, homeFn()] : [env.HOME, env.USERPROFILE, homeFn()]).find((c) => isQualifiedAbs(c, pf));
+  const home = (pf === 'win32' ? [env.USERPROFILE, env.HOME] : [env.HOME, env.USERPROFILE]).find((c) => isQualifiedAbs(c, pf)) ?? [homeFn()].find((c) => isQualifiedAbs(c, pf));
   if (!home) throw new Error('unable to resolve absolute home directory for CAS root');
   return mod.join(trimSep(home, pf), '.aesop', 'state', 'cas');
 }
-const noAncSym = (raw) => { let cur = trimSep(path.normalize(String(raw))); while (true) { noSymlink(cur); const par = path.dirname(cur); if (par === cur || fs.existsSync(cur)) break; cur = par; } };
+const noAncSym = (raw) => { let cur = trimSep(path.normalize(String(raw))); while (true) { noSymlink(cur); const par = path.dirname(cur); if (par === cur) break; cur = par; } };
 const rootOf = (o = {}) => {
-  const env = o.env ?? process.env; let r;
-  if (o.casRoot == null) { r = resolveCasRoot(env); if (!env.AESOP_CAS_ROOT && env.AESOP_STATE_ROOT) noAncSym(env.AESOP_STATE_ROOT); else if (!env.AESOP_CAS_ROOT && !env.AESOP_STATE_ROOT) { noAncSym(path.dirname(r)); noAncSym(path.dirname(path.dirname(r))); } }
-  else { r = o.casRoot; if (!isQualifiedAbs(r)) throw new Error(`casRoot must be absolute: ${r}`); }
+  const env = o.env ?? process.env;
+  const r = o.casRoot == null ? resolveCasRoot(env) : o.casRoot;
+  if (o.casRoot != null && !isQualifiedAbs(r)) throw new Error(`casRoot must be absolute: ${r}`);
   const norm = trimSep(path.normalize(r)); noAncSym(norm); return norm;
 };
 const noSymlink = (...ps) => { for (const raw of ps) { const p = trimSep(path.normalize(String(raw))); try { if (fs.lstatSync(p).isSymbolicLink()) throw new CasIntegrityError(`symlink refused: ${p}`); } catch (e) { if (e instanceof CasIntegrityError || e.code !== 'ENOENT') throw e; } } };
