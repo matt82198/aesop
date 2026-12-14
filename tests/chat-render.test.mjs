@@ -455,3 +455,21 @@ test('render_emoji_variation_selectors_and_zwj_clusters_measure_and_wrap_accurat
   const deployLines = stripAnsi(frame).split('\n').filter((l) => l.includes('Deploy') || l.includes('status'));
   assert.equal(deployLines.length, 2, '26-column assistant emoji line must wrap onto 2 lines at columns=24');
 });
+
+test('escape_approval_text_escapes_literal_backslashes_before_control_chars', async () => {
+  const { escapeApprovalText, renderApprovalLines } = await loadRender();
+
+  assert.equal(escapeApprovalText('echo a\\nb'), 'echo a\\\\nb');
+  assert.equal(escapeApprovalText('echo a\nb'), 'echo a\\nb');
+  assert.notEqual(escapeApprovalText('echo a\\nb'), escapeApprovalText('echo a\nb'));
+
+  assert.notDeepEqual(
+    renderApprovalLines([{ request: 'echo a\\nb' }], 100, false, false),
+    renderApprovalLines([{ request: 'echo a\nb' }], 100, false, false),
+  );
+
+  assert.notDeepEqual(
+    renderApprovalLines([{ request: 'echo a  b' }], 100, false, false),
+    renderApprovalLines([{ request: 'echo a\\u0020\\u0020b' }], 100, false, false),
+  );
+});

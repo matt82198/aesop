@@ -54,8 +54,13 @@ export function loadAgySettings(env = process.env) {
 }
 
 /** Splits a shell/Windows command line while respecting single and double quotes. */
-export function tokenizeCommandLine(cmdline) {
+export function tokenizeCommandLine(cmdline, { platform } = {}) {
   const s = String(cmdline ?? '');
+  const hasExplicitPlatform = typeof platform === 'string' && platform !== '';
+  const isWinExe = /^\s*(?:"[^"\r\n]*\.exe"|[^\s"']*\.exe)(?=\s|$)/i.test(s);
+  const allowSingleQuote = hasExplicitPlatform
+    ? platform !== 'win32'
+    : process.platform !== 'win32' && !isWinExe;
   const tokens = [];
   let cur = '';
   let inToken = false;
@@ -73,7 +78,7 @@ export function tokenizeCommandLine(cmdline) {
       }
       continue;
     }
-    if (ch === '"' || ch === "'") {
+    if (ch === '"' || (allowSingleQuote && ch === "'")) {
       quote = ch;
       inToken = true;
       continue;
@@ -93,8 +98,8 @@ export function tokenizeCommandLine(cmdline) {
   return tokens;
 }
 
-function isHeadlessAgySingleLine(cmdline) {
-  const tokens = tokenizeCommandLine(cmdline);
+function isHeadlessAgySingleLine(cmdline, opts) {
+  const tokens = tokenizeCommandLine(cmdline, opts);
   if (tokens.length === 0) return null;
   if (!/^(?:.*[\\/])?agy(?:\.exe)?$/i.test(tokens[0])) return null;
   let seenFirstPositional = false;
@@ -132,11 +137,11 @@ function isHeadlessAgySingleLine(cmdline) {
  * Returns true when the nearest agy command line indicates non-interactive / headless agy execution
  * (`agy -p`, `--print`, `--prompt`, `--dangerously-skip-permissions`, `--mode auto`, or `agy acp`).
  */
-export function isHeadlessAgyCommandLine(cmdline) {
+export function isHeadlessAgyCommandLine(cmdline, opts) {
   // Only the platform probe knows process boundaries. A quoted argument
   // may contain a newline followed by what looks like a new invocation.
   for (const line of Array.isArray(cmdline) ? cmdline : [cmdline]) {
-    const headless = isHeadlessAgySingleLine(line);
+    const headless = isHeadlessAgySingleLine(line, opts);
     if (headless !== null) return headless;
   }
   return false;

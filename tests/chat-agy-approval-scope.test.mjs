@@ -19,6 +19,7 @@ import {
   resolveApprovalRequest,
 } from '../chat/agy_approvals.mjs';
 import { runApprovalHook } from '../chat/agy_approval_hook.mjs';
+import { tokenizeCommandLine } from '../chat/agy_approval_scope.mjs';
 import {
   freshDir, signer, verifier,
   makePayload,
@@ -238,6 +239,16 @@ test('multiline interactive prompt text is not another process', () => {
 test('nearest agy invocation determines whether to prompt', () => {
   assert.equal(isHeadlessAgyCommandLine(['sh', 'agy -p inner', 'agy']), true);
   assert.equal(isHeadlessAgyCommandLine(['sh', 'agy', 'agy -p outer']), false);
+});
+
+test('Windows command lines treat apostrophes as literal characters while POSIX preserves single quotes', () => {
+  assert.deepEqual(
+    tokenizeCommandLine("agy.exe --project C:\\O'Brien\\repo --print hello", { platform: 'win32' }),
+    ['agy.exe', '--project', "C:\\O'Brien\\repo", '--print', 'hello'],
+  );
+  assert.equal(isHeadlessAgyCommandLine("agy.exe --project C:\\O'Brien\\repo --print hello"), true);
+  assert.equal(isHeadlessAgyCommandLine("agy --project C:\\O'Brien\\repo --print hello", { platform: 'win32' }), true);
+  assert.equal(isHeadlessAgyCommandLine("agy --prompt-interactive 'mention -p here'", { platform: 'linux' }), false);
 });
 
 test('short runner preserves detected headless pass-through', async (t) => {

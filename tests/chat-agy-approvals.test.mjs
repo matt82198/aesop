@@ -11,6 +11,7 @@ import { join } from 'node:path';
 
 import {
   approvalDir,
+  approvalLogPath,
   enqueueApprovalRequest,
   formatRequestSummary,
   isValidApprovalId,
@@ -689,4 +690,47 @@ test('chat_help_lists_approval_commands', async () => {
   assert.equal(code, 0);
   const text = chunks.join('');
   assert.ok(text.includes('/approvals') && text.includes('/approve') && text.includes('/deny'));
+});
+
+test('approval_dir_and_log_reject_drive_relative_windows_overrides', () => {
+  assert.throws(
+    () => approvalDir({ HOME: 'C:\\Users\\test', AESOP_AGY_APPROVAL_DIR: 'D:approvals' }, 'win32'),
+    /drive-relative/i,
+  );
+  assert.throws(
+    () => approvalLogPath(
+      { HOME: 'C:\\Users\\test', AESOP_AGY_APPROVAL_DIR: 'C:\\q', AESOP_AGY_APPROVAL_LOG: 'D:audit.jsonl' },
+      'win32',
+    ),
+    /drive-relative/i,
+  );
+});
+
+test('approval_dir_and_log_accept_absolute_relative_and_linux_overrides', () => {
+  assert.equal(
+    approvalDir({ HOME: 'C:\\Users\\test', AESOP_AGY_APPROVAL_DIR: 'D:\\approvals' }, 'win32'),
+    'D:\\approvals',
+  );
+  assert.equal(
+    approvalDir({ HOME: 'C:\\Users\\test', AESOP_AGY_APPROVAL_DIR: '\\\\server\\share\\q' }, 'win32'),
+    '\\\\server\\share\\q',
+  );
+  assert.equal(
+    approvalLogPath(
+      { HOME: 'C:\\Users\\test', AESOP_AGY_APPROVAL_DIR: 'C:\\q', AESOP_AGY_APPROVAL_LOG: 'D:/audit.jsonl' },
+      'win32',
+    ),
+    'D:/audit.jsonl',
+  );
+
+  const relDir = approvalDir({ HOME: 'C:\\Users\\test', AESOP_AGY_APPROVAL_DIR: 'rel-queue' }, 'win32');
+  assert.ok(relDir.endsWith(join('.aesop', 'state', 'rel-queue')));
+
+  const relLog = approvalLogPath(
+    { HOME: 'C:\\Users\\test', AESOP_AGY_APPROVAL_DIR: 'C:\\q', AESOP_AGY_APPROVAL_LOG: 'custom.jsonl' },
+    'win32',
+  );
+  assert.ok(relLog.endsWith(join('q', 'custom.jsonl')));
+
+  assert.doesNotThrow(() => approvalDir({ HOME: '/home/test', AESOP_AGY_APPROVAL_DIR: 'D:approvals' }, 'linux'));
 });
