@@ -350,5 +350,299 @@ class TestHostHeaderRejectedLateBody(HostHeaderTestCase):
                          f"{len(failures)}/{self.ATTEMPTS} attempts failed; first: {failures[:3]}")
 
 
+class TestSubmitInboxWire(unittest.TestCase):
+    """ui/api/submit.py encodes multiline notes via inbox_wire and rejects empty text."""
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self._td.name)
+        if str(UI_PATH) not in sys.path: sys.path.insert(0, str(UI_PATH))
+    def tearDown(self): self._td.cleanup()
+    def _wire_env(self):
+        from contextlib import ExitStack
+        import config
+        from api import submit
+        from tools import inbox_drain
+        from unittest.mock import patch
+        inbox, seen = self.tmp_path / "ui-inbox.md", self.tmp_path / ".ui-inbox-seen"
+        stack = ExitStack()
+        for mod, attr, val in ((config, "INBOX_FILE", inbox), (inbox_drain, "INBOX_PATH", inbox), (inbox_drain, "SEEN_PATH", seen)):
+            stack.enter_context(patch.object(mod, attr, val))
+        return stack, inbox, seen, submit, inbox_drain
+
+    def test_shared_lock_is_held_through_fsync_by_every_python_writer(self):
+        from unittest.mock import patch
+        from driver import worker_pool
+        from tools.event_store import store
+        from tools import remote_inbox
+        stack, inbox, _, submit, _ = self._wire_env()
+        env = {key: str(self.tmp_path) for key in ("HOME", "USERPROFILE", "AESOP_CONDUCTOR_HOME")}
+        env["AESOP_CAS_ROOT"] = str(self.tmp_path / "cas")
+        inbox = self.tmp_path / "state" / inbox.name
+        real_sync, held = os.fsync, []
+        def check_sync(fd):
+            if inbox.exists() and os.path.samestat(os.fstat(fd), inbox.stat()):
+                with (inbox.parent / ".append.lock").open("a+b") as other:
+                    held.append(not store._try_lock(other.fileno()))
+            real_sync(fd)
+        with stack, patch("config.INBOX_FILE", inbox), patch.object(remote_inbox, "INBOX_PATH", inbox), patch("os.fsync", check_sync):
+            self.assertEqual(submit.append_to_inbox("dashboard"), (True, None))
+            remote_inbox.append_inbox(None, "one\n- [2026-12-12] injected")
+            worker_pool.dispatch("claude:orch", "local fixture", env=env)
+        self.assertEqual(held, [True, True, True])
+        self.assertEqual(len(inbox.read_bytes().splitlines()), 5)
+
+    def test_first_creation_does_not_overwrite_a_chat_append(self):
+        from unittest.mock import patch
+        stack, inbox, _, submit, drain = self._wire_env()
+        real_open = os.open
+        def interleave(path, flags, *args, **kwargs):
+            fd = real_open(path, flags, *args, **kwargs)
+            if Path(path) == inbox and flags & os.O_CREAT:
+                with inbox.open("ab") as chat:
+                    chat.write(b"- [2026-12-13] chat(turn): hello\n")
+            return fd
+        with stack, patch("os.open", interleave):
+            self.assertEqual(submit.append_to_inbox("dashboard"), (True, None))
+            self.assertEqual([msg for _, msg in drain.read_inbox()], ["chat(turn): hello", "dashboard"])
+
+    def test_bus_and_selftest_consume_encoded_messages(self):
+        from unittest.mock import patch
+        from driver.cross_llm_bus import CrossLlmBus
+        from tools import power_selftest
+        stack, inbox, _, submit, _ = self._wire_env()
+        state = self.tmp_path / "state"
+        with stack, patch("config.INBOX_FILE", state / inbox.name), patch.dict(power_selftest.paths, state_root=state, brain_root=state):
+            self.assertEqual(submit.append_to_inbox("codex: first\nsecond"), (True, None))
+            bus = CrossLlmBus({k: str(self.tmp_path) for k in ("HOME", "AESOP_HOME", "AESOP_CONDUCTOR_HOME")})
+            with self.subTest("bus"):
+                self.assertEqual([(e["sender"], e["body"]) for e in bus.poll()], [("codex", "first\nsecond")])
+                self.assertEqual(bus.poll(), [])
+            self.assertIn("1 inbox", power_selftest.check_decisions().details)
+            self.assertEqual(submit.append_to_inbox("codex: first\nsecond | third"), (True, None))
+            with (state / inbox.name).open("ab") as fh:
+                fh.write(b'+ [bad] TEXT-JSON "codex: wrong\\nmetadata"\n')
+            with self.assertLogs("driver.cross_llm_bus", "WARNING"):
+                events = bus.poll()
+            self.assertEqual([e["body"] for e in events], ["first\nsecond | third"])
+            self.assertEqual(power_selftest.check_decisions().status, "WARN")
+
+    def test_seen_checklist_and_cr_do_not_hide_new_messages(self):
+        stack, inbox, seen, _, drain = self._wire_env()
+        with stack:
+            for continuation in (b"\n- [ ] todo\n- [x] done\r\n", b"\r"):
+                with self.subTest(continuation=continuation):
+                    inbox.write_bytes(b"- [2026-12-12] plan" + continuation + b"- [2026-12-13] new\n")
+                    seen.write_bytes(b"2026-12-12\n")
+                    self.assertEqual(drain.get_pending(), [("2026-12-13", "new")])
+                    drain.cmd_mark_all()
+                    self.assertEqual(seen.read_bytes().splitlines(), [b"2026-12-12", b"2026-12-13"])
+
+    def test_lone_surrogate_never_reaches_seen_or_output(self):
+        stack, inbox, seen, _, drain = self._wire_env()
+        inbox.write_bytes(b'- [2026-12-12] valid\n+ [2026-12-13] TEXT-JSON "\\ud800"\n')
+        seen.write_bytes(b"2026-12-11\n")
+        with stack:
+            for cmd in (drain.cmd_pending, lambda: drain.cmd_pending(count=True), drain.cmd_mark_all):
+                with self.subTest(cmd=cmd):
+                    with self.assertRaisesRegex(SystemExit, "Corrupt inbox row .*:2:"):
+                        cmd()
+                    self.assertEqual(seen.read_bytes(), b"2026-12-11\n")
+
+    def test_reads_complete_messages_with_visible_fragment_and_tail_warning(self):
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        stack, inbox, seen, _, drain = self._wire_env()
+        inbox.write_bytes(b"fragment\n- [2026-12-12] valid\n- [2026-12-13] torn")
+        with stack, redirect_stderr(io.StringIO()) as err, redirect_stdout(io.StringIO()) as out:
+            drain.cmd_pending()
+            self.assertEqual(out.getvalue(), "[2026-12-12] valid\n")
+            for line in (1, 3):
+                self.assertIn(f"{inbox.absolute()}:{line}", err.getvalue())
+            with self.assertRaises(SystemExit):
+                drain.cmd_mark_all()
+            self.assertFalse(seen.exists())
+    def test_submit_append_to_inbox_encodes_multiline_and_rejects_empty(self):
+        import io
+        from contextlib import redirect_stdout
+        stack, inbox, _, submit, inbox_drain = self._wire_env()
+        with stack:
+            ok, err = submit.append_to_inbox("   \n  ")
+            self.assertEqual((ok, err[0], inbox.exists()), (False, 400, False))
+            msg = "line1\r\nline2\u2028TEXT-JSON literal"
+            self.assertEqual(submit.append_to_inbox(msg), (True, None))
+            raw = inbox.read_bytes()
+            self.assertNotIn(b"\r", raw); self.assertIn(b"TEXT-JSON ", raw)
+            self.assertEqual([t for _, t in inbox_drain.read_inbox()], [msg])
+            buf = io.StringIO()
+            with redirect_stdout(buf): inbox_drain.cmd_pending()
+            self.assertIn("TEXT-JSON ", buf.getvalue())
+            self.assertEqual(len(buf.getvalue().splitlines()), 1)
+
+    def test_legacy_literal_text_json_row_roundtrips_without_decoding(self):
+        stack, inbox, _, submit, inbox_drain = self._wire_env()
+        literal = 'TEXT-JSON "a\\nb"'
+        inbox.write_bytes(f"- [2026-12-13T10:00:00Z] {literal}\n".encode("utf-8"))
+        with stack:
+            self.assertEqual(submit.append_to_inbox(literal), (True, None))
+            self.assertEqual(submit.append_to_inbox("a\nb"), (True, None))
+            self.assertEqual([t for _, t in inbox_drain.read_inbox()], [literal, literal, "a\nb"])
+
+    def test_terminal_legacy_cr_allows_pending_mark_all_and_append(self):
+        stack, inbox, seen, submit, inbox_drain = self._wire_env()
+        with stack:
+            legacy = b"- [2026-12-13] done\r"
+            inbox.write_bytes(legacy)
+            with self.subTest(operation="pending"):
+                self.assertEqual(inbox_drain.get_pending(), [("2026-12-13", "done")])
+            with self.subTest(operation="mark-all"):
+                inbox_drain.cmd_mark_all()
+                self.assertEqual(seen.read_text(encoding="utf-8").splitlines(), ["2026-12-13"])
+                self.assertEqual(inbox_drain.get_pending(), [])
+            with self.subTest(operation="append"):
+                self.assertEqual(submit.append_to_inbox("next"), (True, None))
+                self.assertTrue(inbox.read_bytes().startswith(legacy))
+                self.assertEqual([text for _, text in inbox_drain.read_inbox()], ["done", "next"])
+                self.assertEqual([text for _, text in inbox_drain.get_pending()], ["next"])
+    def test_unterminated_tail_rejects_next_submit_under_append_lock(self):
+        stack, inbox, seen, submit, inbox_drain = self._wire_env()
+        with stack:
+            self.assertEqual(submit.append_to_inbox("first row"), (True, None))
+            with inbox.open("ab") as fh: fh.write(b"- [2026-12-13T12:00:00Z] partial without newline")
+            seen.write_text("2026-12-13T12:00:00Z\n", encoding="utf-8")
+            ok2, err2 = submit.append_to_inbox("second submission")
+            self.assertEqual((ok2, err2[0]), (False, 409))
+            self.assertIn("unterminated", err2[1]["error"].lower())
+            self.assertNotIn(b"second submission", inbox.read_bytes())
+            with self.assertRaises(SystemExit) as ctx: inbox_drain.read_inbox()
+            self.assertIn(f"{inbox.absolute()}:4", str(ctx.exception))
+
+    def test_inbox_drain_tail_and_row_framing_table(self):
+        import io
+        from contextlib import contextmanager, redirect_stderr, redirect_stdout
+        from unittest.mock import patch
+        stack, inbox, seen, _, inbox_drain = self._wire_env()
+        with stack:
+            for sep in (b"\r", b"\r\n", b"\n"):
+                with self.subTest(separator=sep):
+                    inbox.write_bytes(b"- [2026-12-12] old" + sep + b"- [2026-12-13] new\n")
+                    seen.write_bytes(b"2026-12-12\n")
+                    self.assertEqual(inbox_drain.get_pending(), [("2026-12-13", "new")])
+            for name, payload, seen_txt, want_line in (
+                ("partial-dash-after-seen", b"- [2026-12-13T10:00:00Z] done\n- [2026-12-13T12:00:00Z] torn", "2026-12-13T10:00:00Z\n", ":2"),
+                ("partial-encoded-line-1", b'+ [2026-12-13T12:00:00Z] TEXT-JSON "a\\nb"', "", ":1"),
+            ):
+                with self.subTest(case=name):
+                    inbox.write_bytes(payload); seen.write_text(seen_txt, encoding="utf-8")
+                    with self.assertRaises(SystemExit) as ctx: inbox_drain.cmd_pending(count=True)
+                    self.assertIn(f"{inbox.absolute()}{want_line}", str(ctx.exception))
+            with self.subTest(case="transient-tail-completed-under-lock"):
+                inbox.write_bytes(b"- [2026-12-13T10:00:00Z] done\n- [2026-12-13T12:00:00Z] inflight")
+                real_lock = inbox_drain.inbox_lock
+                @contextmanager
+                def completing_lock(path, *a, **kw):
+                    with real_lock(path, *a, **kw):
+                        with Path(path).open("ab") as fh: fh.write(b"\n")
+                        yield
+                with patch.object(inbox_drain, "inbox_lock", completing_lock):
+                    self.assertEqual([t for _, t in inbox_drain.read_inbox()], ["done", "inflight"])
+            with self.subTest(case="legacy-multiline-continuations-ignored"):
+                inbox.write_bytes(
+                    b"- [2026-12-13T10:00:00Z] header\n+ [review] pending\n+ [x] checked\n+ [] empty\n"
+                    b"+ use TEXT-JSON for output\n+ 2026-12-13 note about TEXT-JSON\n- use ] to close the list\n- 2026-12-13 note with ]\n"
+                    b'+ [note] mentions TEXT-JSON inline\n+ plain continuation\n+ [2026-12-13T10:05:00Z] TEXT-JSON "multi\\nline"\n+ [2026-12-13T10:06:00Z] TEXT-JSON "\\ud83e\\udee0"\n'
+                )
+                seen.write_text("", encoding="utf-8")
+                self.assertEqual(inbox_drain.read_inbox(), [("2026-12-13T10:00:00Z", "header"), ("2026-12-13T10:05:00Z", "multi\nline"), ("2026-12-13T10:06:00Z", "\U0001fae0")])
+                buf = io.StringIO()
+                with redirect_stdout(buf): inbox_drain.cmd_pending(count=True)
+                self.assertEqual(buf.getvalue(), "3\n")
+            for name, payload in (
+                ("lone-high-surrogate", b'+ [2026-12-13] TEXT-JSON "\\ud800"\n'),
+                ("lone-low-surrogate", b'+ [2026-12-13] TEXT-JSON "\\udfff"\n'),
+                ("empty-stamp", b'+ [] TEXT-JSON "a\\nb"\n'), ("blank-stamp", b'+ [   ] TEXT-JSON "a\\nb"\n'),
+                ("missing-plus-space", b'+[] TEXT-JSON "a\\nb"\n'), ("extra-plus-space", b'+  [2026-12-13T10:00:00Z] TEXT-JSON "a\\nb"\n'),
+                ("non-iso-encoded-stamp", b'+ [corrupt-ts] TEXT-JSON "a\\nb"\n'), ("bare-tag-no-json", b"+ [2026-12-13T10:00:00Z] TEXT-JSON\n"),
+                ("extra-sep-space", b'+ [2026-12-13T10:00:00Z]  TEXT-JSON "a\\nb"\n'), ("missing-sep-space", b'+ [2026-12-13T10:00:00Z]TEXT-JSON "a\\nb"\n'),
+                ("missing-tag-space", b'+ [2026-12-13T10:00:00Z] TEXT-JSON"a\\nb"\n'), ("unclosed-encoded-ts", b'+ [2026-12-13T10:00:00Z TEXT-JSON "a\\nb"\n'),
+                ("unclosed-ts-payload-bracket", b'+ [2026-12-13T10:00:00Z TEXT-JSON "a]\\nb"\n'), ("unclosed-ts-no-tag-space", b'+ [2026-12-13T10:00:00Z TEXT-JSON"a\\nb"\n'),
+                ("unclosed-ts-bare-tag", b"+ [2026-12-13T10:00:00Z TEXT-JSON\n"), ("missing-open-bracket-encoded", b'+ 2026-12-13T10:00:00Z] TEXT-JSON "a\\nb"\n'),
+                ("missing-open-bracket-no-close", b'+ 2026-12-13T10:00:00Z TEXT-JSON "a]\\nb"\n'), ("ctrl-before-tag", b'+ [2026-12-13T10:00:00Z] \rTEXT-JSON "a\\nb"\n'),
+                ("null-before-tag", b'+ [2026-12-13T10:00:00Z]\x00TEXT-JSON "a\\nb"\n'), ("tag-alnum-no-space", b"+ [2026-12-13T10:00:00Z] TEXT-JSONnull\n"),
+                ("malformed-json", b"+ [2026-12-13T10:00:00Z] TEXT-JSON {bad\n"), ("non-canonical-single-line", b'+ [2026-12-13T10:00:00Z] TEXT-JSON "plain"\n'),
+                ("deep-nested-non-string-json", b"+ [2026-12-13T10:00:00Z] TEXT-JSON " + b"[" * 5000 + b"\n"), ("damaged-wire-tag", b'+ [2026-12-13T10:00:00Z] TEXT-JSO "a\\nb"\n'),
+                ("missing-wire-tag-iso", b'+ [2026-12-13T10:00:00Z] "a\\nb"\n'), ("empty-iso-plus", b"+ [2026-12-13T10:00:00Z]\n"),
+                ("unclosed-iso-damaged-tag", b'+ [2026-12-13T10:00:00Z TEXT-JSO "a\\nb"\n'), ("missing-open-bracket-damaged-tag", b'+ 2026-12-13T10:00:00Z] TEXT-JSO "a\\nb"\n'),
+                ("double-close-bracket-encoded", b'+ [2026-12-13T10:00:00Z]] TEXT-JSON "a\\nb"\n'), ("iso-extra-token-before-tag", b'+ [2026-12-13T10:00:00Z] extra TEXT-JSON "a\\nb"\n'),
+            ):
+                with self.subTest(case=name):
+                    inbox.write_bytes(payload)
+                    for fn in (inbox_drain.read_inbox, inbox_drain.cmd_pending, inbox_drain.cmd_mark_all):
+                        with self.assertRaises(SystemExit) as ctx: fn()
+                        self.assertIn("Corrupt inbox row", str(ctx.exception)); self.assertIn(f"{inbox.absolute()}:1", str(ctx.exception))
+            for name, bad_row in (
+                ("legacy-empty-ts", b"- [] pending\n"), ("legacy-blank-ts", b"- [   ] pending\n"),
+                ("legacy-nonprintable-ts", b"- [\x01] pending\n"), ("legacy-empty-body", b"- [2026-12-13T10:00:00Z]\n"),
+                ("legacy-blank-body", b"- [2026-12-13T10:00:00Z]   \n"), ("legacy-missing-space", b"- [2026-12-13T10:00:00Z]no-space\n"),
+                ("legacy-unclosed", b"- [2026-12-13T10:00:00Z unclosed\n"), ("legacy-nested-bracket-ts", b"- [2026-12-13T10:00:00Z agy: [tag] body\n"),
+                ("legacy-missing-dash-space", b"-[2026-12-13T10:00:00Z] text\n"), ("legacy-extra-dash-space", b"-  [2026-12-13T10:00:00Z] text\n"),
+                ("legacy-missing-open-bracket", b"- 2026-12-13T10:00:00Z] text\n"),
+            ):
+                with self.subTest(case=name):
+                    inbox.write_bytes(b"- [2026-12-13T10:00:00Z] valid\n" + bad_row); seen.write_text("", encoding="utf-8")
+                    for fn in (inbox_drain.cmd_pending, inbox_drain.cmd_mark_all):
+                        with self.assertRaises(SystemExit) as ctx: fn()
+                        self.assertIn("Corrupt inbox row", str(ctx.exception))
+                    self.assertEqual(seen.read_text(encoding="utf-8"), "")
+            with self.subTest(case="legacy-non-iso-printable-refused-by-mark-all"):
+                inbox.write_bytes(b"- [2026-12-13T10:00:00Z] ok\n- [42] bad\n"); seen.write_text("", encoding="utf-8")
+                with self.assertRaises(SystemExit) as ctx: inbox_drain.cmd_mark_all()
+                self.assertIn("mark-all refused: '42' is not an ISO timestamp", str(ctx.exception))
+                self.assertEqual(seen.read_text(encoding="utf-8"), "")
+            for name, payload in (
+                ("cr-extra-dash-space", b"- [2026-12-13] valid\r-  [2026-12-14] broken\r"),
+                ("cr-missing-dash-space", b"- [2026-12-13] valid\r-[2026-12-14] broken\r"),
+                ("cr-extra-plus-space", b'- [2026-12-13] valid\r+  [2026-12-14T10:00:00Z] TEXT-JSON "a\\nb"\r'),
+            ):
+                with self.subTest(case=name):
+                    inbox.write_bytes(payload); seen.write_text("", encoding="utf-8")
+                    for fn in (inbox_drain.read_inbox, inbox_drain.cmd_pending, inbox_drain.cmd_mark_all):
+                        with self.assertRaises(SystemExit) as ctx: fn()
+                        self.assertIn("Corrupt inbox row", str(ctx.exception)); self.assertIn(":2", str(ctx.exception))
+                    self.assertEqual(seen.read_text(encoding="utf-8"), "")
+            with self.subTest(case="cr-unterminated-tail"):
+                inbox.write_bytes(b"- [2026-12-13] valid\r- [2026-12-14] torn"); seen.write_text("", encoding="utf-8")
+                for fn in (inbox_drain.read_inbox, lambda: inbox_drain.cmd_pending(count=True), inbox_drain.cmd_mark_all):
+                    with self.assertRaises(SystemExit) as ctx: fn()
+                    self.assertIn("Unterminated inbox tail row", str(ctx.exception)); self.assertIn(":2", str(ctx.exception))
+                out, err = io.StringIO(), io.StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    inbox_drain.cmd_pending()
+                self.assertEqual(out.getvalue(), "[2026-12-13] valid\n")
+                self.assertIn("Unterminated inbox tail row", err.getvalue()); self.assertIn(":2", err.getvalue())
+
+    def test_new_inbox_creation_passes_0o666_mode_not_executable_0o777(self):
+        from unittest.mock import patch
+        stack, inbox, _, submit, inbox_drain = self._wire_env()
+        recorded_modes, real_open = [], os.open
+        def spy_open(path, flags, mode=0o777, *args, **kwargs):
+            if Path(path) == inbox and (flags & os.O_CREAT): recorded_modes.append(mode)
+            return real_open(path, flags, mode, *args, **kwargs)
+        with stack:
+            with patch("os.open", side_effect=spy_open):
+                self.assertEqual(submit.append_to_inbox("bootstrap row"), (True, None))
+                self.assertEqual(recorded_modes, [0o666])
+                if os.name != "nt": self.assertEqual(inbox.stat().st_mode & 0o111, 0)
+            inbox_wire = sys.modules["inbox_wire"]
+            with patch.object(inbox_wire, "_default_is_link", side_effect=lambda p: Path(p).name.endswith(".append.lock")):
+                with self.assertRaises(inbox_wire.InboxSymlinkError):
+                    with inbox_wire.inbox_lock(inbox): pass
+                inbox.write_bytes(b"- [2026-12-13T10:00:00Z] partial")
+                with self.assertRaises(SystemExit) as ctx: inbox_drain.read_inbox()
+                self.assertIn("Cannot lock", str(ctx.exception))
+            with patch.object(inbox_wire, "_default_is_link", side_effect=lambda p: Path(p) == inbox):
+                with self.assertRaises(inbox_wire.InboxSymlinkError):
+                    inbox_wire.append_inbox_row(inbox, "- [2026-12-13T10:00:00Z] x\n")
+
+
 if __name__ == "__main__":
     unittest.main()

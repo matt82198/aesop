@@ -101,6 +101,7 @@ _TOOLS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(_TOOLS_DIR))
 
 from common import ConductorRootUnresolved, get_conductor_root  # noqa: E402
+from record_acr_verdict import evaluate_review_run_verdict  # noqa: E402
 
 DEFAULT_BEHIND_CAP = 2
 
@@ -676,21 +677,21 @@ def load_review_ledgers(review_ledger):
 
 
 def _latest_verdict_for_head(rows, repo, number, head):
-    """Return (found, latest_verdict) for exact (repo, number, head) in `rows`."""
-    if not repo or not head:
+    """Return (found, latest_verdict) for exact 40-hex (repo, number, head) in `rows`."""
+    if (
+        not isinstance(repo, str) or not repo.strip()
+        or isinstance(number, bool) or not isinstance(number, int) or number <= 0
+        or not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head.strip().lower())
+    ):
         return False, None
+    target = (repo.strip().lower(), number, head.strip().lower())
     found = False
     verdict = None
     for row in rows:
-        payload = row.get("payload")
-        if row.get("kind") != "review_run" or not isinstance(payload, dict):
-            continue
-        if payload.get("repo_slug") != repo or payload.get("pr_number") != number:
-            continue
-        if payload.get("head_sha") != head:
-            continue
-        found = True
-        verdict = payload.get("verdict")
+        key, eff = evaluate_review_run_verdict(row)
+        if key == target:
+            found = True
+            verdict = eff
     return found, verdict
 
 

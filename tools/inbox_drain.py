@@ -41,10 +41,14 @@ Output:
 import argparse
 import json
 import os
-import re
 import sys
-from datetime import date
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "templates/transfer-v1"))
+try:
+    from inbox_wire import inbox_lock, is_iso_stamp, parse_row, wire_body
+finally:
+    sys.path.pop(0)
 
 
 def load_config():
@@ -92,47 +96,55 @@ config = load_config()
 INBOX_PATH, SEEN_PATH = resolve_paths(config)
 
 
-# Cursor grammar shared with the fleet's ui-inbox-unread hook.
-ISO_STAMP = re.compile(
-    r"(?P<date>[0-9]{4}-[0-9]{2}-[0-9]{2})"
-    r"(?:[T ](?:[01][0-9]|2[0-3]):[0-5][0-9]"
-    r"(?::[0-5][0-9](?:\.[0-9]{1,9})?)?"
-    r"(?:Z|[+-](?:[01][0-9]|2[0-3]):?[0-5][0-9])?)?"
-)
-
-
-def is_iso_stamp(value):
-    match = ISO_STAMP.fullmatch(value)
-    if match is None:
-        return False
+def _read_raw_lines():
     try:
-        date.fromisoformat(match["date"])
-    except ValueError:
-        return False
-    return True
-
-
-def read_inbox():
-    """Read inbox.md and return list of (timestamp, text) tuples.
-
-    Returns:
-        List of (ts, text) tuples; empty list if file missing/empty.
-    """
-    try:
-        try:
-            content = INBOX_PATH.read_text(encoding="utf-8")
-        except FileNotFoundError:
-            return []
-        except UnicodeDecodeError:
-            content = INBOX_PATH.read_text(encoding="latin-1")
+        with INBOX_PATH.open("rb") as source:
+            # Split all CR, LF, and CRLF boundaries before validating individual records.
+            return source.read().splitlines(keepends=True)
+    except FileNotFoundError:
+        return []
     except OSError as exc:
         raise SystemExit(f"Cannot read {INBOX_PATH.absolute()}: {exc}") from exc
 
+
+def read_inbox(*, list_complete=False):
+    """Read inbox.md and return list of (timestamp, text) tuples."""
+    raw_lines = _read_raw_lines()
+    if raw_lines and not raw_lines[-1].endswith(b"\n"):
+        try:
+            with inbox_lock(INBOX_PATH):
+                raw_lines = _read_raw_lines()
+        except (OSError, TimeoutError, ValueError) as exc:
+            raise SystemExit(f"Cannot lock {INBOX_PATH.absolute()}: {exc}") from exc
+        # After the locked reread, a terminal CR is a complete legacy line ending.
+        if raw_lines and not raw_lines[-1].endswith((b"\r", b"\n")):
+            diagnostic = f"Unterminated inbox tail row in {INBOX_PATH.absolute()}:{len(raw_lines)}"
+            if not list_complete:
+                raise SystemExit(diagnostic)
+            print(diagnostic, file=sys.stderr)
+            raw_lines.pop()
+
     items = []
-    for line in content.splitlines():
-        if line.startswith("- [") and "]" in line:
-            end_bracket = line.index("]")
-            items.append((line[3:end_bracket], line[end_bracket + 2:]))
+    ignored = 0
+    for idx, raw in enumerate(raw_lines, 1):
+        raw = raw[:-1].removesuffix(b"\r")
+        try:
+            line = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            line = raw.decode("latin-1")
+        try:
+            row = parse_row(line)
+        except ValueError as exc:
+            raise SystemExit(f"Corrupt inbox row in {INBOX_PATH.absolute()}:{idx}: {exc}") from exc
+        if row is not None:
+            items.append(row)
+        elif line.strip() and not line.startswith("#"):
+            if not ignored:
+                first_ignored = idx
+            ignored += 1
+    if ignored:
+        print(f"Ignored {ignored} inbox continuation(s) or fragments starting at "
+              f"{INBOX_PATH.absolute()}:{first_ignored}", file=sys.stderr)
     return items
 
 
@@ -164,20 +176,20 @@ def read_seen():
     return seen
 
 
-def get_pending():
+def get_pending(*, list_complete=False):
     """Get list of unprocessed items.
 
     Returns:
         List of (ts, text) tuples that haven't been seen yet.
     """
-    inbox = read_inbox()
+    inbox = read_inbox(list_complete=list_complete)
     seen = read_seen()
     return [(ts, text) for ts, text in inbox if ts not in seen]
 
 
 def cmd_pending(count=False):
     """List unprocessed inbox items. Exit 0."""
-    pending = get_pending()
+    pending = get_pending(list_complete=not count)
     if count:
         print(len(pending))
         return
@@ -186,7 +198,7 @@ def cmd_pending(count=False):
         return
 
     for ts, text in pending:
-        print(f"[{ts}] {text}")
+        print(f"[{ts}] {wire_body(text)}")
 
 
 def cmd_mark(timestamp):
