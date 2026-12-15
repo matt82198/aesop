@@ -313,7 +313,7 @@ class TestPerRepoShip(unittest.TestCase):
         for repo in repos:
             _git(repo, "commit", "--allow-empty", "-m", "Advance fixture")
             _git(repo, "push", "origin", "HEAD")
-            (repo / "untracked.txt").write_text("leftover\n")
+            (repo / "untracked.txt").write_text("leftover\n", encoding="utf-8")
 
         bogus = Path(_MODULE_TMP) / "missing"
         with mock.patch.dict(os.environ, {
