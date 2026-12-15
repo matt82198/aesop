@@ -81,6 +81,7 @@ const pythonNamespaces = {
     counts: 'tools/verify_test_suite_count.py'
   },
   wave: {
+    check: 'driver/wave_checks.py',
     evidence: 'driver/wave_evidence.py',
     preflight: 'tools/wave_preflight.py',
     'manifest-lint': 'tools/wave_manifest_lint.py',
@@ -862,7 +863,7 @@ Commands (Python Tools):
     - lint              Code quality linters (encoding, claudemd, commit, deadcode, docstring, filesize, imports, todos, bash)
     - gate              Policy gates (secret-scan, dispatch, spec-contract, portability, stateapi, subprocess, watcher, metrics)
     - verify            Verification & dashboard (dashboard, activity-filter, cost-panel, dispatch-panel, failure-drilldown, prboard, scorecards, submit-encoding, wave-telemetry, test-coverage, counts)
-    - wave              Wave orchestration (preflight, evidence, manifest-lint, template, scorecard, resume)
+    - wave              Wave orchestration (check, preflight, evidence, manifest-lint, template, scorecard, resume)
     - state             State layer (query, rebuild, verify, ensure)
     - tracker           Tracker automation (autoclose, guard, reconcile)
     - cost              Cost analysis (ceiling, projection, forecast, econ)
