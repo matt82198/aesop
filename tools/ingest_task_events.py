@@ -11,10 +11,10 @@ consumes the JSONL). One JSON object per line:
 Behavior:
   - Each complete line becomes one event on stream "task", type "task_event",
     payload = the record + "event_id" + "kind". event_id = sha256 of
-    "<byte offset>:" + raw line. The schema has no event id, and two
-    byte-identical lines at distinct offsets are distinct events. Rows written
-    before this key (event_id = sha256 of the raw line alone) still suppress
-    replay, so a lost cursor cannot double-ingest old data.
+    "<file id>:<byte offset>:" + raw line, omitting the file id prefix when
+    unavailable. Identical lines at different offsets or in replacement files
+    are distinct events. Offset-only and raw-line hashes still suppress replay
+    of older rows until the cursor detects a replacement.
   - kind = "internal" for harness-internal stops (see INTERNAL_SUMMARY_PATTERNS
     below: records with empty agent_type whose summary is user-voice or a
     slash-command echo); kind = "agent" otherwise.
@@ -64,12 +64,14 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import ctypes, math, signal, socket, subprocess, tempfile, uuid
 import hashlib
 import json
 import os
 import re
 import sys
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -90,6 +92,7 @@ LIFECYCLE_ACTOR = "task_ingest"
 # Non-"error" stop reasons that still mean the lane ended abnormally.
 ABNORMAL_STOP_REASONS = frozenset({"max_tokens", "refusal"})
 CURSOR_FILENAME = "task_events.cursor.json"
+GENERATION_FILENAME = "task_events.generation.json"
 HEARTBEAT_FILENAME = ".task-ingest-heartbeat"
 DEFAULT_JSONL = os.environ.get("AESOP_TASK_EVENTS_JSONL") or os.path.join(
     os.path.expanduser("~"), ".claude", "state", "task-events.jsonl"
@@ -145,8 +148,9 @@ def lifecycle_event_type(record: dict) -> str:
 QUARANTINE_SUFFIX = ".quarantine.jsonl"
 
 
-def _event_id(raw_line: bytes, offset: int) -> str:
-    return hashlib.sha256(f"{offset}:".encode("ascii") + raw_line).hexdigest()
+def _event_id(raw_line: bytes, offset: int, file_id: str | None = None) -> str:
+    prefix = f"{file_id}:{offset}:" if file_id else f"{offset}:"
+    return hashlib.sha256(prefix.encode("ascii") + raw_line).hexdigest()
 
 
 def _legacy_event_id(raw_line: bytes) -> str:
@@ -189,6 +193,11 @@ def _quarantined_offsets(path: Path) -> set:
     return offsets
 
 
+def _quarantined_keys(path: Path) -> set:
+    if not path.exists(): return set()
+    return {(r["file_id"], r["offset"]) if r.get("file_id") is not None else (None, r["offset"], r.get("raw")) for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip() for r in (json.loads(ln),)}
+
+
 def _quarantine_count(path: Path) -> int:
     """Total quarantined records on disk (read-only; 0 when no quarantine file)."""
     if not path.exists():
@@ -202,6 +211,16 @@ def _append_quarantine(path: Path, rows: list) -> None:
             fh.write(json.dumps(row, ensure_ascii=True) + "\n")
         fh.flush()
         os.fsync(fh.fileno())
+def _quarantine_locked(qp: Path, fid, prev_fid, source: str, cands: list, legacy_end: int = 0, *, generation_only: bool = False) -> int:
+    if not cands and not qp.exists(): return 0
+    with _os_lock(qp, wait_s=10.0, max_attempts=500, suffix=".append.lock"):
+        qk, rows = _quarantined_keys(qp), []
+        for s, rt, err in cands:
+            check_legacy = (not generation_only) and (prev_fid is None or s < legacy_end)
+            if (fid, s) not in qk and not (check_legacy and (None, s, rt) in qk):
+                qk.add((fid, s)); rows.append({"offset": s, "file_id": fid, "ts": datetime.now(timezone.utc).isoformat(), "error": err, "raw": rt, "source": source})
+        if rows: _append_quarantine(qp, rows)
+        return len(rows)
 
 
 def _read_cursor(cursor_path: Path) -> int:
@@ -211,13 +230,20 @@ def _read_cursor(cursor_path: Path) -> int:
     return int(data.get("offset", 0))
 
 
-def _write_cursor(cursor_path: Path, offset: int, source: str) -> None:
+def _write_cursor(cursor_path: Path, offset: int, source: str, file_id=None, updated_at=None,
+                  *, legacy_end: int = 0, generation_only: bool = False) -> None:
     tmp = cursor_path.with_suffix(".json.tmp")
     body = {
         "offset": offset,
         "source": source,
         "updated": datetime.now(timezone.utc).isoformat(),
+        "updated_at": time.time() if updated_at is None else float(updated_at),
     }
+    if file_id: body["file_id"] = file_id
+    if generation_only:
+        body["generation_only"] = True
+    if file_id and offset < legacy_end:
+        body["legacy_end"] = legacy_end
     tmp.write_text(json.dumps(body, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, cursor_path)
 
@@ -232,19 +258,16 @@ def _scan(jsonl_path: Path, offset: int, max_bytes: int = 0):
     past offset, so only lines that end inside the window are returned.
     """
     with open(jsonl_path, "rb") as fh:
-        size = os.fstat(fh.fileno()).st_size
-        fh.seek(offset)
-        blob = fh.read(max_bytes) if max_bytes > 0 else fh.read()
-    complete = []
-    start = 0
-    while True:
-        nl = blob.find(b"\n", start)
-        if nl == -1:
-            break
-        raw = blob[start:nl].rstrip(b"\r")
-        record, error = _parse_line(raw)
-        complete.append((offset + start, offset + nl + 1, raw, error, record))
-        start = nl + 1
+        return _scan_fh(fh, offset, max_bytes)
+
+
+def _scan_fh(fh, offset: int, max_bytes: int = 0, size: int | None = None):
+    if size is None: size = os.fstat(fh.fileno()).st_size
+    fh.seek(offset); blob = fh.read(max_bytes) if max_bytes > 0 else fh.read()
+    complete, start = [], 0
+    while (nl := blob.find(b"\n", start)) != -1:
+        raw = blob[start:nl].rstrip(b"\r"); record, error = _parse_line(raw)
+        complete.append((offset + start, offset + nl + 1, raw, error, record)); start = nl + 1
     return complete, size
 
 
@@ -261,19 +284,40 @@ def _parse_line(raw: bytes):
     return record, None
 
 
+def _open_and_scan(jsonl_path: Path, cursor_path: Path, max_bytes: int = 0):
+    try: fh = open(jsonl_path, "rb")
+    except FileNotFoundError: return None
+    with fh:
+        st = os.fstat(fh.fileno()); fid, size = _stat_file_id(st), st.st_size
+        cur = _read_json_dict(cursor_path); off = _effective_offset_for_fid(cur, fid, size=size)
+        if off > size:
+            return (cur, fid, off, size, None)
+        complete = _scan_fh(fh, off, max_bytes, size=size)[0]
+        prev_fid = cur.get("file_id")
+        legacy_end = cur.get("offset", 0) if prev_fid is None else (cur.get("legacy_end", 0) if prev_fid == fid else 0)
+        if max_bytes > 0 and not complete and isinstance(legacy_end, int) and not isinstance(legacy_end, bool) and off < legacy_end <= size:
+            fh.seek(off)
+            rem = fh.read(legacy_end - off)
+            nl = rem.find(b"\n")
+            if nl != -1:
+                raw = rem[:nl].rstrip(b"\r")
+                record, error = _parse_line(raw)
+                complete = [(off, off + nl + 1, raw, error, record)]
+        return (cur, fid, off, size, complete)
+
+
 def check(jsonl_path, state_dir) -> int:
     """Return 0 iff every complete line in the JSONL is consumed (cursor at EOF) and none are malformed."""
     jsonl_path = Path(jsonl_path)
     state_dir = Path(state_dir)
-    if not jsonl_path.exists():
+    snap = _open_and_scan(jsonl_path, state_dir / CURSOR_FILENAME)
+    if snap is None:
         print(f"task-events check: source missing: {jsonl_path}", file=sys.stderr)
         return EXIT_CHECK_PENDING
-    offset = _read_cursor(state_dir / CURSOR_FILENAME)
-    size = jsonl_path.stat().st_size
+    _, _, offset, size, complete = snap
     if offset > size:
         print(f"task-events check: FAILED source shrank below cursor ({size} < {offset})", file=sys.stderr)
         return EXIT_CHECK_PENDING
-    complete, _ = _scan(jsonl_path, offset)
     pending = len(complete)
     malformed = sum(1 for _, _, _, err, _ in complete if err)
     if pending == 0:
@@ -301,8 +345,8 @@ def status(jsonl_path, state_dir, now=None, stale_after_s=STALE_HEARTBEAT_SECOND
             "cursor": None, "lag_bytes": None, "heartbeat_age_s": None, "reasons": [],
             "line": f"INGEST: NO-SOURCE (no task-events source at {jsonl_path})",
         }
-    size = jsonl_path.stat().st_size
-    cursor = _read_cursor(state_dir / CURSOR_FILENAME)
+    st = jsonl_path.stat(); size = st.st_size
+    cursor = _effective_offset_for_fid(_read_json_dict(state_dir / CURSOR_FILENAME), _stat_file_id(st), size=size)
     lag = size - cursor
     reasons = []
     if cursor > size:
@@ -339,26 +383,54 @@ def status(jsonl_path, state_dir, now=None, stale_after_s=STALE_HEARTBEAT_SECOND
     }
 
 
-def ingest(jsonl_path, state_dir, max_bytes: int = 0) -> dict:
+def ingest(jsonl_path, state_dir, max_bytes: int = 0, max_events: int = 0) -> dict:
     """Ingest unconsumed complete lines from ``jsonl_path`` into the task stream.
 
     max_bytes > 0 bounds this run to the lines that end within that many bytes
     of the cursor; a later run picks up the rest. Returns a result dict with
     keys: ingested, duplicates, malformed, cursor, exit_code, and optionally error.
     """
+    sdir = Path(state_dir)
+    sdir.mkdir(parents=True, exist_ok=True)
+    with _os_lock(sdir / "task-events-ingest.ingest", wait_s=10.0, max_attempts=500):
+        return _ingest_locked(jsonl_path, sdir, max_bytes, max_events)
+
+
+def _ingest_locked(jsonl_path, state_dir: Path, max_bytes: int = 0, max_events: int = 0) -> dict:
     jsonl_path = Path(jsonl_path)
-    state_dir = Path(state_dir)
-    state_dir.mkdir(parents=True, exist_ok=True)
     cursor_path = state_dir / CURSOR_FILENAME
     result = {"ingested": 0, "duplicates": 0, "malformed": 0, "quarantined": 0, "lifecycle": 0, "cursor": 0, "exit_code": EXIT_OK}
 
-    if not jsonl_path.exists():
-        # No brain hook on this box (or a CI runner): nothing to ingest is a clean
-        # no-op, never a failure -- otherwise run-watchdog --once exits non-zero.
+    snap = _open_and_scan(jsonl_path, cursor_path, max_bytes)
+    if snap is None:
         return result
-
-    offset = _read_cursor(cursor_path)
-    size = jsonl_path.stat().st_size
+    cur_doc, fid, offset, size, complete = snap
+    gen_path = state_dir / GENERATION_FILENAME
+    gen_doc = _read_json_dict(gen_path)
+    last_fid = gen_doc.get("last_file_id")
+    if last_fid is not None and not isinstance(last_fid, str):
+        raise ValueError("invalid generation last_file_id")
+    if "generation_only_fids" in gen_doc:
+        raw_gen_fids = gen_doc["generation_only_fids"]
+        if not isinstance(raw_gen_fids, list) or not all(isinstance(x, str) for x in raw_gen_fids):
+            raise ValueError("invalid generation_only_fids")
+        gen_fids = list(raw_gen_fids)
+    else:
+        gen_fids = []
+    prev_fid = cur_doc.get("file_id")
+    known_prev_fid = prev_fid or last_fid
+    # After rotation, even later batches or a lost cursor for this file must ignore
+    # pre-rotation hashes. Persist the generation boundary independently of the cursor.
+    generation_only = bool(
+        fid and (cur_doc.get("generation_only") or fid in gen_fids or (known_prev_fid and fid != known_prev_fid))
+    )
+    # A bounded replay can acquire a file ID before reaching the old cursor.
+    # Keep its original boundary across batches, but never across rotation.
+    legacy_end = 0
+    if prev_fid is None:
+        legacy_end = cur_doc.get("offset", 0)
+    elif prev_fid == fid:
+        legacy_end = cur_doc.get("legacy_end", 0)
     if offset > size:
         result.update(
             exit_code=EXIT_FAIL_CLOSED,
@@ -367,10 +439,15 @@ def ingest(jsonl_path, state_dir, max_bytes: int = 0) -> dict:
         )
         return result
 
-    complete, size = _scan(jsonl_path, offset, max_bytes)
     quarantine_path = _quarantine_path(jsonl_path)
-    quarantined_offsets = _quarantined_offsets(quarantine_path)
-    new_quarantine_rows = []
+    if quarantine_path.exists():
+        _quarantine_locked(quarantine_path, fid, prev_fid, str(jsonl_path), [], generation_only=generation_only)
+    if fid and (last_fid != fid or (generation_only and fid not in gen_fids)):
+        updated_fids = list(gen_fids)
+        if generation_only and fid not in updated_fids:
+            updated_fids.append(fid)
+        _atomic_json(gen_path, {"last_file_id": fid, "generation_only_fids": updated_fids})
+    cand_quarantine = []
     api = StateAPI(resolve_db_path(state_dir, "tracker"))
     try:
         seen = {e["payload"].get("event_id") for e in api.get(STREAM)}
@@ -378,6 +455,8 @@ def ingest(jsonl_path, state_dir, max_bytes: int = 0) -> dict:
         cursor = offset
         contiguous = True
         for start, end, raw, error, record in complete:
+            if max_events > 0 and result["ingested"] >= max_events:
+                break
             if error:
                 if end == size:
                     # Last bytes in the file and newline-terminated with no newer
@@ -388,19 +467,18 @@ def ingest(jsonl_path, state_dir, max_bytes: int = 0) -> dict:
                     continue
                 # Bytes follow the malformed line, so it can never become valid
                 # (a torn record glued to the next one). Quarantine it and move on.
-                if start not in quarantined_offsets:
-                    quarantined_offsets.add(start)
-                    new_quarantine_rows.append({
-                        "offset": start,
-                        "ts": datetime.now(timezone.utc).isoformat(),
-                        "error": error,
-                        "raw": raw.decode("utf-8", errors="replace"),
-                        "source": str(jsonl_path),
-                    })
-                    result["quarantined"] += 1
+                cand_quarantine.append((start, raw.decode("utf-8", errors="replace"), error))
             else:
-                event_id = _event_id(raw, start)
-                if event_id in seen or _legacy_event_id(raw) in seen:
+                event_id = _event_id(raw, start, fid)
+                duplicate = event_id in seen
+                if not duplicate and not generation_only:
+                    offset_id = _event_id(raw, start)
+                    if offset_id in seen or _legacy_event_id(raw) in seen:
+                        # The previous ingester used the offset key for lifecycle
+                        # rows even when the task matched a raw-line hash.
+                        event_id = offset_id
+                        duplicate = True
+                if duplicate:
                     result["duplicates"] += 1
                 else:
                     payload = dict(record)
@@ -416,10 +494,15 @@ def ingest(jsonl_path, state_dir, max_bytes: int = 0) -> dict:
                     _append_lifecycle(api, record, event_id, seen_lifecycle, result)
             if contiguous:
                 cursor = end
-        if new_quarantine_rows:
-            _append_quarantine(quarantine_path, new_quarantine_rows)
+        if cand_quarantine:
+            result["quarantined"] = _quarantine_locked(
+                quarantine_path, fid, prev_fid, str(jsonl_path), cand_quarantine,
+                legacy_end=legacy_end, generation_only=generation_only,
+            )
         result["cursor"] = cursor
-        _write_cursor(cursor_path, cursor, str(jsonl_path))
+        if (cursor != cur_doc.get("offset")) or (fid != prev_fid) or ("offset" not in cur_doc):
+            _write_cursor(cursor_path, cursor, str(jsonl_path), fid, legacy_end=legacy_end,
+                          generation_only=generation_only)
     finally:
         api.close()
 
@@ -430,6 +513,12 @@ def ingest(jsonl_path, state_dir, max_bytes: int = 0) -> dict:
         )
         return result
 
+    # A clean one-shot leaves its identity only if no other consumer owns the lease.
+    pid = os.getpid()
+    birth = process_birth(pid)
+    if not birth:
+        raise OSError("cannot determine task ingest process birth")
+    write_lease(state_dir, jsonl_path, pid, birth, preserve_live_holder=True)
     _write_heartbeat(state_dir)
     return result
 
@@ -438,12 +527,239 @@ def _write_heartbeat(state_dir: Path) -> None:
     (state_dir / HEARTBEAT_FILENAME).write_text(str(int(time.time())) + "\n", encoding="utf-8")
 
 
+LEASE_FILENAME, _PROC_ROOT = "task-events-ingest.lease.json", Path("/proc")
+def _norm_qpath(p) -> str:
+    try: return str(Path(p).resolve())
+    except OSError: return os.path.abspath(str(p))
+def _stat_file_id(st):
+    return f"{st.st_dev}:{st.st_ino}" if (st.st_dev or st.st_ino) else None
+def _file_id(p: Path):
+    try: return _stat_file_id(Path(p).stat())
+    except OSError: return None
+def _effective_offset_for_fid(cur: dict, cur_fid, size: int | None = None) -> int:
+    if "offset" not in cur: return 0
+    raw_off, fid = cur["offset"], cur.get("file_id")
+    if not isinstance(raw_off, int) or isinstance(raw_off, bool) or raw_off < 0: raise ValueError("invalid cursor offset")
+    if fid is not None and not isinstance(fid, str): raise ValueError("invalid cursor file_id")
+    return 0 if ((fid and cur_fid and fid != cur_fid) or (not fid and cur_fid and (size is None or raw_off <= size))) else raw_off
+def _effective_offset(cur: dict, qp: Path) -> int:
+    return _effective_offset_for_fid(cur, _file_id(qp))
+def _atomic_json(path: Path, doc: dict) -> None:
+    path = Path(path); path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, sort_keys=True); fh.write("\n"); fh.flush(); os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    finally:
+        try: os.unlink(tmp)
+        except OSError: pass
+def _read_json_dict(path: Path) -> dict:
+    try: raw = Path(path).read_bytes()
+    except FileNotFoundError: return {}
+    try: d = json.loads(raw.decode("utf-8-sig"))
+    except (UnicodeDecodeError, ValueError) as exc: raise OSError(f"corrupt state {path}: {exc}") from exc
+    if not isinstance(d, dict): raise OSError(f"non-object state {path}")
+    return d
+def _ps_lstart(pid: int, *, exited=None):
+    try:
+        r = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "stat=", "-o", "lstart="],
+            capture_output=True, encoding="utf-8", errors="replace", timeout=5,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+        lines = (r.stdout or "").strip().splitlines()
+        if r.returncode != 0 or len(lines) != 1:
+            return None
+        state, start = lines[0].split(None, 1)
+        if state.startswith("Z"):
+            return exited
+        datetime.strptime(start, "%a %b %d %H:%M:%S %Y")
+        return start
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+def _unix_process_birth(pid: int, *, exited=None):
+    try:
+        txt = (_PROC_ROOT / str(pid) / "stat").read_text(encoding="utf-8", errors="replace")
+        if ")" not in txt: return None
+        f = txt.rsplit(")", 1)[1].split()
+        if f and f[0] in ("Z", "X", "x"): return exited
+        return f[19] if len(f) > 19 else None
+    except OSError: return _ps_lstart(pid, exited=exited)
+_WIN_K32 = None
+def _win_k32():
+    global _WIN_K32
+    if _WIN_K32 is None:
+        from ctypes import wintypes
+        k32, pft = ctypes.WinDLL("kernel32", use_last_error=True), ctypes.POINTER(wintypes.FILETIME)
+        k32.OpenProcess.argtypes, k32.OpenProcess.restype = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD], wintypes.HANDLE; k32.GetExitCodeProcess.argtypes, k32.GetExitCodeProcess.restype = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)], wintypes.BOOL
+        k32.GetProcessTimes.argtypes, k32.GetProcessTimes.restype = [wintypes.HANDLE, pft, pft, pft, pft], wintypes.BOOL; k32.TerminateProcess.argtypes, k32.TerminateProcess.restype = [wintypes.HANDLE, wintypes.UINT], wintypes.BOOL; k32.CloseHandle.argtypes, k32.CloseHandle.restype = [wintypes.HANDLE], wintypes.BOOL
+        _WIN_K32 = k32
+    return _WIN_K32
+def _win_handle_birth(k32, h):
+    from ctypes import wintypes
+    code, ts = wintypes.DWORD(), [wintypes.FILETIME() for _ in range(4)]
+    if not k32.GetExitCodeProcess(h, ctypes.byref(code)): return None
+    if code.value != 259: return ""
+    return str((ts[0].dwHighDateTime << 32) | ts[0].dwLowDateTime) if k32.GetProcessTimes(h, *(ctypes.byref(t) for t in ts)) else None
+def process_birth(pid: int):
+    """Return a birth token, '' for confirmed exit, or None for an unknown birth."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0: return None
+    if os.name == "nt":
+        k32 = _win_k32(); h = k32.OpenProcess(0x1000, False, pid)
+        if not h: return "" if ctypes.get_last_error() == 87 else None  # ERROR_INVALID_PARAMETER: no such PID
+        try: return _win_handle_birth(k32, h)
+        finally: k32.CloseHandle(h)
+    cur = _unix_process_birth(pid, exited="")
+    if cur is None:
+        # Missing ps output alone cannot prove absence. Signal 0 only probes on POSIX.
+        try: os.kill(pid, 0)
+        except ProcessLookupError: return ""
+        except (OSError, OverflowError): pass
+    return cur
+def process_alive(pid, birth, *, unknown: bool | None = False) -> bool | None:
+    """Pass unknown=None to distinguish an indeterminate lookup from a dead holder."""
+    if not birth or str(birth).startswith("posix:"): return False
+    try: cur = process_birth(pid)
+    except ProcessLookupError: return False
+    except (OSError, subprocess.SubprocessError):
+        if unknown is False: raise
+        return unknown
+    return unknown if cur is None else str(cur) == str(birth)
+def terminate_verified(pid, birth) -> bool:
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0 or pid == os.getpid() or not birth or str(birth).startswith("posix:"): return False
+    if os.name == "nt":
+        k32 = _win_k32(); h = k32.OpenProcess(0x1001, False, pid)
+        if not h: return False
+        try: return bool(_win_handle_birth(k32, h) == str(birth) and k32.TerminateProcess(h, 1))
+        finally: k32.CloseHandle(h)
+    sig = getattr(signal, "SIGKILL", 9)
+    if not (callable(getattr(os, "pidfd_open", None)) and callable(getattr(signal, "pidfd_send_signal", None))): return False
+    try: pfd = os.pidfd_open(pid, 0)
+    except OSError: return False
+    try:
+        if _unix_process_birth(pid) != str(birth): return False
+        signal.pidfd_send_signal(pfd, sig); return True
+    except OSError: return False
+    finally: os.close(pfd)
+@contextmanager
+def _os_lock(path: Path, wait_s: float = 5.0, max_attempts: int = 250, *, suffix: str = ".lock"):
+    lf = Path(path).with_name(Path(path).name + suffix)
+    lf.parent.mkdir(parents=True, exist_ok=True)
+    fd, locked = os.open(str(lf), os.O_CREAT | os.O_RDWR, 0o600), False
+    try:
+        deadline, limit = time.monotonic() + max(0.0, float(wait_s)), max(1, int(max_attempts))
+        for attempt in range(limit):
+            try:
+                if os.name == "nt": import msvcrt; os.lseek(fd, 0, os.SEEK_SET); msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else: import fcntl; fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True; break
+            except OSError:
+                if attempt + 1 >= limit or time.monotonic() >= deadline: raise OSError(f"lock busy: {lf}") from None
+                time.sleep(0.02)
+        yield
+    finally:
+        try:
+            if locked:
+                if os.name == "nt": import msvcrt; os.lseek(fd, 0, os.SEEK_SET); msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else: import fcntl; fcntl.flock(fd, fcntl.LOCK_UN)
+        finally: os.close(fd)
+def read_lease(state_dir) -> dict: return _read_json_dict(Path(state_dir) / LEASE_FILENAME)
+def write_lease(state_dir, jsonl_path, pid: int, birth, armed_at=None, reclaimed_from=None,
+                *, preserve_live_holder=False) -> dict:
+    t, sdir = (time.time() if armed_at is None else float(armed_at)), Path(state_dir)
+    with _os_lock(sdir / LEASE_FILENAME, wait_s=5.0, max_attempts=250):
+        prev = read_lease(sdir)
+        if (preserve_live_holder and prev.get("pid") != pid
+                and _lease_failure(prev, jsonl_path, time.time(), preserve_unknown=True) is None):
+            return prev
+        gen = int(prev.get("generation", 0) or 0) + (0 if prev.get("pid") == pid and str(prev.get("birth")) == str(birth) and not prev.get("released") else 1)
+        doc = {"holder_id": f"{socket.gethostname()}:{pid}:{birth}:{uuid.uuid4().hex[:8]}", "pid": int(pid), "birth": str(birth), "queue_path": _norm_qpath(jsonl_path),
+               "acquired_at": t, "armed_at": t, "expires_at": t + 14400.0, "generation": gen, "reclaimed_from": reclaimed_from or prev.get("reclaimed_from"), "released": False}
+        _atomic_json(sdir / LEASE_FILENAME, doc); return doc
+def _queue_snap(jsonl_path: Path):
+    try:
+        with Path(jsonl_path).open("rb") as fh:
+            st = os.fstat(fh.fileno()); size = pos = fh.seek(0, os.SEEK_END); fid = _stat_file_id(st)
+            while pos > 0:
+                step = min(65536, pos); pos -= step; fh.seek(pos); idx = fh.read(step).rfind(b"\n")
+                if idx >= 0: return pos + idx + 1, size, fid, st.st_mtime, True
+            return 0, size, fid, st.st_mtime, True
+    except FileNotFoundError: return 0, 0, None, None, False
+def _queue_bounds(jsonl_path: Path) -> tuple[int, int]: return _queue_snap(jsonl_path)[:2]
+def _complete_bytes(jsonl_path: Path) -> int: return _queue_snap(jsonl_path)[0]
+def _live(alive: bool, status: str, pid, lag, reason: str, hid=None) -> dict:
+    return {"alive": alive, "status": status, "pid": pid, "lag_bytes": lag, "reason": reason, "holder_id": hid}
+MAX_CLOCK_SKEW_S = 5.0
+def _ts_num(v, max_ts=None) -> float:
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0: raise ValueError("invalid timestamp")
+    f = float(v)
+    if max_ts is not None and f > max_ts: raise ValueError("future timestamp")
+    return f
+def _lease_failure(lease, qp, now, lag=None, *, preserve_unknown=False) -> dict | None:
+    """Check ownership independently of queue progress and backlog tracking."""
+    hid = lease.get("holder_id")
+    if not lease.get("pid") or not lease.get("birth"): return _live(False, "DEAD", None, lag, "no_lease")
+    if lease.get("released"): return _live(False, "DEAD", lease["pid"], lag, "lease_released", hid)
+    try: exp = _ts_num(lease["expires_at"])
+    except (KeyError, ValueError, TypeError): return _live(False, "ERROR", lease["pid"], lag, "invalid_lease:expires_at", hid)
+    if exp <= now: return _live(False, "DEAD", lease["pid"], lag, "lease_expired", hid)
+    alive = process_alive(lease["pid"], lease["birth"], unknown=True if preserve_unknown else None)
+    if alive is None:
+        return _live(False, "ERROR", lease["pid"], lag, "process_birth_indeterminate", hid)
+    if not alive: return _live(False, "DEAD", lease["pid"], lag, "process_dead", hid)
+    lqp = lease.get("queue_path")
+    if not isinstance(lqp, str) or not lqp.strip() or "\x00" in lqp: return _live(False, "ERROR", lease["pid"], lag, "invalid_lease:queue_path", hid)
+    try: same_q = _norm_qpath(lqp) == _norm_qpath(qp)
+    except (OSError, ValueError): return _live(False, "ERROR", lease["pid"], lag, "invalid_lease:queue_path", hid)
+    if not same_q: return _live(False, "DEAD", lease["pid"], lag, "queue_mismatch", hid)
+    return None
+
+def consumer_liveness(jsonl_path, state_dir, sla_s: float = 30.0) -> dict:
+    sdir, qp, now = Path(state_dir), Path(jsonl_path), time.time(); cur_p = sdir / CURSOR_FILENAME
+    try:
+        cur, lease = _read_json_dict(cur_p), read_lease(sdir)
+        tot, fsz, cur_fid, q_mtime, q_exists = _queue_snap(qp); off = _effective_offset_for_fid(cur, cur_fid, size=tot)
+        lag, torn = (None if off > tot else tot - off), max(0, fsz - tot)
+    except (OSError, ValueError, TypeError) as exc: return _live(False, "ERROR", None, None, f"unhealthy_state:{type(exc).__name__}")
+    failure = _lease_failure(lease, qp, now, lag)
+    if failure is not None:
+        return failure
+    hid = lease.get("holder_id")
+    if off > tot: return _live(False, "ERROR", lease["pid"], None, "cursor_past_eof", hid)
+    if not q_exists: return _live(False, "ERROR", lease["pid"], None, "queue_missing", hid)
+    bp, max_ts = sdir / "task-events-ingest.backlog.json", now + MAX_CLOCK_SKEW_S
+    try:
+        cur_ts = _ts_num(cur["updated_at"], max_ts) if "updated_at" in cur else 0.0
+        if "armed_at" in lease:
+            _ts_num(lease["armed_at"], max_ts)
+    except (ValueError, TypeError) as exc: return _live(False, "ERROR", lease["pid"], lag or torn, f"invalid_state:{type(exc).__name__}", hid)
+    if lag == 0 and torn == 0:
+        try: bp.unlink(missing_ok=True)
+        except OSError as exc: return _live(False, "ERROR", lease["pid"], 0, f"backlog_unlink:{type(exc).__name__}", hid)
+        return _live(True, "ALIVE", lease["pid"], 0, "armed_zero_lag", hid)
+    key = f"lag:{_norm_qpath(qp)}:{cur_fid}:{off}" if lag > 0 else f"torn:{_norm_qpath(qp)}:{cur_fid}:{tot}:{fsz}"
+    try:
+        b = _read_json_dict(bp)
+        if "key" in b and not isinstance(b["key"], str): raise ValueError("invalid backlog key")
+        bps = _ts_num(b["pending_since"], max_ts) if "pending_since" in b else None
+        ps = bps if (b.get("key") == key and bps is not None) else (min(now, q_mtime) if q_mtime is not None else now)
+        if b.get("key") != key or bps is None: _atomic_json(bp, {"key": key, "pending_since": ps})
+    except (OSError, ValueError, TypeError) as exc: return _live(False, "ERROR", lease["pid"], lag or torn, f"backlog_state:{type(exc).__name__}", hid)
+    # A clean ingest can renew the lease without advancing the cursor.
+    ok = now - max(ps, cur_ts) <= sla_s
+    if lag == 0: return _live(ok, "ALIVE" if ok else "ERROR", lease["pid"], 0 if ok else torn, "partial_tail_within_sla" if ok else "torn_tail_stalled", hid)
+    return _live(ok, "ALIVE" if ok else "STALE", lease["pid"], lag, "draining_within_sla" if ok else "lag_sla_exceeded", hid)
+
+
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description="Ingest task-events.jsonl into the state store task stream.")
+    parser = argparse.ArgumentParser(description="Ingest task-events.jsonl into the state store task stream.", allow_abbrev=False)
     parser.add_argument("--jsonl", default=DEFAULT_JSONL, help="path to task-events.jsonl")
     parser.add_argument("--state-dir", default=None, help="state directory (default: AESOP_STATE_ROOT or ./state)")
-    parser.add_argument("--check", action="store_true", help="assert cursor == EOF; no writes")
-    parser.add_argument("--status", action="store_true", help="print the INGEST freshness line; exit 1 when STALE; no writes")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="assert cursor == EOF; no writes")
+    mode.add_argument("--status", action="store_true", help="print the INGEST freshness line; exit 1 when STALE; no writes")
+    mode.add_argument("--liveness", action="store_true", help="print timerless consumer liveness JSON and exit")
     parser.add_argument("--max-bytes", type=int, default=0, help="bound this run to N bytes of JSONL (0 = unbounded)")
     args = parser.parse_args(argv)
     if args.max_bytes < 0:
@@ -451,6 +767,10 @@ def main(argv=None) -> int:
         return EXIT_USAGE
 
     state_dir = args.state_dir or os.environ.get("AESOP_STATE_ROOT") or str(REPO_ROOT / "state")
+    if args.liveness:
+        info = consumer_liveness(args.jsonl, state_dir)
+        print(json.dumps(info, sort_keys=True), flush=True)
+        return EXIT_FAIL_CLOSED if info.get("status") == "ERROR" else (EXIT_OK if info["alive"] else EXIT_CHECK_PENDING)
     if args.check:
         try:
             return check(args.jsonl, state_dir)
