@@ -510,7 +510,7 @@ def _read_json_dict(path: Path) -> dict:
     except (UnicodeDecodeError, ValueError) as exc: raise OSError(f"corrupt state {path}: {exc}") from exc
     if not isinstance(d, dict): raise OSError(f"non-object state {path}")
     return d
-def _ps_lstart(pid: int):
+def _ps_lstart(pid: int, *, exited=None):
     try:
         r = subprocess.run(
             ["ps", "-p", str(pid), "-o", "stat=", "-o", "lstart="],
@@ -522,18 +522,19 @@ def _ps_lstart(pid: int):
             return None
         state, start = lines[0].split(None, 1)
         if state.startswith("Z"):
-            return None
+            return exited
         datetime.strptime(start, "%a %b %d %H:%M:%S %Y")
         return start
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
-def _unix_process_birth(pid: int):
+def _unix_process_birth(pid: int, *, exited=None):
     try:
         txt = (_PROC_ROOT / str(pid) / "stat").read_text(encoding="utf-8", errors="replace")
         if ")" not in txt: return None
         f = txt.rsplit(")", 1)[1].split()
-        return None if not f or f[0] in ("Z", "X", "x") or len(f) <= 19 else f[19]
-    except OSError: return _ps_lstart(pid)
+        if f and f[0] in ("Z", "X", "x"): return exited
+        return f[19] if len(f) > 19 else None
+    except OSError: return _ps_lstart(pid, exited=exited)
 _WIN_K32 = None
 def _win_k32():
     global _WIN_K32
@@ -547,18 +548,32 @@ def _win_k32():
 def _win_handle_birth(k32, h):
     from ctypes import wintypes
     code, ts = wintypes.DWORD(), [wintypes.FILETIME() for _ in range(4)]
-    return (str((ts[0].dwHighDateTime << 32) | ts[0].dwLowDateTime) if k32.GetProcessTimes(h, *(ctypes.byref(t) for t in ts)) else None) if k32.GetExitCodeProcess(h, ctypes.byref(code)) and code.value == 259 else None
+    if not k32.GetExitCodeProcess(h, ctypes.byref(code)): return None
+    if code.value != 259: return ""
+    return str((ts[0].dwHighDateTime << 32) | ts[0].dwLowDateTime) if k32.GetProcessTimes(h, *(ctypes.byref(t) for t in ts)) else None
 def process_birth(pid: int):
+    """Return a birth token, '' for confirmed exit, or None for an unknown birth."""
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0: return None
     if os.name == "nt":
         k32 = _win_k32(); h = k32.OpenProcess(0x1000, False, pid)
-        if not h: return None
+        if not h: return "" if ctypes.get_last_error() == 87 else None  # ERROR_INVALID_PARAMETER: no such PID
         try: return _win_handle_birth(k32, h)
         finally: k32.CloseHandle(h)
-    return _unix_process_birth(pid)
-def process_alive(pid, birth) -> bool:
-    cur = process_birth(pid) if (birth and not str(birth).startswith("posix:")) else None
-    return cur is not None and str(cur) == str(birth)
+    cur = _unix_process_birth(pid, exited="")
+    if cur is None:
+        # Missing ps output alone cannot prove absence. Signal 0 only probes on POSIX.
+        try: os.kill(pid, 0)
+        except ProcessLookupError: return ""
+        except (OSError, OverflowError): pass
+    return cur
+def process_alive(pid, birth, *, unknown=False) -> bool:
+    if not birth or str(birth).startswith("posix:"): return False
+    try: cur = process_birth(pid)
+    except ProcessLookupError: return False
+    except (OSError, subprocess.SubprocessError):
+        if unknown: return True
+        raise
+    return unknown if cur is None else str(cur) == str(birth)
 def terminate_verified(pid, birth) -> bool:
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0 or pid == os.getpid() or not birth or str(birth).startswith("posix:"): return False
     if os.name == "nt":
@@ -598,17 +613,17 @@ def _os_lock(path: Path, wait_s: float = 5.0, max_attempts: int = 250, *, suffix
                 else: import fcntl; fcntl.flock(fd, fcntl.LOCK_UN)
         finally: os.close(fd)
 def read_lease(state_dir) -> dict: return _read_json_dict(Path(state_dir) / LEASE_FILENAME)
-def write_lease(state_dir, jsonl_path, pid: int, birth, armed_at=None, reclaimed_from=None, startup_nonce=None,
+def write_lease(state_dir, jsonl_path, pid: int, birth, armed_at=None, reclaimed_from=None,
                 *, preserve_live_holder=False) -> dict:
     t, sdir = (time.time() if armed_at is None else float(armed_at)), Path(state_dir)
     with _os_lock(sdir / LEASE_FILENAME, wait_s=5.0, max_attempts=250):
         prev = read_lease(sdir)
-        if preserve_live_holder and prev.get("pid") != pid and _lease_failure(prev, jsonl_path, time.time()) is None:
+        if (preserve_live_holder and prev.get("pid") != pid
+                and _lease_failure(prev, jsonl_path, time.time(), preserve_unknown=True) is None):
             return prev
         gen = int(prev.get("generation", 0) or 0) + (0 if prev.get("pid") == pid and str(prev.get("birth")) == str(birth) and not prev.get("released") else 1)
         doc = {"holder_id": f"{socket.gethostname()}:{pid}:{birth}:{uuid.uuid4().hex[:8]}", "pid": int(pid), "birth": str(birth), "queue_path": _norm_qpath(jsonl_path),
                "acquired_at": t, "armed_at": t, "expires_at": t + 14400.0, "generation": gen, "reclaimed_from": reclaimed_from or prev.get("reclaimed_from"), "released": False}
-        if startup_nonce: doc["startup_nonce"] = str(startup_nonce)
         _atomic_json(sdir / LEASE_FILENAME, doc); return doc
 def _queue_snap(jsonl_path: Path):
     try:
@@ -629,7 +644,7 @@ def _ts_num(v, max_ts=None) -> float:
     f = float(v)
     if max_ts is not None and f > max_ts: raise ValueError("future timestamp")
     return f
-def _lease_failure(lease, qp, now, lag=None) -> dict | None:
+def _lease_failure(lease, qp, now, lag=None, *, preserve_unknown=False) -> dict | None:
     """Check ownership independently of queue progress and backlog tracking."""
     hid = lease.get("holder_id")
     if not lease.get("pid") or not lease.get("birth"): return _live(False, "DEAD", None, lag, "no_lease")
@@ -637,7 +652,7 @@ def _lease_failure(lease, qp, now, lag=None) -> dict | None:
     try: exp = _ts_num(lease["expires_at"])
     except (KeyError, ValueError, TypeError): return _live(False, "ERROR", lease["pid"], lag, "invalid_lease:expires_at", hid)
     if exp <= now: return _live(False, "DEAD", lease["pid"], lag, "lease_expired", hid)
-    if not process_alive(lease["pid"], lease["birth"]): return _live(False, "DEAD", lease["pid"], lag, "process_dead", hid)
+    if not process_alive(lease["pid"], lease["birth"], unknown=preserve_unknown): return _live(False, "DEAD", lease["pid"], lag, "process_dead", hid)
     lqp = lease.get("queue_path")
     if not isinstance(lqp, str) or not lqp.strip() or "\x00" in lqp: return _live(False, "ERROR", lease["pid"], lag, "invalid_lease:queue_path", hid)
     try: same_q = _norm_qpath(lqp) == _norm_qpath(qp)

@@ -451,6 +451,25 @@ class TaskEventIngestLeaseLivenessTests(unittest.TestCase):
         live = ite.consumer_liveness(self.jsonl, self.state)
         self.assertEqual((live["alive"], live["reason"]), (True, "armed_zero_lag"))
 
+    def test_ingest_preserves_holder_when_birth_lookup_is_indeterminate(self):
+        pid = os.getpid()
+        holder = ite.write_lease(self.state, self.jsonl, pid + 1, "holder")
+        with mock.patch.object(ite, "process_birth", side_effect={pid: "caller", pid + 1: None}.__getitem__):
+            self.assertEqual(ite.ingest(self.jsonl, self.state)["exit_code"], ite.EXIT_OK)
+        self.assertEqual(ite.read_lease(self.state), holder)
+        with mock.patch.object(ite, "process_birth", side_effect=["caller", PermissionError()]):
+            self.assertEqual(ite.ingest(self.jsonl, self.state)["exit_code"], ite.EXIT_OK)
+        self.assertEqual(ite.read_lease(self.state), holder)
+
+    def test_ingest_replaces_holder_when_birth_confirms_pid_reuse(self):
+        pid = os.getpid()
+        holder = ite.write_lease(self.state, self.jsonl, pid + 1, "holder")
+        with mock.patch.object(ite, "process_birth", side_effect={pid: "caller", pid + 1: "new"}.__getitem__):
+            self.assertEqual(ite.ingest(self.jsonl, self.state)["exit_code"], ite.EXIT_OK)
+        replacement = ite.read_lease(self.state)
+        self.assertEqual((replacement["pid"], replacement["birth"]), (pid, "caller"))
+        self.assertEqual(replacement["generation"], holder["generation"] + 1)
+
     def test_cli_ingest_replaces_lease_for_reused_pid(self):
         stale = ite.write_lease(self.state, self.jsonl, os.getpid(), "previous-birth")
         self.assertEqual(ite.consumer_liveness(self.jsonl, self.state)["reason"], "process_dead")
