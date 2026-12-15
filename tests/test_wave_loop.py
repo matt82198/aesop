@@ -1021,7 +1021,8 @@ class TestGitToplevelGuard(unittest.TestCase):
             "expectTopLevel": ""  # Empty!
         }
 
-        result = run_wave(driver, manifest, git=git_config)
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as state_dir:
+            result = run_wave(driver, manifest, state_dir=state_dir, git=git_config)
 
         # Should abort at preflight: can't default repo for shipping when expectTopLevel is empty.
         self.assertTrue(result["aborted"])
@@ -1050,7 +1051,8 @@ class TestGitToplevelGuard(unittest.TestCase):
             "expectTopLevel": None
         }
 
-        result = run_wave(driver, manifest, git=git_config)
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as state_dir:
+            result = run_wave(driver, manifest, state_dir=state_dir, git=git_config)
 
         # Should abort at preflight: can't default repo for shipping when expectTopLevel is None.
         self.assertTrue(result["aborted"])
@@ -1088,9 +1090,11 @@ class TestExplicitRepoMixedManifestPreflight(unittest.TestCase):
             }
 
             git_config = {"expectTopLevel": temp_repo}
-            result = run_wave(driver, manifest, git=git_config)
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as state_dir:
+                result = run_wave(driver, manifest, state_dir=state_dir, git=git_config)
 
             # Should NOT abort at preflight; pure-legacy is valid (backward compat)
+            self.assertTrue(result["preflight_ok"])
             self.assertNotEqual(result["abort_reason"], "mixed_repo_manifest",
                               "pure-legacy manifest should not trigger mixed_repo_manifest abort")
         finally:
@@ -1125,9 +1129,11 @@ class TestExplicitRepoMixedManifestPreflight(unittest.TestCase):
             }
 
             git_config = {"expectTopLevel": temp_repo1}
-            result = run_wave(driver, manifest, git=git_config)
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as state_dir:
+                result = run_wave(driver, manifest, state_dir=state_dir, git=git_config)
 
             # Should NOT abort at preflight; fully-explicit is valid
+            self.assertTrue(result["preflight_ok"])
             self.assertNotEqual(result["abort_reason"], "mixed_repo_manifest",
                               "fully-explicit manifest should not trigger mixed_repo_manifest abort")
         finally:
@@ -1162,7 +1168,8 @@ class TestExplicitRepoMixedManifestPreflight(unittest.TestCase):
             }
 
             git_config = {"expectTopLevel": temp_repo}
-            result = run_wave(driver, manifest, git=git_config)
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as state_dir:
+                result = run_wave(driver, manifest, state_dir=state_dir, git=git_config)
 
             # Should abort at preflight with mixed_repo_manifest
             self.assertTrue(result["aborted"], "mixed manifest should abort")

@@ -10,6 +10,7 @@ stdlib-only (unittest), ASCII-only, Windows + Linux safe.
 No dependencies beyond stdlib + driver package.
 """
 
+import io
 import json
 import sys
 import tempfile
@@ -159,6 +160,15 @@ class TestWaveLoopCLI(unittest.TestCase):
         manifest_file = self.manifest_dir / f"test-manifest-{num_items}.json"
         manifest_file.write_text(json.dumps(manifest, indent=2), encoding='utf-8')
         return manifest_file
+
+    def test_cli_git_requires_state_dir(self):
+        argv = ["wave_loop.py", "--manifest", str(self._create_test_manifest()), "--git"]
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(sys, "stderr", io.StringIO()) as stderr:
+            with mock.patch("wave_scheduler.resolve_worker_driver", return_value=(FakeDriver(), None)):
+                with self.assertRaises(SystemExit) as exit_info:
+                    wave_loop_mod.main()
+        self.assertEqual(exit_info.exception.code, 2)
+        self.assertIn("--git requires --state-dir", stderr.getvalue())
 
     def test_wave_loop_basic_manifest_loading(self):
         """Test that wave_loop.py can be invoked with --manifest."""

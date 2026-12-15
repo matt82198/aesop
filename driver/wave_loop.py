@@ -2889,6 +2889,9 @@ def _ship_add_files(
     return files_to_add, None
 
 
+_GIT_STATE_DIR_ERROR = "--git requires --state-dir for the shipping journal"
+
+
 def _has_state_dir(state_dir: Any) -> bool:
     if state_dir is None:
         return False
@@ -3150,15 +3153,18 @@ def _parse_eps(raw) -> Tuple[Tuple[str, ...], bool]:
     return (), False
 def _valid_eps(raw) -> Tuple[str, ...]:
     return _parse_eps(raw)[0]
-def _verify_resumed_pushed_items(repo_path, pushed_items, driver, total_count):
+def _verify_resumed_pushed_items(repo_path, pushed_items, driver, total_count, *, state_dir):
     groups: Dict[Tuple[Any, ...], List[Tuple[int, Dict[str, Any], Dict[str, Any]]]] = {}; verified, failed, last_sha = [], [], None
     verified_shas = set()
     for e in pushed_items:
-        rec_eps, eps_ok = _parse_eps(e[2].get("push_endpoints"))
-        if not eps_ok: failed.append(e)
-        else: groups.setdefault((e[2].get("commit_sha"), e[2].get("push_remote"), e[2].get("remote_ref"), rec_eps), []).append(e)
+        sha = e[2].get("commit_sha")
+        rec_eps = _valid_eps(e[2].get("push_endpoints"))
+        if not rec_eps or not isinstance(sha, str) or not _OID_RE.fullmatch(sha):
+            failed.append(e)
+            continue
+        groups.setdefault((sha, e[2].get("push_remote"), e[2].get("remote_ref"), rec_eps), []).append(e)
     for (sha, rem, ref, rec_eps), grp in groups.items():
-        urls = _resolve_remote_push_urls(repo_path, rem, driver) if isinstance(sha, str) and _OID_RE.match(sha) and rem and ref and rec_eps else ()
+        urls = _resolve_remote_push_urls(repo_path, rem, driver) if rem and ref else ()
         if urls and _scrub_push_urls(urls) == rec_eps and _verify_remote_contains_sha(repo_path, urls, ref, sha, driver):
             for _, _, ir in grp: ir["ship_no_changes"] = True; verified.append(ir["slug"])
             last_sha = sha
@@ -3170,8 +3176,9 @@ def _verify_resumed_pushed_items(repo_path, pushed_items, driver, total_count):
         if verified_shas:
             ok_rec["verified_shas"] = sorted(verified_shas)
         return ok_rec, verified, True
-    for _, _, ir in failed: ir["ship_error"] = "pushed_remote_verify_failed"
-    fail_rec = _ship_fail(repo_path, total_count, None, "pushed_remote_verify_failed", committed=False, state="PUSHED")[0]
+    error = "pushed_remote_verify_failed"
+    _persist_delivery_state(state_dir, repo_path, failed, "COMMITTED", ship_error=error)
+    fail_rec = _ship_fail(repo_path, total_count, None, error, committed=False, state="COMMITTED")[0]
     if verified_shas:
         fail_rec["verified_shas"] = sorted(verified_shas)
     failed_shas = sorted({ir["commit_sha"] for _, _, ir in failed if isinstance(ir.get("commit_sha"), str) and ir["commit_sha"]})
@@ -3313,7 +3320,9 @@ def _ship_one_repo(
     total_items, committed_items, pushed_items = len(repo_items), [e for e in repo_items if e[2].get("delivery_state") == "COMMITTED"], [e for e in repo_items if e[2].get("delivery_state") in _PUSHED_STATES]
     repo_items = [e for e in repo_items if e[2].get("delivery_state") not in _PUSHED_STATES and e[2].get("delivery_state") != "COMMITTED"]
     c_res, c_shipped = _recover_committed_items(repo_path, committed_items, driver, state_dir, total_count=total_items) if committed_items else (None, [])
-    p_res, p_shipped, p_ok = _verify_resumed_pushed_items(repo_path, pushed_items, driver, total_items) if pushed_items else (None, [], True)
+    p_res, p_shipped, p_ok = _verify_resumed_pushed_items(
+        repo_path, pushed_items, driver, total_items, state_dir=state_dir
+    ) if pushed_items else (None, [], True)
     c_ok, prior_shipped = len(c_shipped) == len(committed_items), p_shipped + c_shipped
     prior_verified = set()
     for src in (c_res, p_res):
@@ -3447,8 +3456,8 @@ def _run_wave_inner(
         manifest: dict with:
           - items: list of item dicts with {slug, ownsFiles, prompt, testCmd, workDir, ...}
           - (optional) other manifest fields
-        state_dir: optional path to state directory for coordination claims and
-                   cost_ceiling ledger. If None, these features are skipped.
+        state_dir: path for coordination claims, cost tracking and the shipping
+                   journal. Required when git is configured.
         git: optional dict with {expectTopLevel: str} for git operations. If None,
              ship phase is skipped.
         resume_journal: if True and state_dir exists, load journal and skip items
@@ -3521,6 +3530,12 @@ def _run_wave_inner(
         "policy": None,
         "resume_stats": None,
     }
+
+    if git is not None and not _has_state_dir(state_dir):
+        result["aborted"] = True
+        result["abort_reason"] = "state_dir_required"
+        result["error"] = _GIT_STATE_DIR_ERROR
+        return result
 
     # ========================================================================
     # HALT VALIDATION (fail-closed at wave entry)
@@ -3761,7 +3776,7 @@ Examples:
         "--state-dir",
         type=str,
         default=None,
-        help="Path to state directory for coordination/cost tracking (optional)",
+        help="State directory for coordination, cost tracking and the shipping journal (required with --git)",
     )
     parser.add_argument(
         "--output",
@@ -3791,6 +3806,8 @@ Examples:
     )
 
     args = parser.parse_args()
+    if args.git and not _has_state_dir(args.state_dir):
+        parser.error(_GIT_STATE_DIR_ERROR)
 
     # Load manifest from JSON file.
     try:

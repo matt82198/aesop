@@ -73,10 +73,13 @@ from claude_code_driver import ClaudeCodeDriver  # noqa: E402
 import coordination  # noqa: E402
 from state_store import store as sstore  # noqa: E402
 import wave_scheduler as ws  # noqa: E402
+from tests.test_state_md_verifier import _git_isolated_env  # noqa: E402
+from tests.test_wave_prs import GIT_REPO_ENV_VARS  # noqa: E402
 
 # Module-level tmpdir isolation (hygiene rule: no cwd pollution).
 _MODULE_TMP = None
 _MODULE_SAVED_CWD = None
+_MODULE_GIT_OVERRIDES = {}
 
 
 def setUpModule():
@@ -84,10 +87,17 @@ def setUpModule():
     _MODULE_SAVED_CWD = os.getcwd()
     _MODULE_TMP = tempfile.mkdtemp(prefix="wave-loop-rs3-tests-")
     os.chdir(_MODULE_TMP)
+    # Driver-run Git commands inherit the process environment. Keep the
+    # suite's network isolation settings while removing repository overrides.
+    for key in GIT_REPO_ENV_VARS:
+        if key in os.environ:
+            _MODULE_GIT_OVERRIDES[key] = os.environ.pop(key)
 
 
 def tearDownModule():
     global _MODULE_TMP, _MODULE_SAVED_CWD
+    os.environ.update(_MODULE_GIT_OVERRIDES)
+    _MODULE_GIT_OVERRIDES.clear()
     if _MODULE_SAVED_CWD:
         os.chdir(_MODULE_SAVED_CWD)
     if _MODULE_TMP:
@@ -255,21 +265,25 @@ def _init_repo(path):
     # After path validation (relative_to check), this is safe and allows
     # wave loop commits. Use cwd= instead of git -C for hygiene compliance.
     # tempfile-scoped fixture: identity only in this validated temp repo.
+    git_env = _git_isolated_env()
     subprocess.run(
         ["git", "init", "-q"],
         cwd=str(path),
+        env=git_env,
         capture_output=True,
         check=True,
     )
     subprocess.run(
         ["git", "config", "user.email", "rs3@test.local"],
         cwd=str(path),
+        env=git_env,
         capture_output=True,
         check=True,
     )
     subprocess.run(
         ["git", "config", "user.name", "RS3 Test"],
         cwd=str(path),
+        env=git_env,
         capture_output=True,
         check=True,
     )
@@ -282,6 +296,26 @@ def _init_repo(path):
 class TestN1LiveSeatCeilingNoneSpend(unittest.TestCase):
     """Flagship config: ClaudeCodeDriver worker + swapped orchestrator seat."""
 
+    def _flagship_repo(self, tmp):
+        repo_dir = tmp / "repo"
+        repo_dir.mkdir()
+        _init_repo(repo_dir)
+        (repo_dir / "README.md").write_text("init\n", encoding="utf-8")
+        for args in (("add", "README.md"), ("commit", "-m", "init")):
+            subprocess.run(
+                ["git", *args], cwd=str(repo_dir), env=_git_isolated_env(),
+                capture_output=True, encoding="utf-8", errors="replace", check=True,
+            )
+        return repo_dir
+
+    def test_flagship_repo_ignores_caller_index(self):
+        tmp = Path(tempfile.mkdtemp(dir=_MODULE_TMP, prefix="n1-index-"))
+        caller_index = (tmp / "caller.index").resolve()
+        with mock.patch.dict(os.environ, {"GIT_INDEX_FILE": str(caller_index)}):
+            repo_dir = self._flagship_repo(tmp)
+        self.assertFalse(caller_index.exists())
+        self.assertTrue((repo_dir / ".git" / "index").is_file())
+
     def test_flagship_wave_completes_phase6_and_ships_without_typeerror(self):
         """ClaudeCodeDriver (get_tokens_spent -> None) + seat backend whose
         get_tokens_spent -> None: the wave must complete Phase 6 decisions,
@@ -292,12 +326,17 @@ class TestN1LiveSeatCeilingNoneSpend(unittest.TestCase):
         self.assertIsNone(backend.get_tokens_spent())
 
         tmp = Path(tempfile.mkdtemp(dir=_MODULE_TMP, prefix="n1-"))
-        repo_dir = tmp / "repo"
-        repo_dir.mkdir()
-        _init_repo(repo_dir)
-        bare_dir = tmp / "origin.git"; (repo_dir / "README.md").write_text("init\n", encoding="utf-8")
-        for args, c in ((("add", "README.md"), repo_dir), (("commit", "-m", "init"), repo_dir), (("init", "--bare", "-q", str(bare_dir)), tmp), (("remote", "add", "origin", str(bare_dir)), repo_dir), (("push", "-u", "origin", "HEAD"), repo_dir)):
-            subprocess.run(["git", *args], cwd=str(c), capture_output=True, encoding="utf-8", errors="replace", check=True)
+        repo_dir = self._flagship_repo(tmp)
+        bare_dir = tmp / "origin.git"
+        for args, cwd in (
+            (("init", "--bare", "-q", str(bare_dir)), tmp),
+            (("remote", "add", "origin", str(bare_dir)), repo_dir),
+            (("push", "-u", "origin", "HEAD"), repo_dir),
+        ):
+            subprocess.run(
+                ["git", *args], cwd=str(cwd), env=_git_isolated_env(),
+                capture_output=True, encoding="utf-8", errors="replace", check=True,
+            )
         (repo_dir / "x.py").write_text("# verified work\n")
         repo_resolved = str(repo_dir.resolve())
 
@@ -1338,6 +1377,7 @@ class TestRS6GitIdentityIsolation(unittest.TestCase):
         for key in ["user.name", "user.email"]:
             result = subprocess.run(
                 ["git", "config", "--local", key],
+                env=_git_isolated_env(),
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -1349,6 +1389,7 @@ class TestRS6GitIdentityIsolation(unittest.TestCase):
         for key in ["user.name", "user.email"]:
             result = subprocess.run(
                 ["git", "config", "--local", key],
+                env=_git_isolated_env(),
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -1425,7 +1466,11 @@ class TestPreTestGateJournal(unittest.TestCase):
 
 class TestFinding2DeliveryStatesAndPushVerify(unittest.TestCase):
     """Finding #2 + ACR P1s: COMMITTED/PUSHED separation, destination parity, journal fail-closed, resume SHA/endpoint/ancestry verification."""
-    def _git(self, cwd: Path, *args: str) -> str: return subprocess.run(["git", *args], cwd=str(cwd), env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")}, capture_output=True, encoding="utf-8", errors="replace", check=True).stdout.strip()
+    def _git(self, cwd: Path, *args: str) -> str:
+        return subprocess.run(
+            ["git", *args], cwd=str(cwd), env=_git_isolated_env(),
+            capture_output=True, encoding="utf-8", errors="replace", check=True,
+        ).stdout.strip()
     def _commit(self, repo_dir: Path, fn: str, text: str, msg: str) -> str:
         (repo_dir / fn).write_text(text, encoding="utf-8"); self._git(repo_dir, "add", fn); self._git(repo_dir, "commit", "-m", msg); return self._git(repo_dir, "rev-parse", "HEAD")
     def _fixture(self, prefix: str):
@@ -1872,6 +1917,47 @@ class TestFinding2DeliveryStatesAndPushVerify(unittest.TestCase):
             }
             self.assertEqual(ws._match_item_repo_ship(item_s1, b1, wr_unpushed), (False, "repository_not_pushed"))
 
+    def test_resumed_pushed_demotes_unverifiable_evidence(self):
+        class ResumeDriver(ShipFakeDriver):
+            def run_command(self, command, cwd=None, shell=None):
+                if command.startswith("git --no-replace-objects merge-base --is-ancestor "):
+                    return CommandResult(exit_code=1)
+                return super().run_command(command, cwd=cwd, shell=shell)
+
+        sd = Path(tempfile.mkdtemp(dir=_MODULE_TMP, prefix="resume-evidence-"))
+        repo = sd / "repo"
+        repo.mkdir()
+        rr = str(repo.resolve())
+        sha, endpoints = "f" * 40, ["https://example.com/repo.git"]
+        for slug, state, oid, eps in (
+            ("not-on-remote", "PUSHED", "a" * 40, endpoints),
+            ("missing-endpoints", "PUSHED", sha, None),
+            ("malformed-endpoints", "PUSHED", sha, [""]),
+            ("invalid-sha", "PUSHED", "invalid", endpoints),
+            ("missing-sha", "PUSHED", None, endpoints),
+            ("non-string-sha", "PUSHED", [sha], endpoints),
+            ("later-state", "PR_OPEN", sha, None),
+        ):
+            with self.subTest(slug=slug):
+                item = self._it(repo, slug, ["README.md"])
+                self._wje(sd, rr, item, "pushed", state, oid, "README.md", "main", eps=eps)
+                result = self._run(ResumeDriver(rr), [item], sd, repo)
+                built = result["built"][0]
+                self.assertTrue(built["skipped_from_journal"])
+                self.assertEqual(built["ship_error"], "pushed_remote_verify_failed")
+                self.assertEqual(built["delivery_state"], "COMMITTED")
+                self.assertEqual(result["shipped_repos"][0]["delivery_state"], "COMMITTED")
+                entry = _load_journal_state(str(sd))[(rr, slug)]
+                self.assertEqual(entry["delivery_state"], "COMMITTED")
+                self.assertEqual(entry["ship_error"], "pushed_remote_verify_failed")
+
+        item = self._it(repo, "on-remote", ["README.md"])
+        self._wje(sd, rr, item, "pushed", "PUSHED", sha, "README.md", "main", eps=endpoints)
+        result = self._run(ResumeDriver(rr), [item], sd, repo)
+        self.assertEqual(result.get("shipped"), ["on-remote"])
+        self.assertEqual(result["built"][0]["delivery_state"], "PUSHED")
+        self.assertEqual(_load_journal_state(str(sd))[(rr, "on-remote")]["delivery_state"], "PUSHED")
+
     def test_ship_one_repo_emits_verified_failed_and_deferred_shas(self):
         with self.subTest("partial_committed_recovery"):
             _, repo, bare, sd, rr, remote_sha, branch = self._fixture("sha-part-rec-")
@@ -1898,6 +1984,15 @@ class TestFinding2DeliveryStatesAndPushVerify(unittest.TestCase):
             self.assertEqual(sr.get("error"), "pushed_remote_verify_failed")
             self.assertEqual(sr.get("verified_shas"), [remote_sha])
             self.assertEqual(sr.get("failed_shas"), [local_sha])
+            built = {item["slug"]: item for item in res["built"]}
+            journal = _load_journal_state(str(sd))
+            self.assertEqual(built["pa"]["delivery_state"], "PUSHED")
+            self.assertEqual(journal[(rr, "pa")]["delivery_state"], "PUSHED")
+            self.assertEqual(built["pb"]["ship_error"], "pushed_remote_verify_failed")
+            self.assertEqual(built["pb"]["delivery_state"], "COMMITTED")
+            self.assertEqual(journal[(rr, "pb")]["delivery_state"], "COMMITTED")
+            self.assertEqual(journal[(rr, "pb")]["commit_sha"], local_sha)
+            self.assertEqual(journal[(rr, "pb")]["ship_error"], "pushed_remote_verify_failed")
 
         with self.subTest("prior_pushed_then_fresh_push_fail"):
             _, repo, bare, sd, rr, remote_sha, branch = self._fixture("sha-prior-fresh-")
@@ -2018,7 +2113,7 @@ class TestFinding2DeliveryStatesAndPushVerify(unittest.TestCase):
 
         # Install a local replacement grafting remote_tip onto unpushed_sha.
         self._git(repo, "replace", "--graft", remote_tip, unpushed_sha)
-        clean_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        clean_env = _git_isolated_env()
         plain_rc = subprocess.run(
             ["git", "merge-base", "--is-ancestor", unpushed_sha, remote_tip],
             cwd=str(repo), env=clean_env, capture_output=True,
@@ -2065,7 +2160,7 @@ class TestFinding2DeliveryStatesAndPushVerify(unittest.TestCase):
             "push_endpoints": [str(bare)],
         }
         ver_res, verified, all_ok = wave_loop._verify_resumed_pushed_items(
-            str(repo), [(0, it_p, ir_p)], driver, total_count=1
+            str(repo), [(0, it_p, ir_p)], driver, total_count=1, state_dir=str(sd)
         )
         self.assertFalse(all_ok)
         self.assertEqual(verified, [])
@@ -2741,6 +2836,24 @@ class TestShipStateDirRequiredFailClosed(unittest.TestCase):
                 f"git mutation ran without state_dir={bad_state_dir!r}: {driver.commands}",
             )
 
+    def test_run_wave_git_with_state_dir_dispatches_and_ships(self):
+        tmp = Path(tempfile.mkdtemp(dir=_MODULE_TMP, prefix="p1-wave-state-"))
+        driver = ShipFakeDriver(tmp.resolve())
+        item = {
+            "slug": "with-state",
+            "ownsFiles": ["x.py"],
+            "prompt": "p",
+            "testCmd": "exit 0",
+            "workDir": str(tmp),
+        }
+        result = run_wave(
+            driver, {"items": [item]}, state_dir=str(tmp / "state"),
+            git={"expectTopLevel": str(tmp)},
+        )
+        self.assertTrue(result["preflight_ok"])
+        self.assertEqual(driver.dispatch_count, 1)
+        self.assertEqual(result["shipped"], ["with-state"])
+
     def test_run_wave_ship_with_none_or_empty_state_dir_fails_closed(self):
         for idx, bad_state_dir in enumerate((None, "")):
             tmp = Path(tempfile.mkdtemp(dir=_MODULE_TMP, prefix=f"p1-wave-{idx}-"))
@@ -2760,6 +2873,21 @@ class TestShipStateDirRequiredFailClosed(unittest.TestCase):
                 {"items": [item]},
                 state_dir=bad_state_dir,
                 git={"expectTopLevel": str(repo_dir)},
+            )
+            self.assertEqual(driver.dispatch_count, 0)
+            self.assertFalse(result["preflight_ok"])
+            self.assertTrue(result["aborted"])
+            self.assertEqual(result["abort_reason"], "state_dir_required")
+            self.assertIn("--state-dir", result["error"])
+            self.assertEqual(result["built"], [])
+            self.assertFalse(result.get("shipped"))
+
+            # Exercise the late guard independently with an already verified item.
+            item["repo"] = repo_resolved
+            result = run_wave(driver, {"items": [item]})
+            wave_loop._ship_verified_items_per_repo(
+                {"expectTopLevel": repo_resolved}, [item], result, driver,
+                wave_loop._ClaimContext(bad_state_dir, "late-ship", 60), state_dir=bad_state_dir,
             )
             self.assertFalse(result.get("shipped"), f"state_dir={bad_state_dir!r}")
             shipped_repos = result.get("shipped_repos") or []
