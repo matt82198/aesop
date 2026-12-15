@@ -3060,7 +3060,11 @@ def _git_common_dir(path: str, driver: AgentDriver) -> Optional[str]:
 
 def _resolve_remote_push_urls(repo_path: str, remote_name: Optional[str], driver: AgentDriver) -> Tuple[str, ...]:
     res = driver.run_command(f"git remote get-url --push --all {_quote_arg(remote_name)}", cwd=repo_path) if remote_name and not remote_name.startswith("-") else None
-    urls = tuple(u.strip() for u in (res.stdout or "").splitlines() if u.strip()) if res and res.exit_code == 0 else ()
+    if not res or res.exit_code != 0:
+        return ()
+    # Spaces can be part of the push destination. Remove only the line ending.
+    records = (line.removesuffix("\r") for line in (res.stdout or "").split("\n"))
+    urls = tuple(url for url in records if url)
     if not urls or any(u.startswith("-") for u in urls):
         return ()
     resolved = []

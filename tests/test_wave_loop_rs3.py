@@ -1530,6 +1530,20 @@ class TestFinding2DeliveryStatesAndPushVerify(unittest.TestCase):
         self._git(repo, "remote", "add", "origin", "../origin")
         return repo, target
 
+    def test_remote_push_url_records(self):
+        url = "https://example.com/repo.git"
+        mirror = "ssh://example.com/mirror.git"
+        for stdout, expected in (
+            (f"{url} \n", (url + " ",)),
+            (f"{url}\r\n{mirror}\r\n", (url, mirror)),
+            (f"{url}\n\n{mirror}\n", (url, mirror)),
+        ):
+            with self.subTest(stdout=stdout):
+                driver = self._drv(lambda command: CommandResult(exit_code=0, stdout=stdout))
+                self.assertEqual(
+                    wave_loop._resolve_remote_push_urls("repo", "origin", driver), expected
+                )
+
     def test_plain_relative_push_url(self):
         repo, target = self._relative_push_repos()
         driver = ClaudeCodeDriver()
