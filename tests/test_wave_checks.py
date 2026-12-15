@@ -49,6 +49,21 @@ class WaveChecksTests(unittest.TestCase):
         self._git(self.repo, "tag", "-a", "v0", "-m", "tag", base); tag_oid = self._git(self.repo, "rev-parse", "v0"); self.assertEqual(self._git(self.repo, "cat-file", "-t", tag_oid), "tag"); self.assertRaises(ValueError, git_facts, self.repo, tag_oid, head)
         s256 = self.root / "s256"; b64 = self._init_repo(s256, "--object-format=sha256")
         self._git(s256, "commit", "--allow-empty", "-m", "h"); h64 = self._git(s256, "rev-parse", "HEAD"); self.assertEqual((len(b64), len(h64)), (64, 64)); self.assertIs(git_facts(s256, b64, h64)["oneCommit"], True); self.assertRaises(ValueError, git_facts, s256, b64, h64[:40]); self.assertRaises(ValueError, git_facts, s256, b64[:40], h64)
+    def test_git_facts_ignores_inherited_ancestry_overrides(self):
+        base = self._init_repo(self.repo)
+        tree = self._git(self.repo, "rev-parse", "HEAD^{tree}")
+        middle = self._git(self.repo, "commit-tree", tree, "-p", base, "-m", "B")
+        head = self._git(self.repo, "commit-tree", tree, "-p", middle, "-m", "C")
+        for key, contents in (("GIT_GRAFT_FILE", f"{head} {base}\n"), ("GIT_SHALLOW_FILE", f"{middle}\n")):
+            override = self.root / key
+            override.write_bytes(contents.encode("ascii"))
+            with self.subTest(key=key), patch.dict(os.environ, {key: str(override), "GIT_FUTURE_OVERRIDE": "1"}):
+                with patch("driver.wave_checks.subprocess.run", wraps=subprocess.run) as run:
+                    facts = git_facts(self.repo, base, head)
+                self.assertEqual(facts["newCommitCount"], 2)
+                run.assert_called()
+                for call in run.call_args_list:
+                    self.assertFalse([k for k in call.kwargs["env"] if k.startswith("GIT_")])
     def test_singular_integration_cmd_failure_without_owners_returns_exit_1_not_keyerror(self):
         manifest = {"workDir": str(self.repo),
                     "items": [{"slug": "one", "selfCheckCmd": f'{PY} -c "pass"', "filesWritten": [], "ownsFiles": ["tests/test_ex.py"]}],
@@ -89,6 +104,28 @@ class WaveChecksTests(unittest.TestCase):
         log = "src/lib.py:7: ValueError\nFAILED tests/common.py::test_value"
         items = [{"slug": "a", "ownsFiles": ["src/lib.py", "tests/common.py"]}, {"slug": "b", "ownsFiles": ["tests/common.py"]}]
         self.assertEqual((owner_paths(log, items), owner_paths(log.splitlines()[-1], items), owner_paths(log + "\nFAILED tests/other.py::test_two", items)), (["a"], [], []))
+    def test_owner_paths_ignores_unrelated_stderr_warning(self):
+        items = [{"slug": "other", "ownsFiles": ["src/other.py"]}]
+        failure = "FAILED tests/common.py::test_value - AssertionError"
+        warning = "src/other.py:12: DeprecationWarning"
+        self.assertEqual(owner_paths(f"{failure}\n{warning}", items), [])
+        self.assertEqual(owner_paths(f"{warning}\n{failure}", items), [])
+    def test_owner_paths_only_uses_matching_pytest_traceback(self):
+        items = [{"slug": "other", "ownsFiles": ["src/other.py"]},
+                 {"slug": "lib", "ownsFiles": ["src/lib.py"]}]
+        log = ("==== FAILURES ====\n"
+               "____ TestCase.test_value[other] ____\nsrc/other.py:3: ValueError\n"
+               "____ TestCase.test_value[one] ____\n"
+               "tests/common.py:5: in test_value\n"
+               "_ _ _ _ _ _ _ _ _ _\n"
+               "src/lib.py:7: ValueError\n"
+               "---- Captured stdout call ----\nsrc/other.py:8: AssertionError\n"
+               "==== PASSES ====\n____ TestCase.test_value[one] ____\nsrc/other.py:2: ValueError\n"
+               "==== warnings summary ====\nsrc/other.py:12: DeprecationWarning\n"
+               "==== short test summary info ====\nsrc/other.py:9: ValueError\n"
+               "FAILED tests/common.py::TestCase::test_value[one] - ValueError")
+        self.assertEqual(owner_paths(log, items), ["lib"])
+        self.assertEqual(owner_paths(log, items[:1]), [])
     def test_postbuild_validation_exit_blank_integration_and_owners_cli(self):
         base = {"workDir": str(self.repo), "items": [{"slug": "one", "selfCheckCmd": f'{PY} -c "pass"', "filesWritten": []}]}
         for bad in ({"integrationCmd": ""}, {"integrationCmd": "   "}, {"integrationCmd": None},
@@ -143,6 +180,33 @@ class WaveChecksTests(unittest.TestCase):
                 with self.subTest(checks=checks), self.assertRaisesRegex(ValueError, "ambiguous ci_shard_runner"):
                     batch_self_checks({"workDir": str(self.repo), **checks})
             run.assert_not_called()
+    def test_combined_shard_options_require_mode_before_self_check_and_integration(self):
+        result = SimpleNamespace(stdout="no receipt\n", stderr="", exit_code=0)
+        commands = ("python -umci_shard_runner 1 2",
+                    "cd tools && python -umci_shard_runner 1 2",
+                    "python -umci_shard_runner 1 2 | tee result.log",
+                    "cd tools && python -umci_shard_runner 1 2 | tee result.log",
+                    'python3 -BIumCI_SHARD_RUNNER 1 2',
+                    f'{PY} -c "print(\'-mci_shard_runner 0 1\')" && python -umci_shard_runner 1 2')
+        for cmd in commands:
+            item = {"slug": "one", "selfCheckCmd": cmd, "filesWritten": []}
+            for checks in ({"items": [item]}, {"items": [], "integrationCmd": cmd}):
+                with self.subTest(checks=checks), patch("driver.wave_checks.run_shell_bounded", return_value=result) as run:
+                    with self.assertRaisesRegex(ValueError, "ambiguous ci_shard_runner"):
+                        batch_self_checks({"workDir": str(self.repo), **checks})
+                    run.assert_not_called()
+            with self.subTest(testCmd=cmd), self.assertRaisesRegex(ValueError, "ambiguous ci_shard_runner"):
+                run_item_gate(SimpleNamespace(run_command=lambda *a, **kw: result), {"testCmd": cmd}, str(self.repo))
+    def test_combined_shard_options_with_explicit_modes_still_require_receipts(self):
+        cmd = "cd tools && python -umci_shard_runner 1 2 | tee result.log"
+        item = {"slug": "one", "selfCheckCmd": cmd, "filesWritten": [], "shardMode": "unittest"}
+        result = SimpleNamespace(stdout="no receipt\n", stderr="", exit_code=0)
+        with patch("driver.wave_checks.run_shell_bounded", return_value=result):
+            batch = batch_self_checks({"workDir": str(self.repo), "items": [item],
+                                       "integrationCmd": cmd, "integrationShardMode": "unittest"})
+        self.assertIn("AESOP_SHARD_COUNT", batch["checks"]["one"]["error"])
+        self.assertFalse(batch["integration"]["green"])
+        self.assertIn("AESOP_SHARD_COUNT", batch["integration"]["reason"])
     def test_quoted_shard_commands_and_integration_shard_mode(self):
         case_cmds = ('python tools/CI_SHARD_RUNNER.py 0 1', 'PYTHON.EXE TOOLS/Ci_Shard_Runner.PY 0 1', 'python -m tools.CI_SHARD_RUNNER 0 1')
         for ok_cmd in ('python "tools/ci_shard_runner.py" 0 1', "python 'tools/ci_shard_runner.py' 0 1", 'python -u tools/ci_shard_runner.py 0 1', 'python -X utf8 -B "tools/ci_shard_runner.py" 0 1',

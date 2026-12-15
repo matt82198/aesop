@@ -22,14 +22,15 @@ SHARD_COMMAND = re.compile(
     r"[ \t]+(?:([\"']?)(?:(?:[A-Za-z0-9_.:/\\-]*[/\\])?tools[/\\]ci_shard_runner\.py|-m(?:tools\.)?ci_shard_runner)\5|([\"']?)-m\6[ \t]+([\"']?)tools\.ci_shard_runner\7)"
     r"[ \t]+([\"']?)\d+\8[ \t]+([\"']?)\d+\9(?:[ \t]+(?P<aq>[\"']?)[A-Za-z0-9_.:/\\=-]+(?P=aq))*", re.I
 )
-# Require a Python launcher for attached -m so printing the flag alone is harmless.
-SHARD_REF = re.compile(
-    rf"(?<![A-Za-z0-9_])(?:{_SHARD_PYTHON}[ \t]+[\"']?-m)?ci_shard_runner(?:\.py)?(?![A-Za-z0-9_])", re.I
+# Attached options can put any number of letters before the module name.
+SHARD_REF = re.compile(r"ci_shard_runner", re.I)
+# Only exempt a complete print of a literal flag. Never skip quoted shell fragments.
+_SHARD_PRINT = re.compile(
+    rf'''(?:"{re.escape(sys.executable)}"|python3?)[ \t]+-c[ \t]+"print\('-mci_shard_runner [0-9]+ [0-9]+'\)"'''
 )
 OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
-_SCRUBBED_GIT_ENV = frozenset({"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
-                               "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX", "GIT_REPLACE_REF_BASE", "GIT_NO_REPLACE_OBJECTS"})
-def _scrubbed_env(): return {k: v for k, v in os.environ.items() if k not in _SCRUBBED_GIT_ENV}
+def _scrubbed_env():
+    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
 def _req(cond, msg):
     if not cond:
         raise ValueError(msg)
@@ -45,13 +46,51 @@ def shard_facts(stdout, exit_code, mode, expected=None):
     return {"green": green, "passed": record[2] if green else None, "skipped": record[3] if green else None,
             "failed": 0 if green else None, "exitCode": exit_code,
             "reason": f"process exited {exit_code}" if exit_code else reason}
+def _ambiguous_shard(command):
+    cmd = command.strip()
+    return SHARD_REF.search(cmd) is not None and not SHARD_COMMAND.fullmatch(cmd) and not _SHARD_PRINT.fullmatch(cmd)
 def run_item_gate(driver, item, cwd):
     command, expected = item["testCmd"], item.get("expectedTests")
     mode = item.get("shardMode", "pytest" if "PYTEST_TIMEOUT" in os.environ else "unittest")
-    _req("shardMode" in item or SHARD_COMMAND.fullmatch(command.strip()) or not SHARD_REF.search(command), "ambiguous ci_shard_runner.py invocation requires explicit shardMode")
+    _req("shardMode" in item or not _ambiguous_shard(command), "ambiguous ci_shard_runner.py invocation requires explicit shardMode")
     _check_shard_opts(mode, expected)
     result = driver.run_command(command, cwd=cwd)
     return result, shard_facts(result.stdout, result.exit_code, mode, expected)
+def _traceback_paths(log, node):
+    lines = log.splitlines()
+    location = r"([A-Za-z0-9_./\\-]+\.py):\d+:"
+    # Compact replays contain just an exception location and the FAILED line.
+    if len(lines) == 2 and lines[1].startswith("FAILED "):
+        frame = re.fullmatch(location + r" [\w.]*(?:Error|Exception)", lines[0])
+        return [frame[1]] if frame else []
+
+    # Pytest displays Class.test_name in the heading, preserving the parameter ID.
+    name, bracket, params = node.partition("[")
+    heading = name.replace("::", ".") + bracket + params
+    paths = []
+    in_failures = True  # A clipped log can begin at the test heading.
+    active = found = False
+    for line in lines:
+        if line.startswith("FAILED "):
+            break
+        if line.startswith("==="):
+            in_failures = line.strip("= ") == "FAILURES"
+            active = False
+        if not in_failures:
+            continue
+        title = re.fullmatch(r"_{2,} (.+?) _{2,}", line)
+        if title:
+            active = title[1] == heading
+            if active and found:
+                return []  # Two sections with the same display name are ambiguous.
+            found = found or active
+        elif line.startswith("---"):
+            active = False
+        elif active:
+            frame = re.match(location + r"(?!\s*[\w.]*Warning\b)", line)
+            if frame:
+                paths.append(frame[1])
+    return paths
 def owner_paths(log, items):
     _req(isinstance(items, list), "items must be an array")
     owners = {}
@@ -65,7 +104,8 @@ def owner_paths(log, items):
     nodes = re.findall(r"^FAILED ([^\r\n]+?\.py)::([^\r\n\[]+?(?:\[(?:[^\[\]\r\n]|\[[^\[\]\r\n]*\])*\])?)(?:[ \t]+-[ \t]+[^\r\n]*)?\r?$", log, re.M)
     if len(set(nodes)) != 1:
         return []
-    paths = [nodes[0][0], *re.findall(r"^([A-Za-z0-9_./\\-]+\.py):\d+:", log, re.M)]
+    test_path, node = nodes[0]
+    paths = [test_path, *_traceback_paths(log, node)]
     hits = [owners.get(path.replace("\\", "/"), set()) for path in paths]
     unique = set().union(*(hit for hit in hits if len(hit) == 1))
     return sorted(unique) if len(unique) == 1 else []
@@ -126,7 +166,7 @@ def _manifest_owners(manifest):
     _req(isinstance(rows, list), "owners must be an array")
     return rows
 def _check_shard_cmd(command, shard_mode):
-    _req(shard_mode is not None or SHARD_COMMAND.fullmatch(command.strip()) or not SHARD_REF.search(command), "ambiguous ci_shard_runner.py invocation requires explicit integrationShardMode")
+    _req(shard_mode is not None or not _ambiguous_shard(command), "ambiguous ci_shard_runner.py invocation requires explicit integrationShardMode")
 def _check_item_shard(item):
     cmd, mode, exp = item["selfCheckCmd"], item.get("shardMode"), item.get("expectedTests")
     _check_shard_opts(mode if "shardMode" in item else "unittest", exp)
