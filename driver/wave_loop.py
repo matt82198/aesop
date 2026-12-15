@@ -3068,7 +3068,8 @@ def _resolve_remote_push_urls(repo_path: str, remote_name: Optional[str], driver
     for url in urls:
         try:
             if _is_local_push_url(url):
-                path = url = os.path.abspath(os.path.join(repo_path, url))
+                # On POSIX, link/.. refers to the parent of the link target.
+                path = url = os.path.realpath(os.path.join(repo_path, url), strict=True)
             elif url.lower().startswith("file://"):
                 parts = urlsplit(url)
                 if parts.netloc.lower() not in ("", "localhost") or parts.query or parts.fragment:

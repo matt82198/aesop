@@ -1521,6 +1521,53 @@ class TestFinding2DeliveryStatesAndPushVerify(unittest.TestCase):
                 self.assertIs(result["shipped_repos"][0]["pushed"], False)
                 self.assertEqual(self._err(result), "unverified_local_head")
 
+    def _relative_push_repos(self):
+        tmp = Path(tempfile.mkdtemp(dir=_MODULE_TMP, prefix="push-relative-"))
+        repo, target = tmp / "repo", tmp / "origin"
+        for path in (repo, target):
+            path.mkdir()
+            _init_repo(path)
+        self._git(repo, "remote", "add", "origin", "../origin")
+        return repo, target
+
+    def test_plain_relative_push_url(self):
+        repo, target = self._relative_push_repos()
+        driver = ClaudeCodeDriver()
+        self.assertEqual(
+            wave_loop._resolve_remote_push_urls(str(repo), "origin", driver),
+            (str(target.resolve()),),
+        )
+        self._git(repo, "config", "remote.origin.pushurl", "../missing.git")
+        self.assertEqual(wave_loop._resolve_remote_push_urls(str(repo), "origin", driver), ())
+
+    def test_relative_push_url_with_symlink_before_parent_matches_git(self):
+        import pytest
+
+        if not hasattr(os, "symlink"):
+            pytest.skip("os.symlink is unavailable")
+        repo, target = self._relative_push_repos()
+        try:
+            os.symlink(target, repo / "link", target_is_directory=True)
+        except OSError as exc:
+            pytest.skip(f"Cannot create a directory symlink: {exc}")
+
+        # On POSIX, link/.. reaches the fixture root. Lexical collapse
+        # instead reaches the empty bare repository inside the worktree.
+        self._git(repo, "init", "--bare", "-q", "origin")
+        self._commit(target, "README.md", "init\n", "init")
+        url = "link/../origin"
+        self._git(repo, "config", "remote.origin.pushurl", url)
+        ref = self._git(target, "symbolic-ref", "HEAD")
+        advertised = self._git(repo, "ls-remote", url, ref)
+        driver = ClaudeCodeDriver()
+        urls = wave_loop._resolve_remote_push_urls(str(repo), "origin", driver)
+        self.assertEqual(len(urls), 1)
+        self.assertTrue(os.path.samefile(urls[0], repo / url))
+        self.assertEqual(
+            wave_loop._remote_ref_oids(str(repo), urls, ref, driver),
+            (advertised.split()[0],) if advertised else None,
+        )
+
     def test_no_changes_rejects_push_urls_sharing_the_source_repository(self):
         tmp, repo, bare, sd, rr, initial, branch = self._fixture("push-self-")
         self._git(repo, "config", "push.default", "current")
