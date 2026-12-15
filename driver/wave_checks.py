@@ -102,7 +102,8 @@ def owner_paths(log, items):
             owners.setdefault(path.replace("\\", "/"), set()).add(item["slug"])
     # Bound attribution to one failing node, the scope proved by the replay.
     nodes = re.findall(r"^FAILED ([^\r\n]+?\.py)::([^\r\n\[]+?(?:\[(?:[^\[\]\r\n]|\[[^\[\]\r\n]*\])*\])?)(?:[ \t]+-[ \t]+[^\r\n]*)?\r?$", log, re.M)
-    if len(set(nodes)) != 1:
+    failed_count = len(re.findall(r"^FAILED(?=\s|$)", log, re.M))
+    if len(nodes) != failed_count or len(set(nodes)) != 1:
         return []
     test_path, node = nodes[0]
     paths = [test_path, *_traceback_paths(log, node)]
@@ -122,7 +123,11 @@ def git_facts(repo, base, head):
     _req(git_output(repo, "cat-file", "-t", head).strip() == b"commit" and git_output(repo, "rev-parse", "--verify", f"{head}^{{commit}}").decode("ascii").strip() == head, "head must identify a commit")
     headers = git_output(repo, "cat-file", "-p", head).partition(b"\n\n")[0]
     parents = re.findall(rb"^parent ([0-9a-f]+)$", headers, re.M)
-    names = git_output(repo, "diff", "--no-renames", "--ignore-submodules=none", "--name-only", "-z", parents[0].decode("ascii"), head) if parents else git_output(repo, "ls-tree", "-r", "--name-only", "-z", head)
+    if parents:
+        names = git_output(repo, "diff", "--no-relative", "--no-renames", "--ignore-submodules=none",
+                           "--name-only", "-z", parents[0].decode("ascii"), head)
+    else:
+        names = git_output(repo, "ls-tree", "--full-tree", "-r", "--name-only", "-z", head)
     count = None
     if base is not None:
         _req(git_output(repo, "cat-file", "-t", base).strip() == b"commit" and git_output(repo, "rev-parse", "--verify", f"{base}^{{commit}}").decode("ascii").strip() == base, "base must identify a commit")

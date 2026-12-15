@@ -104,6 +104,11 @@ class WaveChecksTests(unittest.TestCase):
         log = "src/lib.py:7: ValueError\nFAILED tests/common.py::test_value"
         items = [{"slug": "a", "ownsFiles": ["src/lib.py", "tests/common.py"]}, {"slug": "b", "ownsFiles": ["tests/common.py"]}]
         self.assertEqual((owner_paths(log, items), owner_paths(log.splitlines()[-1], items), owner_paths(log + "\nFAILED tests/other.py::test_two", items)), (["a"], [], []))
+    def test_owner_paths_rejects_unparsed_failed_record(self):
+        items = [{"slug": "a", "ownsFiles": ["tests/test_value.py"]}]
+        failure = "FAILED tests/test_value.py::test_value"
+        self.assertEqual(owner_paths(f"{failure}\n{failure}", items), ["a"])
+        self.assertEqual(owner_paths(f"{failure}\nFAILED tests/test_parse.py::test_parse[[]", items), [])
     def test_owner_paths_ignores_unrelated_stderr_warning(self):
         items = [{"slug": "other", "ownsFiles": ["src/other.py"]}]
         failure = "FAILED tests/common.py::test_value - AssertionError"
@@ -254,6 +259,27 @@ class WaveChecksTests(unittest.TestCase):
         items = [{"slug": "a", "ownsFiles": ["src/lib.py", "tests/common.py"]}, {"slug": "b", "ownsFiles": ["tests/common.py"]}]
         two = "src/lib.py:7: ValueError\nFAILED tests/common.py::test_value[case - one] - AssertionError: [1] != [2]\nFAILED tests/common.py::test_value[case - two] - AssertionError: [1] != [2]"
         self.assertEqual((owner_paths(two, items), owner_paths("src/lib.py:7: ValueError\nFAILED tests/common.py::test_value[case one] - AssertionError", items)), ([], ["a"]))
+    def test_git_facts_counts_whole_repo_from_subdirectory(self):
+        self._init_repo(self.repo)
+        self._git(self.repo, "config", "diff.relative", "true")
+        subdir = self.repo / "left"
+        files = [subdir / "one.txt", self.repo / "right" / "two.txt"]
+        for path in files:
+            path.parent.mkdir()
+            path.write_text("initial\n", encoding="utf-8")
+        self._git(self.repo, "add", "left", "right")
+        self._git(self.repo, "commit", "--amend", "--no-edit")
+        root = self._git(self.repo, "rev-parse", "HEAD")
+        files[1].write_text("outside\n", encoding="utf-8")
+        self._git(self.repo, "commit", "-am", "change only right")
+        for path in files:
+            path.write_text("updated\n", encoding="utf-8")
+        self._git(self.repo, "commit", "-am", "change both directories")
+        head = self._git(self.repo, "rev-parse", "HEAD")
+        initial = git_facts(subdir, None, root)
+        later = git_facts(subdir, root, head)
+        self.assertEqual((initial["fileCount"], later["fileCount"]), (2, 2))
+        self.assertEqual((later["newCommitCount"], later["oneCommit"]), (2, False))
     def test_git_facts_counts_gitlink_update_when_diff_ignores_submodules(self):
         initial = self._init_repo(self.repo)
         self._git(self.repo, "update-index", "--add", "--cacheinfo", f"160000,{initial},module")
