@@ -55,7 +55,7 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 # Import core modules
-from wave_loop import run_wave
+from wave_loop import run_wave, _PUSHED_STATES
 from agent_driver import AgentDriver
 
 # Tracker writes go through the event-sourced WriteAPI (F-01); repo root must be importable.
@@ -721,6 +721,19 @@ def _norm_repo_keys(raw_repo: Any) -> Tuple[Optional[Set[str]], Optional[str]]:
     except (OSError, ValueError, RuntimeError) as exc: return None, f"invalid_repo_path:{exc}"
 
 
+def _sha_in_field(rec: Dict[str, Any], field: str, sha: str) -> bool:
+    vals = rec.get(field)
+    return isinstance(vals, (list, tuple, set)) and sha in vals
+
+
+def _repo_ship_confirmed(repo: Dict[str, Any]) -> bool:
+    return repo.get("pushed") is True or (
+        "pushed" not in repo
+        and repo.get("committed") is False
+        and repo.get("no_changes") is True
+    )
+
+
 def _match_item_repo_ship(
     item: Optional[Dict[str, Any]], built: Dict[str, Any], wave_result: Dict[str, Any],
 ) -> Tuple[bool, Optional[str]]:
@@ -732,8 +745,52 @@ def _match_item_repo_ship(
     if kerr or not target_keys: return False, kerr or "invalid_repo_path"
     matches = [rec for rec in repos if (rkeys := _norm_repo_keys(rec.get("repo"))[0]) and (rkeys & target_keys)]
     if not matches: return False, "missing_shipped_repo_result"
+    slug = built.get("slug")
+    shipped_slugs = {(s.get("slug") if isinstance(s, dict) else s) for s in (wave_result.get("shipped") or [])}
+    is_pushed = built.get("delivery_state") in _PUSHED_STATES
+    is_committed = built.get("delivery_state") == "COMMITTED"
+    commit_sha = built.get("commit_sha")
+    can_verify_sha = (
+        (is_pushed or is_committed)
+        and isinstance(commit_sha, str) and bool(commit_sha)
+        and isinstance(slug, str) and bool(slug) and slug in shipped_slugs
+        and not wave_result.get("aborted")
+    )
+    sha_rejected = can_verify_sha and any(
+        _sha_in_field(rec, "failed_shas", commit_sha) or _sha_in_field(rec, "deferred_shas", commit_sha)
+        for rec in matches
+    )
+    has_verified_sha = (
+        can_verify_sha
+        and not sha_rejected
+        and any(_sha_in_field(rec, "verified_shas", commit_sha) for rec in matches)
+    )
     err = next((str(rec["error"]) for rec in matches if rec.get("error")), None)
-    return (False, err) if err else ((True, None) if all((rec.get("committed") is True) or (rec.get("no_changes") is True) for rec in matches) else (False, "repo_not_committed"))
+    has_unpushed = any(rec.get("pushed") is False for rec in matches)
+    if err or has_unpushed:
+        if is_pushed and has_verified_sha:
+            return True, None
+        return (False, err) if err else (False, "repository_not_pushed")
+    if is_committed:
+        return (True, None) if has_verified_sha else (False, "committed_not_verified")
+    if is_pushed:
+        has_non_error_sha = has_verified_sha or (
+            can_verify_sha
+            and not sha_rejected
+            and any(
+                "verified_shas" not in rec
+                and rec.get("pushed") is True
+                and isinstance(rec.get("sha"), str)
+                and rec.get("sha") == commit_sha
+                for rec in matches
+            )
+        )
+        return (True, None) if has_non_error_sha else (False, "resumed_pushed_not_verified")
+    if any(rec.get("committed") is not True and rec.get("no_changes") is not True for rec in matches):
+        return False, "repo_not_committed"
+    if not all(_repo_ship_confirmed(rec) for rec in matches):
+        return False, "repository_not_pushed"
+    return True, None
 
 
 def _is_verified_build(b: Any) -> bool:
@@ -774,7 +831,7 @@ def _build_items_shipped(
     """
     built_by_slug = _index_builds(wave_result)
     # Keep every item per slug: a shared slug across repos must not let the last selected item
-    # decide the repo filter. A slug ships if ANY of its items has committed repo evidence.
+    # decide the repo filter. A slug ships if ANY of its items has confirmed shipment.
     items_by_slug: Dict[Any, List[Optional[Dict[str, Any]]]] = {}
     for it in (selected_items or []):
         if isinstance(it, dict) and it.get("slug"):
@@ -922,6 +979,41 @@ def _phase_process_wave_result(
     return items_shipped, shipped_slugs, blocked_lane, orchestrator_gate
 
 
+def _shipping_error(wave_result):
+    for repo in wave_result.get("shipped_repos") or []:
+        if repo.get("error"):
+            return repo["error"]
+        if not _repo_ship_confirmed(repo):
+            return "repository_not_pushed"
+    return None
+
+
+def _shipped_sha(wave_result, ok_slugs, ok_keys=None):
+    if not ok_slugs:
+        return None
+    # The matcher confirmed these builds by commit, even on partial recovery.
+    # A repository's tip may belong to a different item.
+    for item in wave_result.get("built") or []:
+        if (isinstance(item, dict) and item.get("slug") in ok_slugs and item.get("verified")
+                and (item.get("delivery_state") in _PUSHED_STATES or item.get("delivery_state") == "COMMITTED")
+                and item.get("commit_sha")):
+            return item["commit_sha"]
+    for repo in wave_result.get("shipped_repos") or []:
+        if not isinstance(repo, dict):
+            continue
+        if ok_keys is not None and not ((_norm_repo_keys(repo.get("repo"))[0] or set()) & ok_keys):
+            continue
+        sha = repo.get("sha")
+        if (not sha or _sha_in_field(repo, "failed_shas", sha) or _sha_in_field(repo, "deferred_shas", sha)
+                or ("verified_shas" in repo and not _sha_in_field(repo, "verified_shas", sha))):
+            continue
+        # A no-changes result can succeed without proving a repository SHA was pushed.
+        if (not repo.get("error") and repo.get("pushed") is True
+                and repo.get("delivery_state", "PUSHED") in _PUSHED_STATES):
+            return sha
+    return None
+
+
 def _phase_update_tracker_and_derive_success(
     tracker_path: str,
     wave_id: str,
@@ -980,7 +1072,8 @@ def _phase_update_tracker_and_derive_success(
             tracker_write_error = f"tracker_update_exception: {te}"
 
     tracker_update_error = tracker_write_error or ("ambiguous_duplicate_slug" if dup_slugs else ("unmapped_slugs" if tracker_unmapped else None))
-    wave_ok = bool(wave_result.get("preflight_ok")) and not wave_result.get("aborted")
+    wave_ok = (bool(wave_result.get("preflight_ok")) and not wave_result.get("aborted")
+               and not _shipping_error(wave_result))
     all_verified = bool(items_shipped) and all(i.get("verified") for i in items_shipped)
 
     return tracker_update_attempted, tracker_update_error, wave_ok, all_verified, tracker_unmapped, tracker_write_error
@@ -1119,7 +1212,7 @@ def _phase_run_wave_and_process(
         ok_slugs.update(o["slug"] for o in item_outcomes
                         if o["reason"] == "ambiguous_duplicate_slug" and o["slug"] in shipped_slugs)
         ok_keys: Set[str] = set().union(*[(_norm_repo_keys(it.get("repo"))[0] or set()) if it.get("repo") not in (None, "", ".") else {".", str(REPO), str(REPO.resolve())} for it in selected_items if it.get("slug") in ok_slugs])
-        sha = next((r.get("sha") for r in (wave_result.get("shipped_repos") or []) if isinstance(r, dict) and r.get("sha") and not r.get("error") and ((_norm_repo_keys(r.get("repo"))[0] or set()) & ok_keys)), None)
+        sha = _shipped_sha(wave_result, ok_slugs, ok_keys)
         branch = None  # run_wave ships on the current branch; scheduler does not switch branches
 
         return emit_report(
@@ -1130,6 +1223,7 @@ def _phase_run_wave_and_process(
             items_failed_build=failed_build_ids if failed_build_ids else None,
             branch=branch,
             sha=sha,
+            error=_shipping_error(wave_result),
             tracker_update_attempted=tracker_update_attempted,
             tracker_update_error=tracker_update_error,
             tracker_unmapped_slugs=tracker_unmapped if tracker_unmapped else None,

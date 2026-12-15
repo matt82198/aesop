@@ -22,6 +22,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 _SHELL_OPERATOR_RE = re.compile(r"[|&;<>`]|\$\(")
 
@@ -70,6 +71,18 @@ _FIXTURE_REPO_B = None
 _INITIAL_SHAS = {}
 
 
+def _git_isolated_env():
+    """Keep inherited Git overrides from redirecting commands outside the fixture."""
+    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+
+def _git(cwd: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", *args], cwd=str(cwd), env=_git_isolated_env(),
+        capture_output=True, encoding="utf-8", errors="replace", check=True,
+    ).stdout.strip()
+
+
 def _init_repo(repo_path: Path, repo_name: str) -> None:
     """Initialize a git repo with proper git config scoped to subprocess.
 
@@ -85,12 +98,16 @@ def _init_repo(repo_path: Path, repo_name: str) -> None:
     # so the shell=True forms silently broke the initial commit on Windows
     # (unborn HEAD -> later fixture resets ran against garbage).
     # check=True: a fixture that fails to build must fail LOUD at setup.
-    subprocess.run(["git", "init"], cwd=str(repo_path), capture_output=True, check=True)
-    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(repo_path), capture_output=True, check=True)
-    subprocess.run(["git", "config", "user.name", "Test User"], cwd=str(repo_path), capture_output=True, check=True)
+    _git(repo_path, "init")
+    _git(repo_path, "config", "user.email", "test@example.com")
+    _git(repo_path, "config", "user.name", "Test User")
     (repo_path / "README.md").write_text(f"Fixture {repo_name}\n")
-    subprocess.run(["git", "add", "README.md"], cwd=str(repo_path), capture_output=True, check=True)
-    subprocess.run(["git", "commit", "-m", "Initial commit"], cwd=str(repo_path), capture_output=True, check=True)
+    _git(repo_path, "add", "README.md")
+    _git(repo_path, "commit", "-m", "Initial commit")
+    bare = repo_path.parent / f"{repo_path.name}-origin.git"
+    _git(repo_path.parent, "init", "--bare", "-q", str(bare))
+    _git(repo_path, "remote", "add", "origin", str(bare))
+    _git(repo_path, "push", "-u", "origin", "HEAD")
 
 
 def setUpModule():
@@ -113,10 +130,7 @@ def setUpModule():
     # committed, and a later identical write then fails `git commit` with
     # "nothing to commit" (the intermittent shipped=1 CI failure).
     for repo in (_FIXTURE_REPO_A, _FIXTURE_REPO_B):
-        sha = subprocess.run(
-            ["git", "rev-parse", "HEAD"], cwd=str(repo),
-            capture_output=True, text=True, check=True,
-        ).stdout.strip()
+        sha = _git(repo, "rev-parse", "HEAD")
         # Fail LOUD if the pin is not a real sha: `git rev-parse HEAD` on an
         # unborn HEAD echoes the literal string "HEAD", which silently turned
         # the setUp reset back into drifting-HEAD behavior.
@@ -289,17 +303,32 @@ class TestPerRepoShip(unittest.TestCase):
         for repo_path in [_FIXTURE_REPO_A, _FIXTURE_REPO_B]:
             # Reset to the PINNED initial commit (not HEAD — HEAD drifts as
             # tests commit; see setUpModule). List-form: fixtures never shell.
-            subprocess.run(
-                ["git", "reset", "--hard", _INITIAL_SHAS[str(repo_path)]],
-                cwd=str(repo_path),
-                capture_output=True,
-            )
-            # Clean up any extra files
-            subprocess.run(
-                ["git", "clean", "-fd"],
-                cwd=str(repo_path),
-                capture_output=True,
-            )
+            _git(repo_path, "reset", "--hard", _INITIAL_SHAS[str(repo_path)])
+            _git(repo_path, "clean", "-fd")
+            _git(repo_path, "push", "--force", "origin", "HEAD")
+
+    def test_fixture_reset_ignores_inherited_git_env(self):
+        """Reset both worktrees and their bare origins despite bogus Git paths."""
+        repos = (_FIXTURE_REPO_A, _FIXTURE_REPO_B)
+        for repo in repos:
+            _git(repo, "commit", "--allow-empty", "-m", "Advance fixture")
+            _git(repo, "push", "origin", "HEAD")
+            (repo / "untracked.txt").write_text("leftover\n", encoding="utf-8")
+
+        bogus = Path(_MODULE_TMP) / "missing"
+        with mock.patch.dict(os.environ, {
+            "GIT_DIR": str(bogus / ".git"),
+            "GIT_WORK_TREE": str(bogus),
+            "GIT_INDEX_FILE": str(bogus / "index"),
+        }):
+            self.setUp()
+
+        for repo in repos:
+            initial = _INITIAL_SHAS[str(repo)]
+            bare = Path(_git(repo, "remote", "get-url", "origin"))
+            self.assertEqual(_git(repo, "rev-parse", "HEAD"), initial)
+            self.assertEqual(_git(bare, "rev-parse", "HEAD"), initial)
+            self.assertFalse((repo / "untracked.txt").exists())
 
     def test_two_repo_manifest_two_commits(self):
         """Two verified items in different repos produce TWO separate commits."""
@@ -329,7 +358,8 @@ class TestPerRepoShip(unittest.TestCase):
         # Prepare git config for ship.
         git_config = {"expectTopLevel": str(_FIXTURE_REPO_A)}
 
-        result = run_wave(driver, manifest, git=git_config)
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as state_dir:
+            result = run_wave(driver, manifest, state_dir=state_dir, git=git_config)
 
         # Wave should complete successfully.
         self.assertTrue(result["preflight_ok"])
@@ -416,7 +446,8 @@ class TestPerRepoShip(unittest.TestCase):
         # Prepare git config for ship.
         git_config = {"expectTopLevel": str(_FIXTURE_REPO_A)}
 
-        result = run_wave(driver, manifest, git=git_config)
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as state_dir:
+            result = run_wave(driver, manifest, state_dir=state_dir, git=git_config)
 
         # Wave should complete successfully.
         self.assertTrue(result["preflight_ok"])
@@ -472,7 +503,8 @@ class TestPerRepoShip(unittest.TestCase):
 
         git_config = {"expectTopLevel": str(_FIXTURE_REPO_A)}
 
-        result = run_wave(driver, manifest, git=git_config)
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as state_dir:
+            result = run_wave(driver, manifest, state_dir=state_dir, git=git_config)
 
         # Wave should complete (preflight OK, items verified).
         self.assertTrue(result["preflight_ok"])
@@ -540,7 +572,8 @@ class TestPerRepoShip(unittest.TestCase):
         }
 
         git_config = {"expectTopLevel": str(_FIXTURE_REPO_A)}
-        result = run_wave(driver, manifest, git=git_config)
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as state_dir:
+            result = run_wave(driver, manifest, state_dir=state_dir, git=git_config)
 
         # Wave should complete.
         self.assertTrue(result["preflight_ok"])
@@ -572,7 +605,8 @@ class TestPerRepoShip(unittest.TestCase):
         # Git config specifies the repo to use as default.
         git_config = {"expectTopLevel": str(_FIXTURE_REPO_A)}
 
-        result = run_wave(driver, manifest, git=git_config)
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as state_dir:
+            result = run_wave(driver, manifest, state_dir=state_dir, git=git_config)
 
         # Wave should complete successfully.
         self.assertTrue(result["preflight_ok"])
@@ -661,7 +695,8 @@ class TestPerRepoShip(unittest.TestCase):
         }
 
         git_config = {"expectTopLevel": str(_FIXTURE_REPO_A)}
-        result = run_wave(driver, manifest, git=git_config)
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as state_dir:
+            result = run_wave(driver, manifest, state_dir=state_dir, git=git_config)
 
         # Wave should complete (preflight OK, item verified, but ship fails on add).
         self.assertTrue(result["preflight_ok"])

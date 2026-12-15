@@ -770,7 +770,7 @@ class TestReportRealWaveShape(unittest.TestCase):
             "built": [{"slug": "item-a", "dispatched": True, "verified": True,
                        "testExit": 0, "verificationTier": 2, "filesWritten": ["f.py"]}],
             "shipped": ["item-a"],
-            "shipped_repos": [{"repo": str(ws.REPO), "committed": True, "sha": "abc123"}],
+            "shipped_repos": [{"repo": str(ws.REPO), "committed": True, "pushed": True, "sha": "abc123"}],
         }
         with tempfile.TemporaryDirectory() as td:
             tracker = Path(td) / "tracker.json"
@@ -848,7 +848,7 @@ class TestReportRound2Fixes(unittest.TestCase):
     def test_unbuilt_shipped_slug_honest_unknowns(self):
         import wave_scheduler as ws
         shape = {"preflight_ok": True, "aborted": False, "built": [],
-                 "shipped": ["item-a"], "shipped_repos": [{"repo": str(ws.REPO), "committed": True, "sha": "s"}]}
+                 "shipped": ["item-a"], "shipped_repos": [{"repo": str(ws.REPO), "committed": True, "pushed": True, "sha": "s"}]}
         with tempfile.TemporaryDirectory() as td:
             r = self._run(td, shape)
         self.assertEqual((r["items_shipped"], bool(r.get("tracker_update_attempted")), r["success"]), ([], False, False))
@@ -858,7 +858,7 @@ class TestReportRound2Fixes(unittest.TestCase):
         import wave_scheduler as ws
         shape = {"preflight_ok": True, "aborted": False,
                  "built": [{"slug": "item-a", "verified": False, "testExit": 1, "verificationTier": 2}],
-                 "shipped": ["item-a"], "shipped_repos": [{"repo": str(ws.REPO), "committed": True, "sha": "s"}]}
+                 "shipped": ["item-a"], "shipped_repos": [{"repo": str(ws.REPO), "committed": True, "pushed": True, "sha": "s"}]}
         with tempfile.TemporaryDirectory() as td:
             r = self._run(td, shape)
         self.assertEqual((r["items_shipped"], bool(r.get("tracker_update_attempted")), r["success"]), ([], False, False))
@@ -868,7 +868,7 @@ class TestReportRound2Fixes(unittest.TestCase):
         import wave_scheduler as ws
         shape = {"preflight_ok": True, "aborted": False,
                  "built": [{"slug": "item-a", "verified": True, "testExit": 0, "verificationTier": 2}],
-                 "shipped": ["item-a"], "shipped_repos": [{"repo": str(ws.REPO), "committed": True, "sha": "s"}]}
+                 "shipped": ["item-a"], "shipped_repos": [{"repo": str(ws.REPO), "committed": True, "pushed": True, "sha": "s"}]}
         with tempfile.TemporaryDirectory() as td:
             tracker = self._tracker(td)
             orig_run, orig_emit = ws.run_wave, ws.emit_report
@@ -954,7 +954,11 @@ class TestWaveSchedulerOutcomeReconciliation(unittest.TestCase):
         def run_command(self, command: str, cwd=None, shell=None) -> CommandResult:
             cmd = command.strip()
             if cmd == "git rev-parse --show-toplevel": return CommandResult(exit_code=0, stdout=str(Path(REPO).resolve()))
-            if cmd == "git rev-parse HEAD": return CommandResult(exit_code=0, stdout="a" * 40)
+            if cmd == "git rev-parse HEAD" or cmd.startswith("git rev-parse --verify"): return CommandResult(exit_code=0, stdout="a" * 40)
+            if cmd == "git symbolic-ref --quiet HEAD": return CommandResult(exit_code=0, stdout="refs/heads/main\n")
+            if cmd == "git config --list -z": return CommandResult(exit_code=0, stdout="remote.origin.url\nhttps://example.invalid/repo.git\0branch.main.remote\norigin\0branch.main.merge\nrefs/heads/main\0")
+            if cmd.startswith("git remote get-url --push --all"): return CommandResult(exit_code=0, stdout="https://example.invalid/repo.git\n")
+            if cmd.startswith("git ls-remote"): return CommandResult(exit_code=0, stdout=f"{'a' * 40}\trefs/heads/main\n")
             if cmd.startswith("git commit"): return CommandResult(exit_code=self.commit_exit, stdout="COMMIT", stderr="err" if self.commit_exit else "")
             if cmd.startswith("git push"): return CommandResult(exit_code=self.push_exit, stdout="PUSH", stderr="err" if self.push_exit else "")
             if cmd.startswith("git"): return CommandResult(exit_code=0, stdout="OK")
@@ -975,7 +979,7 @@ class TestWaveSchedulerOutcomeReconciliation(unittest.TestCase):
         build = {"slug": "feat/ok", "verified": True, "testExit": 0, "gate_exception": True}
         wave = {"preflight_ok": True, "aborted": False, "built": [build],
                 "shipped": ["feat/ok"],
-                "shipped_repos": [{"repo": str(REPO), "committed": True, "sha": "a" * 40}]}
+                "shipped_repos": [{"repo": str(REPO), "committed": True, "pushed": True, "sha": "a" * 40}]}
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             tracker = self._tracker(td, [self._item("id-ok", "feat/ok", "ok.py", td)])
             with patch.object(ws, "run_wave", return_value=wave):
@@ -989,6 +993,32 @@ class TestWaveSchedulerOutcomeReconciliation(unittest.TestCase):
                              (False, False, "verify", "exact_gate_exception"))
             self.assertEqual(json.loads(tracker.read_text(encoding="utf-8"))["items"][0]["status"],
                              "todo")
+
+    def test_committed_item_requires_remote_verification_to_advance_tracker(self):
+        from unittest.mock import patch
+        import wave_scheduler as ws
+        sha = "a" * 40
+        committed = {"delivery_state": "COMMITTED", "commit_sha": sha}
+        for label, delivery, evidence, expected in (
+            ("other_sha", committed, {"committed": True, "verified_shas": ["b" * 40]}, "todo"),
+            ("failed", committed, {"no_changes": True, "verified_shas": [sha], "failed_shas": [sha]}, "todo"),
+            ("repo_sha_only", committed, {"committed": True, "sha": sha}, "todo"),
+            ("verified", committed, {"committed": True, "verified_shas": [sha]}, "in_progress"),
+            ("legacy", {}, {"no_changes": True}, "in_progress"),
+        ):
+            with self.subTest(label), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+                tracker = self._tracker(td, [self._item("id-ok", "feat/ok", "ok.py", td)])
+                wave = {
+                    "preflight_ok": True, "aborted": False, "shipped": ["feat/ok"],
+                    "built": [{"slug": "feat/ok", "verified": True, "testExit": 0, **delivery}],
+                    "shipped_repos": [{"repo": str(REPO), "pushed": True, **evidence}],
+                }
+                with patch.object(ws, "run_wave", return_value=wave):
+                    rep = ws.run_wave_scheduler(
+                        tracker_path=str(tracker), max_items=1, dry_run=False,
+                        driver=self._ScriptedDriver(), state_dir=Path(td) / "st")
+                self.assertEqual(json.loads(tracker.read_text(encoding="utf-8"))["items"][0]["status"], expected)
+                self.assertEqual(rep["item_outcomes"][0]["shipped"], expected == "in_progress")
 
     def test_failed_gate_exit_without_fake_green_is_reported(self):
         import wave_scheduler as ws
@@ -1013,7 +1043,7 @@ class TestWaveSchedulerOutcomeReconciliation(unittest.TestCase):
         for builds in ([failed, passed], [passed, failed], [passed]):
             with self.subTest(exits=[b["testExit"] for b in builds]):
                 wave = {"built": builds, "shipped": [slug],
-                        "shipped_repos": [{"repo": i["repo"], "committed": True} for i in items]}
+                        "shipped_repos": [{"repo": i["repo"], "committed": True, "pushed": True} for i in items]}
                 shipped, slugs = ws._build_items_shipped(wave, "fake", items)
                 if len(builds) > 1:
                     self.assertEqual((shipped, slugs), ([], []))
@@ -1033,7 +1063,7 @@ class TestWaveSchedulerOutcomeReconciliation(unittest.TestCase):
         item = {"id": "id-a", "slug": "feat/shared", "repo": "."}
         build = {"slug": item["slug"], "verified": True, "testExit": 0}
         wave = {"built": [build, build], "shipped": [item["slug"]],
-                "shipped_repos": [{"repo": ".", "committed": True}]}
+                "shipped_repos": [{"repo": ".", "committed": True, "pushed": True}]}
         self.assertEqual(ws._build_items_shipped(wave, "fake", [item]), ([], []))
         row, = ws._reconcile_selected_items([item], {}, wave, [], [], None, [], True)
         self.assertEqual((row["reason"], row["verified"], row["testExit"], row["shipped"]),
@@ -1070,7 +1100,7 @@ class TestWaveSchedulerOutcomeReconciliation(unittest.TestCase):
             finally: ws.build_wave_manifest, ws.run_wave = orig_b, orig_r
             self.assertEqual((called["n"], r_all["success"], r_all["outcome"], r_all["items_selected"], r_all["item_outcomes"][0]["stage"]), (0, False, "FAILED", ["id-1"], "manifest_build"))
             ws.build_wave_manifest = _fail_one
-            ws.run_wave = lambda **k: {"preflight_ok": True, "aborted": False, "built": [{"slug": "feat/one", "verified": True, "testExit": 0}], "shipped": ["feat/one"], "shipped_repos": [{"repo": str(REPO), "committed": True, "sha": "abc"}]}
+            ws.run_wave = lambda **k: {"preflight_ok": True, "aborted": False, "built": [{"slug": "feat/one", "verified": True, "testExit": 0}], "shipped": ["feat/one"], "shipped_repos": [{"repo": str(REPO), "committed": True, "pushed": True, "sha": "abc"}]}
             try: r_part = ws.run_wave_scheduler(tracker_path=str(self._tracker(d2, [self._item("id-1", "feat/one", "one.py", d2), self._item("id-2", "feat/two", "two.py", d2)])), max_items=2, dry_run=False, driver=self._ScriptedDriver(), state_dir=d2 / "st")
             finally: ws.build_wave_manifest, ws.run_wave = orig_b, orig_r
             by_id = {r["id"]: r for r in r_part["item_outcomes"]}
@@ -1086,7 +1116,7 @@ class TestWaveSchedulerOutcomeReconciliation(unittest.TestCase):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             d1, d2 = Path(td) / "d1", Path(td) / "d2"; d1.mkdir(); d2.mkdir()
             orig_r, orig_w = ws.run_wave, ws._write_tracker_status_atomic
-            ws.run_wave = lambda **k: {"preflight_ok": True, "aborted": False, "built": [{"slug": "feat/def", "verified": True, "testExit": 0}, {"slug": "feat/b", "verified": True, "testExit": 0}], "shipped": ["feat/def", "feat/b"], "shipped_repos": [{"repo": str(REPO), "committed": True, "error": "git_push_failed"}, {"repo": str(d2), "committed": True, "sha": "b2"}]}
+            ws.run_wave = lambda **k: {"preflight_ok": True, "aborted": False, "built": [{"slug": "feat/def", "verified": True, "testExit": 0}, {"slug": "feat/b", "verified": True, "testExit": 0}], "shipped": ["feat/def", "feat/b"], "shipped_repos": [{"repo": str(REPO), "committed": True, "error": "git_push_failed"}, {"repo": str(d2), "committed": True, "pushed": True, "sha": "b2"}]}
             try: rm = ws.run_wave_scheduler(tracker_path=str(self._tracker(d1, [self._item("id-m1", "feat/def", "a.py", d1), {**self._item("id-m2", "feat/b", "b.py", d1), "repo": str(d2)}])), max_items=2, dry_run=False, driver=self._ScriptedDriver(), state_dir=d1 / "st")
             finally: ws.run_wave = orig_r
             by_id = {r["id"]: r for r in rm["item_outcomes"]}
@@ -1095,7 +1125,7 @@ class TestWaveSchedulerOutcomeReconciliation(unittest.TestCase):
             try: rnr = ws.run_wave_scheduler(tracker_path=str(self._tracker(d2, [self._item("id-nr", "feat/nr", "nr.py", d2)])), max_items=1, dry_run=False, driver=self._ScriptedDriver(), state_dir=d2 / "st")
             finally: ws.run_wave = orig_r
             self.assertEqual((rnr["success"], rnr["outcome"], rnr["items_shipped"], rnr["item_outcomes"][0]["reason"]), (False, "FAILED", [], "missing_shipped_repo_result"))
-            ws._write_tracker_status_atomic, ws.run_wave = (lambda *a, **k: (False, "tracker_conflict")), lambda **k: {"preflight_ok": True, "aborted": False, "built": [{"slug": "feat/tr", "verified": True, "testExit": 0}], "shipped": ["feat/tr"], "shipped_repos": [{"repo": str(REPO), "committed": True, "sha": "trksha1"}]}
+            ws._write_tracker_status_atomic, ws.run_wave = (lambda *a, **k: (False, "tracker_conflict")), lambda **k: {"preflight_ok": True, "aborted": False, "built": [{"slug": "feat/tr", "verified": True, "testExit": 0}], "shipped": ["feat/tr"], "shipped_repos": [{"repo": str(REPO), "committed": True, "pushed": True, "sha": "trksha1"}]}
             try: rt = ws.run_wave_scheduler(tracker_path=str(self._tracker(td, [self._item("id-t", "feat/tr", "tr.py", td)])), max_items=1, dry_run=False, driver=self._ScriptedDriver(), state_dir=Path(td) / "st2")
             finally: ws._write_tracker_status_atomic, ws.run_wave = orig_w, orig_r
             self.assertEqual((rt["success"], rt["outcome"], rt["item_outcomes"][0]["stage"], rt["item_outcomes"][0]["tracker_status"], rt["sha"]), (False, "FAILED", "tracker", "update_failed", "trksha1"))
@@ -1115,7 +1145,7 @@ class TestWaveSchedulerOutcomeReconciliation(unittest.TestCase):
             blk_rec = ws._reconcile_selected_items([{"id": "id-b", "slug": "feat/blk"}], {}, {"preflight_ok": True, "built": [{"slug": "feat/blk", "verified": True, "testExit": 0}]}, [], [{"slug": "feat/blk", "reason": "flagged"}], None, [], True)[0]
             self.assertEqual((r0["success"], r0["outcome"], r0["item_outcomes"], r1["success"], r1["outcome"]), (True, "NO_WORK", [], False, "FAILED"))
             self.assertEqual((r2["success"], r2["outcome"], r2["item_outcomes"][0]["outcome"], r2["item_outcomes"][0]["tracker_status"], blk_rec["outcome"], blk_rec["verified"], blk_rec["testExit"]), (False, "BLOCKED", "BLOCKED", "blocked", "BLOCKED", True, 0))
-            orig_r = ws.run_wave; ws.run_wave = lambda **k: {"preflight_ok": True, "aborted": False, "built": [{"slug": "feat/dup", "verified": True, "testExit": 0}], "shipped": ["feat/dup"], "shipped_repos": [{"repo": str(REPO), "committed": True, "sha": "dupsha"}]}
+            orig_r = ws.run_wave; ws.run_wave = lambda **k: {"preflight_ok": True, "aborted": False, "built": [{"slug": "feat/dup", "verified": True, "testExit": 0}], "shipped": ["feat/dup"], "shipped_repos": [{"repo": str(REPO), "committed": True, "pushed": True, "sha": "dupsha"}]}
             try: r_dup = ws.run_wave_scheduler(tracker_path=str(tr_dup := self._tracker(td, [self._item("id-d1", "feat/dup", "d1.py", td), self._item("id-d2", "feat/dup", "d2.py", td)])), max_items=2, dry_run=False, driver=self._ScriptedDriver(), state_dir=Path(td) / "stdup")
             finally: ws.run_wave = orig_r
             self.assertEqual((r_dup["outcome"], r_dup.get("tracker_update_error"), r_dup["sha"], len(r_dup["item_outcomes"]), r_dup["item_outcomes"][0]["outcome"], r_dup["item_outcomes"][0]["stage"], r_dup["item_outcomes"][0]["reason"], r_dup["item_outcomes"][0]["tracker_status"], json.loads(Path(tr_dup).read_text(encoding="utf-8"))["items"][0]["status"]), ("FAILED", "ambiguous_duplicate_slug", "dupsha", 2, "FAILED", "tracker", "ambiguous_duplicate_slug", "unmapped", "todo"))
@@ -1125,11 +1155,11 @@ class TestWaveSchedulerOutcomeReconciliation(unittest.TestCase):
         rows = [
             ("cross_repo", lambda td: {"preflight_ok": True, "aborted": False, "built": [{"slug": "feat/ok", "verified": True, "testExit": 0}], "shipped": ["feat/ok"], "shipped_repos": [{"repo": str(Path(td) / "other_repo"), "committed": True, "sha": "bad"}]}, False, ("FAILED", "git_ship", "missing_shipped_repo_result", False, "todo", "FAILED", "todo", 0)),
             ("cwd_outside_repo", lambda td: {"preflight_ok": True, "aborted": False, "built": [{"slug": "feat/ok", "verified": True, "testExit": 0}], "shipped": ["feat/ok"], "shipped_repos": [{"repo": str(Path(td) / "other_repo"), "committed": True, "sha": "wrong"}, {"repo": str(REPO), "committed": True, "error": "git_push_failed"}]}, False, ("FAILED", "git_ship", "git_push_failed", False, "todo", "FAILED", "todo", 0)),
-            ("contradictory_verify", lambda td: {"preflight_ok": True, "aborted": False, "built": [{"slug": "feat/ok", "verified": True, "testExit": 1}], "shipped": ["feat/ok"], "shipped_repos": [{"repo": str(REPO), "committed": True, "sha": "bad1"}]}, False, ("FAILED", "verify", "test_exit_1", False, "todo", "FAILED", "todo", 0)),
-            ("abort_after_ship", lambda td: {"preflight_ok": True, "aborted": True, "abort_reason": "late_halt", "built": [{"slug": "feat/ok", "verified": True, "testExit": 0}], "shipped": ["feat/ok"], "shipped_repos": [{"repo": str(REPO), "committed": True, "sha": "s1"}]}, False, ("SUCCESS", "shipped", None, True, "in_progress", "PARTIAL", "in_progress", 1)),
+            ("contradictory_verify", lambda td: {"preflight_ok": True, "aborted": False, "built": [{"slug": "feat/ok", "verified": True, "testExit": 1}], "shipped": ["feat/ok"], "shipped_repos": [{"repo": str(REPO), "committed": True, "pushed": True, "sha": "bad1"}]}, False, ("FAILED", "verify", "test_exit_1", False, "todo", "FAILED", "todo", 0)),
+            ("abort_after_ship", lambda td: {"preflight_ok": True, "aborted": True, "abort_reason": "late_halt", "built": [{"slug": "feat/ok", "verified": True, "testExit": 0}], "shipped": ["feat/ok"], "shipped_repos": [{"repo": str(REPO), "committed": True, "pushed": True, "sha": "s1"}]}, False, ("SUCCESS", "shipped", None, True, "in_progress", "PARTIAL", "in_progress", 1)),
             ("abort_before_ship", lambda td: {"preflight_ok": True, "aborted": True, "abort_reason": "halt_pre_ship", "built": [{"slug": "feat/ok", "verified": True, "testExit": 0}], "shipped": [], "shipped_repos": []}, False, ("FAILED", "wave_abort", "halt_pre_ship", False, "todo", "FAILED", "todo", 0)),
-            ("unmapped", lambda td: {"preflight_ok": True, "aborted": False, "built": [{"slug": "feat/ok", "verified": True, "testExit": 0}], "shipped": ["feat/ok", "ghost"], "shipped_repos": [{"repo": str(REPO), "committed": True, "sha": "s2"}]}, False, ("SUCCESS", "shipped", None, True, "in_progress", "PARTIAL", "in_progress", 1)),
-            ("report_failure", lambda td: {"preflight_ok": True, "aborted": False, "built": [{"slug": "feat/ok", "verified": True, "testExit": 0}], "shipped": ["feat/ok"], "shipped_repos": [{"repo": str(REPO), "committed": True, "sha": "s3"}]}, True, ("SUCCESS", "shipped", None, True, "in_progress", "PARTIAL", "in_progress", 1)),
+            ("unmapped", lambda td: {"preflight_ok": True, "aborted": False, "built": [{"slug": "feat/ok", "verified": True, "testExit": 0}], "shipped": ["feat/ok", "ghost"], "shipped_repos": [{"repo": str(REPO), "committed": True, "pushed": True, "sha": "s2"}]}, False, ("SUCCESS", "shipped", None, True, "in_progress", "PARTIAL", "in_progress", 1)),
+            ("report_failure", lambda td: {"preflight_ok": True, "aborted": False, "built": [{"slug": "feat/ok", "verified": True, "testExit": 0}], "shipped": ["feat/ok"], "shipped_repos": [{"repo": str(REPO), "committed": True, "pushed": True, "sha": "s3"}]}, True, ("SUCCESS", "shipped", None, True, "in_progress", "PARTIAL", "in_progress", 1)),
             ("string_false_commit", lambda td: {"preflight_ok": True, "aborted": False, "built": [{"slug": "feat/ok", "verified": True, "testExit": 0}], "shipped": ["feat/ok"], "shipped_repos": [{"repo": str(REPO), "committed": "false", "sha": "bad"}]}, False, ("FAILED", "git_ship", "repo_not_committed", False, "todo", "FAILED", "todo", 0)),
             ("fake_green_gate", lambda td: {"preflight_ok": True, "aborted": False, "built": [{"slug": "feat/ok", "verified": False, "testExit": 0, "fake_green": True, "gate_test_exit": 2}], "shipped": [], "shipped_repos": []}, False, ("FAILED", "verify", "fake_green_gate_exit_2", False, "todo", "FAILED", "todo", 0)),
             ("review_error_zero", lambda td: {"preflight_ok": True, "aborted": False, "built": [{"slug": "feat/ok", "verified": False, "testExit": 0, "review_error": "refuted_p1"}], "shipped": [], "shipped_repos": []}, False, ("FAILED", "verify", "refuted_p1", False, "todo", "FAILED", "todo", 0)),
@@ -1162,7 +1192,7 @@ class TestGateFailureNotVerifiedAndPerRepoShipment(unittest.TestCase):
     def test_fake_green_gate_exit_is_not_verified_and_tracker_does_not_advance(self):
         import wave_scheduler as ws
         build = {"slug": "feat/x", "verified": True, "testExit": 0, "fake_green": True, "gate_test_exit": 2, "verificationTier": 1}
-        wave_result = {"built": [build], "shipped": ["feat/x"], "shipped_repos": [{"repo": ".", "committed": True, "sha": "a" * 40}]}
+        wave_result = {"built": [build], "shipped": ["feat/x"], "shipped_repos": [{"repo": ".", "committed": True, "pushed": True, "sha": "a" * 40}]}
         item = {"id": "id-1", "slug": "feat/x", "repo": "."}
         self.assertFalse(ws._is_verified_build(build))
         items_shipped, shipped_slugs = ws._build_items_shipped(wave_result, "fake", [item])
@@ -1173,13 +1203,113 @@ class TestGateFailureNotVerifiedAndPerRepoShipment(unittest.TestCase):
     def test_same_slug_two_repos_first_committed_keeps_shipment_in_both_orders(self):
         import wave_scheduler as ws
         build = {"slug": "feat/shared", "verified": True, "testExit": 0, "verificationTier": 1}
-        wave_result = {"built": [build], "shipped": ["feat/shared"], "shipped_repos": [{"repo": "repoA", "committed": True, "sha": "b" * 40}]}
+        wave_result = {"built": [build], "shipped": ["feat/shared"], "shipped_repos": [{"repo": "repoA", "committed": True, "pushed": True, "sha": "b" * 40}]}
         it_a = {"id": "id-a", "slug": "feat/shared", "repo": "repoA"}
         it_b = {"id": "id-b", "slug": "feat/shared", "repo": "repoB"}
         for order in ([it_a, it_b], [it_b, it_a]):
             with self.subTest(order=[i["id"] for i in order]):
                 items_shipped, shipped_slugs = ws._build_items_shipped(wave_result, "fake", order)
                 self.assertEqual((shipped_slugs, [r["slug"] for r in items_shipped]), (["feat/shared"], ["feat/shared"]))
+
+    def test_no_changes_without_push_requires_explicitly_uncommitted_repo(self):
+        import wave_scheduler as ws
+        self.assertFalse(ws._repo_ship_confirmed({"committed": True, "no_changes": True}))
+        self.assertFalse(ws._repo_ship_confirmed({"no_changes": True}))
+        self.assertTrue(ws._repo_ship_confirmed({"committed": False, "no_changes": True}))
+
+    def test_build_without_delivery_state_requires_push_unless_no_changes(self):
+        import wave_scheduler as ws
+        sha = "a" * 40
+        item = {"slug": "feat/local", "repo": "."}
+        build = {"slug": item["slug"], "verified": True, "testExit": 0, "commit_sha": sha}
+        for evidence, error, expected_sha in (
+            ({"committed": True, "sha": sha}, "repository_not_pushed", None),
+            ({"committed": True, "sha": sha, "pushed": "true"}, "repository_not_pushed", None),
+            ({"committed": True, "no_changes": True}, "repository_not_pushed", None),
+            ({"committed": False, "no_changes": True}, None, None),
+            ({"committed": True, "sha": sha, "pushed": True}, None, sha),
+        ):
+            with self.subTest(evidence=evidence):
+                wave = {"built": [build], "shipped": [item["slug"]],
+                        "shipped_repos": [{"repo": ".", **evidence}]}
+                self.assertEqual(
+                    (ws._match_item_repo_ship(item, build, wave),
+                     ws._shipping_error(wave), ws._shipped_sha(wave, {item["slug"]})),
+                    ((error is None, error), error, expected_sha),
+                )
+
+
+class TestPushedItemRepoShaVerification(unittest.TestCase):
+    """P0 PR #1623: non-error PUSHED items must match repo verified SHA evidence."""
+
+    def _case(self, repo_rec, commit_sha="a" * 40):
+        item = {"id": "id-p", "slug": "feat/pushed", "repo": "."}
+        built = {
+            "slug": "feat/pushed",
+            "verified": True,
+            "testExit": 0,
+            "verificationTier": 2,
+            "delivery_state": "PUSHED",
+            "commit_sha": commit_sha,
+        }
+        wave_result = {
+            "preflight_ok": True,
+            "aborted": False,
+            "built": [built],
+            "shipped": ["feat/pushed"],
+            "shipped_repos": [{"repo": ".", "committed": True, "pushed": True, "error": None, **repo_rec}],
+        }
+        return item, built, wave_result
+
+    def test_pushed_item_rejected_when_verified_shas_has_only_other_sha(self):
+        import wave_scheduler as ws
+        my_sha = "a" * 40
+        other_sha = "b" * 40
+        for label, extra in (
+            ("other_verified_sha", {"verified_shas": [other_sha]}),
+            ("other_verified_sha_even_with_matching_sha", {"verified_shas": [other_sha], "sha": my_sha}),
+            ("empty_verified_shas", {"verified_shas": []}),
+            ("missing_sha_evidence", {}),
+        ):
+            with self.subTest(label):
+                item, built, wr = self._case(extra, commit_sha=my_sha)
+                self.assertEqual(ws._match_item_repo_ship(item, built, wr), (False, "resumed_pushed_not_verified"))
+                self.assertEqual(ws._build_items_shipped(wr, "fake", [item]), ([], []))
+
+    def test_pushed_item_rejected_when_sha_in_failed_or_deferred_shas(self):
+        import wave_scheduler as ws
+        my_sha = "a" * 40
+        for label, extra in (
+            ("failed_shas_only", {"failed_shas": [my_sha]}),
+            ("failed_shas_with_verified_shas", {"verified_shas": [my_sha], "failed_shas": [my_sha]}),
+            ("failed_shas_with_sha", {"sha": my_sha, "failed_shas": [my_sha]}),
+            ("deferred_shas_only", {"deferred_shas": [my_sha]}),
+            ("deferred_shas_with_verified_shas", {"verified_shas": [my_sha], "deferred_shas": [my_sha]}),
+            ("deferred_shas_with_sha", {"sha": my_sha, "deferred_shas": [my_sha]}),
+        ):
+            with self.subTest(label):
+                item, built, wr = self._case(extra, commit_sha=my_sha)
+                self.assertEqual(ws._match_item_repo_ship(item, built, wr), (False, "resumed_pushed_not_verified"))
+                self.assertEqual(ws._build_items_shipped(wr, "fake", [item]), ([], []))
+
+    def test_pushed_item_promoted_when_verified_shas_matches_and_not_failed_or_deferred(self):
+        import wave_scheduler as ws
+        my_sha = "a" * 40
+        other_sha = "b" * 40
+        for label, extra in (
+            ("verified_shas_match", {"verified_shas": [my_sha]}),
+            ("verified_shas_with_unrelated_failed_and_deferred", {
+                "verified_shas": [my_sha],
+                "failed_shas": [other_sha],
+                "deferred_shas": ["c" * 40],
+            }),
+            ("matching_sha_without_verified_shas", {"sha": my_sha}),
+        ):
+            with self.subTest(label):
+                item, built, wr = self._case(extra, commit_sha=my_sha)
+                self.assertEqual(ws._match_item_repo_ship(item, built, wr), (True, None))
+                items_shipped, shipped_slugs = ws._build_items_shipped(wr, "fake", [item])
+                self.assertEqual((shipped_slugs, [r["slug"] for r in items_shipped]), (["feat/pushed"], ["feat/pushed"]))
 
 
 if __name__ == "__main__":

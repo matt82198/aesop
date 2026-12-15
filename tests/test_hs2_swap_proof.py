@@ -159,6 +159,17 @@ class ShipCapableFakeDriver(AgentDriver):
             )
         if command.strip() == "git rev-parse HEAD":
             return CommandResult(exit_code=0, stdout="f" * 40)
+        if command.strip() == "git symbolic-ref --quiet HEAD": return CommandResult(exit_code=0, stdout="refs/heads/main\n")
+        origin_url = "https://example.invalid/repo.git"
+        if command.strip() == "git config --list -z":
+            return CommandResult(
+                exit_code=0,
+                stdout=f"remote.origin.url\n{origin_url}\0"
+                       "branch.main.remote\norigin\0branch.main.merge\nrefs/heads/main\0",
+            )
+        if command.strip().startswith("git remote get-url --push --all "):
+            return CommandResult(exit_code=0, stdout=origin_url + "\n")
+        if command.strip().startswith("git ls-remote "): return CommandResult(exit_code=0, stdout=f"{'f' * 40}\trefs/heads/main\n")
         if command.startswith("git"):
             return CommandResult(exit_code=0, stdout="OK")
         # The item's test command.
@@ -491,10 +502,11 @@ class TestOrchestratorSeatLive(unittest.TestCase):
         honest decision_failed record."""
         backend = FakeOrchestratorBackend([])  # exhausted -> raises -> retries
         with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / "state"
             result = run_wave(
                 ShipCapableFakeDriver(),
                 _one_item_manifest(td),
-                state_dir=None,
+                state_dir=str(state_dir),
                 git={"expectTopLevel": str(REPO)},
                 orchestrator_backend=backend,
             )
@@ -510,10 +522,11 @@ class TestOrchestratorSeatLive(unittest.TestCase):
     def test_escalate_ships_with_honest_record(self):
         backend = FakeOrchestratorBackend([_ESCALATE_DECISION])
         with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / "state"
             result = run_wave(
                 ShipCapableFakeDriver(),
                 _one_item_manifest(td),
-                state_dir=None,
+                state_dir=str(state_dir),
                 git={"expectTopLevel": str(REPO)},
                 orchestrator_backend=backend,
             )
