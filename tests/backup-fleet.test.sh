@@ -1308,8 +1308,15 @@ test_audit11_class_b_pinned_tuple_and_push_url_scan() {
   local rm1=$(git --git-dir="$m1" rev-parse --verify -q refs/heads/feat/m 2>/dev/null || true) rm2=$(git --git-dir="$m2" rev-parse --verify -q refs/heads/feat/m 2>/dev/null || true)
   printf '#!/usr/bin/env bash\nexit 1\n' > "$m2/hooks/pre-receive"; chmod +x "$m2/hooks/pre-receive"; echo m2 >> "$mr/f" && git -C "$mr" commit -q -am m2; AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$TEST_DIR/cond-b" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/bm2.log" 2>&1
   local mst=$("$(_a11_py)" -c 'import json,sys;print(json.load(open(sys.argv[1]))[0]["state"])' "$AESOP_FIXTURE/state/.watchdog-repos.json" 2>/dev/null)
-  if ! grep -Eq 'git push[^|&;]*(-f|--force|-qf|[[:space:]]\+)' "$BACKUP_FLEET_SCRIPT" && [ "$ec1" -eq 3 ] && [ -z "$prefs" ] && [ "$p2p" = "$h2" ] && [ -z "$p2s" ] && [ "$ra" = "$sa" ] && [ "$rb" = "$b0" ] && [ "$rref" = "refs/heads/feat/a@$sa" ] && [ "$ecfh" -eq 3 ] && [ "$fhrefs" = "$fh0" ] && [ "$rm1" = "$sm" ] && [ "$rm2" = "$sm" ] && [ "$mst" = "FAILED" ]; then pass "AUDIT #11 Class (b): split/multi push URLs + private fetch ref + branch race pinned"
-  else fail "AUDIT #11 Class (b): ec1=$ec1 ecfh=$ecfh fhrefs='$fhrefs' fh0='$fh0' rm1='$rm1' rm2='$rm2' sm='$sm' mst='$mst'"; fi
+  local nff_o="$TEST_DIR/nff.git" nff_r="$TEST_DIR/nffr"
+  git init -q --bare "$nff_o" && _a11_git_init "$nff_r" "$nff_o" && echo base > "$nff_r/f" && git -C "$nff_r" add f && git -C "$nff_r" commit -q -m base && git -C "$nff_r" push -q "$nff_o" HEAD:refs/heads/main && git -C "$nff_o" symbolic-ref HEAD refs/heads/main && git -C "$nff_r" checkout -q -b feat/nff && echo r > "$nff_r/f" && git -C "$nff_r" commit -q -am r_tip && git -C "$nff_r" push -q -u origin feat/nff
+  local r_tip=$(git --git-dir="$nff_o" rev-parse refs/heads/feat/nff)
+  git -C "$nff_r" reset -q --hard HEAD~1 && echo l > "$nff_r/f" && git -C "$nff_r" commit -q -am l_tip
+  local l_tip=$(git -C "$nff_r" rev-parse HEAD)
+  printf '{"repos":[{"path":"%s"}]}\n' "$nff_r" > "$AESOP_FIXTURE/aesop.config.json"; AESOP_ROOT="$AESOP_FIXTURE" CONDUCTOR_ROOT="$TEST_DIR/cond-b" bash "$BACKUP_FLEET_SCRIPT" > "$TEST_DIR/bnff.log" 2>&1
+  local nff_after=$(git --git-dir="$nff_o" rev-parse --verify -q refs/heads/feat/nff 2>/dev/null || true) nff_st=$("$(_a11_py)" -c 'import json,sys;print(json.load(open(sys.argv[1]))[0]["state"])' "$AESOP_FIXTURE/state/.watchdog-repos.json" 2>/dev/null)
+  if ! grep -Eq 'git push[^|&;]*(-f|--force|-qf|[[:space:]]\+)' "$BACKUP_FLEET_SCRIPT" && [ "$ec1" -eq 3 ] && [ -z "$prefs" ] && [ "$p2p" = "$h2" ] && [ -z "$p2s" ] && [ "$ra" = "$sa" ] && [ "$rb" = "$b0" ] && [ "$rref" = "refs/heads/feat/a@$sa" ] && [ "$ecfh" -eq 3 ] && [ "$fhrefs" = "$fh0" ] && [ "$rm1" = "$sm" ] && [ "$rm2" = "$sm" ] && [ "$mst" = "FAILED" ] && [ -n "$r_tip" ] && [ "$r_tip" != "$l_tip" ] && [ "$nff_after" = "$r_tip" ] && [ "$nff_st" = "FAILED" ]; then pass "AUDIT #11 Class (b): split/multi push URLs + private fetch ref + branch race pinned"
+  else fail "AUDIT #11 Class (b): ec1=$ec1 ecfh=$ecfh fhrefs='$fhrefs' fh0='$fh0' rm1='$rm1' rm2='$rm2' sm='$sm' mst='$mst' nff_after='$nff_after' r_tip='$r_tip' l_tip='$l_tip' nff_st='$nff_st'"; fi
 }
 
 test_audit11_class_c_health_last_blocked_id_and_local_mirror() {
