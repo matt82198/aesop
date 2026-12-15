@@ -12,14 +12,20 @@ if __package__:
 else:
     from proc_util import run_shell_bounded
 
-# Only recognize a direct runner invocation (optionally quoted tokens, no shell chains/pipes).
-SHARD_COMMAND = re.compile(
+_SHARD_PYTHON = (
     r"(?:([\"']?)(?:(?:[A-Za-z0-9_.:/\\-]*[/\\])?python(?:3(?:\.\d+)?)?(?:\.exe)?|py)\1"
     r"(?:[ \t]+(?:([\"']?)-(?:3(?:\.\d+)?(?:-\d+)?|[BbEdIiOqSsUuVv]+|--check-hash-based-pycs=[A-Za-z]+)\2|([\"']?)-[WX][A-Za-z0-9_.:=-]+\3|(?:-[WX]|--check-hash-based-pycs)[ \t]+([\"']?)[A-Za-z0-9_.:=-]+\4))*)"
+)
+# Only recognize a direct runner invocation (optionally quoted tokens, no shell chains/pipes).
+SHARD_COMMAND = re.compile(
+    _SHARD_PYTHON +
     r"[ \t]+(?:([\"']?)(?:(?:[A-Za-z0-9_.:/\\-]*[/\\])?tools[/\\]ci_shard_runner\.py|-m(?:tools\.)?ci_shard_runner)\5|([\"']?)-m\6[ \t]+([\"']?)tools\.ci_shard_runner\7)"
     r"[ \t]+([\"']?)\d+\8[ \t]+([\"']?)\d+\9(?:[ \t]+(?P<aq>[\"']?)[A-Za-z0-9_.:/\\=-]+(?P=aq))*", re.I
 )
-SHARD_REF = re.compile(r"(?<![A-Za-z0-9_])ci_shard_runner(?:\.py)?(?![A-Za-z0-9_])", re.I)
+# Require a Python launcher for attached -m so printing the flag alone is harmless.
+SHARD_REF = re.compile(
+    rf"(?<![A-Za-z0-9_])(?:{_SHARD_PYTHON}[ \t]+[\"']?-m)?ci_shard_runner(?:\.py)?(?![A-Za-z0-9_])", re.I
+)
 OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 _SCRUBBED_GIT_ENV = frozenset({"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
                                "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX", "GIT_REPLACE_REF_BASE", "GIT_NO_REPLACE_OBJECTS"})
@@ -82,11 +88,15 @@ def git_facts(repo, base, head):
         _req(git_output(repo, "cat-file", "-t", base).strip() == b"commit" and git_output(repo, "rev-parse", "--verify", f"{base}^{{commit}}").decode("ascii").strip() == base, "base must identify a commit")
         git_output(repo, "merge-base", "--is-ancestor", base, head)
         commit_range = f"{base}..{head}"
-        if git_output(repo, "rev-parse", "--is-shallow-repository").strip() == b"true":
-            # Shallow boundaries look like roots to the walk, but raw headers retain their parents.
-            roots = git_output(repo, "rev-list", "--max-parents=0", "--format=raw", commit_range)
-            _req(not re.search(rb"^parent ", roots, re.M), "incomplete history in requested commit range")
         count = int(git_output(repo, "rev-list", "--count", commit_range))
+        if git_output(repo, "rev-parse", "--is-shallow-repository").strip() == b"true":
+            # Descendants of base cannot be hidden ancestors of base. For any other
+            # commits, check both sides of the range, including the excluded history.
+            descendants = int(git_output(repo, "rev-list", "--count", "--ancestry-path", commit_range))
+            if descendants != count:
+                # Shallow roots retain parent headers in the raw commit.
+                roots = git_output(repo, "rev-list", "--max-parents=0", "--format=raw", head)
+                _req(not re.search(rb"^parent ", roots, re.M), "incomplete history in requested commit range")
     return {"base": base, "sha": head, "fileCount": names.count(b"\0"),
             "newCommitCount": count, "oneCommit": count == 1 if count is not None else None}
 def item_self_check(item, root, run_command=run_shell_bounded):

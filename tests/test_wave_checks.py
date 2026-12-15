@@ -134,6 +134,15 @@ class WaveChecksTests(unittest.TestCase):
         self.assertIn("AESOP_SHARD_COUNT", suite["reason"])
         mention = f'{PY} -c "print(\'-mci_shard_runner 0 1\')"'
         self.assertTrue(batch_self_checks({**manifest, "integrationCmd": mention})["integration"]["green"])
+    def test_compact_shard_pipeline_requires_mode_for_self_check_and_integration(self):
+        cmd = "python -mci_shard_runner 0 1 | tee log"
+        item = {"slug": "one", "selfCheckCmd": cmd, "filesWritten": []}
+        result = SimpleNamespace(stdout="no receipt\n", stderr="", exit_code=0)
+        with patch("driver.wave_checks.run_shell_bounded", return_value=result) as run:
+            for checks in ({"items": [item]}, {"items": [], "integrationCmd": cmd}):
+                with self.subTest(checks=checks), self.assertRaisesRegex(ValueError, "ambiguous ci_shard_runner"):
+                    batch_self_checks({"workDir": str(self.repo), **checks})
+            run.assert_not_called()
     def test_quoted_shard_commands_and_integration_shard_mode(self):
         case_cmds = ('python tools/CI_SHARD_RUNNER.py 0 1', 'PYTHON.EXE TOOLS/Ci_Shard_Runner.PY 0 1', 'python -m tools.CI_SHARD_RUNNER 0 1')
         for ok_cmd in ('python "tools/ci_shard_runner.py" 0 1', "python 'tools/ci_shard_runner.py' 0 1", 'python -u tools/ci_shard_runner.py 0 1', 'python -X utf8 -B "tools/ci_shard_runner.py" 0 1',
@@ -191,6 +200,17 @@ class WaveChecksTests(unittest.TestCase):
         head = self._git(self.repo, "rev-parse", "HEAD")
         self._git(self.repo, "config", "diff.ignoreSubmodules", "all")
         self.assertEqual(git_facts(self.repo, base, head)["fileCount"], 1)
+    def test_git_facts_rejects_shallow_base_hiding_shared_ancestor(self):
+        root = self._init_repo(self.repo)
+        tree = self._git(self.repo, "rev-parse", "HEAD^{tree}")
+        base = self._git(self.repo, "commit-tree", tree, "-p", root, "-m", "base")
+        side = self._git(self.repo, "commit-tree", tree, "-p", root, "-m", "side")
+        head = self._git(self.repo, "commit-tree", tree, "-p", base, "-p", side, "-m", "merge")
+        self.assertEqual(git_facts(self.repo, base, head)["newCommitCount"], 2)
+        (self.repo / ".git" / "shallow").write_bytes(f"{base}\n".encode("ascii"))
+        self.assertEqual(self._git(self.repo, "rev-list", "--count", f"{base}..{head}"), "3")
+        with self.assertRaisesRegex(ValueError, "incomplete history"):
+            git_facts(self.repo, base, head)
     def test_git_facts_rejects_shallow_second_parent_in_range(self):
         root = self._init_repo(self.repo)
         tree = self._git(self.repo, "rev-parse", "HEAD^{tree}")
