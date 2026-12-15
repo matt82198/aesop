@@ -1555,15 +1555,13 @@ class TestFinding2DeliveryStatesAndPushVerify(unittest.TestCase):
         self.assertEqual(wave_loop._resolve_remote_push_urls(str(repo), "origin", driver), ())
 
     def test_relative_push_url_with_symlink_before_parent_matches_git(self):
-        import pytest
-
         if not hasattr(os, "symlink"):
-            pytest.skip("os.symlink is unavailable")
+            self.skipTest("os.symlink is unavailable")
         repo, target = self._relative_push_repos()
         try:
             os.symlink(target, repo / "link", target_is_directory=True)
         except OSError as exc:
-            pytest.skip(f"Cannot create a directory symlink: {exc}")
+            self.skipTest(f"Cannot create a directory symlink: {exc}")
 
         # On POSIX, link/.. reaches the fixture root. Lexical collapse
         # instead reaches the empty bare repository inside the worktree.
