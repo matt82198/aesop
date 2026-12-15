@@ -409,6 +409,7 @@
   "tests/test_wave13_ui_correctness.py": 0.104,
   "tests/test_wave_backlog_analyzer.py": 8.063,
   "tests/test_wave_bridge.py": 0.695,
+  "tests/test_wave_checks.py": 2.5,
   "tests/test_wave_cli_docs_6e189130.py": 1.232,
   "tests/test_wave_cross_repo.py": 1.009,
   "tests/test_wave_cross_repo_ship.py": 2.581,

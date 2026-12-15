@@ -369,6 +369,98 @@ class TestSubmitInboxWire(unittest.TestCase):
             stack.enter_context(patch.object(mod, attr, val))
         return stack, inbox, seen, submit, inbox_drain
 
+    def test_shared_lock_is_held_through_fsync_by_every_python_writer(self):
+        from unittest.mock import patch
+        from driver import worker_pool
+        from tools.event_store import store
+        from tools import remote_inbox
+        stack, inbox, _, submit, _ = self._wire_env()
+        env = {key: str(self.tmp_path) for key in ("HOME", "USERPROFILE", "AESOP_CONDUCTOR_HOME")}
+        env["AESOP_CAS_ROOT"] = str(self.tmp_path / "cas")
+        inbox = self.tmp_path / "state" / inbox.name
+        real_sync, held = os.fsync, []
+        def check_sync(fd):
+            if inbox.exists() and os.path.samestat(os.fstat(fd), inbox.stat()):
+                with (inbox.parent / ".append.lock").open("a+b") as other:
+                    held.append(not store._try_lock(other.fileno()))
+            real_sync(fd)
+        with stack, patch("config.INBOX_FILE", inbox), patch.object(remote_inbox, "INBOX_PATH", inbox), patch("os.fsync", check_sync):
+            self.assertEqual(submit.append_to_inbox("dashboard"), (True, None))
+            remote_inbox.append_inbox(None, "one\n- [2026-12-12] injected")
+            worker_pool.dispatch("claude:orch", "local fixture", env=env)
+        self.assertEqual(held, [True, True, True])
+        self.assertEqual(len(inbox.read_bytes().splitlines()), 5)
+
+    def test_first_creation_does_not_overwrite_a_chat_append(self):
+        from unittest.mock import patch
+        stack, inbox, _, submit, drain = self._wire_env()
+        real_open = os.open
+        def interleave(path, flags, *args, **kwargs):
+            fd = real_open(path, flags, *args, **kwargs)
+            if Path(path) == inbox and flags & os.O_CREAT:
+                with inbox.open("ab") as chat:
+                    chat.write(b"- [2026-12-13] chat(turn): hello\n")
+            return fd
+        with stack, patch("os.open", interleave):
+            self.assertEqual(submit.append_to_inbox("dashboard"), (True, None))
+            self.assertEqual([msg for _, msg in drain.read_inbox()], ["chat(turn): hello", "dashboard"])
+
+    def test_bus_and_selftest_consume_encoded_messages(self):
+        from unittest.mock import patch
+        from driver.cross_llm_bus import CrossLlmBus
+        from tools import power_selftest
+        stack, inbox, _, submit, _ = self._wire_env()
+        state = self.tmp_path / "state"
+        with stack, patch("config.INBOX_FILE", state / inbox.name), patch.dict(power_selftest.paths, state_root=state, brain_root=state):
+            self.assertEqual(submit.append_to_inbox("codex: first\nsecond"), (True, None))
+            bus = CrossLlmBus({k: str(self.tmp_path) for k in ("HOME", "AESOP_HOME", "AESOP_CONDUCTOR_HOME")})
+            with self.subTest("bus"):
+                self.assertEqual([(e["sender"], e["body"]) for e in bus.poll()], [("codex", "first\nsecond")])
+                self.assertEqual(bus.poll(), [])
+            self.assertIn("1 inbox", power_selftest.check_decisions().details)
+            self.assertEqual(submit.append_to_inbox("codex: first\nsecond | third"), (True, None))
+            with (state / inbox.name).open("ab") as fh:
+                fh.write(b'+ [bad] TEXT-JSON "codex: wrong\\nmetadata"\n')
+            with self.assertLogs("driver.cross_llm_bus", "WARNING"):
+                events = bus.poll()
+            self.assertEqual([e["body"] for e in events], ["first\nsecond | third"])
+            self.assertEqual(power_selftest.check_decisions().status, "WARN")
+
+    def test_seen_checklist_and_cr_do_not_hide_new_messages(self):
+        stack, inbox, seen, _, drain = self._wire_env()
+        with stack:
+            for continuation in (b"\n- [ ] todo\n- [x] done\r\n", b"\r"):
+                with self.subTest(continuation=continuation):
+                    inbox.write_bytes(b"- [2026-12-12] plan" + continuation + b"- [2026-12-13] new\n")
+                    seen.write_bytes(b"2026-12-12\n")
+                    self.assertEqual(drain.get_pending(), [("2026-12-13", "new")])
+                    drain.cmd_mark_all()
+                    self.assertEqual(seen.read_bytes().splitlines(), [b"2026-12-12", b"2026-12-13"])
+
+    def test_lone_surrogate_never_reaches_seen_or_output(self):
+        stack, inbox, seen, _, drain = self._wire_env()
+        inbox.write_bytes(b'- [2026-12-12] valid\n+ [2026-12-13] TEXT-JSON "\\ud800"\n')
+        seen.write_bytes(b"2026-12-11\n")
+        with stack:
+            for cmd in (drain.cmd_pending, lambda: drain.cmd_pending(count=True), drain.cmd_mark_all):
+                with self.subTest(cmd=cmd):
+                    with self.assertRaisesRegex(SystemExit, "Corrupt inbox row .*:2:"):
+                        cmd()
+                    self.assertEqual(seen.read_bytes(), b"2026-12-11\n")
+
+    def test_reads_complete_messages_with_visible_fragment_and_tail_warning(self):
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        stack, inbox, seen, _, drain = self._wire_env()
+        inbox.write_bytes(b"fragment\n- [2026-12-12] valid\n- [2026-12-13] torn")
+        with stack, redirect_stderr(io.StringIO()) as err, redirect_stdout(io.StringIO()) as out:
+            drain.cmd_pending()
+            self.assertEqual(out.getvalue(), "[2026-12-12] valid\n")
+            for line in (1, 3):
+                self.assertIn(f"{inbox.absolute()}:{line}", err.getvalue())
+            with self.assertRaises(SystemExit):
+                drain.cmd_mark_all()
+            self.assertFalse(seen.exists())
     def test_submit_append_to_inbox_encodes_multiline_and_rejects_empty(self):
         import io
         from contextlib import redirect_stdout
@@ -411,7 +503,6 @@ class TestSubmitInboxWire(unittest.TestCase):
                 self.assertTrue(inbox.read_bytes().startswith(legacy))
                 self.assertEqual([text for _, text in inbox_drain.read_inbox()], ["done", "next"])
                 self.assertEqual([text for _, text in inbox_drain.get_pending()], ["next"])
-
     def test_unterminated_tail_rejects_next_submit_under_append_lock(self):
         stack, inbox, seen, submit, inbox_drain = self._wire_env()
         with stack:
@@ -427,7 +518,7 @@ class TestSubmitInboxWire(unittest.TestCase):
 
     def test_inbox_drain_tail_and_row_framing_table(self):
         import io
-        from contextlib import contextmanager, redirect_stdout
+        from contextlib import contextmanager, redirect_stderr, redirect_stdout
         from unittest.mock import patch
         stack, inbox, seen, _, inbox_drain = self._wire_env()
         with stack:
@@ -520,9 +611,14 @@ class TestSubmitInboxWire(unittest.TestCase):
                     self.assertEqual(seen.read_text(encoding="utf-8"), "")
             with self.subTest(case="cr-unterminated-tail"):
                 inbox.write_bytes(b"- [2026-12-13] valid\r- [2026-12-14] torn"); seen.write_text("", encoding="utf-8")
-                for fn in (inbox_drain.read_inbox, inbox_drain.cmd_pending):
+                for fn in (inbox_drain.read_inbox, lambda: inbox_drain.cmd_pending(count=True), inbox_drain.cmd_mark_all):
                     with self.assertRaises(SystemExit) as ctx: fn()
                     self.assertIn("Unterminated inbox tail row", str(ctx.exception)); self.assertIn(":2", str(ctx.exception))
+                out, err = io.StringIO(), io.StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    inbox_drain.cmd_pending()
+                self.assertEqual(out.getvalue(), "[2026-12-13] valid\n")
+                self.assertIn("Unterminated inbox tail row", err.getvalue()); self.assertIn(":2", err.getvalue())
 
     def test_new_inbox_creation_passes_0o666_mode_not_executable_0o777(self):
         from unittest.mock import patch
