@@ -1,8 +1,14 @@
 """Lossless single-line representation and locked append for UI inbox entries."""
-import errno, json, os, time
+import errno, json, os, re, sys
+from datetime import date
 from contextlib import contextmanager
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+try:
+    from tools.event_store.store import LOCK_NAME, StoreError, _append_lock
+finally:
+    sys.path.pop(0)
 _LAYOUT = json.loads(Path(__file__).with_name("ui-inbox.template.json").read_bytes())
 _PREFIX, _TAG = _LAYOUT["quoted_prefix"], _LAYOUT["quoted_prefix"].strip()
 
@@ -13,6 +19,24 @@ class InboxSymlinkError(ValueError):
 class InboxTailError(ValueError):
     """Raised when an inbox file ends with an unterminated tail row."""
 
+# Cursor grammar shared with the fleet's ui-inbox-unread hook.
+ISO_STAMP = re.compile(
+    r"(?P<date>[0-9]{4}-[0-9]{2}-[0-9]{2})"
+    r"(?:[T ](?:[01][0-9]|2[0-3]):[0-5][0-9]"
+    r"(?::[0-5][0-9](?:\.[0-9]{1,9})?)?"
+    r"(?:Z|[+-](?:[01][0-9]|2[0-3]):?[0-5][0-9])?)?"
+)
+
+
+def is_iso_stamp(value):
+    match = ISO_STAMP.fullmatch(value)
+    if match is None:
+        return False
+    try:
+        date.fromisoformat(match["date"])
+    except ValueError:
+        return False
+    return True
 def valid_stamp(stamp):
     return isinstance(stamp, str) and bool(stamp.strip()) and stamp.isprintable() and "[" not in stamp and "]" not in stamp
 def wire_body(text):
@@ -42,6 +66,8 @@ def parse_row(line):
         if head.startswith("["):
             if not line.startswith("- ["): raise ValueError("malformed legacy inbox row")
             stamp, sep, rest = head[1:].partition("]")
+            if sep and stamp in (" ", "x", "X") and (not rest or rest[0].isspace()):
+                return None  # Markdown task in an older multiline submission.
             if not sep or (rest and not rest.startswith(" ")) or not valid_stamp(stamp) or not rest[1:].strip(): raise ValueError("malformed legacy inbox row")
             return stamp, rest[1:]
         before, sep, _ = head.partition("]")
@@ -53,7 +79,7 @@ def parse_row(line):
             if _has_wire_tag(stamp) or (not sep and _looks_iso_prefix(stamp)): raise ValueError("unclosed encoded inbox timestamp")
             if sep and not _is_wire_body(rest) and (_is_wire_body(rest.lstrip("]")) or _looks_iso_prefix(stamp.strip())): raise ValueError("corrupt encoded inbox row")
             if not sep or not _is_wire_body(rest): return None
-            if not line.startswith("+ [") or not valid_stamp(stamp): raise ValueError("invalid inbox timestamp")
+            if not line.startswith("+ [") or not is_iso_stamp(stamp): raise ValueError("invalid inbox timestamp")
             if not rest.startswith(" " + _PREFIX): raise ValueError(f"encoded inbox row missing {' ' + _PREFIX!r} separator")
             if not rest.startswith('"', 1 + len(_PREFIX)): raise ValueError("non-canonical encoded inbox row")
             text = json.loads(rest[1 + len(_PREFIX):])
@@ -65,32 +91,17 @@ def parse_row(line):
     return None
 @contextmanager
 def inbox_lock(path, timeout=10.0, *, is_link=None):
-    """Serialize inbox appends via a never-deleted .append.lock sidecar."""
-    target = Path(path); target.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = target.with_name(target.name + ".append.lock")
-    _check_not_link(lock_path, is_link)
-    fd = _open_nofollow(lock_path, os.O_CREAT | os.O_RDWR)
-    deadline = time.monotonic() + timeout
-    if os.name == "nt":
-        import msvcrt
-        def _lock(): os.lseek(fd, 0, os.SEEK_SET); msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-        def _unlock(): os.lseek(fd, 0, os.SEEK_SET); msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-    else:
-        import fcntl
-        def _lock(): fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        def _unlock(): fcntl.flock(fd, fcntl.LOCK_UN)
+    """Use the state directory's event-store lock for all Python producers."""
+    root = Path(path).parent
+    root.mkdir(parents=True, exist_ok=True)
+    _check_not_link(root / LOCK_NAME, is_link)
+    def _lock():
+        return _append_lock(root, limit=timeout)
     try:
-        while True:
-            try: _lock(); break
-            except OSError as exc:
-                if exc.errno not in {errno.EACCES, errno.EDEADLK, errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR}: raise
-                if time.monotonic() >= deadline: raise TimeoutError(f"timed out locking {lock_path}")
-                time.sleep(0.01)  # sleep-ok: bounded lock poll
-        try: yield
-        finally:
-            try: _unlock()
-            except OSError: pass
-    finally: os.close(fd)
+        with _lock():
+            yield
+    except StoreError as exc:
+        raise OSError(str(exc)) from exc
 def _write_all(fd, data):
     view, total = memoryview(data), 0
     while total < len(view):
@@ -113,11 +124,12 @@ def _open_nofollow(target, flags):
 def append_inbox_row(path, row, *, header="", is_link=None):
     """Append an LF-terminated row under .append.lock, refusing symlinks or torn tails."""
     target = Path(path)
-    if not isinstance(row, str) or not row.endswith("\n"): raise ValueError("inbox row must be LF-terminated")
+    if not isinstance(row, str) or not row.endswith("\n") or "\n" in row[:-1] or "\r" in row:
+        raise ValueError("expected one LF-terminated inbox row")
     _check_not_link(target, is_link)
     with inbox_lock(target, is_link=is_link):
         _check_not_link(target, is_link)
-        try: fd = _open_nofollow(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        try: fd = _open_nofollow(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_APPEND)
         except FileExistsError:
             _check_not_link(target, is_link)
             fd = _open_nofollow(target, os.O_RDWR | os.O_APPEND)

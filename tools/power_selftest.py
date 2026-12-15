@@ -39,6 +39,12 @@ from collections import namedtuple
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from health_checks import check_watchdog_heartbeat, check_monitor_heartbeat
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "templates/transfer-v1"))
+try:
+    from inbox_wire import parse_row
+finally:
+    sys.path.pop(0)
+
 # Force UTF-8 encoding on stdout to prevent UnicodeEncodeError on Windows
 if sys.stdout.encoding != 'utf-8':
     sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
@@ -300,12 +306,12 @@ def check_decisions():
         try:
             inbox_path = paths['state_root'] / 'ui-inbox.md'
             if inbox_path.exists():
-                content = inbox_path.read_text()
+                content = inbox_path.read_text(encoding="utf-8")
                 for line in content.split('\n'):
-                    if '- [' in line and ']' in line:
+                    if parse_row(line) is not None:
                         inbox_count += 1
-        except Exception:
-            pass
+        except (OSError, ValueError):
+            return Check('decisions', 'WARN', 'inbox unreadable or corrupt', False)
 
         details = f'{pending_count} pending'
         if inbox_count > 0:

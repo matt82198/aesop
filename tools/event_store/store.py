@@ -176,7 +176,7 @@ def _unlock(fd):
 
 def _open_lock_fd(lock):
     """Open the sidecar read-write, creating it. A seam: tests simulate read-only locations."""
-    return os.open(str(lock), os.O_CREAT | os.O_RDWR)
+    return os.open(str(lock), os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o666)
 
 
 def _proves_unwritable(lock, exc):

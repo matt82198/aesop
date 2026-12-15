@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
 """Read-only incremental Cross-LLM message bus sidecar (Wave 1 Slice P3)."""
-import hashlib, json, logging, os, re
+import hashlib, json, logging, os, re, sys
 from datetime import datetime
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "templates/transfer-v1"))
+try:
+    from inbox_wire import parse_row
+finally:
+    sys.path.pop(0)
 
 _LOG = logging.getLogger(__name__)
 _SECRET_RE = re.compile(r"(?:gh[po]_[A-Za-z0-9_]{4,}|sk-[A-Za-z0-9_-]{4,})")
 _PR_RE = re.compile(r"(?<![A-Za-z0-9_./-])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?#\d+@[0-9a-fA-F]{7,40})")
-_INBOX_RE = re.compile(r"^-\s*\[([^\]]+)\]\s*([^:]+):\s*(.*)$")
+_SENDER_RE = re.compile(r"^([^:\r\n]+):[ \t]*(.*)$", re.DOTALL)
 _KV_RE = re.compile(r"\b(to|job_id|job|in_reply_to_ptr|in_reply_to|reply_to|session_id|thread_id|pr)=([^\s|]+)")
 
 def resolve_roots(env=None) -> dict:
@@ -91,8 +97,17 @@ class CrossLlmBus:
                     "job_id": (r.get("job_id") or r.get("job")) if src == "ui-inbox" else r.get("job_id"), "_act_job": r.get("job") if src == "activity" else None,
                     "in_reply_to_ptr": r.get("in_reply_to_ptr") or r.get("in_reply_to") or r.get("reply_to"), "session_id": r.get("session_id") or sid, "thread_id": r.get("thread_id"), "pr_ref": _norm_pr(c, r)}
         for ln in self._tail(self.roots["conductor"] / "state/ui-inbox.md", offsets):
-            if m := _INBOX_RE.match(ln.strip()):
-                iso, snd, rest = m.groups(); parts = [p.strip() for p in rest.split("|")]; kvs = dict(_KV_RE.findall(parts[0]))
+            try:
+                row = parse_row(ln.strip())
+            except ValueError as exc:
+                _LOG.warning("Skipping corrupt inbox row (%s)", exc)
+                continue
+            if row and (m := _SENDER_RE.match(row[1])):
+                iso = row[0]
+                snd, rest = m.groups()
+                # A multiline dashboard note can contain literal pipes and metadata-like text.
+                parts = [rest] if "\n" in rest or "\r" in rest else [p.strip() for p in rest.split("|")]
+                kvs = dict(_KV_RE.findall(parts[0].partition("\n")[0]))
                 bv = next((p[5:] for p in parts if p.startswith("body=")), rest if len(parts) == 1 else parts[0])
                 raw.append(mk("ui-inbox", iso, snd.strip(), kvs.get("to", "orch"), f"{parts[0]} [{Path(bv).name}]" if bv.endswith(".md") and "inbox-msgs" in bv and parts[0] else bv, kvs))
         raw.extend(mk("activity", r.get("ts"), r.get("from") or "agent", r.get("to") or r.get("model") or "qwen", r.get("prompt"), r) for r in parse_jsonl(self._tail(self.roots["activity"], offsets)) if r.get("type") == "start")
