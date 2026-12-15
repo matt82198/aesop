@@ -11,10 +11,10 @@ consumes the JSONL). One JSON object per line:
 Behavior:
   - Each complete line becomes one event on stream "task", type "task_event",
     payload = the record + "event_id" + "kind". event_id = sha256 of
-    "<byte offset>:" + raw line. The schema has no event id, and two
-    byte-identical lines at distinct offsets are distinct events. Rows written
-    before this key (event_id = sha256 of the raw line alone) still suppress
-    replay, so a lost cursor cannot double-ingest old data.
+    "<file id>:<byte offset>:" + raw line, omitting the file id prefix when
+    unavailable. Identical lines at different offsets or in replacement files
+    are distinct events. Offset-only and raw-line hashes still suppress replay
+    of older rows until the cursor detects a replacement.
   - kind = "internal" for harness-internal stops (see INTERNAL_SUMMARY_PATTERNS
     below: records with empty agent_type whose summary is user-voice or a
     slash-command echo); kind = "agent" otherwise.
@@ -147,8 +147,9 @@ def lifecycle_event_type(record: dict) -> str:
 QUARANTINE_SUFFIX = ".quarantine.jsonl"
 
 
-def _event_id(raw_line: bytes, offset: int) -> str:
-    return hashlib.sha256(f"{offset}:".encode("ascii") + raw_line).hexdigest()
+def _event_id(raw_line: bytes, offset: int, file_id: str | None = None) -> str:
+    prefix = f"{file_id}:{offset}:" if file_id else f"{offset}:"
+    return hashlib.sha256(prefix.encode("ascii") + raw_line).hexdigest()
 
 
 def _legacy_event_id(raw_line: bytes) -> str:
@@ -229,7 +230,7 @@ def _read_cursor(cursor_path: Path) -> int:
 
 
 def _write_cursor(cursor_path: Path, offset: int, source: str, file_id=None, updated_at=None,
-                  *, legacy_end: int = 0) -> None:
+                  *, legacy_end: int = 0, generation_only: bool = False) -> None:
     tmp = cursor_path.with_suffix(".json.tmp")
     body = {
         "offset": offset,
@@ -238,6 +239,8 @@ def _write_cursor(cursor_path: Path, offset: int, source: str, file_id=None, upd
         "updated_at": time.time() if updated_at is None else float(updated_at),
     }
     if file_id: body["file_id"] = file_id
+    if generation_only:
+        body["generation_only"] = True
     if file_id and offset < legacy_end:
         body["legacy_end"] = legacy_end
     tmp.write_text(json.dumps(body, indent=2) + "\n", encoding="utf-8")
@@ -389,6 +392,9 @@ def _ingest_locked(jsonl_path, state_dir: Path, max_bytes: int = 0, max_events: 
         return result
     cur_doc, fid, offset, size, complete = snap
     prev_fid = cur_doc.get("file_id")
+    # After rotation, even later batches of this file must ignore pre-rotation
+    # hashes. The cursor's file_id alone will match again on the next batch.
+    generation_only = bool(fid and prev_fid and (fid != prev_fid or cur_doc.get("generation_only")))
     # A bounded replay can acquire a file ID before reaching the old cursor.
     # Keep its original boundary across batches, but never across rotation.
     legacy_end = 0
@@ -428,8 +434,16 @@ def _ingest_locked(jsonl_path, state_dir: Path, max_bytes: int = 0, max_events: 
                 # (a torn record glued to the next one). Quarantine it and move on.
                 cand_quarantine.append((start, raw.decode("utf-8", errors="replace"), error))
             else:
-                event_id = _event_id(raw, start)
-                if event_id in seen or _legacy_event_id(raw) in seen:
+                event_id = _event_id(raw, start, fid)
+                duplicate = event_id in seen
+                if not duplicate and not generation_only:
+                    offset_id = _event_id(raw, start)
+                    if offset_id in seen or _legacy_event_id(raw) in seen:
+                        # The previous ingester used the offset key for lifecycle
+                        # rows even when the task matched a raw-line hash.
+                        event_id = offset_id
+                        duplicate = True
+                if duplicate:
                     result["duplicates"] += 1
                 else:
                     payload = dict(record)
@@ -451,7 +465,8 @@ def _ingest_locked(jsonl_path, state_dir: Path, max_bytes: int = 0, max_events: 
             )
         result["cursor"] = cursor
         if (cursor != cur_doc.get("offset")) or (fid != prev_fid) or ("offset" not in cur_doc):
-            _write_cursor(cursor_path, cursor, str(jsonl_path), fid, legacy_end=legacy_end)
+            _write_cursor(cursor_path, cursor, str(jsonl_path), fid, legacy_end=legacy_end,
+                          generation_only=generation_only)
     finally:
         api.close()
 
@@ -566,13 +581,14 @@ def process_birth(pid: int):
         except ProcessLookupError: return ""
         except (OSError, OverflowError): pass
     return cur
-def process_alive(pid, birth, *, unknown=False) -> bool:
+def process_alive(pid, birth, *, unknown: bool | None = False) -> bool | None:
+    """Pass unknown=None to distinguish an indeterminate lookup from a dead holder."""
     if not birth or str(birth).startswith("posix:"): return False
     try: cur = process_birth(pid)
     except ProcessLookupError: return False
     except (OSError, subprocess.SubprocessError):
-        if unknown: return True
-        raise
+        if unknown is False: raise
+        return unknown
     return unknown if cur is None else str(cur) == str(birth)
 def terminate_verified(pid, birth) -> bool:
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0 or pid == os.getpid() or not birth or str(birth).startswith("posix:"): return False
@@ -652,7 +668,10 @@ def _lease_failure(lease, qp, now, lag=None, *, preserve_unknown=False) -> dict 
     try: exp = _ts_num(lease["expires_at"])
     except (KeyError, ValueError, TypeError): return _live(False, "ERROR", lease["pid"], lag, "invalid_lease:expires_at", hid)
     if exp <= now: return _live(False, "DEAD", lease["pid"], lag, "lease_expired", hid)
-    if not process_alive(lease["pid"], lease["birth"], unknown=preserve_unknown): return _live(False, "DEAD", lease["pid"], lag, "process_dead", hid)
+    alive = process_alive(lease["pid"], lease["birth"], unknown=True if preserve_unknown else None)
+    if alive is None:
+        return _live(False, "ERROR", lease["pid"], lag, "process_birth_indeterminate", hid)
+    if not alive: return _live(False, "DEAD", lease["pid"], lag, "process_dead", hid)
     lqp = lease.get("queue_path")
     if not isinstance(lqp, str) or not lqp.strip() or "\x00" in lqp: return _live(False, "ERROR", lease["pid"], lag, "invalid_lease:queue_path", hid)
     try: same_q = _norm_qpath(lqp) == _norm_qpath(qp)

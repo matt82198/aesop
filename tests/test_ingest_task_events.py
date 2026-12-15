@@ -3,6 +3,7 @@
 Hermetic: every test uses a temp state dir and a temp JSONL. No test touches
 ~/.claude/state or the real aesop state DB.
 """
+import io
 import json
 
 import concurrent.futures, os, signal, threading, time, unittest.mock as mock
@@ -107,6 +108,36 @@ class TaskEventIngestTests(unittest.TestCase):
         result = self._ingest()
         self.assertEqual(result["ingested"], 0)
         self.assertEqual(len(self._task_events()), 2)
+
+    def test_replacement_keeps_identical_first_record(self):
+        x = _rec("X")
+        self._write([x, _rec("Y")])
+        self.assertEqual(self._ingest()["ingested"], 2)
+        old_id = ite._file_id(self.jsonl)
+        replacement = self.root / "next.tmp"
+        replacement.write_bytes((x + "\n" + _rec("Z") + "\n").encode())
+        os.replace(replacement, self.jsonl)
+        self.assertNotEqual(ite._file_id(self.jsonl), old_id)
+
+        result = self._ingest()
+        self.assertEqual((result["ingested"], result["duplicates"]), (2, 0))
+        rows = [e["payload"] for e in self._task_events()]
+        self.assertEqual([r["agent_id"] for r in rows], ["X", "Y", "X", "Z"])
+        self.assertEqual(len({r["event_id"] for r in rows}), 4)
+        self.assertEqual(len(self._lifecycle_events()), 4)
+
+    def test_same_file_id_replay_from_zero(self):
+        self._write([_rec("X"), _rec("Y")])
+        self.assertEqual(self._ingest()["ingested"], 2)
+        cursor = json.loads(self.cursor.read_text(encoding="utf-8"))
+        self.assertEqual(cursor["file_id"], ite._file_id(self.jsonl))
+        cursor["offset"] = 0
+        self.cursor.write_text(json.dumps(cursor), encoding="utf-8")
+
+        result = self._ingest()
+        self.assertEqual((result["ingested"], result["duplicates"]), (0, 2))
+        self.assertEqual(len(self._task_events()), 2)
+        self.assertEqual(len(self._lifecycle_events()), 2)
 
     # --- fail closed ----------------------------------------------------------
     def test_malformed_line_with_newer_data_is_quarantined_not_wedged(self):
@@ -339,6 +370,59 @@ class TaskEventIngestTests(unittest.TestCase):
         self.assertEqual(result["duplicates"], 0)
         self.assertEqual(len(self._task_events()), 2)
 
+    def test_old_ids_dedupe_replay_but_not_bounded_replacement(self):
+        import hashlib
+        x, y = _rec("X"), _rec("Y")
+        self._write([x, y])
+        ids = [hashlib.sha256(b"0:" + x.encode()).hexdigest(), hashlib.sha256(y.encode()).hexdigest()]
+        api = StateAPI(resolve_db_path(self.state, "tracker"))
+        try:
+            for line, event_id in zip((x, y), ids):
+                api.append("task", "task_event", dict(json.loads(line), event_id=event_id, kind="agent"), "task_ingest")
+        finally:
+            api.close()
+        self.cursor.write_text(json.dumps({"offset": 0, "file_id": ite._file_id(self.jsonl)}), encoding="utf-8")
+        replay = self._ingest()
+        self.assertEqual((replay["ingested"], replay["duplicates"]), (0, 2))
+        self.assertEqual(len(self._task_events()), 2)
+
+        replacement = self.root / "next.tmp"
+        replacement.write_bytes(self.jsonl.read_bytes())
+        os.replace(replacement, self.jsonl)
+        first = ite.ingest(self.jsonl, self.state, max_bytes=len(x.encode()) + 1)
+        self.assertEqual((first["ingested"], first["duplicates"]), (1, 0))
+        second = self._ingest()
+        self.assertEqual((second["ingested"], second["duplicates"]), (1, 0))
+        self.assertEqual(len(self._task_events()), 4)
+        self.assertEqual(len(self._lifecycle_events()), 4)
+
+    @unittest.expectedFailure
+    def test_upgrade_after_rotation_crash_before_cursor_write(self):
+        """Offset-only IDs cannot distinguish a replay of G from identical rows stored for F at the same offsets."""
+        # F was empty at the last checkpoint. Keep its cursor while rotating to G.
+        self.jsonl.touch()
+        self._ingest()
+        old_id = json.loads(self.cursor.read_text(encoding="utf-8"))["file_id"]
+        self.jsonl.rename(self.root / "previous.jsonl")
+        self._write([_rec("G1"), _rec("G2")])
+        self.assertNotEqual(ite._file_id(self.jsonl), old_id)
+
+        # The old ingester committed both streams for G, then crashed before checkpointing.
+        api = StateAPI(resolve_db_path(self.state, "tracker"))
+        try:
+            for start, _, raw, _, record in ite._scan(self.jsonl, 0)[0]:
+                event_id = ite._event_id(raw, start)
+                payload = dict(record, event_id=event_id, kind="agent")
+                api.append(ite.STREAM, ite.EVENT_TYPE, payload, ite.ACTOR)
+                ite._append_lifecycle(api, record, event_id, set(), {"lifecycle": 0})
+        finally:
+            api.close()
+
+        result = self._ingest()
+        self.assertEqual([e["payload"]["agent_id"] for e in self._task_events()], ["G1", "G2"])
+        self.assertEqual(len(self._lifecycle_events()), 2)
+        self.assertEqual((result["ingested"], result["duplicates"]), (0, 2))
+
     def test_legacy_raw_hash_rows_still_suppress_replay(self):
         # Rows written before the offset-keyed dedupe carry sha256(raw) as event_id.
         # After a lost cursor they must still prevent a duplicate append.
@@ -460,6 +544,19 @@ class TaskEventIngestLeaseLivenessTests(unittest.TestCase):
         with mock.patch.object(ite, "process_birth", side_effect=["caller", PermissionError()]):
             self.assertEqual(ite.ingest(self.jsonl, self.state)["exit_code"], ite.EXIT_OK)
         self.assertEqual(ite.read_lease(self.state), holder)
+
+    def test_cli_liveness_errors_when_holder_birth_lookup_is_indeterminate(self):
+        pid = os.getpid() + 1
+        holder = ite.write_lease(self.state, self.jsonl, pid, "holder")
+        for result in (None, PermissionError()):
+            with self.subTest(result=result), mock.patch.object(ite, "process_birth", side_effect=[result]) as lookup:
+                with mock.patch.object(sys, "stdout", new_callable=io.StringIO) as stdout:
+                    code = ite.main(["--liveness", "--jsonl", str(self.jsonl), "--state-dir", str(self.state)])
+                lookup.assert_called_once_with(pid)
+                live = json.loads(stdout.getvalue())
+                self.assertEqual((live["status"], live["reason"]), ("ERROR", "process_birth_indeterminate"))
+                self.assertEqual((live["alive"], live["holder_id"]), (False, holder["holder_id"]))
+                self.assertEqual(code, ite.EXIT_FAIL_CLOSED)
 
     def test_ingest_replaces_holder_when_birth_confirms_pid_reuse(self):
         pid = os.getpid()
@@ -598,7 +695,7 @@ class TaskEventIngestLeaseLivenessTests(unittest.TestCase):
         if os.name == "nt": self.assertEqual(ite._win_k32().OpenProcess.restype, ite.ctypes.wintypes.HANDLE)
         qleg = self.root / "leg.jsonl"; qleg.write_bytes(b"bad1\n" + (_rec("l1", "general-purpose") + "\n").encode("utf-8")); ite._quarantine_path(qleg).write_text(json.dumps({"offset": 0, "error": "legacy"}) + "\n", encoding="utf-8"); sleg = self.root / "sleg"; sleg.mkdir(); (sleg / ite.CURSOR_FILENAME).write_text(json.dumps({"offset": 0, "file_id": "other:1"}), encoding="utf-8"); self.assertEqual(ite.ingest(qleg, sleg)["quarantined"], 1)
         ql2, sl2 = self.root / "leg2.jsonl", self.root / "sl2"; sl2.mkdir(); ql2.write_bytes((_rec("u1", "general-purpose") + "\n" + _rec("u2", "general-purpose") + "\n").encode("utf-8")); self.assertEqual(ite.ingest(ql2, sl2)["ingested"], 2); cp2 = sl2 / ite.CURSOR_FILENAME; d2 = json.loads(cp2.read_text(encoding="utf-8")); d2.pop("file_id", None); cp2.write_text(json.dumps(d2), encoding="utf-8")
-        t2 = self.root / "rep.tmp"; t2.write_bytes((_rec("u1", "general-purpose") + "\n" + _rec("u3", "general-purpose") + "\n").encode("utf-8")); os.replace(t2, ql2); ite.write_lease(sl2, ql2, pid, ite.process_birth(pid)); self.assertEqual((ite.consumer_liveness(ql2, sl2)["lag_bytes"], ite.ingest(ql2, sl2)["ingested"], json.loads(cp2.read_text(encoding="utf-8")).get("file_id"), ite.consumer_liveness(ql2, sl2)["lag_bytes"]), (ql2.stat().st_size, 1, ite._file_id(ql2), 0))
+        t2 = self.root / "rep.tmp"; t2.write_bytes((_rec("u1", "general-purpose") + "\n" + _rec("u3", "general-purpose") + "\n").encode("utf-8")); os.replace(t2, ql2); ite.write_lease(sl2, ql2, pid, ite.process_birth(pid)); self.assertEqual((ite.consumer_liveness(ql2, sl2)["lag_bytes"], ite.ingest(ql2, sl2)["ingested"], json.loads(cp2.read_text(encoding="utf-8")).get("file_id"), ite.consumer_liveness(ql2, sl2)["lag_bytes"]), (ql2.stat().st_size, 2, ite._file_id(ql2), 0))
         for bad_fid in (123, True, [], {}):
             with self.assertRaises(ValueError): ite._effective_offset_for_fid({"offset": 0, "file_id": bad_fid}, "1:2")
         lp2, bl2 = sl2 / ite.LEASE_FILENAME, ite.write_lease(sl2, ql2, pid, ite.process_birth(pid), armed_at=time.time() - 14401.0)
