@@ -211,7 +211,7 @@ def _append_quarantine(path: Path, rows: list) -> None:
         os.fsync(fh.fileno())
 def _quarantine_locked(qp: Path, fid, prev_fid, source: str, cands: list, legacy_end: int = 0) -> int:
     if not cands and not qp.exists(): return 0
-    with _os_lock(qp, wait_s=10.0, max_attempts=500):
+    with _os_lock(qp, wait_s=10.0, max_attempts=500, suffix=".append.lock"):
         qk, rows = _quarantined_keys(qp), []
         for s, rt, err in cands:
             check_legacy = prev_fid is None or s < legacy_end
@@ -462,6 +462,13 @@ def _ingest_locked(jsonl_path, state_dir: Path, max_bytes: int = 0, max_events: 
         )
         return result
 
+    # Only a clean cycle re-arms the lease. A one-shot leaves its identity
+    # behind so liveness can distinguish an exited consumer from no lease.
+    pid = os.getpid()
+    birth = process_birth(pid)
+    if not birth:
+        raise OSError("cannot determine task ingest process birth")
+    write_lease(state_dir, jsonl_path, pid, birth)
     _write_heartbeat(state_dir)
     return result
 
@@ -570,8 +577,9 @@ def terminate_verified(pid, birth) -> bool:
     except OSError: return False
     finally: os.close(pfd)
 @contextmanager
-def _os_lock(path: Path, wait_s: float = 5.0, max_attempts: int = 250):
-    lf = Path(path).with_name(Path(path).name + ".lock"); lf.parent.mkdir(parents=True, exist_ok=True)
+def _os_lock(path: Path, wait_s: float = 5.0, max_attempts: int = 250, *, suffix: str = ".lock"):
+    lf = Path(path).with_name(Path(path).name + suffix)
+    lf.parent.mkdir(parents=True, exist_ok=True)
     fd, locked = os.open(str(lf), os.O_CREAT | os.O_RDWR, 0o600), False
     try:
         deadline, limit = time.monotonic() + max(0.0, float(wait_s)), max(1, int(max_attempts))

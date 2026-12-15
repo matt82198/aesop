@@ -298,6 +298,29 @@ class TaskEventIngestTests(unittest.TestCase):
         self.assertEqual(self._ingest()["quarantined"], 0)
         self.assertEqual([row["raw"] for row in self._quarantine_rows()], ["old-bad", "new-bad"])
 
+    def test_quarantine_holds_append_lock_during_read_and_append(self):
+        qp = self._quarantine_path()
+        read_keys, append_rows = ite._quarantined_keys, ite._append_quarantine
+
+        def assert_locked():
+            self.assertTrue(qp.with_name(qp.name + ".append.lock").is_file())
+            with self.assertRaisesRegex(OSError, "lock busy"):
+                with ite._os_lock(qp.with_name(qp.name + ".append"), wait_s=0):
+                    self.fail("quarantine append lock was available")
+
+        def read(path):
+            assert_locked()
+            return read_keys(path)
+
+        def append(path, rows):
+            assert_locked()
+            return append_rows(path, rows)
+
+        self._write(["bad", _rec("a1", "general-purpose")])
+        with mock.patch.object(ite, "_quarantined_keys", read), mock.patch.object(ite, "_append_quarantine", append):
+            self.assertEqual(self._ingest()["quarantined"], 1)
+        self.assertFalse(qp.with_name(qp.name + ".lock").exists())
+
     def test_quarantine_is_idempotent_when_cursor_is_lost(self):
         self._write(['{"ts":"2026-10-15T01:0' + _rec("glued", "general-purpose"), _rec("a3", "general-purpose")])
         self._ingest()
@@ -415,6 +438,28 @@ class TaskEventIngestLeaseLivenessTests(unittest.TestCase):
         self.assertEqual(res1["ingested"], 1); self.assertIn("task-events-ingest.ingest", seen_locks); tmp = self.root / "next.tmp"; tmp.write_bytes((_rec("a2", "general-purpose") + "\n").encode("utf-8")); os.replace(tmp, self.jsonl)
         self.assertEqual((ite.check(self.jsonl, self.state), ite.status(self.jsonl, self.state)["lag_bytes"]), (ite.EXIT_CHECK_PENDING, self.jsonl.stat().st_size)); res2 = ite.ingest(self.jsonl, self.state)
         self.assertEqual((res2["exit_code"], res2["ingested"], self._task_ids()), (ite.EXIT_OK, 1, ["a1", "a2"])); self.jsonl.write_bytes(b""); self.assertEqual(ite.ingest(self.jsonl, self.state)["exit_code"], ite.EXIT_FAIL_CLOSED)
+
+    def test_cli_ingest_leaves_lease_for_exited_consumer(self):
+        self.jsonl.write_text(_rec("a1", "general-purpose") + "\n", encoding="utf-8")
+        run = self._run_cli()
+        self.assertEqual(run.returncode, ite.EXIT_OK, run.stderr)
+        self.assertTrue((self.state / ite.LEASE_FILENAME).is_file())
+        lease = ite.read_lease(self.state)
+        self.assertEqual(lease["queue_path"], str(self.jsonl.resolve()))
+        self.assertEqual(lease["generation"], 1)
+        self.assertGreater(lease["expires_at"], lease["armed_at"])
+        probe = self._run_cli("--liveness")
+        self.assertEqual(probe.returncode, ite.EXIT_CHECK_PENDING, probe.stderr)
+        live = json.loads(probe.stdout)
+        self.assertEqual((live["status"], live["reason"]), ("DEAD", "process_dead"))
+        self.assertEqual(live["holder_id"], lease["holder_id"])
+
+        self.assertEqual(ite.ingest(self.jsonl, self.state)["exit_code"], ite.EXIT_OK)
+        renewed = ite.read_lease(self.state)
+        self.assertEqual((renewed["pid"], renewed["birth"]), (os.getpid(), ite.process_birth(os.getpid())))
+        self.assertEqual(renewed["generation"], 2)
+        self.assertEqual(ite.consumer_liveness(self.jsonl, self.state)["reason"], "armed_zero_lag")
+
     def test_liveness_sla_missing_queue_and_queue_mismatch(self):
         self.jsonl.write_text(_rec("a1", "general-purpose") + "\n", encoding="utf-8"); r_dead = self._run_cli("--liveness"); self.assertTrue(r_dead.returncode != 0 and json.loads(r_dead.stdout)["status"] == "DEAD"); self.assertEqual(ite.ingest(self.jsonl, self.state)["ingested"], 1)
         pid, old = os.getpid(), time.time() - 120.0; ite.write_lease(self.state, self.jsonl, pid, ite.process_birth(pid), armed_at=old); live = ite.consumer_liveness(self.jsonl, self.state, sla_s=30.0); self.assertTrue(live["alive"] and live["lag_bytes"] == 0)
@@ -450,7 +495,10 @@ class TaskEventIngestLeaseLivenessTests(unittest.TestCase):
         with mock.patch("builtins.open", side_effect=lambda p, *a, **kw: (q_opens.append(1) if Path(p) == self.jsonl else None, orig_open(p, *a, **kw))[1]): r1 = ite.ingest(self.jsonl, self.state)
         self.assertEqual((r1["exit_code"], r1["quarantined"], r1["ingested"], len(q_opens)), (ite.EXIT_OK, 1, 1, 1)); tmp = self.root / "rot2.tmp"; tmp.write_bytes(b"bad2\n" + (_rec("q2", "general-purpose") + "\n").encode("utf-8")); os.replace(tmp, self.jsonl)
         r2 = ite.ingest(self.jsonl, self.state); qrows = [json.loads(ln) for ln in ite._quarantine_path(self.jsonl).read_text(encoding="utf-8").splitlines() if ln.strip()]; self.assertTrue((r2["exit_code"], r2["quarantined"], r2["ingested"]) == (ite.EXIT_OK, 1, 1) and len(qrows) == 2 and all(row.get("file_id") for row in qrows)); lease_locks, orig_lock = [], ite._os_lock
-        with mock.patch.object(ite, "_os_lock", side_effect=lambda p, *a, **kw: (lease_locks.append(Path(p).name), orig_lock(p, *a, **kw))[1]), concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool: gens = [f.result()["generation"] for f in [pool.submit(ite.write_lease, self.state, self.jsonl, 1000 + i, f"b{i}") for i in range(4)]]
+        self.assertEqual(ite.read_lease(self.state)["generation"], 1)
+        # Start the concurrent writers on a fresh lease, independent of the two ingests.
+        lease_state = self.root / "concurrent-leases"
+        with mock.patch.object(ite, "_os_lock", side_effect=lambda p, *a, **kw: (lease_locks.append(Path(p).name), orig_lock(p, *a, **kw))[1]), concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool: gens = [f.result()["generation"] for f in [pool.submit(ite.write_lease, lease_state, self.jsonl, 1000 + i, f"b{i}") for i in range(4)]]
         self.assertEqual(sorted(gens), [1, 2, 3, 4]); self.assertIn(ite.LEASE_FILENAME, lease_locks); pid, old = os.getpid(), time.time() - 120.0; ite.write_lease(self.state, self.jsonl, pid, ite.process_birth(pid), armed_at=old)
         with open(self.jsonl, "ab") as fh: fh.write(b"broken-tail\n")
         os.utime(self.jsonl, (old, old)); cur_p = self.state / ite.CURSOR_FILENAME; c0 = json.loads(cur_p.read_text(encoding="utf-8")); c0["updated_at"] = old; cur_p.write_text(json.dumps(c0), encoding="utf-8"); os.utime(cur_p, (old, old)); self.assertEqual((ite.ingest(self.jsonl, self.state)["exit_code"], ite.ingest(self.jsonl, self.state)["exit_code"]), (ite.EXIT_FAIL_CLOSED, ite.EXIT_FAIL_CLOSED))
