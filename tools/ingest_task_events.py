@@ -92,6 +92,7 @@ LIFECYCLE_ACTOR = "task_ingest"
 # Non-"error" stop reasons that still mean the lane ended abnormally.
 ABNORMAL_STOP_REASONS = frozenset({"max_tokens", "refusal"})
 CURSOR_FILENAME = "task_events.cursor.json"
+GENERATION_FILENAME = "task_events.generation.json"
 HEARTBEAT_FILENAME = ".task-ingest-heartbeat"
 DEFAULT_JSONL = os.environ.get("AESOP_TASK_EVENTS_JSONL") or os.path.join(
     os.path.expanduser("~"), ".claude", "state", "task-events.jsonl"
@@ -210,12 +211,12 @@ def _append_quarantine(path: Path, rows: list) -> None:
             fh.write(json.dumps(row, ensure_ascii=True) + "\n")
         fh.flush()
         os.fsync(fh.fileno())
-def _quarantine_locked(qp: Path, fid, prev_fid, source: str, cands: list, legacy_end: int = 0) -> int:
+def _quarantine_locked(qp: Path, fid, prev_fid, source: str, cands: list, legacy_end: int = 0, *, generation_only: bool = False) -> int:
     if not cands and not qp.exists(): return 0
     with _os_lock(qp, wait_s=10.0, max_attempts=500, suffix=".append.lock"):
         qk, rows = _quarantined_keys(qp), []
         for s, rt, err in cands:
-            check_legacy = prev_fid is None or s < legacy_end
+            check_legacy = (not generation_only) and (prev_fid is None or s < legacy_end)
             if (fid, s) not in qk and not (check_legacy and (None, s, rt) in qk):
                 qk.add((fid, s)); rows.append({"offset": s, "file_id": fid, "ts": datetime.now(timezone.utc).isoformat(), "error": err, "raw": rt, "source": source})
         if rows: _append_quarantine(qp, rows)
@@ -289,7 +290,20 @@ def _open_and_scan(jsonl_path: Path, cursor_path: Path, max_bytes: int = 0):
     with fh:
         st = os.fstat(fh.fileno()); fid, size = _stat_file_id(st), st.st_size
         cur = _read_json_dict(cursor_path); off = _effective_offset_for_fid(cur, fid, size=size)
-        return (cur, fid, off, size, None if off > size else _scan_fh(fh, off, max_bytes, size=size)[0])
+        if off > size:
+            return (cur, fid, off, size, None)
+        complete = _scan_fh(fh, off, max_bytes, size=size)[0]
+        prev_fid = cur.get("file_id")
+        legacy_end = cur.get("offset", 0) if prev_fid is None else (cur.get("legacy_end", 0) if prev_fid == fid else 0)
+        if max_bytes > 0 and not complete and isinstance(legacy_end, int) and not isinstance(legacy_end, bool) and off < legacy_end <= size:
+            fh.seek(off)
+            rem = fh.read(legacy_end - off)
+            nl = rem.find(b"\n")
+            if nl != -1:
+                raw = rem[:nl].rstrip(b"\r")
+                record, error = _parse_line(raw)
+                complete = [(off, off + nl + 1, raw, error, record)]
+        return (cur, fid, off, size, complete)
 
 
 def check(jsonl_path, state_dir) -> int:
@@ -391,10 +405,25 @@ def _ingest_locked(jsonl_path, state_dir: Path, max_bytes: int = 0, max_events: 
     if snap is None:
         return result
     cur_doc, fid, offset, size, complete = snap
+    gen_path = state_dir / GENERATION_FILENAME
+    gen_doc = _read_json_dict(gen_path)
+    last_fid = gen_doc.get("last_file_id")
+    if last_fid is not None and not isinstance(last_fid, str):
+        raise ValueError("invalid generation last_file_id")
+    if "generation_only_fids" in gen_doc:
+        raw_gen_fids = gen_doc["generation_only_fids"]
+        if not isinstance(raw_gen_fids, list) or not all(isinstance(x, str) for x in raw_gen_fids):
+            raise ValueError("invalid generation_only_fids")
+        gen_fids = list(raw_gen_fids)
+    else:
+        gen_fids = []
     prev_fid = cur_doc.get("file_id")
-    # After rotation, even later batches of this file must ignore pre-rotation
-    # hashes. The cursor's file_id alone will match again on the next batch.
-    generation_only = bool(fid and prev_fid and (fid != prev_fid or cur_doc.get("generation_only")))
+    known_prev_fid = prev_fid or last_fid
+    # After rotation, even later batches or a lost cursor for this file must ignore
+    # pre-rotation hashes. Persist the generation boundary independently of the cursor.
+    generation_only = bool(
+        fid and (cur_doc.get("generation_only") or fid in gen_fids or (known_prev_fid and fid != known_prev_fid))
+    )
     # A bounded replay can acquire a file ID before reaching the old cursor.
     # Keep its original boundary across batches, but never across rotation.
     legacy_end = 0
@@ -411,7 +440,13 @@ def _ingest_locked(jsonl_path, state_dir: Path, max_bytes: int = 0, max_events: 
         return result
 
     quarantine_path = _quarantine_path(jsonl_path)
-    if quarantine_path.exists(): _quarantine_locked(quarantine_path, fid, prev_fid, str(jsonl_path), [])
+    if quarantine_path.exists():
+        _quarantine_locked(quarantine_path, fid, prev_fid, str(jsonl_path), [], generation_only=generation_only)
+    if fid and (last_fid != fid or (generation_only and fid not in gen_fids)):
+        updated_fids = list(gen_fids)
+        if generation_only and fid not in updated_fids:
+            updated_fids.append(fid)
+        _atomic_json(gen_path, {"last_file_id": fid, "generation_only_fids": updated_fids})
     cand_quarantine = []
     api = StateAPI(resolve_db_path(state_dir, "tracker"))
     try:
@@ -461,7 +496,8 @@ def _ingest_locked(jsonl_path, state_dir: Path, max_bytes: int = 0, max_events: 
                 cursor = end
         if cand_quarantine:
             result["quarantined"] = _quarantine_locked(
-                quarantine_path, fid, prev_fid, str(jsonl_path), cand_quarantine, legacy_end=legacy_end
+                quarantine_path, fid, prev_fid, str(jsonl_path), cand_quarantine,
+                legacy_end=legacy_end, generation_only=generation_only,
             )
         result["cursor"] = cursor
         if (cursor != cur_doc.get("offset")) or (fid != prev_fid) or ("offset" not in cur_doc):
@@ -647,9 +683,9 @@ def _queue_snap(jsonl_path: Path):
             st = os.fstat(fh.fileno()); size = pos = fh.seek(0, os.SEEK_END); fid = _stat_file_id(st)
             while pos > 0:
                 step = min(65536, pos); pos -= step; fh.seek(pos); idx = fh.read(step).rfind(b"\n")
-                if idx >= 0: return pos + idx + 1, size, fid, st.st_mtime
-            return 0, size, fid, st.st_mtime
-    except FileNotFoundError: return 0, 0, None, None
+                if idx >= 0: return pos + idx + 1, size, fid, st.st_mtime, True
+            return 0, size, fid, st.st_mtime, True
+    except FileNotFoundError: return 0, 0, None, None, False
 def _queue_bounds(jsonl_path: Path) -> tuple[int, int]: return _queue_snap(jsonl_path)[:2]
 def _complete_bytes(jsonl_path: Path) -> int: return _queue_snap(jsonl_path)[0]
 def _live(alive: bool, status: str, pid, lag, reason: str, hid=None) -> dict:
@@ -683,7 +719,7 @@ def consumer_liveness(jsonl_path, state_dir, sla_s: float = 30.0) -> dict:
     sdir, qp, now = Path(state_dir), Path(jsonl_path), time.time(); cur_p = sdir / CURSOR_FILENAME
     try:
         cur, lease = _read_json_dict(cur_p), read_lease(sdir)
-        tot, fsz, cur_fid, q_mtime = _queue_snap(qp); off = _effective_offset_for_fid(cur, cur_fid, size=tot)
+        tot, fsz, cur_fid, q_mtime, q_exists = _queue_snap(qp); off = _effective_offset_for_fid(cur, cur_fid, size=tot)
         lag, torn = (None if off > tot else tot - off), max(0, fsz - tot)
     except (OSError, ValueError, TypeError) as exc: return _live(False, "ERROR", None, None, f"unhealthy_state:{type(exc).__name__}")
     failure = _lease_failure(lease, qp, now, lag)
@@ -691,6 +727,7 @@ def consumer_liveness(jsonl_path, state_dir, sla_s: float = 30.0) -> dict:
         return failure
     hid = lease.get("holder_id")
     if off > tot: return _live(False, "ERROR", lease["pid"], None, "cursor_past_eof", hid)
+    if not q_exists: return _live(False, "ERROR", lease["pid"], None, "queue_missing", hid)
     bp, max_ts = sdir / "task-events-ingest.backlog.json", now + MAX_CLOCK_SKEW_S
     try:
         cur_ts = _ts_num(cur["updated_at"], max_ts) if "updated_at" in cur else 0.0

@@ -329,6 +329,66 @@ class TaskEventIngestTests(unittest.TestCase):
         self.assertEqual(self._ingest()["quarantined"], 0)
         self.assertEqual([row["raw"] for row in self._quarantine_rows()], ["old-bad", "new-bad"])
 
+    def test_bounded_legacy_cursor_migration_advances_past_oversized_records(self):
+        def _small(aid):
+            return (json.dumps({"ts": "2026-10-15T01:00:00.000Z", "agent_id": aid}) + "\n").encode("utf-8")
+
+        def _large(aid):
+            return (json.dumps({"ts": "2026-10-15T01:00:00.000Z", "agent_id": aid, "summary": "x" * 160}) + "\n").encode("utf-8")
+
+        cases = (
+            ("oversized_first", _large("r1"), _small("r2"), _small("r3")),
+            ("oversized_second", _small("r1"), _large("r2"), _small("r3")),
+        )
+        for name, r1, r2, r3 in cases:
+            with self.subTest(case=name):
+                if name == "oversized_first":
+                    self.assertGreater(len(r1), 120)
+                else:
+                    self.assertLessEqual(len(r1), 120)
+                    self.assertGreater(len(r2), 120)
+                self.assertLessEqual(len(r3), 120)
+
+                root = self.root / name
+                state = root / "state"
+                state.mkdir(parents=True)
+                jsonl = root / "task-events.jsonl"
+                cursor = state / ite.CURSOR_FILENAME
+                jsonl.write_bytes(r1 + r2)
+
+                api = StateAPI(resolve_db_path(state, "tracker"))
+                try:
+                    for start, _, raw, _, record in ite._scan(jsonl, 0)[0]:
+                        eid = ite._event_id(raw, start)
+                        api.append(ite.STREAM, ite.EVENT_TYPE, dict(record, event_id=eid, kind="agent"), ite.ACTOR)
+                        ite._append_lifecycle(api, record, eid, set(), {"lifecycle": 0})
+                finally:
+                    api.close()
+                cursor.write_text(json.dumps({"offset": len(r1) + len(r2)}), encoding="utf-8")
+                with open(jsonl, "ab") as fh:
+                    fh.write(r3)
+
+                total_size = len(r1) + len(r2) + len(r3)
+                cursors, total_ingested, total_dupes = [], 0, 0
+                for _ in range(5):
+                    res = ite.ingest(jsonl, state, max_bytes=120)
+                    self.assertEqual(res["exit_code"], ite.EXIT_OK, res)
+                    cursors.append(res["cursor"])
+                    total_ingested += res["ingested"]
+                    total_dupes += res["duplicates"]
+                    if res["cursor"] == total_size:
+                        break
+                self.assertEqual(cursors[-1], total_size)
+                self.assertGreater(cursors[0], 0)
+                self.assertEqual(total_ingested, 1)
+                self.assertEqual(total_dupes, 2)
+                api = StateAPI(resolve_db_path(state, "tracker"))
+                try:
+                    self.assertEqual([e["payload"]["agent_id"] for e in api.get(ite.STREAM)], ["r1", "r2", "r3"])
+                    self.assertEqual(len(api.get(ite.LIFECYCLE_STREAM)), 3)
+                finally:
+                    api.close()
+
     def test_quarantine_holds_append_lock_during_read_and_append(self):
         qp = self._quarantine_path()
         read_keys, append_rows = ite._quarantined_keys, ite._append_quarantine
@@ -395,6 +455,60 @@ class TaskEventIngestTests(unittest.TestCase):
         self.assertEqual((second["ingested"], second["duplicates"]), (1, 0))
         self.assertEqual(len(self._task_events()), 4)
         self.assertEqual(len(self._lifecycle_events()), 4)
+
+    def test_lost_cursor_after_partial_replacement_keeps_generation_boundary(self):
+        import hashlib
+        x, y = _rec("X"), _rec("Y")
+        self._write([x, y])
+        offset_y = len(x.encode("utf-8")) + 1
+        ids = [
+            hashlib.sha256(b"0:" + x.encode("utf-8")).hexdigest(),
+            hashlib.sha256(y.encode("utf-8")).hexdigest(),
+            hashlib.sha256(f"{offset_y}:".encode("ascii") + y.encode("utf-8")).hexdigest(),
+        ]
+        api = StateAPI(resolve_db_path(self.state, "tracker"))
+        try:
+            api.append("task", "task_event", dict(json.loads(x), event_id=ids[0], kind="agent"), "task_ingest")
+            api.append("task", "task_event", dict(json.loads(y), event_id=ids[1], kind="agent"), "task_ingest")
+            api.append("task", "task_event", dict(json.loads(y), event_id=ids[2], kind="agent"), "task_ingest")
+        finally:
+            api.close()
+        old_fid = ite._file_id(self.jsonl)
+        self.cursor.write_text(json.dumps({"offset": 0, "file_id": old_fid}), encoding="utf-8")
+        replay = self._ingest()
+        self.assertEqual((replay["ingested"], replay["duplicates"]), (0, 2))
+        self.assertEqual(len(self._task_events()), 3)
+
+        replacement = self.root / "next.tmp"
+        replacement.write_bytes(self.jsonl.read_bytes())
+        os.replace(replacement, self.jsonl)
+        self.assertNotEqual(ite._file_id(self.jsonl), old_fid)
+
+        first = ite.ingest(self.jsonl, self.state, max_bytes=len(x.encode("utf-8")) + 1)
+        self.assertEqual((first["ingested"], first["duplicates"]), (1, 0))
+        lifecycle_after_first = len(self._lifecycle_events())
+
+        self.cursor.unlink()
+
+        second = self._ingest()
+        self.assertEqual((second["ingested"], second["duplicates"]), (1, 1))
+        self.assertEqual(len(self._task_events()), 5)
+        self.assertEqual(len(self._lifecycle_events()), lifecycle_after_first + 1)
+
+    def test_invalid_generation_state_fails_closed(self):
+        self._write([_rec("a1", "general-purpose")])
+        gen_path = self.state / ite.GENERATION_FILENAME
+        for bad_doc in (
+            {"last_file_id": 123},
+            {"last_file_id": True},
+            {"generation_only_fids": "not-a-list"},
+            {"generation_only_fids": None},
+            {"generation_only_fids": [123]},
+        ):
+            with self.subTest(bad_doc=bad_doc):
+                gen_path.write_text(json.dumps(bad_doc), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    self._ingest()
 
     def test_upgrade_pins_current_duplicate_ingest_after_rotation_crash_before_cursor_write(self):
         """Pin the current behavior when an upgrade replays G despite its stored offset-only IDs."""
@@ -731,6 +845,34 @@ class TaskEventIngestLeaseLivenessTests(unittest.TestCase):
         raw = (_rec("ro1", "general-purpose") + "\n").encode("utf-8"); self.jsonl.write_bytes(raw); qp, orig_lock = ite._quarantine_path(self.jsonl), ite._os_lock
         with mock.patch.object(ite, "_os_lock", side_effect=lambda p, *a, **kw: (_ for _ in ()).throw(PermissionError("read-only source dir")) if Path(p) == qp else orig_lock(p, *a, **kw)): res = ite.ingest(self.jsonl, self.state)
         self.assertEqual((res["exit_code"], res["ingested"], res["quarantined"], ite._read_cursor(self.state / ite.CURSOR_FILENAME), list(self.root.glob("*.lock"))), (ite.EXIT_OK, 1, 0, len(raw), []))
+
+    def test_liveness_fails_closed_when_queue_missing_with_absent_or_zero_cursor(self):
+        pid = os.getpid()
+        holder = ite.write_lease(self.state, self.jsonl, pid, ite.process_birth(pid))
+        self.jsonl.unlink()
+        cur_p = self.state / ite.CURSOR_FILENAME
+        bp = self.state / "task-events-ingest.backlog.json"
+        for case, cursor_doc in (("absent_cursor", None), ("zero_offset_cursor", {"offset": 0})):
+            with self.subTest(case=case):
+                if cursor_doc is None:
+                    cur_p.unlink(missing_ok=True)
+                else:
+                    cur_p.write_text(json.dumps(cursor_doc), encoding="utf-8")
+                bp.write_text(json.dumps({"key": "existing", "pending_since": time.time()}), encoding="utf-8")
+                live = ite.consumer_liveness(self.jsonl, self.state)
+                self.assertEqual(
+                    (live["alive"], live["status"], live["reason"], live["lag_bytes"], live["pid"], live["holder_id"]),
+                    (False, "ERROR", "queue_missing", None, pid, holder["holder_id"]),
+                )
+                self.assertTrue(bp.is_file())
+                probe = self._run_cli("--liveness")
+                self.assertEqual(probe.returncode, ite.EXIT_FAIL_CLOSED, probe.stderr)
+                cli_live = json.loads(probe.stdout)
+                self.assertEqual(
+                    (cli_live["alive"], cli_live["status"], cli_live["reason"], cli_live["lag_bytes"]),
+                    (False, "ERROR", "queue_missing", None),
+                )
+                self.assertTrue(bp.is_file())
 
 
 if __name__ == "__main__":
