@@ -726,6 +726,10 @@ def _sha_in_field(rec: Dict[str, Any], field: str, sha: str) -> bool:
     return isinstance(vals, (list, tuple, set)) and sha in vals
 
 
+def _repo_ship_confirmed(repo: Dict[str, Any]) -> bool:
+    return repo.get("pushed") is True or ("pushed" not in repo and repo.get("no_changes") is True)
+
+
 def _match_item_repo_ship(
     item: Optional[Dict[str, Any]], built: Dict[str, Any], wave_result: Dict[str, Any],
 ) -> Tuple[bool, Optional[str]]:
@@ -778,7 +782,11 @@ def _match_item_repo_ship(
             )
         )
         return (True, None) if has_non_error_sha else (False, "resumed_pushed_not_verified")
-    return ((True, None) if all((rec.get("committed") is True) or (rec.get("no_changes") is True) for rec in matches) else (False, "repo_not_committed"))
+    if any(rec.get("committed") is not True and rec.get("no_changes") is not True for rec in matches):
+        return False, "repo_not_committed"
+    if not all(_repo_ship_confirmed(rec) for rec in matches):
+        return False, "repository_not_pushed"
+    return True, None
 
 
 def _is_verified_build(b: Any) -> bool:
@@ -819,7 +827,7 @@ def _build_items_shipped(
     """
     built_by_slug = _index_builds(wave_result)
     # Keep every item per slug: a shared slug across repos must not let the last selected item
-    # decide the repo filter. A slug ships if ANY of its items has committed repo evidence.
+    # decide the repo filter. A slug ships if ANY of its items has confirmed shipment.
     items_by_slug: Dict[Any, List[Optional[Dict[str, Any]]]] = {}
     for it in (selected_items or []):
         if isinstance(it, dict) and it.get("slug"):
@@ -971,7 +979,7 @@ def _shipping_error(wave_result):
     for repo in wave_result.get("shipped_repos") or []:
         if repo.get("error"):
             return repo["error"]
-        if repo.get("pushed") is False:
+        if not _repo_ship_confirmed(repo):
             return "repository_not_pushed"
     return None
 
@@ -995,8 +1003,8 @@ def _shipped_sha(wave_result, ok_slugs, ok_keys=None):
         if (not sha or _sha_in_field(repo, "failed_shas", sha) or _sha_in_field(repo, "deferred_shas", sha)
                 or ("verified_shas" in repo and not _sha_in_field(repo, "verified_shas", sha))):
             continue
-        # Older successful records predate the pushed flag and per-item SHAs.
-        if (not repo.get("error") and repo.get("pushed", repo.get("committed", True))
+        # A no-changes result can succeed without proving a repository SHA was pushed.
+        if (not repo.get("error") and repo.get("pushed") is True
                 and repo.get("delivery_state", "PUSHED") in _PUSHED_STATES):
             return sha
     return None

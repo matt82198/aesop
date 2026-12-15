@@ -66,6 +66,7 @@ from math import ceil
 from pathlib import Path
 from typing import Optional, Dict, Any, List, Tuple
 from urllib.parse import urlsplit, urlunsplit
+from urllib.request import url2pathname
 
 DELIVERY_STATES = ("BUILT", "VERIFIED", "COMMITTED", "PUSHED", "PR_OPEN", "APPROVED", "MERGED", "LANDING_VERIFIED")
 _PUSHED_STATES, _OID_RE = frozenset(DELIVERY_STATES[3:]), re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
@@ -3038,10 +3039,53 @@ def _scrub_push_url(raw: str) -> str:
     return ""
 def _scrub_push_urls(urls: Tuple[str, ...]) -> Tuple[str, ...]:
     eps = tuple(_scrub_push_url(u) for u in urls); return eps if eps and all(eps) else ()
+
+
+def _git_common_dir(path: str, driver: AgentDriver) -> Optional[str]:
+    # A nonempty prefix means Git discovered a parent repository above this path.
+    result = driver.run_command(
+        "git rev-parse --path-format=absolute --git-common-dir --show-prefix", cwd=path
+    )
+    lines = (result.stdout or "").rstrip("\r\n").splitlines()
+    if result.exit_code or len(lines) != 1:
+        return None
+    common = lines[0]
+    return common if os.path.isabs(common) and os.path.isdir(common) else None
+
+
 def _resolve_remote_push_urls(repo_path: str, remote_name: Optional[str], driver: AgentDriver) -> Tuple[str, ...]:
     res = driver.run_command(f"git remote get-url --push --all {_quote_arg(remote_name)}", cwd=repo_path) if remote_name and not remote_name.startswith("-") else None
     urls = tuple(u.strip() for u in (res.stdout or "").splitlines() if u.strip()) if res and res.exit_code == 0 else ()
-    return tuple(os.path.abspath(os.path.join(repo_path, u)) if _is_local_push_url(u) else u for u in urls) if urls and not any(u.startswith("-") for u in urls) else ()
+    if not urls or any(u.startswith("-") for u in urls):
+        return ()
+    resolved = []
+    source = None
+    for url in urls:
+        try:
+            if _is_local_push_url(url):
+                path = url = os.path.abspath(os.path.join(repo_path, url))
+            elif url.lower().startswith("file://"):
+                parts = urlsplit(url)
+                if parts.netloc.lower() not in ("", "localhost") or parts.query or parts.fragment:
+                    return ()
+                path = url2pathname(parts.path)
+                if not os.path.isabs(path):
+                    return ()
+            else:
+                resolved.append(url)
+                continue
+
+            # Linked worktrees have different Git dirs but advertise the same branch refs.
+            source = source or _git_common_dir(repo_path, driver)
+            target = _git_common_dir(path, driver)
+            if not source or not target or os.path.samefile(source, target):
+                return ()
+        except (OSError, ValueError):
+            return ()
+        resolved.append(url)
+    return tuple(resolved)
+
+
 def _remote_ref_oids(repo_path: str, push_urls: Tuple[str, ...], remote_ref: Optional[str], driver: AgentDriver) -> Optional[Tuple[str, ...]]:
     if not (push_urls and remote_ref) or remote_ref.startswith("-") or any(not u or u.startswith("-") for u in push_urls): return None
     found: List[str] = []

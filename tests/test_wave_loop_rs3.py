@@ -205,6 +205,8 @@ class ShipFakeDriver(DispatchingFakeDriver):
             return CommandResult(exit_code=0, stdout="f" * 40)
         if command.strip() == "git symbolic-ref --quiet HEAD": return CommandResult(exit_code=0, stdout="refs/heads/main\n")
         if command.strip() == "git config --list -z": return CommandResult(exit_code=0, stdout="branch.main.remote\norigin\0branch.main.merge\nrefs/heads/main\0")
+        if command.strip().startswith("git remote get-url --push --all "):
+            return CommandResult(exit_code=0, stdout="https://example.com/repo.git\n")
         if command.strip().startswith("git ls-remote "): return CommandResult(exit_code=0, stdout=f"{'f' * 40}\trefs/heads/main\n")
         return CommandResult(exit_code=0, stdout="OK")
 
@@ -1445,6 +1447,66 @@ class TestFinding2DeliveryStatesAndPushVerify(unittest.TestCase):
         class _D(ClaudeCodeDriver):
             def run_command(self, command, cwd=None, shell=None): r = fn(command); return r if r is not None else super().run_command(command, cwd=cwd, shell=shell)
         return _D()
+
+    def test_matching_advertisement_cannot_prove_a_self_or_unresolved_push(self):
+        tmp = Path(tempfile.mkdtemp(dir=_MODULE_TMP, prefix="push-proof-"))
+        repo, sd = tmp / "repo", tmp / "state"
+        repo.mkdir()
+        sd.mkdir()
+        _init_repo(repo)
+        sha = self._commit(repo, "local.py", "x = 1\n", "local only")
+        ref = self._git(repo, "symbolic-ref", "HEAD")
+        self._git(repo, "remote", "add", "origin", ".")
+        self._git(repo, "config", "push.default", "current")
+
+        def advertise(command):
+            if command.startswith("git ls-remote "):
+                return CommandResult(exit_code=0, stdout=f"{sha}\t{ref}\n")
+
+        other = tmp / "other"
+        other.mkdir()
+        _init_repo(other)
+        subdir = other / "not-a-repo"
+        subdir.mkdir()
+        for i, url in enumerate((".", str(tmp / "missing.git"), str(subdir))):
+            with self.subTest(url=url):
+                self._git(repo, "config", "remote.origin.pushurl", url)
+                item = self._seed(sd, repo, str(repo.resolve()), f"proof-{i}", ["local.py"])
+                result = self._run(self._drv(advertise), [item], sd, repo)
+                self.assertIs(result["shipped_repos"][0]["pushed"], False)
+                self.assertEqual(self._err(result), "unverified_local_head")
+
+    def test_no_changes_rejects_push_urls_sharing_the_source_repository(self):
+        tmp, repo, bare, sd, rr, initial, branch = self._fixture("push-self-")
+        self._git(repo, "config", "push.default", "current")
+        local = self._commit(repo, "local.py", "x = 1\n", "local only")
+        linked = tmp / "linked"
+        self._git(repo, "worktree", "add", "--detach", str(linked), "HEAD")
+        for i, url in enumerate((".", str(repo), "../repo", ".git", repo.as_uri(), str(linked))):
+            with self.subTest(url=url):
+                self._git(repo, "config", "remote.origin.pushurl", url)
+                item = self._seed(sd, repo, rr, f"self-{i}", ["local.py"])
+                result = self._run(ClaudeCodeDriver(), [item], sd, repo)
+                self.assertIsNone(result.get("shipped"))
+                self.assertEqual(self._err(result), "unverified_local_head")
+                self.assertIs(result["shipped_repos"][0]["pushed"], False)
+                self.assertNotEqual(_load_journal_state(str(sd))[(rr, item["slug"])].get("delivery_state"), "PUSHED")
+        self.assertEqual(self._git(bare, "rev-parse", f"refs/heads/{branch}"), initial)
+        self.assertNotEqual(initial, local)
+
+    def test_no_changes_accepts_separate_bare_push_destination(self):
+        _, repo, bare, sd, rr, sha, branch = self._fixture("push-distinct-")
+        self._git(repo, "config", "push.default", "current")
+        self.assertEqual(self._git(bare, "rev-parse", f"refs/heads/{branch}"), sha)
+        for i, url in enumerate((str(bare), bare.as_uri())):
+            with self.subTest(url=url):
+                self._git(repo, "config", "remote.origin.pushurl", url)
+                item = self._seed(sd, repo, rr, f"distinct-{i}", ["README.md"])
+                result = self._run(ClaudeCodeDriver(), [item], sd, repo)
+                self.assertEqual(result.get("shipped"), [item["slug"]])
+                self.assertEqual(result["shipped_repos"][0]["delivery_state"], "PUSHED")
+                self.assertEqual(_load_journal_state(str(sd))[(rr, item["slug"])]["delivery_state"], "PUSHED")
+
     def test_push_pattern_uses_full_ref_or_does_not_match(self):
         _, repo, bare, sd, rr, _, _ = self._fixture("push-pattern-")
         self._git(repo, "checkout", "-b", "codex/pattern")
