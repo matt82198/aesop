@@ -1211,6 +1211,12 @@ class TestGateFailureNotVerifiedAndPerRepoShipment(unittest.TestCase):
                 items_shipped, shipped_slugs = ws._build_items_shipped(wave_result, "fake", order)
                 self.assertEqual((shipped_slugs, [r["slug"] for r in items_shipped]), (["feat/shared"], ["feat/shared"]))
 
+    def test_no_changes_without_push_requires_explicitly_uncommitted_repo(self):
+        import wave_scheduler as ws
+        self.assertFalse(ws._repo_ship_confirmed({"committed": True, "no_changes": True}))
+        self.assertFalse(ws._repo_ship_confirmed({"no_changes": True}))
+        self.assertTrue(ws._repo_ship_confirmed({"committed": False, "no_changes": True}))
+
     def test_build_without_delivery_state_requires_push_unless_no_changes(self):
         import wave_scheduler as ws
         sha = "a" * 40
@@ -1219,6 +1225,7 @@ class TestGateFailureNotVerifiedAndPerRepoShipment(unittest.TestCase):
         for evidence, error, expected_sha in (
             ({"committed": True, "sha": sha}, "repository_not_pushed", None),
             ({"committed": True, "sha": sha, "pushed": "true"}, "repository_not_pushed", None),
+            ({"committed": True, "no_changes": True}, "repository_not_pushed", None),
             ({"committed": False, "no_changes": True}, None, None),
             ({"committed": True, "sha": sha, "pushed": True}, None, sha),
         ):

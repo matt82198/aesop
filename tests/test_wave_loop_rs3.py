@@ -1958,6 +1958,33 @@ class TestFinding2DeliveryStatesAndPushVerify(unittest.TestCase):
         self.assertEqual(result["built"][0]["delivery_state"], "PUSHED")
         self.assertEqual(_load_journal_state(str(sd))[(rr, "on-remote")]["delivery_state"], "PUSHED")
 
+    def test_demoted_push_cannot_recover_from_current_config(self):
+        _, repo, bare, sd, rr, sha, branch = self._fixture("demoted-push-")
+        self.assertEqual(self._git(bare, "rev-parse", f"refs/heads/{branch}"), sha)
+        for slug, eps in (("missing", None), ("empty", []), ("malformed", [""])):
+            with self.subTest(slug=slug):
+                item = self._it(repo, slug, ["README.md"])
+                self._wje(sd, rr, item, "pushed", "PUSHED", sha, "README.md", branch, eps=eps)
+                for phase in ("verify", "recover", "recover-again"):
+                    result = self._run(ClaudeCodeDriver(), [item], sd, repo)
+                    built = result["built"][0]
+                    self.assertTrue(built["skipped_from_journal"], phase)
+                    self.assertFalse(result.get("shipped"), phase)
+                    entry = _load_journal_state(str(sd))[(rr, slug)]
+                    for record in (built, entry):
+                        self.assertEqual(record["delivery_state"], "COMMITTED", phase)
+                        self.assertEqual(record["ship_error"], "pushed_remote_verify_failed", phase)
+
+        # The same head and remote can still resolve a never-pushed commit.
+        item = self._it(repo, "never-pushed", ["README.md"])
+        self._wje(sd, rr, item, "committed", "COMMITTED", sha, "README.md", branch)
+        result = self._run(ClaudeCodeDriver(), [item], sd, repo)
+        self.assertEqual(result.get("shipped"), ["never-pushed"])
+        self.assertEqual(result["built"][0]["delivery_state"], "PUSHED")
+        entry = _load_journal_state(str(sd))[(rr, "never-pushed")]
+        self.assertEqual(entry["delivery_state"], "PUSHED")
+        self.assertEqual(entry["push_endpoints"], [str(bare)])
+
     def test_ship_one_repo_emits_verified_failed_and_deferred_shas(self):
         with self.subTest("partial_committed_recovery"):
             _, repo, bare, sd, rr, remote_sha, branch = self._fixture("sha-part-rec-")

@@ -727,7 +727,11 @@ def _sha_in_field(rec: Dict[str, Any], field: str, sha: str) -> bool:
 
 
 def _repo_ship_confirmed(repo: Dict[str, Any]) -> bool:
-    return repo.get("pushed") is True or ("pushed" not in repo and repo.get("no_changes") is True)
+    return repo.get("pushed") is True or (
+        "pushed" not in repo
+        and repo.get("committed") is False
+        and repo.get("no_changes") is True
+    )
 
 
 def _match_item_repo_ship(

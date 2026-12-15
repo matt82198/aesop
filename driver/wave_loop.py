@@ -70,6 +70,7 @@ from urllib.request import url2pathname
 
 DELIVERY_STATES = ("BUILT", "VERIFIED", "COMMITTED", "PUSHED", "PR_OPEN", "APPROVED", "MERGED", "LANDING_VERIFIED")
 _PUSHED_STATES, _OID_RE = frozenset(DELIVERY_STATES[3:]), re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
+_PUSHED_VERIFY_FAILED = "pushed_remote_verify_failed"
 
 # Add driver/ to path for imports.
 REPO = Path(__file__).resolve().parent.parent
@@ -1214,7 +1215,7 @@ def _dispatch_adversarial_review(
     # trust-verify and remote reconciliation if tracker bookkeeping is interrupted.
     evidence = {key: item_result[key] for key in (
         "filesWritten", "testExit", "delivery_state", "commit_sha", "head_ref",
-        "push_remote", "remote_ref", "push_endpoints",
+        "push_remote", "remote_ref", "push_endpoints", "ship_error",
     ) if key in item_result}
     evidence["fingerprint"] = _item_fingerprint(item)
 
@@ -1883,6 +1884,7 @@ def _try_resume_from_journal(
                     "dispatched": False,
                     "verified": True,
                     "delivery_state": resumed_state if resumed_state in DELIVERY_STATES else "VERIFIED",
+                    **({"ship_error": _PUSHED_VERIFY_FAILED} if journal_entry.get("ship_error") == _PUSHED_VERIFY_FAILED else {}),
                     **{k: journal_entry.get(k) for k in ("commit_sha", "head_ref", "push_remote", "remote_ref", "push_endpoints")},
                     "testExit": 0,
                     "repairs": 0,
@@ -3176,7 +3178,7 @@ def _verify_resumed_pushed_items(repo_path, pushed_items, driver, total_count, *
         if verified_shas:
             ok_rec["verified_shas"] = sorted(verified_shas)
         return ok_rec, verified, True
-    error = "pushed_remote_verify_failed"
+    error = _PUSHED_VERIFY_FAILED
     _persist_delivery_state(state_dir, repo_path, failed, "COMMITTED", ship_error=error)
     fail_rec = _ship_fail(repo_path, total_count, None, error, committed=False, state="COMMITTED")[0]
     if verified_shas:
@@ -3188,9 +3190,14 @@ def _verify_resumed_pushed_items(repo_path, pushed_items, driver, total_count, *
 def _recover_committed_items(repo_path, committed_items, driver, state_dir=None, total_count=None):
     groups: Dict[Tuple[Any, ...], List[Tuple[int, Dict[str, Any], Dict[str, Any]]]] = {}; deferred: List[Tuple[int, Dict[str, Any], Dict[str, Any]]] = []; recovered, last_sha, cnt = [], None, total_count or len(committed_items)
     verified_shas = set()
+    demoted = []
     for e in committed_items:
         sha, rec_head = e[2].get("commit_sha"), e[2].get("head_ref")
         rec_eps, eps_ok = _parse_eps(e[2].get("push_endpoints"))
+        # Current config cannot establish where a previously claimed push went.
+        if not rec_eps and e[2].get("ship_error") == _PUSHED_VERIFY_FAILED:
+            demoted.append(e)
+            continue
         can_reconcile = eps_ok and isinstance(sha, str) and bool(_OID_RE.match(sha)) and (bool(rec_eps) or (isinstance(rec_head, str) and rec_head.startswith("refs/heads/") and bool(rec_head[11:])))
         (groups.setdefault((sha, rec_head, e[2].get("push_remote"), e[2].get("remote_ref"), rec_eps), []) if can_reconcile else deferred).append(e)
     for (rec_sha, rec_head, rec_remote, rec_ref, rec_eps), grp in groups.items():
@@ -3224,12 +3231,15 @@ def _recover_committed_items(repo_path, committed_items, driver, state_dir=None,
                 if isinstance(rec_sha, str) and rec_sha:
                     verified_shas.add(rec_sha)
             else: deferred.extend(grp)
+    if deferred:
+        _persist_delivery_state(state_dir, repo_path, deferred, "COMMITTED", ship_error="committed_recovery_deferred")
+    # Report these as deferred without overwriting their journaled verification error.
+    deferred.extend(demoted)
     if not deferred:
         ok_rec = {"repo": repo_path, "committed": False, "pushed": True, "no_changes": True, "delivery_state": "PUSHED", "sha": last_sha, "files_count": cnt}
         if verified_shas:
             ok_rec["verified_shas"] = sorted(verified_shas)
         return ok_rec, recovered
-    _persist_delivery_state(state_dir, repo_path, deferred, "COMMITTED", ship_error="committed_recovery_deferred")
     failure, _ = _ship_fail(repo_path, cnt, None, "committed_recovery_deferred")
     if verified_shas:
         failure["verified_shas"] = sorted(verified_shas)
