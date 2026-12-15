@@ -462,13 +462,12 @@ def _ingest_locked(jsonl_path, state_dir: Path, max_bytes: int = 0, max_events: 
         )
         return result
 
-    # Only a clean cycle re-arms the lease. A one-shot leaves its identity
-    # behind so liveness can distinguish an exited consumer from no lease.
+    # A clean one-shot leaves its identity only if no other consumer owns the lease.
     pid = os.getpid()
     birth = process_birth(pid)
     if not birth:
         raise OSError("cannot determine task ingest process birth")
-    write_lease(state_dir, jsonl_path, pid, birth)
+    write_lease(state_dir, jsonl_path, pid, birth, preserve_live_holder=True)
     _write_heartbeat(state_dir)
     return result
 
@@ -599,10 +598,13 @@ def _os_lock(path: Path, wait_s: float = 5.0, max_attempts: int = 250, *, suffix
                 else: import fcntl; fcntl.flock(fd, fcntl.LOCK_UN)
         finally: os.close(fd)
 def read_lease(state_dir) -> dict: return _read_json_dict(Path(state_dir) / LEASE_FILENAME)
-def write_lease(state_dir, jsonl_path, pid: int, birth, armed_at=None, reclaimed_from=None, startup_nonce=None) -> dict:
+def write_lease(state_dir, jsonl_path, pid: int, birth, armed_at=None, reclaimed_from=None, startup_nonce=None,
+                *, preserve_live_holder=False) -> dict:
     t, sdir = (time.time() if armed_at is None else float(armed_at)), Path(state_dir)
     with _os_lock(sdir / LEASE_FILENAME, wait_s=5.0, max_attempts=250):
         prev = read_lease(sdir)
+        if preserve_live_holder and prev.get("pid") != pid and _lease_failure(prev, jsonl_path, time.time()) is None:
+            return prev
         gen = int(prev.get("generation", 0) or 0) + (0 if prev.get("pid") == pid and str(prev.get("birth")) == str(birth) and not prev.get("released") else 1)
         doc = {"holder_id": f"{socket.gethostname()}:{pid}:{birth}:{uuid.uuid4().hex[:8]}", "pid": int(pid), "birth": str(birth), "queue_path": _norm_qpath(jsonl_path),
                "acquired_at": t, "armed_at": t, "expires_at": t + 14400.0, "generation": gen, "reclaimed_from": reclaimed_from or prev.get("reclaimed_from"), "released": False}
@@ -627,13 +629,8 @@ def _ts_num(v, max_ts=None) -> float:
     f = float(v)
     if max_ts is not None and f > max_ts: raise ValueError("future timestamp")
     return f
-def consumer_liveness(jsonl_path, state_dir, sla_s: float = 30.0) -> dict:
-    sdir, qp, now = Path(state_dir), Path(jsonl_path), time.time(); cur_p = sdir / CURSOR_FILENAME
-    try:
-        cur, lease = _read_json_dict(cur_p), read_lease(sdir)
-        tot, fsz, cur_fid, q_mtime = _queue_snap(qp); off = _effective_offset_for_fid(cur, cur_fid, size=tot)
-        lag, torn = (None if off > tot else tot - off), max(0, fsz - tot)
-    except (OSError, ValueError, TypeError) as exc: return _live(False, "ERROR", None, None, f"unhealthy_state:{type(exc).__name__}")
+def _lease_failure(lease, qp, now, lag=None) -> dict | None:
+    """Check ownership independently of queue progress and backlog tracking."""
     hid = lease.get("holder_id")
     if not lease.get("pid") or not lease.get("birth"): return _live(False, "DEAD", None, lag, "no_lease")
     if lease.get("released"): return _live(False, "DEAD", lease["pid"], lag, "lease_released", hid)
@@ -646,9 +643,25 @@ def consumer_liveness(jsonl_path, state_dir, sla_s: float = 30.0) -> dict:
     try: same_q = _norm_qpath(lqp) == _norm_qpath(qp)
     except (OSError, ValueError): return _live(False, "ERROR", lease["pid"], lag, "invalid_lease:queue_path", hid)
     if not same_q: return _live(False, "DEAD", lease["pid"], lag, "queue_mismatch", hid)
+    return None
+
+def consumer_liveness(jsonl_path, state_dir, sla_s: float = 30.0) -> dict:
+    sdir, qp, now = Path(state_dir), Path(jsonl_path), time.time(); cur_p = sdir / CURSOR_FILENAME
+    try:
+        cur, lease = _read_json_dict(cur_p), read_lease(sdir)
+        tot, fsz, cur_fid, q_mtime = _queue_snap(qp); off = _effective_offset_for_fid(cur, cur_fid, size=tot)
+        lag, torn = (None if off > tot else tot - off), max(0, fsz - tot)
+    except (OSError, ValueError, TypeError) as exc: return _live(False, "ERROR", None, None, f"unhealthy_state:{type(exc).__name__}")
+    failure = _lease_failure(lease, qp, now, lag)
+    if failure is not None:
+        return failure
+    hid = lease.get("holder_id")
     if off > tot: return _live(False, "ERROR", lease["pid"], None, "cursor_past_eof", hid)
     bp, max_ts = sdir / "task-events-ingest.backlog.json", now + MAX_CLOCK_SKEW_S
-    try: cur_ts, armed_ts = (_ts_num(cur["updated_at"], max_ts) if "updated_at" in cur else 0.0), (_ts_num(lease["armed_at"], max_ts) if "armed_at" in lease else 0.0)
+    try:
+        cur_ts = _ts_num(cur["updated_at"], max_ts) if "updated_at" in cur else 0.0
+        if "armed_at" in lease:
+            _ts_num(lease["armed_at"], max_ts)
     except (ValueError, TypeError) as exc: return _live(False, "ERROR", lease["pid"], lag or torn, f"invalid_state:{type(exc).__name__}", hid)
     if lag == 0 and torn == 0:
         try: bp.unlink(missing_ok=True)
@@ -662,7 +675,8 @@ def consumer_liveness(jsonl_path, state_dir, sla_s: float = 30.0) -> dict:
         ps = bps if (b.get("key") == key and bps is not None) else (min(now, q_mtime) if q_mtime is not None else now)
         if b.get("key") != key or bps is None: _atomic_json(bp, {"key": key, "pending_since": ps})
     except (OSError, ValueError, TypeError) as exc: return _live(False, "ERROR", lease["pid"], lag or torn, f"backlog_state:{type(exc).__name__}", hid)
-    ok = now - max(ps, cur_ts, armed_ts) <= sla_s
+    # A clean ingest can renew the lease without advancing the cursor.
+    ok = now - max(ps, cur_ts) <= sla_s
     if lag == 0: return _live(ok, "ALIVE" if ok else "ERROR", lease["pid"], 0 if ok else torn, "partial_tail_within_sla" if ok else "torn_tail_stalled", hid)
     return _live(ok, "ALIVE" if ok else "STALE", lease["pid"], lag, "draining_within_sla" if ok else "lag_sla_exceeded", hid)
 

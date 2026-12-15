@@ -439,6 +439,29 @@ class TaskEventIngestLeaseLivenessTests(unittest.TestCase):
         self.assertEqual((ite.check(self.jsonl, self.state), ite.status(self.jsonl, self.state)["lag_bytes"]), (ite.EXIT_CHECK_PENDING, self.jsonl.stat().st_size)); res2 = ite.ingest(self.jsonl, self.state)
         self.assertEqual((res2["exit_code"], res2["ingested"], self._task_ids()), (ite.EXIT_OK, 1, ["a1", "a2"])); self.jsonl.write_bytes(b""); self.assertEqual(ite.ingest(self.jsonl, self.state)["exit_code"], ite.EXIT_FAIL_CLOSED)
 
+    def test_cli_ingest_preserves_live_consumer_lease(self):
+        pid = os.getpid()
+        holder = ite.write_lease(self.state, self.jsonl, pid, ite.process_birth(pid))
+        self.jsonl.write_text(_rec("a1", "general-purpose") + "\n", encoding="utf-8")
+
+        run = self._run_cli()
+        self.assertEqual(run.returncode, ite.EXIT_OK, run.stderr)
+        self.assertEqual(self._task_ids(), ["a1"])
+        self.assertEqual(ite.read_lease(self.state), holder)
+        live = ite.consumer_liveness(self.jsonl, self.state)
+        self.assertEqual((live["alive"], live["reason"]), (True, "armed_zero_lag"))
+
+    def test_cli_ingest_replaces_lease_for_reused_pid(self):
+        stale = ite.write_lease(self.state, self.jsonl, os.getpid(), "previous-birth")
+        self.assertEqual(ite.consumer_liveness(self.jsonl, self.state)["reason"], "process_dead")
+
+        run = self._run_cli()
+        self.assertEqual(run.returncode, ite.EXIT_OK, run.stderr)
+        replacement = ite.read_lease(self.state)
+        self.assertNotEqual(replacement["pid"], stale["pid"])
+        self.assertNotEqual(replacement["birth"], stale["birth"])
+        self.assertEqual(replacement["generation"], stale["generation"] + 1)
+
     def test_cli_ingest_leaves_lease_for_exited_consumer(self):
         self.jsonl.write_text(_rec("a1", "general-purpose") + "\n", encoding="utf-8")
         run = self._run_cli()
@@ -459,6 +482,41 @@ class TaskEventIngestLeaseLivenessTests(unittest.TestCase):
         self.assertEqual((renewed["pid"], renewed["birth"]), (os.getpid(), ite.process_birth(os.getpid())))
         self.assertEqual(renewed["generation"], 2)
         self.assertEqual(ite.consumer_liveness(self.jsonl, self.state)["reason"], "armed_zero_lag")
+
+    def _assert_stalled_after_renewals(self, max_bytes, status, reason):
+        start = time.time()
+        for elapsed in (0, 15, 30, 31):
+            with mock.patch.object(ite.time, "time", return_value=start + elapsed):
+                run = ite.ingest(self.jsonl, self.state, max_bytes=max_bytes)
+                self.assertEqual((run["exit_code"], run["cursor"]), (ite.EXIT_OK, 0))
+                self.assertEqual(ite.read_lease(self.state)["armed_at"], start + elapsed)
+                live = ite.consumer_liveness(self.jsonl, self.state, sla_s=30)
+                if elapsed <= 30:
+                    self.assertEqual((live["alive"], live["status"]), (True, "ALIVE"))
+        self.assertEqual((live["alive"], live["status"], live["reason"]), (False, status, reason))
+
+    def test_lease_renewals_do_not_mask_oversized_record(self):
+        record = (_rec("a1", "general-purpose") + "\n").encode("utf-8")
+        self.jsonl.write_bytes(record)
+        self._assert_stalled_after_renewals(len(record) - 1, "STALE", "lag_sla_exceeded")
+
+    def test_lease_renewals_do_not_mask_unchanged_partial_tail(self):
+        self.jsonl.write_bytes(b'{"agent_id":"a1"')
+        self._assert_stalled_after_renewals(0, "ERROR", "torn_tail_stalled")
+
+    def test_cursor_progress_refreshes_sla_with_backlog_remaining(self):
+        first = (_rec("a1", "general-purpose") + "\n").encode("utf-8")
+        second = (_rec("a2", "general-purpose") + "\n").encode("utf-8")
+        self.jsonl.write_bytes(first + second)
+        start = time.time()
+        with mock.patch.object(ite.time, "time", return_value=start):
+            self.assertEqual(ite.ingest(self.jsonl, self.state, max_bytes=1)["cursor"], 0)
+            self.assertTrue(ite.consumer_liveness(self.jsonl, self.state, sla_s=30)["alive"])
+        with mock.patch.object(ite.time, "time", return_value=start + 31):
+            run = ite.ingest(self.jsonl, self.state, max_events=1)
+            self.assertEqual((run["exit_code"], run["cursor"]), (ite.EXIT_OK, len(first)))
+            live = ite.consumer_liveness(self.jsonl, self.state, sla_s=30)
+            self.assertEqual((live["alive"], live["status"], live["lag_bytes"]), (True, "ALIVE", len(second)))
 
     def test_liveness_sla_missing_queue_and_queue_mismatch(self):
         self.jsonl.write_text(_rec("a1", "general-purpose") + "\n", encoding="utf-8"); r_dead = self._run_cli("--liveness"); self.assertTrue(r_dead.returncode != 0 and json.loads(r_dead.stdout)["status"] == "DEAD"); self.assertEqual(ite.ingest(self.jsonl, self.state)["ingested"], 1)
