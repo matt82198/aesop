@@ -740,31 +740,34 @@ def _match_item_repo_ship(
     slug = built.get("slug")
     shipped_slugs = {(s.get("slug") if isinstance(s, dict) else s) for s in (wave_result.get("shipped") or [])}
     is_pushed = built.get("delivery_state") in _PUSHED_STATES
+    is_committed = built.get("delivery_state") == "COMMITTED"
     commit_sha = built.get("commit_sha")
-    has_valid_pushed = (
-        is_pushed
+    can_verify_sha = (
+        (is_pushed or is_committed)
         and isinstance(commit_sha, str) and bool(commit_sha)
         and isinstance(slug, str) and bool(slug) and slug in shipped_slugs
         and not wave_result.get("aborted")
     )
-    sha_rejected = has_valid_pushed and any(
+    sha_rejected = can_verify_sha and any(
         _sha_in_field(rec, "failed_shas", commit_sha) or _sha_in_field(rec, "deferred_shas", commit_sha)
         for rec in matches
     )
     has_verified_sha = (
-        has_valid_pushed
+        can_verify_sha
         and not sha_rejected
         and any(_sha_in_field(rec, "verified_shas", commit_sha) for rec in matches)
     )
     err = next((str(rec["error"]) for rec in matches if rec.get("error")), None)
     has_unpushed = any(rec.get("pushed") is False for rec in matches)
     if err or has_unpushed:
-        if has_verified_sha:
+        if is_pushed and has_verified_sha:
             return True, None
         return (False, err) if err else (False, "repository_not_pushed")
+    if is_committed:
+        return (True, None) if has_verified_sha else (False, "committed_not_verified")
     if is_pushed:
         has_non_error_sha = has_verified_sha or (
-            has_valid_pushed
+            can_verify_sha
             and not sha_rejected
             and any(
                 "verified_shas" not in rec
@@ -976,20 +979,26 @@ def _shipping_error(wave_result):
 def _shipped_sha(wave_result, ok_slugs, ok_keys=None):
     if not ok_slugs:
         return None
+    # The matcher confirmed these builds by commit, even on partial recovery.
+    # A repository's tip may belong to a different item.
+    for item in wave_result.get("built") or []:
+        if (isinstance(item, dict) and item.get("slug") in ok_slugs and item.get("verified")
+                and (item.get("delivery_state") in _PUSHED_STATES or item.get("delivery_state") == "COMMITTED")
+                and item.get("commit_sha")):
+            return item["commit_sha"]
     for repo in wave_result.get("shipped_repos") or []:
         if not isinstance(repo, dict):
             continue
         if ok_keys is not None and not ((_norm_repo_keys(repo.get("repo"))[0] or set()) & ok_keys):
             continue
-        # Older successful records predate the pushed flag.
+        sha = repo.get("sha")
+        if (not sha or _sha_in_field(repo, "failed_shas", sha) or _sha_in_field(repo, "deferred_shas", sha)
+                or ("verified_shas" in repo and not _sha_in_field(repo, "verified_shas", sha))):
+            continue
+        # Older successful records predate the pushed flag and per-item SHAs.
         if (not repo.get("error") and repo.get("pushed", repo.get("committed", True))
-                and repo.get("sha") and repo.get("delivery_state", "PUSHED") in _PUSHED_STATES):
-            return repo["sha"]
-    # A partially recovered repo has an error but can still contain confirmed items.
-    for item in wave_result.get("built") or []:
-        if (item.get("slug") in ok_slugs and item.get("verified")
-                and item.get("delivery_state") in _PUSHED_STATES and item.get("commit_sha")):
-            return item["commit_sha"]
+                and repo.get("delivery_state", "PUSHED") in _PUSHED_STATES):
+            return sha
     return None
 
 

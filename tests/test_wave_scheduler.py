@@ -994,6 +994,32 @@ class TestWaveSchedulerOutcomeReconciliation(unittest.TestCase):
             self.assertEqual(json.loads(tracker.read_text(encoding="utf-8"))["items"][0]["status"],
                              "todo")
 
+    def test_committed_item_requires_remote_verification_to_advance_tracker(self):
+        from unittest.mock import patch
+        import wave_scheduler as ws
+        sha = "a" * 40
+        committed = {"delivery_state": "COMMITTED", "commit_sha": sha}
+        for label, delivery, evidence, expected in (
+            ("other_sha", committed, {"committed": True, "verified_shas": ["b" * 40]}, "todo"),
+            ("failed", committed, {"no_changes": True, "verified_shas": [sha], "failed_shas": [sha]}, "todo"),
+            ("repo_sha_only", committed, {"committed": True, "sha": sha}, "todo"),
+            ("verified", committed, {"committed": True, "verified_shas": [sha]}, "in_progress"),
+            ("legacy", {}, {"no_changes": True}, "in_progress"),
+        ):
+            with self.subTest(label), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+                tracker = self._tracker(td, [self._item("id-ok", "feat/ok", "ok.py", td)])
+                wave = {
+                    "preflight_ok": True, "aborted": False, "shipped": ["feat/ok"],
+                    "built": [{"slug": "feat/ok", "verified": True, "testExit": 0, **delivery}],
+                    "shipped_repos": [{"repo": str(REPO), "pushed": True, **evidence}],
+                }
+                with patch.object(ws, "run_wave", return_value=wave):
+                    rep = ws.run_wave_scheduler(
+                        tracker_path=str(tracker), max_items=1, dry_run=False,
+                        driver=self._ScriptedDriver(), state_dir=Path(td) / "st")
+                self.assertEqual(json.loads(tracker.read_text(encoding="utf-8"))["items"][0]["status"], expected)
+                self.assertEqual(rep["item_outcomes"][0]["shipped"], expected == "in_progress")
+
     def test_failed_gate_exit_without_fake_green_is_reported(self):
         import wave_scheduler as ws
         item = {"id": "id-1", "slug": "feat/x", "repo": "."}

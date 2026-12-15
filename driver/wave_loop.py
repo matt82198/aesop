@@ -2900,12 +2900,28 @@ def _has_state_dir(state_dir: Any) -> bool:
     return isinstance(raw, str) and bool(raw.strip())
 
 
-def _persist_delivery_state(state_dir, repo_path, repo_items, state, commit_sha=None, ship_error=None, push_remote=None, remote_ref=None, head_ref=None, push_endpoints=None) -> bool:
+_OMITTED = object()
+
+
+def _persist_delivery_state(
+    state_dir, repo_path, repo_items, state, commit_sha=_OMITTED, ship_error=None,
+    push_remote=None, remote_ref=None, head_ref=_OMITTED, push_endpoints=None,
+) -> bool:
+    """Omitted commit evidence survives recovery. Explicit None clears stale evidence."""
     has_dir = _has_state_dir(state_dir)
     all_ok = has_dir
     for _, item, ir in repo_items:
-        vals = {k: (ir.get(k) if v is None else v) for k, v in (("commit_sha", commit_sha), ("head_ref", head_ref), ("push_remote", push_remote), ("remote_ref", remote_ref), ("push_endpoints", list(push_endpoints) if push_endpoints is not None else None))}
-        ir.update({k: v for k, v in vals.items() if v is not None})
+        if commit_sha is not _OMITTED:
+            ir["commit_sha"] = commit_sha
+        if head_ref is not _OMITTED:
+            ir["head_ref"] = head_ref
+        if push_remote is not None:
+            ir["push_remote"] = push_remote
+        if remote_ref is not None:
+            ir["remote_ref"] = remote_ref
+        if push_endpoints is not None:
+            ir["push_endpoints"] = list(push_endpoints)
+        vals = {k: ir.get(k) for k in ("commit_sha", "head_ref", "push_remote", "remote_ref", "push_endpoints")}
         ok = has_dir and bool(_write_journal_entry(state_dir, ir["slug"], state.lower(), {"verified": bool(ir.get("verified", True)), "testExit": ir.get("testExit", 0), "fingerprint": _item_fingerprint(item), "filesWritten": list(ir.get("filesWritten") or []), "delivery_state": state, "ship_error": ship_error, **vals}, repo=repo_path))
         if not ok:
             all_ok, ir["ship_error"] = False, ("journal_write_failed" if has_dir else "state_dir_required")
@@ -3625,8 +3641,17 @@ def result_to_report(wave_result: Dict[str, Any]) -> Dict[str, Any]:
     # empty list is vacuously True, which turned a wave where every item
     # silently vanished into a green report.
     shipped_repos = wave_result.get("shipped_repos") or []
-    ship_ok = not any(
-        repo.get("error") or repo.get("pushed") is False
+    # Only a no-files ship can succeed without a push result.
+    ship_ok = all(
+        not repo.get("error")
+        and (
+            repo.get("pushed") is True
+            or (
+                "pushed" not in repo
+                and repo.get("committed") is False
+                and repo.get("no_changes") is True
+            )
+        )
         for repo in shipped_repos
     )
     green = (

@@ -1713,6 +1713,42 @@ class TestFinding2DeliveryStatesAndPushVerify(unittest.TestCase):
                 self.assertEqual(ws._match_item_repo_ship(item_a, ba, wr_verified), (True, None))
                 self.assertEqual(ws._match_item_repo_ship(item_b, ba, wr_verified), (False, "missing_shipped_repo_result"))
 
+    def test_shipped_sha_prefers_confirmed_item_over_repo_sha(self):
+        accepted, other = "a" * 40, "b" * 40
+        item = {"slug": "s1", "repo": "."}
+        for state in ("PUSHED", "COMMITTED"):
+            with self.subTest(state=state):
+                wr = {
+                    "built": [{"slug": "s1", "verified": True, "testExit": 0,
+                               "delivery_state": state, "commit_sha": accepted}],
+                    "shipped": ["s1"],
+                    "shipped_repos": [{"repo": ".", "committed": True, "pushed": True,
+                                       "sha": other, "verified_shas": [accepted]}],
+                }
+                _, slugs = ws._build_items_shipped(wr, "fixture", selected_items=[item])
+                self.assertEqual(slugs, ["s1"])
+                self.assertEqual(ws._shipped_sha(wr, slugs, {"."}), accepted)
+
+    def test_shipped_sha_filters_repo_evidence_without_item_sha(self):
+        sha = "b" * 40
+        for evidence, expected in (
+            ({"verified_shas": ["a" * 40]}, None),
+            ({"verified_shas": [sha], "failed_shas": [sha]}, None),
+            ({"deferred_shas": [sha]}, None),
+            ({"verified_shas": [sha]}, sha),
+            ({}, sha),
+        ):
+            with self.subTest(evidence=evidence):
+                wr = {
+                    "built": [{"slug": "s1", "verified": True, "testExit": 0}],
+                    "shipped": ["s1"],
+                    "shipped_repos": [{"repo": ".", "committed": True, "pushed": True,
+                                       "sha": sha, **evidence}],
+                }
+                _, slugs = ws._build_items_shipped(wr, "fixture")
+                self.assertEqual(slugs, ["s1"])
+                self.assertEqual(ws._shipped_sha(wr, slugs, {"."}), expected)
+
     def test_pushed_build_cannot_bypass_repo_verification_failure(self):
         tmp = Path(tempfile.mkdtemp(dir=_MODULE_TMP, prefix="pushed-bypass-p1-"))
         repo_a = tmp / "repo_a"
@@ -2216,6 +2252,25 @@ class TestResultToReportShipState(unittest.TestCase):
         result.update(extra)
         return result
 
+    def test_green_false_when_committed_without_push_evidence(self):
+        result = self._base_wave_result(
+            shipped_repos=[{"repo": "a", "committed": True}]
+        )
+        result["built"][0]["delivery_state"] = "COMMITTED"
+        self.assertIs(result_to_report(result)["integration"]["green"], False)
+
+    def test_green_true_for_verified_no_changes(self):
+        result = self._base_wave_result(
+            shipped_repos=[{"repo": "a", "committed": False, "no_changes": True}]
+        )
+        result["built"][0].update(delivery_state="VERIFIED", ship_no_changes=True)
+        self.assertIs(result_to_report(result)["integration"]["green"], True)
+
+    def test_green_true_for_verified_wave_without_git_shipping(self):
+        result = self._base_wave_result()
+        result["built"][0]["delivery_state"] = "VERIFIED"
+        self.assertIs(result_to_report(result)["integration"]["green"], True)
+
     def test_green_false_when_shipped_repo_pushed_false(self):
         report = result_to_report(
             self._base_wave_result(
@@ -2461,6 +2516,45 @@ class TestHeadShaUnresolvedPersistence(unittest.TestCase):
         self.assertIsNone(entry["commit_sha"])
         self.assertIsNone(entry["head_ref"])
         self.assertEqual(entry["push_endpoints"], [])
+
+    def test_recommit_rev_parse_failure_clears_previous_commit_evidence(self):
+        tmp = Path(tempfile.mkdtemp(dir=_MODULE_TMP, prefix="unres-recommit-"))
+        sd = tmp / "state"
+        sd.mkdir()
+        repo_path = str(tmp.resolve())
+        repo_items, _, ir = self._make_repo_items(tmp)
+        ir.update(commit_sha="a" * 40, head_ref="refs/heads/previous")
+
+        rec, shipped = wave_loop._ship_commit_and_push(
+            repo_path, repo_items, self._rev_parse_fail_driver(), state_dir=str(sd)
+        )
+
+        self.assertIs(rec["committed"], True)
+        self.assertEqual(rec["error"], "head_sha_unresolved")
+        self.assertEqual(shipped, [])
+        entry = _load_journal_state(str(sd))[(repo_path, ir["slug"])]
+        self.assertEqual(entry["delivery_state"], "COMMITTED")
+        self.assertIsNone(entry["commit_sha"])
+        self.assertIsNone(entry["head_ref"])
+        self.assertIsNone(ir.get("commit_sha"))
+        self.assertIsNone(ir.get("head_ref"))
+
+    def test_omitted_commit_evidence_preserves_previous_values(self):
+        tmp = Path(tempfile.mkdtemp(dir=_MODULE_TMP, prefix="deferred-commit-"))
+        sd = tmp / "state"
+        sd.mkdir()
+        repo_path = str(tmp.resolve())
+        repo_items, _, ir = self._make_repo_items(tmp)
+        ir.update(commit_sha="a" * 40, head_ref="refs/heads/previous")
+
+        self.assertTrue(wave_loop._persist_delivery_state(
+            str(sd), repo_path, repo_items, "COMMITTED", ship_error="committed_recovery_deferred"
+        ))
+
+        entry = _load_journal_state(str(sd))[(repo_path, ir["slug"])]
+        for record in (entry, ir):
+            self.assertEqual(record["commit_sha"], "a" * 40)
+            self.assertEqual(record["head_ref"], "refs/heads/previous")
 
     def test_rev_parse_failure_journal_write_failed(self):
         tmp = Path(tempfile.mkdtemp(dir=_MODULE_TMP, prefix="unres-jwf-"))
