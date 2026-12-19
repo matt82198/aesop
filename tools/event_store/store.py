@@ -379,6 +379,7 @@ class Store:
         if pending_text is None:
             try: pending_text = (self.path / RECOVERY_MARKER).read_text(encoding="utf-8", errors="replace")
             except FileNotFoundError: return uc()
+            except PermissionError: pending_text = "inflight:"  # transient sharing violation: retry under the lock
             except OSError: return RECOVERY_MARKER
         if not pending_text.startswith("inflight:"): return uc()
         if state is None:
