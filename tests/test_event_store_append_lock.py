@@ -338,12 +338,10 @@ class RecoveryMarkerReadRetryTest(unittest.TestCase):
     # The read must fall through to the append lock instead of failing closed at once.
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
         self.root = make_store(Path(self.tmp.name) / "store")
         Store(self.root).append("note", "o", "one", ts="2026-10-01T10:00:00Z")
         self.real_read_text = Path.read_text
-
-    def tearDown(self):
-        self.tmp.cleanup()
 
     def test_transient_permission_error_on_recovery_marker_retries_under_lock(self):
         calls = []
