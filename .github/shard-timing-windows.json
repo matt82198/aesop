@@ -80,6 +80,7 @@
   "tests/test_conflict_marker_check.py": 4.961,
   "tests/test_context_evidence.py": 0.71,
   "tests/test_context_worker_spec.py": 0.13,
+  "tests/test_copilot_driver.py": 0.328,
   "tests/test_cost_ceiling.py": 0.299,
   "tests/test_cost_ceiling_spike.py": 0.076,
   "tests/test_cost_econ.py": 3.696,
