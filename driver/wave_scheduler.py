@@ -1500,18 +1500,16 @@ def resolve_worker_driver(
             return None, "claude_code_driver.py not found"
         return ClaudeCodeDriver(), None
 
-    if driver_override in ("codex-exec", "agy-headless"):
+    if driver_override in ("codex-exec", "agy-headless", "copilot-cli"):
         # Headless CLI worker. No OpenAI key is needed: the CLI uses its own
         # login. provider/model/env_passthrough/timeout_s come from
         # seats.worker only when that seat names this same backend; otherwise
         # the driver uses its defaults (no open-weight routing).
         try:
-            from headless_cli_driver import HeadlessCliDriver
-            from backend_config import load_backend_config
+            from backend_config import build_driver, load_backend_config
         except ImportError:
             return None, (
-                f"--driver {driver_override} requires headless_cli_driver.py "
-                "and backend_config.py"
+                f"--driver {driver_override} requires backend_config.py"
             )
         try:
             config = load_backend_config(config_path)
@@ -1526,21 +1524,15 @@ def resolve_worker_driver(
         ):
             seat = config
         try:
-            driver = HeadlessCliDriver(
-                driver_override,
-                model=seat.get("model"),
-                provider=seat.get("provider"),
-                env_passthrough=seat.get("env_passthrough", ()),
-                timeout_s=seat.get("timeout_s", 600.0),
-            )
-        except (TypeError, ValueError) as exc:
+            driver = build_driver(seat or {"backend": driver_override})
+        except (TypeError, ValueError, RuntimeError, ImportError) as exc:
             return None, f"--driver {driver_override}: {exc}"
         return driver, None
 
     if driver_override is not None:
         return None, (
             f"unknown --driver '{driver_override}' "
-            "(claude|codex|codex-exec|agy-headless)"
+            "(claude|codex|codex-exec|agy-headless|copilot-cli)"
         )
 
     # Default: read the config (seats.worker or legacy backend block).
@@ -1687,11 +1679,11 @@ def main():
     )
     parser.add_argument(
         "--driver",
-        choices=["claude", "codex", "codex-exec", "agy-headless"],
+        choices=["claude", "codex", "codex-exec", "agy-headless", "copilot-cli"],
         default=None,
         help=(
             "OVERRIDE the configured worker seat (claude|codex|codex-exec|"
-            "agy-headless). Default: read aesop.config.json seats.worker (no "
+            "agy-headless|copilot-cli). Default: read aesop.config.json seats.worker (no "
             "seats block -> claude; a legacy flat backend block stays inert -- "
             "migrate it to seats.worker); the config path also supports "
             "openai-compatible and headless CLI backends"
