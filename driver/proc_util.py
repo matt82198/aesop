@@ -71,7 +71,7 @@ def _as_text(value):
     if isinstance(value, bytes):
         return value.decode("utf-8", errors="replace")
     return value
-def run_shell_bounded(command, cwd=None, timeout_s=120.0, shell=True, env=None):
+def run_shell_bounded(command, cwd=None, timeout_s=120.0, shell=True, env=None, *, input_text=None):
     """Run `command` through the platform shell, hard-bounded by timeout_s.
 
     Returns CommandResult. On timeout: exit 124, partial output preserved,
@@ -85,6 +85,8 @@ def run_shell_bounded(command, cwd=None, timeout_s=120.0, shell=True, env=None):
         # Own session -> killpg reaches every descendant.
         popen_kwargs["start_new_session"] = True
 
+    if input_text is not None:
+        popen_kwargs["stdin"] = subprocess.PIPE
     try:
         proc = subprocess.Popen(
             command,
@@ -102,7 +104,7 @@ def run_shell_bounded(command, cwd=None, timeout_s=120.0, shell=True, env=None):
         return CommandResult(exit_code=127, stdout="", stderr=str(exc))
 
     try:
-        stdout, stderr = proc.communicate(timeout=timeout_s)
+        stdout, stderr = proc.communicate(input=input_text, timeout=timeout_s)
         return CommandResult(
             exit_code=proc.returncode,
             stdout=stdout or "",

@@ -332,6 +332,44 @@ class MetaReadRetryTest(unittest.TestCase):
         self.assertIn("after", str(cm.exception))
 
 
+class RecoveryMarkerReadRetryTest(unittest.TestCase):
+    # On Windows a concurrent append that writes or unlinks .recovery-sync-pending can make
+    # the lockless fast-path read raise a transient PermissionError (sharing violation).
+    # The read must fall through to the append lock instead of failing closed at once.
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = make_store(Path(self.tmp.name) / "store")
+        Store(self.root).append("note", "o", "one", ts="2026-10-01T10:00:00Z")
+        self.real_read_text = Path.read_text
+
+    def test_transient_permission_error_on_recovery_marker_retries_under_lock(self):
+        calls = []
+
+        def flaky_read(path_obj, *args, **kwargs):
+            if path_obj.name == store_mod.RECOVERY_MARKER:
+                calls.append(path_obj)
+                if len(calls) == 1:
+                    raise PermissionError(13, "Permission denied", str(path_obj))
+            return self.real_read_text(path_obj, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", new=flaky_read):
+            events = Store(self.root).load()
+        self.assertEqual(len(events), 1)
+        self.assertEqual(len(calls), 3)  # failed fast-path read, locked retry, and the post-load check
+
+    def test_persistent_permission_error_on_recovery_marker_stays_fail_closed(self):
+        def locked_read(path_obj, *args, **kwargs):
+            if path_obj.name == store_mod.RECOVERY_MARKER:
+                raise PermissionError(13, "Permission denied", str(path_obj))
+            return self.real_read_text(path_obj, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", new=locked_read):
+            with self.assertRaises(StoreError) as cm:
+                Store(self.root).load()
+        self.assertIn(store_mod.RECOVERY_MARKER, str(cm.exception))
+
+
 class StoreInitLockTest(unittest.TestCase):
     # Store.__init__ reads store.json. Writers replace store.json under the append lock, so a
     # constructor that reads without the lock can observe the replace in flight (CI run

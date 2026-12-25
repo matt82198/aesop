@@ -390,6 +390,7 @@ _VALID_WORKER_BACKENDS = (
     "codex",
     "openai-compatible",
     "anthropic",
+    "copilot-cli",
 ) + _HEADLESS_WORKER_BACKENDS
 _VALID_ORCHESTRATOR_BACKENDS = ("harness", "claude", "openai-compatible")
 
@@ -409,6 +410,9 @@ def _validate_worker_seat(block: dict) -> None:
             f"Valid choices: {', '.join(_VALID_WORKER_BACKENDS)}"
         )
     _allow_unverified_models(block)
+    if backend_name == "copilot-cli":
+        from copilot_driver import validate_copilot
+        validate_copilot(block)
     if backend_name in _HEADLESS_WORKER_BACKENDS:
         # Headless CLI seats: provider/model/env_passthrough/timeout_s are
         # validated here so a bad seat fails at load time, not mid-wave.
@@ -801,6 +805,11 @@ def build_driver(config: Optional[dict] = None) -> AgentDriver:
             timeout_s=config.get("timeout_s", 120.0),
         )
 
+    if backend_name == "copilot-cli":
+        from copilot_driver import CopilotDriver, validate_copilot
+        validate_copilot(config)
+        return CopilotDriver(model=config.get("model"), timeout_s=config.get("timeout_s", 120))
+
     if backend_name in _HEADLESS_WORKER_BACKENDS:
         # Import here to avoid circular dependency.
         try:
@@ -912,7 +921,7 @@ def describe_backend(config: Optional[dict] = None) -> str:
         driver = ClaudeCodeDriver()
         return driver.describe()
 
-    if backend_name in ("codex", "openai-compatible"):
+    if backend_name in ("codex", "openai-compatible", "copilot-cli"):
         try:
             driver = build_driver(config)
         except RuntimeError as exc:
