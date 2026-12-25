@@ -13,6 +13,35 @@ honest verification (test exit code only) and backend-driven verification tier.
 
 ---
 
+## One post-merge fix with GitHub Copilot
+
+Install GitHub CLI and Copilot CLI (`npm install -g @github/copilot` with Node 22+).
+Check `gh auth status` and `gh copilot -- --version`. Copilot CLI access must be
+enabled for the signed-in account. Run `copilot login` if needed.
+
+From the root of a clean linked feature worktree based on the merged commit,
+pipe a short, sanitized failure report into the driver. For example, in PowerShell:
+
+```powershell
+'parse_total returned -1 for 1 + 2. Expected 3.' |
+  python driver/copilot_driver.py --file src/totals.py --test "python -m unittest tests.test_totals"
+```
+
+Repeat `--file` for each existing UTF-8 source file Copilot may replace.
+The selected contents and failure excerpt go to GitHub Copilot. Keep credentials,
+private logs and verification tests out of that input. Use a trusted local
+`--test` command in an isolated checkout since it executes the changed code.
+
+The command requests a single JSON patch. Aesop checks its scope and syntax,
+writes it locally and runs the test. Exit 0 means the test passed. Inspect
+`git diff` even on failure. Edits remain available for review. This command
+never commits, pushes, opens a PR or retries.
+
+For regular waves, select `--driver copilot-cli` on `wave_scheduler.py` or
+`wave_loop.py`, or set `{"seats":{"worker":{"backend":"copilot-cli","timeout_s":120}}}`
+in the config. Optional `model` selects a Copilot model. Regular waves retain
+their own repair budgets. CLI usage is unmetered by Aesop.
+
 ## The problem
 
 Aesop's orchestration core — the wave / flat-dispatch cycle — is written against

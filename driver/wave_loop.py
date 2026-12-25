@@ -3806,11 +3806,11 @@ Examples:
     )
     parser.add_argument(
         "--driver",
-        choices=["claude", "codex", "codex-exec", "agy-headless"],
+        choices=["claude", "codex", "codex-exec", "agy-headless", "copilot-cli"],
         default=None,
         help=(
             "OVERRIDE the configured worker seat (claude|codex|codex-exec|"
-            "agy-headless). Default: seats.worker from aesop.config.json, "
+            "agy-headless|copilot-cli). Default: seats.worker from aesop.config.json, "
             "else claude"
         ),
     )
