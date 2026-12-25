@@ -6,6 +6,7 @@ Local-only Python (stdlib only, no external deps), bash (POSIX, CRLF-safe). Ship
 - Domain docs stay minimal-but-complete; update this file in the same PR as code it describes.
 
 ## Core invariants
+- **Event store recovery-marker read (`tools/event_store/store.py`)**: a `PermissionError` on the lockless fast-path read of `.recovery-sync-pending` (a Windows sharing violation while a concurrent append writes or unlinks it) is treated as in flight and retried under the append lock; a persistent error still fails closed with a `StoreError` naming the marker. Tests: `tests/test_event_store_append_lock.py` (`RecoveryMarkerReadRetryTest`).
 - `tests/test_tool_parity.py` compares heartbeat and inbox decisions with the fleet CLIs and checks future-dated heartbeats in CI.
 - The drain preserves CR, LF and CRLF record boundaries. It rejects lone Unicode surrogates before listing a message or marking it as seen.
 - **Transcript error selection (`tools/transcript_digest.py`)**: `--select-error TRANSCRIPT [--haiku-fallback]` seals full JSONL bytes into `AESOP_CAS_ROOT` via `driver.context_evidence.seal`/`select_index` and aligns `extract_errors()` with `is_error is True`. Tests: `tests/test_transcript_digest.py`.
