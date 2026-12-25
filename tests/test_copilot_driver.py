@@ -56,7 +56,11 @@ class CopilotTests(unittest.TestCase):
         self.assertEqual(argv[:3], ["gh", "copilot", "--"])
         self.assertEqual(argv[argv.index("--model") + 1], "auto")
         self.assertNotIn("--allow-all-tools", argv)
-        self.assertIn("shell", argv)
+        self.assertEqual(argv.count("--available-tools"), 1)
+        self.assertEqual(argv[argv.index("--available-tools") + 1], "none")
+        self.assertEqual(argv.count("--deny-tool"), 1)
+        deny = argv.index("--deny-tool") + 1
+        self.assertEqual(argv[deny:deny + 4], ["shell", "write", "read", "url"])
         self.assertNotIn(self.item["prompt"], " ".join(argv))
         self.assertIn(self.item["prompt"], opts["input_text"])
         self.assertIn("total = 1 - 2", opts["input_text"])
