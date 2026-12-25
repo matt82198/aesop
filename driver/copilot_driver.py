@@ -97,6 +97,7 @@ class CopilotDriver(CodexDriver):
 def main(argv=None):
     """Run one verified fix in a clean, linked feature worktree."""
     from wave_bridge import dispatch_item
+    from wave_checks import _scrubbed_env
 
     parser = argparse.ArgumentParser(description="Pipe a sanitized failure excerpt to Copilot for one local fix.")
     parser.add_argument("--file", action="append", required=True, help="Owned source path (repeatable)")
@@ -106,8 +107,9 @@ def main(argv=None):
     root = Path.cwd()
     if not (root / ".git").is_file():
         parser.error("run from the root of a linked feature worktree")
-    branch = run_shell_bounded(["git", "branch", "--show-current"], shell=False, cwd=str(root))
-    status = run_shell_bounded(["git", "status", "--porcelain"], shell=False, cwd=str(root))
+    git_env = _scrubbed_env()
+    branch = run_shell_bounded(["git", "branch", "--show-current"], shell=False, cwd=str(root), env=git_env)
+    status = run_shell_bounded(["git", "status", "--porcelain"], shell=False, cwd=str(root), env=git_env)
     if (not branch.ok or branch.stdout.strip().lower() in ("", "main", "master")
             or not status.ok or status.stdout.strip()):
         parser.error("a clean feature branch is required")

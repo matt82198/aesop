@@ -131,6 +131,30 @@ class CopilotTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertNotIn("--model", calls[0])
 
+    def test_worktree_checks_ignore_inherited_git_env(self):
+        import io
+        from copilot_driver import main
+        from wave_checks import git_output
+
+        other = self.root / "other"
+        git_output(self.root, "init", "-q", "-b", "feature", str(other))
+        env = {"GIT_DIR": str(other / ".git"), "GIT_WORK_TREE": str(other),
+               "GIT_INDEX_FILE": str(other / ".git" / "index")}
+        for branch in ("main", "dirty"):
+            target = self.root / branch
+            git_output(self.root, "init", "-q", "-b", branch,
+                       "--separate-git-dir", str(self.root / (branch + ".git")), str(target))
+            if branch == "dirty":
+                (target / "add.py").write_text("broken", encoding="utf-8")
+            with self.subTest(branch=branch), patch.dict(os.environ, env), \
+                    patch("copilot_driver.Path.cwd", return_value=target), \
+                    patch("sys.stdin", io.StringIO("failed")), patch("sys.stderr", io.StringIO()) as err, \
+                    patch("wave_bridge.dispatch_item", return_value={"verified": True}) as dispatch:
+                with self.assertRaises(SystemExit):
+                    main(["--file", "add.py", "--test", "python check.py"])
+                self.assertIn("a clean feature branch is required", err.getvalue())
+                dispatch.assert_not_called()
+
     def test_no_dispatch_on_main_dirty_or_missing_input(self):
         import io
         from copilot_driver import main
