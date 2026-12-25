@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.13.0] - 2026-12-24
 
-Covers 148 merged pull requests across 158 commits since v0.12.1 (`v0.12.1..ab5526af`).
+Covers 151 merged pull requests across 161 commits since v0.12.1 (`v0.12.1..0220c12d`).
 
 ### Where this goes from here
 
@@ -25,6 +25,7 @@ Aesop has been a great research project, but so many decisions made are biased t
 - `chat/cas_store.mjs` adds a Node pointer-envelope CAS store with UTF-8 BOM handling and Windows path hardening, alongside `chat/job_control.mjs` and `chat/launch_kinds.mjs` for TUI-launched roster workers (#1516, #1517, #1633).
 - `aesop report change-summary` and `aesop report proof-receipt` preserve recoverable source packets and support local Qwen selection with an optional `--haiku-fallback` (#1564).
 - `driver/headless_cli_driver.py` runs `codex exec` and `agy -p` worker seats in worktrees, `aesop doctor` checks the CLI configured by `seats.worker.backend`, `driver/worker_pool.py` routes tasks across Qwen, Codex, Agy, and Claude with `AgyPoolGovernor` staggering, and `driver/fleet_probe.py` plus `driver/cross_llm_bus.py` discover workers and follow peer events (#1479, #1480, #1531, #1532).
+- `driver/copilot_driver.py` adds a GitHub Copilot CLI worker for post-merge fixes (#1679). The Copilot driver is new and may be a bit flaky.
 - `driver/context_evidence.py` seals and recovers lossless CAS excerpts across `context_pack`, `OrchestratorDriver` prompts, `aesop wave evidence` build and repair prompts, and `tools/transcript_digest.py --select-error` (#1571, #1631, #1634, #1637, #1645).
 - `aesop wave check` (`driver/wave_checks.py`) runs deterministic post-build, integration, and file-ownership checks (#1632).
 - `tools/verify_handback.py` checks worker signed receipts, clean worktrees, changed paths, and test results; `tools/retry_ledger.py` tracks retries in SQLite WAL and blocks tasks at the retry cap; and `tools/auto_merge.py --arm` arms head-pinned GitHub squash auto-merge (#1485, #1487, #1514).
@@ -47,6 +48,7 @@ Aesop has been a great research project, but so many decisions made are biased t
 - `chat/render.mjs` memoizes wrapped lines per completed message and renders only the visible viewport (#1458).
 - PowerShell helper flows (`check-ps1-syntax`, shard `TMPDIR`, EOD sweep) move to bash while keeping the Windows `pwsh` AST syntax gate in CI (#1463).
 - CI runs static gates ahead of the Node and shell suites, splits dedicated Windows Node jobs, balances Python shard timing maps, dumps stacks on hung shards (`--hang-dump-seconds`), and updates CI catalog baselines and receipt incident docs (#1411, #1468, #1469, #1490, #1501, #1524, #1589).
+- The in-process timeout lint baseline was re-measured at 20 hits, unchanged (#1678).
 - Overlapping essays move to `docs/archive/`, `examples/first-wave-baseline/README.md` splits into a pointer root and `readme.d/` leaves, `docs/DETERMINISTIC-HARNESS.md` and top-level docs are aligned with shipped paths, the unused `daemons/*.vbs` entry is removed from `package.json`, and `stats.json` snapshots are refreshed (#1475, #1507, #1515, #1527, #1537, #1561, #1576, #1586).
 - Dependabot groups use unique names without doubled `(deps)` scopes, alongside routine Python, Node, `ui/web`, and GitHub Actions dependency updates (#1378, #1401, #1502, #1503, #1504, #1581, #1582, #1602, #1604, #1605, #1606, #1607).
 
@@ -56,6 +58,7 @@ Aesop has been a great research project, but so many decisions made are biased t
 - `driver/wave_loop.py` separates `COMMITTED` and `PUSHED` states and verifies remote SHAs via `git ls-remote` (#1623); `driver/wave_scheduler.py` reconciles terminal item outcomes and per-repo ship proof (#1628); and `driver/worker_pool.py` uses crash-only `(pid, birth_token, ttl)` leases (#1612).
 - Headless Codex restores automatic review (#1484); hosted OpenAI-compatible seats check configured models for `json_schema` support (#1419); Ollama routes warn on dense inputs, refuse over-window prompts and window-filling replies, and account for the fixed `/v1` window (#1506, #1510, #1511, #1512); and Windows TUI job registration aligns timestamps with `GetProcessTimes` while deflaking launch-kind and render timing tests (#1546, #1551, #1587).
 - `tools/event_store/store.py` takes `.append.lock` in `Store.__init__`, retries transient Windows `PermissionError`s, and enforces single-line JSON framing with head-verified tail recovery (#1508, #1519, #1627); `state_store` validates tracker ingest upfront and appends transactionally (#1641); Python inbox writers serialize under `.append.lock` and match fleet `heartbeat.py` and `inbox_drain.py` decisions (#1614, #1647); and `tools/boot_state.py` honors `AESOP_LIVE_STATE` (#1553).
+- `tools/event_store/store.py` retries the recovery marker read under `.append.lock` when a transient Windows sharing violation raises `PermissionError` (contributed by Beehtrix, #1673).
 - Receipt emission serializes local matrices with a box-wide lock, derives per-part budgets from shard timings (760 s default floor), gives the WSL `linux-shape` leg its own detached tree, isolates shard stdin and fails closed on silent shard exits, drops spooling for refused red pushes, raises the `instance_manager` CLI test timeout, and reuses the Windows multi-range test fixture (#1473, #1476, #1500, #1525, #1526, #1535, #1540, #1544, #1588).
 - Pre-push `linux_shape_check` evaluates every pushed ref range, defaults to merge-base diffs, and ignores Docker Desktop WSL utility VMs (#1486, #1522, #1549); `ci_gate_runability` resolves remote `origin/<base>` refs with full CI history (#1497, #1509, #1521, #1523); `claudemd_sync_gate` accepts a clean checkout at the remote tip while failing closed on local self-diffs (#1495); `claudemd_lint --headroom` reports conflicted `CLAUDE.md` previews (#1491); and `agent_prompt_hygiene` scopes `.env` matches to file tokens (#1481).
 - `daemons/backup-fleet.sh` runs `discover_repos` under `timeout`, fails closed on autodiscovery failure or timeout, and closes git credential prompts (#1492, #1566, #1573); `tools/auto_merge.py --loop` waits on pending checks (#1509); `tools/pr_sweep.py` resolves linked-worktree and `~/.aesop-review/ledger.jsonl` review ledgers and holds per-PR `no checks reported` states (#1565, #1570, #1609); and `daemons/run-watchdog.sh` tracks PR-sweep cooldowns separately (#1630).
