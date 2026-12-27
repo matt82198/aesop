@@ -1,0 +1,15 @@
+{
+  "goal": "Keep digits in URL slugs without changing slugify(text).",
+  "product": "Titles with numbers must remain distinguishable.",
+  "marketing": "Show Version 2 Release! as version-2-release.",
+  "sales": "Existing integrations must keep working without migration.",
+  "github": "Benchmark only. No GitHub release.",
+  "npm": "Python helper. No npm package.",
+  "requirements": {
+    "R1": "Lowercase ASCII letters and keep digits. C3PO & R2-D2 becomes c3po-r2-d2.",
+    "R2": "Collapse runs of other characters to one dash and trim boundary dashes.   Hello, World   becomes hello-world."
+  },
+  "files": {
+    "slug.py": "harness-compare/corpus/tasks/bug-slugify/seed/slug.py"
+  }
+}
