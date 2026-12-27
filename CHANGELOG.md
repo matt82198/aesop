@@ -9,41 +9,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+(None yet.)
+
+## [0.13.0] - 2026-12-24
+
+Covers 151 merged pull requests across 161 commits since v0.12.1 (`v0.12.1..0220c12d`).
+
+### Where this goes from here
+
+Aesop has been a great research project, but so many decisions made are biased towards MY design principles. I am pulling the individual valuable pieces out and converting them to Claude Code plug-and-play plugins to create your own opinionated harness at [bndry.dev](https://bndry.dev).
+
 ### Added
 
-- `aesop chat` can send turns to a listening orchestrator. The TUI adds an `@worker` picker and Ctrl+O to expand pointers. Use `/peers` to see the roster and `/use` to send a task request to the orchestrator (#1430, #1529, #1496).
-- Worker seats can run `codex exec` or `agy -p` in a worktree. `aesop doctor` checks for the CLI selected by `seats.worker.backend` (#1479, #1480).
-- Peer terminals can verify the same passkey approval for a request that names its executor and exact revision (#1520).
-- `aesop report change-summary` and `aesop report proof-receipt` keep a copy of the original input and return a pointer to it. Both support local Qwen selection and an optional Haiku fallback (#1564).
-- Linux users can install a systemd user timer for the watchdog, opt in to the merge queue, or print equivalent crontab entries (#1550).
-- `tools/auto_merge.py --arm` can arm GitHub squash auto-merge for one PR while checks are pending. It requires the repository and full head SHA (#1514).
-- `tools/verify_handback.py` checks a worker's signed receipt, clean worktree, changed paths and test result. `tools/retry_ledger.py` records failed attempts and blocks a task at its retry limit (#1485, #1487).
-- `tools/record_acr_verdict.py` records a whole-PR review verdict in the review ledger (#1569).
-- A read-only fleet probe discovers workers, and a message-bus reader follows peer events. Scripts under `tools/chain/` also provide bounded JSON summaries of PRs, feeds, worktrees and failed checks (#1531, #1483).
-- Contributors can open the repository in an Ubuntu 24.04 dev container (#1538).
+- `aesop chat` adds an orchestrator backend (`AESOP_CHAT_BACKEND=orchestrator`, `tools/chat_bridge.py`), Claude x Agy TUI chrome with `@worker` picker and `^O` pointer chips, roster-backed `/peers`, `/use`, and `aesop peers` routing, `/status` board view, and `/status prs` per-PR ACR verdict and merge-state view (#1430, #1496, #1529, #1577, #1590).
+- `chat/cas_store.mjs` adds a Node pointer-envelope CAS store with UTF-8 BOM handling and Windows path hardening, alongside `chat/job_control.mjs` and `chat/launch_kinds.mjs` for TUI-launched roster workers (#1516, #1517, #1633).
+- `aesop report change-summary` and `aesop report proof-receipt` preserve recoverable source packets and support local Qwen selection with an optional `--haiku-fallback` (#1564).
+- `driver/headless_cli_driver.py` runs `codex exec` and `agy -p` worker seats in worktrees, `aesop doctor` checks the CLI configured by `seats.worker.backend`, `driver/worker_pool.py` routes tasks across Qwen, Codex, Agy, and Claude with `AgyPoolGovernor` staggering, and `driver/fleet_probe.py` plus `driver/cross_llm_bus.py` discover workers and follow peer events (#1479, #1480, #1531, #1532).
+- `driver/copilot_driver.py` adds a GitHub Copilot CLI worker for post-merge fixes (#1679). The Copilot driver is new and may be a bit flaky.
+- `driver/context_evidence.py` seals and recovers lossless CAS excerpts across `context_pack`, `OrchestratorDriver` prompts, `aesop wave evidence` build and repair prompts, and `tools/transcript_digest.py --select-error` (#1571, #1631, #1634, #1637, #1645).
+- `aesop wave check` (`driver/wave_checks.py`) runs deterministic post-build, integration, and file-ownership checks (#1632).
+- `tools/verify_handback.py` checks worker signed receipts, clean worktrees, changed paths, and test results; `tools/retry_ledger.py` tracks retries in SQLite WAL and blocks tasks at the retry cap; and `tools/auto_merge.py --arm` arms head-pinned GitHub squash auto-merge (#1485, #1487, #1514).
+- `tools/pr_sweep.py --repos-manifest` adds a fail-closed multi-repo preflight barrier, archive guard, and live arm recheck, and `/api/wave/prs` consumes `pr-board.json` with repo-scoped wave failure state (#1611, #1616, #1622).
+- `templates/transfer-v1/inbox_wire.py` adds lossless single-line `TEXT-JSON` inbox framing, and `tools/ingest_task_events.py` adds consumer locking, file-id cursor reset, and timerless liveness (#1629, #1635).
+- `tools/chain/` provides bounded JSON read digests of PR boards, feeds, worktrees, and failed checks (#1483).
+- `daemons/install-tasks.sh` installs Linux systemd user timers or prints crontab entries for scheduled tasks, and `.devcontainer/` provides an Ubuntu 24.04 dev container with recorded Linux baseline results (#1538, #1550).
+- Held-out seam benchmark fixtures `ht01`–`ht12` with oracle controls, seam-runner arms, rule cache, split token pricing, attempt deadlines, consecutive infrastructure-error and missing-usage stops, strict environment-key selection, and orchestrator context-paging replay (#1493, #1594, #1595, #1596, #1613, #1615, #1617, #1618, #1619, #1620, #1621).
+- `docs/DETERMINISTIC-HARNESS.md` documents the three-layer deterministic harness architecture, and `REVIEW.md` codifies review rules grounded in ledger postmortems (#1505, #1559).
+
+### Security
+
+- `auth/approval.mjs` and `chat/approval/` verify one passkey-signed operator approval across peer terminals bound to scope, executor, and exact revision, and `aesop chat` adds a cross-session `agy` PreToolUse approval queue, hook, and audit log (#1520, #1575).
+- Receipt schema v3 records the producing actor and rejects lane-less hand-backs (#1599); `tools/actor_proof.py` verifies detached Ed25519 actor proofs offline (#1598); `tools/ci_receipt_statement.py`, `.github/workflows/attest-receipt.yml`, and `tools/verify_ci_attestation.py` issue and verify CI receipt attestations offline against a pinned policy (#1597, #1600, #1610); and `tools/record_acr_verdict.py` records and verifies head-bound whole-PR review verdicts (#1569, #1639).
+- `tools/pr_sweep.py` arms auto-merge only on reviewed heads and disarms unreviewed armed PRs (#1542); `driver/fleet_probe.py` pins validated loopback addresses and rejects redirects (#1541, #1543); `daemons/backup-fleet.sh` removes force-push paths and redacts push diagnostics (#1625); `.github/workflows/stats-refresh.yml` reads `AESOP_HUMAN_EMAILS` from secrets first (#1558); and `cryptography` is bumped from `50.0.2` to `51.0.1` (#1608).
 
 ### Changed
 
-- The chat TUI reuses wrapped lines and renders only the visible conversation, reducing redraw work as history grows (#1458).
-- The worker pool routes tasks to Qwen, Codex, Agy and Claude and staggers Agy launches (#1532).
-- The PR sweeper arms only the reviewed head and disarms a PR when its current head lacks approval (#1542).
-- Receipt runs on the same machine serialize their test matrices. Shard timeouts now use recorded runtimes (#1526, #1535).
-- The lane contract now has a common floor and separate per-step files in `contract/` (#1423).
+- `LANE-CONTRACT.md` is generated from `contract/floor.md` plus per-step files via `tools/build_lane_contract.py`, with updated lane-contract and foreign-agent rules for isolated scratchpad probes, staged vs. range secret scans, `--no-track` worktrees, literal gate-passing shapes, and pointer handoffs (#1423, #1488, #1489, #1498, #1513, #1539).
+- `chat/render.mjs` memoizes wrapped lines per completed message and renders only the visible viewport (#1458).
+- PowerShell helper flows (`check-ps1-syntax`, shard `TMPDIR`, EOD sweep) move to bash while keeping the Windows `pwsh` AST syntax gate in CI (#1463).
+- CI runs static gates ahead of the Node and shell suites, splits dedicated Windows Node jobs, balances Python shard timing maps, dumps stacks on hung shards (`--hang-dump-seconds`), and updates CI catalog baselines and receipt incident docs (#1411, #1468, #1469, #1490, #1501, #1524, #1589).
+- The in-process timeout lint baseline was re-measured at 20 hits, unchanged (#1678).
+- Overlapping essays move to `docs/archive/`, `examples/first-wave-baseline/README.md` splits into a pointer root and `readme.d/` leaves, `docs/DETERMINISTIC-HARNESS.md` and top-level docs are aligned with shipped paths, the unused `daemons/*.vbs` entry is removed from `package.json`, and `stats.json` snapshots are refreshed (#1475, #1507, #1515, #1527, #1537, #1561, #1576, #1586).
+- Dependabot groups use unique names without doubled `(deps)` scopes, alongside routine Python, Node, `ui/web`, and GitHub Actions dependency updates (#1378, #1401, #1502, #1503, #1504, #1581, #1582, #1602, #1604, #1605, #1606, #1607).
 
 ### Fixed
 
-- The installer writes hooks where Git actually reads them in linked worktrees and in repositories with a custom hooks path (#1494).
-- Headless Codex workers again use automatic review. Hosted OpenAI-compatible workers check the configured model for structured-output support (#1484, #1419).
-- Ollama warns about dense input, refuses prompts that exceed its window and rejects replies when the reported prompt count fills it. The OpenAI-compatible Ollama route also accounts for the fixed window on `/v1` (#1506, #1510, #1511, #1512).
-- The fleet probe recovers from stalled polls and connects to the loopback address it validated. The bus reader keeps partial lines for the next read and accounts for skipped bytes (#1541, #1543).
-- The Linux pre-push check examines every pushed ref. Its default comparison uses the branch's merge base, and Docker Desktop utility VMs no longer count as WSL test distributions (#1522, #1549, #1486).
-- Gate checks resolve base-checkout files against the remote base. The CLAUDE.md sync check accepts a clean checkout at the remote tip, and headroom reporting identifies conflicted merge previews (#1497, #1509, #1521, #1495, #1491).
-- Receipt runs isolate shard input, reject silent shard exits and give the WSL copy its own worktree. A refused red push leaves a local refusal record, and old flush logs are pruned (#1473, #1544, #1500).
-- `auto_merge.py --loop` waits for pending checks between rounds. The PR sweeper finds review records from linked worktrees and can also read the user's review ledger (#1509, #1565, #1570).
-- Fleet backups discover repositories under a timeout and no longer hang on Git credential prompts. Boot reads the state file selected by `AESOP_LIVE_STATE` (#1566, #1492, #1553).
-- Opening an event store takes the append lock before reading its metadata and retries transient Windows permission errors (#1519, #1508).
-- Windows dashboard clients receive the HTTP error response when the server rejects a request before reading its body (#1552).
-- The agent-prompt hygiene check flags `.env` file references without flagging unrelated text that contains the same characters (#1481).
+- Packaging ships all runtime `tools/event_store/` modules and guard script in `package.json` with a tarball smoke test (#1626); hook installation resolves `git rev-parse --git-path hooks` across linked worktrees and custom `core.hooksPath` (#1494); and scaffolding skips `.venv`/`.ruff_cache` while isolating artifact-walk and Windows symlink tests (#1499, #1640).
+- `driver/wave_loop.py` separates `COMMITTED` and `PUSHED` states and verifies remote SHAs via `git ls-remote` (#1623); `driver/wave_scheduler.py` reconciles terminal item outcomes and per-repo ship proof (#1628); and `driver/worker_pool.py` uses crash-only `(pid, birth_token, ttl)` leases (#1612).
+- Headless Codex restores automatic review (#1484); hosted OpenAI-compatible seats check configured models for `json_schema` support (#1419); Ollama routes warn on dense inputs, refuse over-window prompts and window-filling replies, and account for the fixed `/v1` window (#1506, #1510, #1511, #1512); and Windows TUI job registration aligns timestamps with `GetProcessTimes` while deflaking launch-kind and render timing tests (#1546, #1551, #1587).
+- `tools/event_store/store.py` takes `.append.lock` in `Store.__init__`, retries transient Windows `PermissionError`s, and enforces single-line JSON framing with head-verified tail recovery (#1508, #1519, #1627); `state_store` validates tracker ingest upfront and appends transactionally (#1641); Python inbox writers serialize under `.append.lock` and match fleet `heartbeat.py` and `inbox_drain.py` decisions (#1614, #1647); and `tools/boot_state.py` honors `AESOP_LIVE_STATE` (#1553).
+- `tools/event_store/store.py` retries the recovery marker read under `.append.lock` when a transient Windows sharing violation raises `PermissionError` (contributed by Beehtrix, #1673).
+- Receipt emission serializes local matrices with a box-wide lock, derives per-part budgets from shard timings (760 s default floor), gives the WSL `linux-shape` leg its own detached tree, isolates shard stdin and fails closed on silent shard exits, drops spooling for refused red pushes, raises the `instance_manager` CLI test timeout, and reuses the Windows multi-range test fixture (#1473, #1476, #1500, #1525, #1526, #1535, #1540, #1544, #1588).
+- Pre-push `linux_shape_check` evaluates every pushed ref range, defaults to merge-base diffs, and ignores Docker Desktop WSL utility VMs (#1486, #1522, #1549); `ci_gate_runability` resolves remote `origin/<base>` refs with full CI history (#1497, #1509, #1521, #1523); `claudemd_sync_gate` accepts a clean checkout at the remote tip while failing closed on local self-diffs (#1495); `claudemd_lint --headroom` reports conflicted `CLAUDE.md` previews (#1491); and `agent_prompt_hygiene` scopes `.env` matches to file tokens (#1481).
+- `daemons/backup-fleet.sh` runs `discover_repos` under `timeout`, fails closed on autodiscovery failure or timeout, and closes git credential prompts (#1492, #1566, #1573); `tools/auto_merge.py --loop` waits on pending checks (#1509); `tools/pr_sweep.py` resolves linked-worktree and `~/.aesop-review/ledger.jsonl` review ledgers and holds per-PR `no checks reported` states (#1565, #1570, #1609); and `daemons/run-watchdog.sh` tracks PR-sweep cooldowns separately (#1630).
+- `tools/self_stats.py` fails closed on non-authoritative refreshes (`--require-authoritative`) and `.github/workflows/stats-refresh.yml` opens refresh PRs with `STATS_REFRESH_PR_TOKEN` (#1555, #1556, #1562); `ui/handler.py` drains request bodies on early HTTP refusals (#1552); `ui/wave_prs.py` requires positive readiness evidence (#1624); and `tools/otel_sink.py` delivers and flushes OTLP spans and metrics with fail-closed CLI exits (#1638).
 
 ## [0.12.1] - 2026-11-23
 

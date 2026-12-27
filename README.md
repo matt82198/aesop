@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://cdn.jsdelivr.net/npm/@matt82198/aesop@0.12.1/assets/logo.png" alt="Aesop" width="420">
+  <img src="https://cdn.jsdelivr.net/npm/@matt82198/aesop@0.13.0/assets/logo.png" alt="Aesop" width="420">
 </p>
 
 <p align="center">
@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <a href="https://cdn.jsdelivr.net/npm/@matt82198/aesop@0.12.1/assets/clips/lens-fanout-haiku-pin.mp4">Watch the wave opening and audit fleet fanout (MP4, 0.5 MB)</a>
+  <a href="https://cdn.jsdelivr.net/npm/@matt82198/aesop@0.13.0/assets/clips/lens-fanout-haiku-pin.mp4">Watch the wave opening and audit fleet fanout (MP4, 0.5 MB)</a>
 </p>
 
 <p align="center">
@@ -17,7 +17,11 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
 </p>
 
-> **Status.** Version 0.12.1 (`package.json:3`). The receipt gate is in a measurement period: the hosted `verify-receipt` check is not required (`docs/archive/RECEIPT-GATE.md:3-4`). The hooks that dispatch lanes and bind claims to evidence live in private repositories and are not shipped here (`docs/PROVENANCE.md:20-26`, [what is public and what is not](./docs/provenance/public-and-private.md)).
+> **Status.** Version 0.13.0 (`package.json:3`). The receipt gate is in a measurement period: the hosted `verify-receipt` check is not required (`docs/archive/RECEIPT-GATE.md:3-4`). The hooks that dispatch lanes and bind claims to evidence live in private repositories and are not shipped here (`docs/PROVENANCE.md:20-26`, [what is public and what is not](./docs/provenance/public-and-private.md)).
+
+## Where this goes from here
+
+> "Aesop has been a great research project, but so many decisions made are biased towards MY design principles. I am pulling the individual valuable pieces out and converting them to Claude Code plug-and-play plugins to create your own opinionated harness at [bndry.dev](https://bndry.dev)." — Matt Culliton ([CHANGELOG.md](./CHANGELOG.md))
 
 ## Blueprint
 
@@ -42,7 +46,7 @@ lane in a worktree -> pre-push gates -> run the checks in a throwaway worktree
   -> verifier recomputes the tree hash from its own checkout -> exit 0 / 1 / 2
 ```
 
-- The pre-push policy runs the gates and runs `check_emit_receipt` last, after every other gate has passed (`hooks/pre-push-policy.sh:4055`, defined at `hooks/pre-push-policy.sh:2363`, called at `hooks/pre-push-policy.sh:4058`).
+- The pre-push policy runs the gates and runs `check_emit_receipt` last, after every other gate has passed (`hooks/pre-push-policy.sh:4323`, defined at `hooks/pre-push-policy.sh:2603`, called at `hooks/pre-push-policy.sh:4327`).
 - The emitter signs with Ed25519 or HMAC-SHA256 and posts the receipt on the head sha (`tools/emit_receipt.py:3-8`).
 - The verifier recomputes the tree hash from its own checkout and never trusts the number in the receipt. It exits 0 for valid, 1 for invalid and 2 when it cannot evaluate (`tools/verify_receipt.py:3`).
 - A passing receipt proves that the key holder ran the named parts on that tree and got those exit codes. It does not prove the parts were run honestly (`tools/verify_receipt.py:5-9`).
@@ -53,19 +57,19 @@ The pre-push policy calls 25 distinct check functions <!-- count: 24 called from
 
 Blue boxes ship in the npm package. Yellow boxes are yours to provide. Grey dashed boxes are examples that show one way to structure the system.
 
-![Kernel boundary](https://cdn.jsdelivr.net/npm/@matt82198/aesop@0.12.1/docs/img/kernel-boundary.svg)
+![Kernel boundary](https://cdn.jsdelivr.net/npm/@matt82198/aesop@0.13.0/docs/img/kernel-boundary.svg)
 
 Mermaid source: [docs/img/kernel-boundary.mmd](./docs/img/kernel-boundary.mmd)
 
 ## Try it in two minutes, no API keys
 
-You need Node.js 18 or newer (`package.json:57-59`), Python 3.11 or newer (`pyproject.toml:19`) and git.
+You need Node.js 18 or newer (`package.json:68-70`), Python 3.11 or newer (`pyproject.toml:19`) and git.
 
 ```bash
 npx @matt82198/aesop dash --demo
 ```
 
-That starts the dashboard on a seeded, self-identifying demo snapshot (`bin/cli.js:584`, `ui/serve.py:32-37`). The [quickstart](./docs/quickstart.md) shows the real output, then signs a receipt on your own checkout and verifies it offline.
+That starts the dashboard on a seeded, self-identifying demo snapshot (`bin/cli.js:843`, `ui/serve.py:32-37`). The [quickstart](./docs/quickstart.md) shows the real output, then signs a receipt on your own checkout and verifies it offline.
 
 ## What ships, what you define, what is an example
 
@@ -75,7 +79,7 @@ Every path below exists on the main branch.
 |---|---|---|---|
 | Ships | Dispatch loop | `driver/wave_loop.py` | Runs one wave through the AgentDriver backends (`driver/wave_loop.py:1-8`). |
 | Ships | Worker driver | `driver/claude_code_driver.py` | Runs a coding agent in a worktree. Other backends sit beside it in `driver/`. |
-| Ships | Gates and pre-push policy | `hooks/pre-push-policy.sh` | Runs the push-time checks. The CLI copies it into the hooks of the repo it scaffolds (`bin/cli.js:1492`). |
+| Ships | Gates and pre-push policy | `hooks/pre-push-policy.sh` | Runs the push-time checks. The CLI copies it into the hooks of the repo it scaffolds (`bin/cli.js:1846`). |
 | Ships | Secret scan | `tools/secret_scan.py` | Blocks a push when staged files contain secrets. |
 | Ships | Receipts | `tools/emit_receipt.py`, `tools/verify_receipt.py` | Sign a record of which local checks ran, and verify it offline. |
 | Ships | Merge | `tools/auto_merge.py` | Batch merge of green PRs, with conflict fixing (`tools/auto_merge.py:2`). Uses `gh`. |
@@ -84,9 +88,9 @@ Every path below exists on the main branch.
 | Ships | Event log | `tools/event_store/store.py` | Hash-chained JSON Lines log (`tools/event_store/store.py:1`, `tools/event_store/store.py:3-4`, `tools/event_store/store.py:16`). |
 | Ships | Dashboard | `ui/serve.py`, `ui/web/dist/index.html` | Live fleet view, with a zero-key demo mode (`ui/serve.py:32-37`). |
 | Ships | Monitor and MCP server | `monitor/collect-signals.mjs`, `mcp/server.mjs` | Collects health signals. The MCP server is read-only (`mcp/CLAUDE.md:26`). |
-| Ships | Skills | `skills/power/SKILL.md`, `skills/buildsystem/SKILL.md` | The CLI installs them into `~/.claude/skills/` unless you pass `--no-skills` (`bin/cli.js:570`). |
+| Ships | Skills | `skills/power/SKILL.md`, `skills/buildsystem/SKILL.md` | The CLI installs them into `~/.claude/skills/` unless you pass `--no-skills` (`bin/cli.js:884`). |
 | Ships | Brain templates | `CLAUDE-TEMPLATE.md`, `docs/MEMORY-TEMPLATE.md` | Starting shape for your own CLAUDE.md and memory index. |
-| Ships | CI templates | `templates/ci/ci-hosted.yml` | Starting workflows. Pick a mode with `npx @matt82198/aesop init --ci-mode` (`bin/cli.js:522`). |
+| Ships | CI templates | `templates/ci/ci-hosted.yml` | Starting workflows. Pick a mode with `npx @matt82198/aesop init --ci-mode` (`bin/cli.js:825`). |
 | Ships | Claude Code hooks | `hooks/claude/force-model-policy.mjs` (plus two more) | Ship as files. Wiring them into your Claude Code settings is yours. |
 | Ships | Config example | `aesop.config.example.json` | Example `aesop.config.json` to copy and edit. |
 | You define | Repositories | `aesop.config.example.json` (`repos`) | The repos the fleet works on. The example uses placeholders. |
@@ -102,19 +106,21 @@ Every path below exists on the main branch.
 | Example | Lane contract | `LANE-CONTRACT.md` | One project's dispatch contract. Not in the package. |
 | Example | This repo's metrics and tests | `stats.json`, `tests/` | Counts and suites for Aesop itself. Not in the package. |
 
-The source checkout includes these additions since v0.12.1.
+### New in 0.13.0
 
-- Open the chat TUI with `aesop chat`. Set `AESOP_CHAT_BACKEND=orchestrator` to talk to a listening orchestrator.
-- To run a headless worker, set `seats.worker.backend` to `codex-exec` or `agy-headless`. [Driver configuration](./driver/CLAUDE.md)
-- On Linux, `sh daemons/install-tasks.sh install` schedules the watchdog with a systemd user timer. Add `--cron` to print a crontab entry.
-- Arm squash auto-merge for a specific head with `python tools/auto_merge.py PR --arm --head FULL_SHA --repo OWNER/NAME`.
+- **Chat TUI, peer bus, and approvals (`chat/`, `auth/`).** Open the TUI with `aesop chat` (set `AESOP_CHAT_BACKEND=orchestrator` to connect to a listening orchestrator via `tools/chat_bridge.py`), route work and inspect PRs with `/peers`, `/use`, `/status`, and `/status prs`, approve cross-session `agy` tool requests in the TUI, and verify shared passkey operator approvals across peer terminals (`auth/approval.mjs`).
+- **Headless worker pool and fleet discovery (`driver/`).** Run `codex exec` or `agy -p` worker seats by setting `seats.worker.backend` to `codex-exec` or `agy-headless` (checked by `aesop doctor`), dispatch across Qwen, Codex, Agy, and Claude with crash-only leases (`driver/worker_pool.py`), and discover live workers with `driver/fleet_probe.py` ([driver configuration](./driver/CLAUDE.md)).
+- **GitHub Copilot CLI worker (`driver/copilot_driver.py`).** Use it for post-merge fixes. The Copilot driver is new and may be a bit flaky.
+- **Lossless CAS evidence and source-backed reports (`driver/context_evidence.py`, `chat/cas_store.mjs`).** Seal full logs, diffs, and transcripts into content-addressed storage with recoverable excerpts across `aesop wave evidence`, `aesop report change-summary|proof-receipt [--haiku-fallback]`, and `tools/transcript_digest.py --select-error`.
+- **Deterministic checks, hand-backs, attestations, and PR sweep (`tools/`, `driver/wave_checks.py`).** Run post-build and ownership checks via `aesop wave check`, enforce lane hand-backs and retry caps (`tools/verify_handback.py`, `tools/retry_ledger.py`), verify Receipt v3 actor attribution, detached Ed25519 actor proofs, CI receipt attestations, and head-bound review verdicts (`tools/actor_proof.py`, `tools/verify_ci_attestation.py`, `tools/record_acr_verdict.py`), arm head-pinned squash auto-merge (`python tools/auto_merge.py PR --arm --head FULL_SHA --repo OWNER/NAME`), and sweep multi-repo manifests (`python tools/pr_sweep.py --repos-manifest FILE`).
+- **Packaged event store and Linux scheduler (`tools/event_store/`, `daemons/install-tasks.sh`).** The npm tarball now ships the runtime `tools/event_store/` modules and append-only guard, and `bash daemons/install-tasks.sh install` configures Linux systemd user timers (or `--cron` crontab entries).
 
 ## Fill in the gaps
 
-1. **Install the kernel.** `npx @matt82198/aesop my-fleet --name "api" --repos "/path/to/repo"`, then `npx @matt82198/aesop doctor` to see what is still missing (`bin/cli.js:514`, `bin/cli.js:516`).
+1. **Install the kernel.** `npx @matt82198/aesop my-fleet --name "api" --repos "/path/to/repo"`, then `npx @matt82198/aesop doctor` to see what is still missing (`bin/cli.js:817`, `bin/cli.js:819`).
 2. **Point it at your repos.** Copy `aesop.config.example.json` to `aesop.config.json` and set `repos`. Field reference: [docs/CONFIGURE.md](./docs/CONFIGURE.md).
 3. **Write your brain.** Copy `CLAUDE-TEMPLATE.md` to `~/.claude/CLAUDE.md` and edit it. Add a `MEMORY.md` built from `docs/MEMORY-TEMPLATE.md`. `/power` reads both.
-4. **Name a machinery repo (optional).** Set `CONDUCTOR_ROOT` to a directory you own. The watchdog derives a sibling fleet root only for the canonical `aesop` checkout and otherwise refuses to start (`daemons/run-watchdog.sh:517-519`).
+4. **Name a machinery repo (optional).** Set `CONDUCTOR_ROOT` to a directory you own. The watchdog derives a sibling fleet root only for the canonical `aesop` checkout and otherwise refuses to start (`daemons/run-watchdog.sh:618-620`).
 5. **Provide keys and accounts.** Run `gh auth login` for merges and sign in to Claude Code for workers. Add API keys only if you use an API backend, with `aesop auth login --provider anthropic --api-key-stdin` (the key is read from stdin; see [auth/CLAUDE.md](./auth/CLAUDE.md)).
 6. **Run one wave.** `npx @matt82198/aesop watch`, then `/power`, then `/buildsystem`. [docs/FIRST-WAVE.md](./docs/FIRST-WAVE.md) walks through it.
 
